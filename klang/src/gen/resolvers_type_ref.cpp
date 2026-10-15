@@ -4561,7 +4561,7 @@ type_reference_resolver::materialize_member_template_constructor(
         auto pack_subst = template_instantiator::build_pack_substitution_map_public(ti, deduced_args);
         template_instantiator::populate_constructor_from_template_public(
             concrete, *recipe, subst, val_subst, pack_subst, recipe->is_generic());
-        concrete->set_tpl_instantiation_info(recipe->get_short_name(), deduced_args);
+        concrete->set_tpl_instantiation_info(recipe->get_short_name(), deduced_args, &ti);
         concrete->mark_instantiation();
         ti.instantiations[key] = std::static_pointer_cast<function>(concrete);
         newly_instantiated = true;
@@ -4623,7 +4623,7 @@ std::shared_ptr<constructor> type_reference_resolver::probe_member_template_cons
     auto pack_subst = template_instantiator::build_pack_substitution_map_public(ti, deduced_args);
     template_instantiator::populate_function_from_template_public(
         probe, *recipe, subst, val_subst, pack_subst, true);
-    probe->set_tpl_instantiation_info(recipe->get_short_name(), deduced_args);
+    probe->set_tpl_instantiation_info(recipe->get_short_name(), deduced_args, &ti);
     probe->mark_instantiation();
     // Mirror symbol_resolver::visit_constructor so the probe and the constructor it
     // promotes to share one arity, parent-argument offset and cast sequence.

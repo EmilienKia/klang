@@ -157,7 +157,8 @@ inline std::vector<llvm::Type*> aggregate_rtti_fields(llvm::LLVMContext& context
         ptr_ty,                         // annotations (field 10)
         ptr_ty,                         // cast map (field 11)
         ptr_ty,                         // functions (field 12)
-        ptr_ty                          // constructors (field 13)
+        ptr_ty,                         // constructors (field 13)
+        ptr_ty                          // exact semantic type (field 14)
     };
 }
 

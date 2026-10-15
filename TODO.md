@@ -940,6 +940,9 @@
       for a concrete aggregate-valued template argument, preserving exact type
       and fields, rather than parsing debug text. Audit template packs there
       too: the exporter handles type/value branches but not `is_pack()`.
+      Runtime producer-owned S1 descriptors use exact typed constant storage
+      and do not rely on this wire representation; static-import preparation
+      remains ineligible pending producer metadata integration.
 
 - [ ] **External pkgconf 1.8.1 relocation escaping limitation.**
       The FFI distribution tests exposed tool-side handling of package paths
@@ -2450,6 +2453,23 @@
       `aggregate::is_source_retention()`. Preserve this metadata across the
       DTO/codecs/export/import boundary rather than suppressing warnings or
       hardcoding standard-library annotation names.
+- [ ] `libk-tests-types` case "Application chain — delegating implementation invokes a
+      custom abstract main" (`libk/libk/tests/test-application.cpp:1035`, failing
+      `REQUIRE(jit)` at line 1057) fails deterministically with
+      `__app_chain_delegate__.k: Fatal 0F001 : Unexpected compiler exception: Missing
+      authoritative native RTTI mapping for ::__app_chain_delegate__::Layer1::main`.
+      Observed at HEAD `0f8b672` (and with the unrelated bytewise-copy signature fix
+      applied); the other five `[application-chain]` cases pass. Reproduce:
+      `cd cmake-build-debug && make -j2 libk-tests-types &&
+      ./libk/libk/libk-tests-types "Application chain — delegating implementation invokes a custom abstract main"`
+      (`ctest -R '^libk-tests-types'` reports it in shard 2). The throw site is
+      `native_argument_sources` in `klang/src/gen/gen_rtti.hpp` (~553), reached for an
+      abstract class that deletes the standard `main` overloads and defines a delegating
+      `main(args : const String[]) : int` calling a `protected abstract main(n : int)`.
+      This is an observation only: the cause is not analysed, and it may be a regression
+      from the RTTI dynamic-invocation work or a pre-existing gap.
+      Evidence logs: session `files/cb2c-availability01/bytewise-signature/`
+      `headgen-libk-delegate.log`, `accept-libk-delegate-retry.log`.
 
 ### Auxiliary Tools (libkdi / kditool)
 

@@ -343,7 +343,7 @@ Use this mapping to choose the smallest relevant executable first:
 | `klang-tests-gen-types-meta-designated` | annotations and designated init (`test-gen-annotation-meta.cpp`, `test-gen-designated-init.cpp`); CTest shards 0–1 |
 | `klang-tests-gen-aliases` | alias/typedef/callable-alias; CTest shards 0–2 |
 | `klang-tests-gen-classes` | class basics/inheritance/upcasts |
-| `klang-tests-gen-virtuality` | virtual/interface/override/diamond |
+| `klang-tests-gen-virtuality` | virtual/interface/override/diamond; CTest shards 0–4 |
 | `klang-tests-gen-memory-ownership` | owner/drain/indirection; CTest shards 0–2 |
 | `klang-tests-gen-arrays` | fixed/dynamic arrays and foreach; CTest shards 0–4 |
 | `klang-tests-gen-oop-lifecycle` | lifecycle and RVO; CTest shards 0–2 |
@@ -362,7 +362,7 @@ Grouping policy:
 - keep per-executable runtime under timeout budget,
 - register new/redistributed files with `klang_gen_test(<target> 120 ...)`.
 - `SHARD_COUNT 5` follows the same scheme with shards `0` to `4`
-  (`gen-templates-deduction`, `gen-arrays`).
+  (`gen-templates-deduction`, `gen-virtuality`, `gen-arrays`).
 - `SHARD_COUNT 8` keeps the enum/union suite's executable and source selection
   unchanged, registering shards `0` to `7` with the same lexical order, RNG seed
   and 120-second timeout.
@@ -377,6 +377,9 @@ Grouping policy:
 - `SHARD_COUNT 2` likewise registers `<target>-shard-0` and
   `<target>-shard-1`, preserving the executable/build target name and 120-second
   per-entry timeout while running each normally enabled Catch2 case once.
+- `SHARD_COUNT 5` gives the metadata-heavy virtuality suite five serial entries,
+  `<target>-shard-0` through `<target>-shard-4`, preserving its executable,
+  case selection, lexical order, RNG seed and 120-second timeout.
 - `SHARD_COUNT 6` gives the exception suite six serial entries,
   `<target>-shard-0` through `<target>-shard-5`, without changing its executable,
   sources, case selection, lexical order, RNG seed or 120-second timeout.
