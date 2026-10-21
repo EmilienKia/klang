@@ -971,6 +971,7 @@ void type_reference_resolver::visit_member_of_pointer_expression(member_of_point
         // Check visibility of the accessed field
         if (auto st_model = struct_subtype->get_struct()) {
             if (auto mv = std::dynamic_pointer_cast<member_variable_definition>(st_model->get_variable(name_str))) {
+                expr.symbol().set_target(mv);
                 auto vis = mv->get_visibility();
                 if (vis != PUBLIC) {
                     if (!scope_lookup::is_struct_member_accessible(vis, *st_model, st_model, _function_stack)) {
