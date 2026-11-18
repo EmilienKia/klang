@@ -56,6 +56,7 @@ class constant_value;
 class variable_statement;
 class parameter;
 class function;
+class constructor;
 class global_variable_definition;
 
 namespace gen {
@@ -101,6 +102,10 @@ protected:
     // Entities:
     std::map<std::shared_ptr<global_variable_definition>, llvm::GlobalVariable*> _global_vars;
     std::map<std::shared_ptr<function>, llvm::Function*> _functions;
+    // Generated copy plans: function -> mangled source-qualified subobject type
+    // -> selected copy constructor. A null selection means none was made;
+    // consumers classify eligibility. Cleared by reset().
+    std::map<const function*, std::map<std::string, std::shared_ptr<constructor>>> _generated_copy_constructors;
     std::map<std::shared_ptr<parameter>, llvm::AllocaInst*> _parameter_variables;
     std::map<std::shared_ptr<function>, llvm::AllocaInst*> _function_this_variables;
     std::map<std::shared_ptr<variable_statement>, llvm::AllocaInst*> _variables;
