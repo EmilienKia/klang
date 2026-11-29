@@ -801,6 +801,39 @@ protected:
      */
     cast_weight compute_cast_weight(const std::shared_ptr<expression>& expr, const std::shared_ptr<type>& type);
 
+    /**
+     * Outcome of ranking constructor candidates. It carries the data needed to build
+     * diagnostics but performs no reporting or throwing itself.
+     */
+    struct constructor_rank_result {
+        enum class outcome { selected, no_arity_match, no_viable_candidate, ambiguous };
+        struct rejected_candidate {
+            std::shared_ptr<constructor> ctor;
+            std::vector<size_t> failed_param_indices;
+        };
+        outcome status = outcome::no_arity_match;
+        /** The unique best candidate when status is 'selected'. */
+        std::shared_ptr<constructor> selected;
+        /** Every candidate considered, in input order (arity diagnostics). */
+        std::vector<std::shared_ptr<constructor>> candidates;
+        /** Arity-matching candidates with at least one impossible conversion. */
+        std::vector<rejected_candidate> rejected;
+        /** The equally best candidates when status is 'ambiguous'. */
+        std::vector<std::shared_ptr<constructor>> tied;
+    };
+
+    /**
+     * Pure ranking of prepared constructor candidates: no type resolution, template
+     * instantiation, adaptation, logging, or throwing. 'weigh_parameter(ctor, i)' returns
+     * the conversion weight of argument i to the constructor's parameter i and may
+     * resolve that parameter's type first.
+     */
+    static constructor_rank_result rank_constructor_candidates(
+        const std::vector<std::shared_ptr<constructor>>& candidates,
+        const std::unordered_map<const constructor*, size_t>& template_specificity,
+        size_t arg_count,
+        const std::function<cast_weight(const constructor&, size_t)>& weigh_parameter);
+
     void resolve_parameter_type(parameter& param);
     void ensure_template_type_ready(const std::shared_ptr<type>& t, const element& scope);
 

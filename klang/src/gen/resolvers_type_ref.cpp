@@ -4327,6 +4327,158 @@ type_reference_resolver::compute_cast_weight(const std::shared_ptr<expression>& 
     return CAST_IMPOSSIBLE;
 }
 
+/**
+ * Rank already-prepared constructor candidates without resolving types, adapting
+ * arguments, reporting, or throwing. Parameter types and per-argument conversion
+ * weights are supplied by the caller.
+ *
+ * Ordering: lowest max cast_weight, then fewest defaulted parameters, then a
+ * non-template over a template instance, then the more specific template.
+ */
+type_reference_resolver::constructor_rank_result
+type_reference_resolver::rank_constructor_candidates(
+    const std::vector<std::shared_ptr<constructor>>& candidates,
+    const std::unordered_map<const constructor*, size_t>& template_specificity,
+    size_t arg_count,
+    const std::function<cast_weight(const constructor&, size_t)>& weigh_parameter) {
+    constructor_rank_result result;
+    result.candidates = candidates;
+
+    auto ctor_is_callable = [&](const std::shared_ptr<constructor>& ctor) -> bool {
+        const auto& params = ctor->parameters();
+        if (params.size() == arg_count) return true;
+        if (params.size() < arg_count) return false;
+        for (size_t i = arg_count; i < params.size(); ++i) {
+            if (!params[i]->has_default_expr()) return false;
+        }
+        return true;
+    };
+
+    std::vector<std::shared_ptr<constructor>> arity_matched;
+    for (const auto& ctor : candidates) {
+        if (ctor_is_callable(ctor)) {
+            arity_matched.push_back(ctor);
+        }
+    }
+
+    if (arity_matched.empty()) {
+        result.status = constructor_rank_result::outcome::no_arity_match;
+        return result;
+    }
+
+    struct Candidate {
+        std::shared_ptr<constructor> ctor;
+        cast_weight score;
+        size_t defaults_used;
+        bool is_template_instantiation;
+        size_t template_specificity;
+    };
+
+    std::vector<Candidate> valid_candidates;
+
+    for (auto& ctor : arity_matched) {
+        const auto& params = ctor->parameters();
+        const size_t total_params = params.size();
+        const size_t defaults_used = total_params - arg_count;
+
+        cast_weight max_weight = CAST_NONE;
+        bool has_impossible = false;
+        std::vector<size_t> failed_indices;
+        for (size_t i = 0; i < arg_count; ++i) {
+            cast_weight w = weigh_parameter(*ctor, i);
+            if (w == CAST_IMPOSSIBLE) {
+                has_impossible = true;
+                failed_indices.push_back(i);
+            } else {
+                if (w > max_weight) max_weight = w;
+            }
+        }
+
+        if (has_impossible) {
+            result.rejected.push_back({ctor, std::move(failed_indices)});
+        } else {
+            auto specificity = template_specificity.find(ctor.get());
+            const bool member_template_instance = ctor->is_instantiation() && ctor->has_tpl_args()
+                && !std::dynamic_pointer_cast<imported_constructor>(ctor);
+            valid_candidates.push_back({
+                ctor,
+                max_weight,
+                defaults_used,
+                specificity != template_specificity.end() || member_template_instance,
+                specificity == template_specificity.end() ? 0 : specificity->second
+            });
+        }
+    }
+
+    if (valid_candidates.empty()) {
+        result.status = constructor_rank_result::outcome::no_viable_candidate;
+        return result;
+    }
+
+    cast_weight best_score = CAST_IMPOSSIBLE;
+    size_t best_defaults = std::numeric_limits<size_t>::max();
+    size_t best_specificity = 0;
+    bool best_is_template_instantiation = true;
+    bool have_best = false;
+    for (auto& cand : valid_candidates) {
+        if (cand.score < best_score ||
+            (cand.score == best_score && cand.defaults_used < best_defaults)) {
+            best_score = cand.score;
+            best_defaults = cand.defaults_used;
+            best_is_template_instantiation = cand.is_template_instantiation;
+            best_specificity = cand.template_specificity;
+            have_best = true;
+        } else if (cand.score == best_score && cand.defaults_used == best_defaults &&
+                   (!have_best ||
+                    (best_is_template_instantiation && !cand.is_template_instantiation) ||
+                    (best_is_template_instantiation == cand.is_template_instantiation &&
+                     cand.template_specificity > best_specificity))) {
+            best_is_template_instantiation = cand.is_template_instantiation;
+            best_specificity = cand.template_specificity;
+            have_best = true;
+        }
+    }
+
+    std::vector<Candidate*> best_candidates;
+    if (best_score == CAST_NONE && best_defaults == 0) {
+        Candidate* exact_match = nullptr;
+        for (auto& cand : valid_candidates) {
+            if (cand.score == CAST_NONE && cand.defaults_used == 0 &&
+                cand.is_template_instantiation == best_is_template_instantiation &&
+                cand.template_specificity == best_specificity) {
+                if (exact_match) {
+                    exact_match = nullptr;
+                    break;
+                }
+                exact_match = &cand;
+            }
+        }
+        if (exact_match) {
+            best_candidates.push_back(exact_match);
+        }
+    }
+
+    if (best_candidates.empty()) {
+        for (auto& cand : valid_candidates) {
+            if (cand.score == best_score && cand.defaults_used == best_defaults &&
+                cand.is_template_instantiation == best_is_template_instantiation &&
+                cand.template_specificity == best_specificity) {
+                best_candidates.push_back(&cand);
+            }
+        }
+    }
+
+    if (best_candidates.size() > 1) {
+        result.status = constructor_rank_result::outcome::ambiguous;
+        for (auto* cand : best_candidates) result.tied.push_back(cand->ctor);
+        return result;
+    }
+
+    result.status = constructor_rank_result::outcome::selected;
+    result.selected = best_candidates[0]->ctor;
+    return result;
+}
+
 std::pair<std::shared_ptr<constructor>/*best_constructor*/, std::vector<std::shared_ptr<expression>>/*adapted_args*/>
 /**
  * Choose the best-matching constructor among candidates given a set of arguments.
@@ -4499,28 +4651,18 @@ type_reference_resolver::get_best_matching_constructor(
         }
     }
 
-    auto ctor_is_callable = [&](const std::shared_ptr<constructor>& ctor) -> bool {
-        const auto& params = ctor->parameters();
-        if (params.size() == arg_count) return true;
-        if (params.size() < arg_count) return false;
-        for (size_t i = arg_count; i < params.size(); ++i) {
-            if (!params[i]->has_default_expr()) return false;
-        }
-        return true;
+    const auto weigh_parameter = [&](const constructor& ctor, size_t index) -> cast_weight {
+        const auto& param = ctor.parameters()[index];
+        resolve_parameter_type(*param);
+        return compute_cast_weight(args[index], param->get_type());
     };
+    auto ranking = rank_constructor_candidates(candidates, template_specificity, arg_count, weigh_parameter);
 
-    std::vector<std::shared_ptr<constructor>> arity_matched;
-    for (auto& ctor : candidates) {
-        if (ctor_is_callable(ctor)) {
-            arity_matched.push_back(ctor);
-        }
-    }
-
-    if (arity_matched.empty()) {
+    if (ranking.status == constructor_rank_result::outcome::no_arity_match) {
         std::string avail;
-        if (!candidates.empty()) {
+        if (!ranking.candidates.empty()) {
             bool first = true;
-            for (auto& ctor : candidates) {
+            for (auto& ctor : ranking.candidates) {
                 if (!first) avail += ", ";
                 avail += std::to_string(ctor->parameters().size()) + " parameter(s)";
                 first = false;
@@ -4535,64 +4677,12 @@ type_reference_resolver::get_best_matching_constructor(
         return {nullptr, {}};
     }
 
-    struct Candidate {
-        std::shared_ptr<constructor> ctor;
-        cast_weight score;
-        size_t defaults_used;
-        bool is_template_instantiation;
-        size_t template_specificity;
-    };
-
-    struct FailedCandidate {
-        std::shared_ptr<constructor> ctor;
-        std::vector<size_t> failed_param_indices;
-    };
-
-    std::vector<Candidate> valid_candidates;
-    std::vector<FailedCandidate> failed_candidates;
-
-    for (auto& ctor : arity_matched) {
-        const auto& params = ctor->parameters();
-        const size_t total_params = params.size();
-        const size_t defaults_used = total_params - arg_count;
-
-        cast_weight max_weight = CAST_NONE;
-        bool has_impossible = false;
-        std::vector<size_t> failed_indices;
-        for (size_t i = 0; i < arg_count; ++i) {
-            resolve_parameter_type(*params[i]);
-            auto param_type = params[i]->get_type();
-            cast_weight w = compute_cast_weight(args[i], param_type);
-            if (w == CAST_IMPOSSIBLE) {
-                has_impossible = true;
-                failed_indices.push_back(i);
-            } else {
-                if (w > max_weight) max_weight = w;
-            }
-        }
-
-        if (has_impossible) {
-            failed_candidates.push_back({ctor, std::move(failed_indices)});
-        } else {
-            auto specificity = template_specificity.find(ctor.get());
-            const bool member_template_instance = ctor->is_instantiation() && ctor->has_tpl_args()
-                && !std::dynamic_pointer_cast<imported_constructor>(ctor);
-            valid_candidates.push_back({
-                ctor,
-                max_weight,
-                defaults_used,
-                specificity != template_specificity.end() || member_template_instance,
-                specificity == template_specificity.end() ? 0 : specificity->second
-            });
-        }
-    }
-
-    if (valid_candidates.empty()) {
+    if (ranking.status == constructor_rank_result::outcome::no_viable_candidate) {
         auto d = k::log::diagnostic::make_error(static_cast<unsigned int>(k::diag::symbol_diag::ERR_OVERLOAD_AMBIGUOUS),
             "No viable constructor found: none of the {} candidate(s) accept the provided argument types",
-            {std::to_string(failed_candidates.size())});
+            {std::to_string(ranking.rejected.size())});
         if (failure_location) d.at(*failure_location);
-        for (auto& fc : failed_candidates) {
+        for (auto& fc : ranking.rejected) {
             std::string sig;
             bool first = true;
             for (auto& param : fc.ctor->parameters()) {
@@ -4612,72 +4702,19 @@ type_reference_resolver::get_best_matching_constructor(
         return {nullptr, {}};
     }
 
-    cast_weight best_score = CAST_IMPOSSIBLE;
-    size_t best_defaults = std::numeric_limits<size_t>::max();
-    size_t best_specificity = 0;
-    bool best_is_template_instantiation = true;
-    bool have_best = false;
-    for (auto& cand : valid_candidates) {
-        if (cand.score < best_score ||
-            (cand.score == best_score && cand.defaults_used < best_defaults)) {
-            best_score = cand.score;
-            best_defaults = cand.defaults_used;
-            best_is_template_instantiation = cand.is_template_instantiation;
-            best_specificity = cand.template_specificity;
-            have_best = true;
-        } else if (cand.score == best_score && cand.defaults_used == best_defaults &&
-                   (!have_best ||
-                    (best_is_template_instantiation && !cand.is_template_instantiation) ||
-                    (best_is_template_instantiation == cand.is_template_instantiation &&
-                     cand.template_specificity > best_specificity))) {
-            best_is_template_instantiation = cand.is_template_instantiation;
-            best_specificity = cand.template_specificity;
-            have_best = true;
-        }
-    }
-
-    std::vector<Candidate*> best_candidates;
-    if (best_score == CAST_NONE && best_defaults == 0) {
-        Candidate* exact_match = nullptr;
-        for (auto& cand : valid_candidates) {
-            if (cand.score == CAST_NONE && cand.defaults_used == 0 &&
-                cand.is_template_instantiation == best_is_template_instantiation &&
-                cand.template_specificity == best_specificity) {
-                if (exact_match) {
-                    exact_match = nullptr;
-                    break;
-                }
-                exact_match = &cand;
-            }
-        }
-        if (exact_match) {
-            best_candidates.push_back(exact_match);
-        }
-    }
-
-    if (best_candidates.empty()) {
-        for (auto& cand : valid_candidates) {
-            if (cand.score == best_score && cand.defaults_used == best_defaults &&
-                cand.is_template_instantiation == best_is_template_instantiation &&
-                cand.template_specificity == best_specificity) {
-                best_candidates.push_back(&cand);
-            }
-        }
-    }
-
-    if (best_candidates.size() > 1) {
+    if (ranking.status == constructor_rank_result::outcome::ambiguous) {
         auto d = k::log::diagnostic::make_error(static_cast<unsigned int>(k::diag::symbol_diag::ERR_OVERLOAD_AMBIGUOUS),
             "Ambiguous constructor call: {} equally viable overloads",
-            {std::to_string(best_candidates.size())});
+            {std::to_string(ranking.tied.size())});
         if (failure_location) {
             d.at(*failure_location);
         } else if (!args.empty() && args.front()) {
             if (auto lexeme = args.front()->first_lexeme()) d.at(*lexeme);
         }
-        for (auto* c : best_candidates) {
+        for (auto& c : ranking.tied) {
             std::string sig;
             bool first = true;
-            for (auto& p : c->ctor->parameters()) {
+            for (auto& p : c->parameters()) {
                 if (!first) sig += ", ";
                 sig += p->get_type() ? p->get_type()->to_string() : "?";
                 first = false;
@@ -4690,7 +4727,7 @@ type_reference_resolver::get_best_matching_constructor(
 
     // Adapt only the selected overload: discarded adaptations otherwise reparent
     // shared argument nodes to temporary wrappers that disappear after selection.
-    auto best_ctor = best_candidates[0]->ctor;
+    auto best_ctor = ranking.selected;
     if (best_ctor->is_deleted()) {
         auto d = k::log::diagnostic::make_error(static_cast<unsigned int>(k::diag::symbol_diag::ERR_OVERLOAD_AMBIGUOUS),
             "Use of deleted constructor: the selected constructor has been explicitly deleted with '-> delete'", {});
