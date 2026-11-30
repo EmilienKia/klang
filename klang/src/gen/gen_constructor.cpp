@@ -160,8 +160,11 @@ void symbol_resolver::visit_constructor(constructor& ctor) {
     // synthetic __base_X__ subobject field.
 
     auto blck = ctor.get_block();
+    // Compiler-generated copy constructors are emitted directly by copy codegen,
+    // so ordinary initializers (including default base calls) must not be synthesized.
+    const bool generated_copy = ctor.is_copy_constructor() && ctor.is_compiler_generated();
     // Note: 'st' already declared above for inner-struct check
-    if (blck && st && !ctor.inits_injected()) {
+    if (blck && st && !generated_copy && !ctor.inits_injected()) {
         ctor.set_inits_injected(true);
         // Track actual number of base ctor stmts injected in Step 1
         // (used by Step 1b and Step 2 to find the correct insert position)

@@ -771,3 +771,87 @@ TEST_CASE("Non-static inner struct: copies keep the source enclosing instance",
     CHECK(get_copies() == 1);
     CHECK(get_drops() == 3);
 }
+
+TEST_CASE("Non-static inner base: generated derived copy does not default-initialize its base",
+          "[gen][nested][inner][copy][base]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_nested_structs_12;
+
+        built : int = 0;
+        copies : int = 0;
+
+        struct Host {
+            marker : int;
+
+            struct Inner {
+                value : int;
+                Inner() : value(0) { ++built; }
+                Inner(other : const Inner&) : value(other.value) { ++copies; }
+                read() : int { return value + marker; }
+            }
+
+            // No user copy constructor: the copy is generated and must reuse Inner's copy.
+            struct Derived : public Inner {
+                extra : int;
+                Derived(parent : Host&) : Inner(parent), extra(5) {}
+                total() : int { return read() + extra; }
+            }
+
+            copySame() : int {
+                original : Derived(this);
+                original.value = 30;
+                copied : Derived = original;
+                return copied.total();
+            }
+
+            // The copy keeps the parent of its source, not the current 'this'.
+            adopt(source : const Derived&) : int {
+                copied : Derived = source;
+                return copied.total();
+            }
+
+            giveTo(other : Host&) : int {
+                local : Derived(this);
+                local.value = 30;
+                return other.adopt(local);
+            }
+        }
+
+        runCopySame() : int {
+            built = 0;
+            copies = 0;
+            host : Host;
+            host.marker = 7;
+            return host.copySame();
+        }
+
+        runCrossHost() : int {
+            built = 0;
+            copies = 0;
+            first : Host;
+            first.marker = 7;
+            second : Host;
+            second.marker = 100;
+            return first.giveTo(second);
+        }
+
+        getBuilt() : int { return built; }
+        getCopies() : int { return copies; }
+    )SRC");
+    REQUIRE(jit);
+
+    auto get_built = jit->lookup_symbol<int(*)()>("getBuilt");
+    auto get_copies = jit->lookup_symbol<int(*)()>("getCopies");
+    REQUIRE(get_built != nullptr);
+    REQUIRE(get_copies != nullptr);
+
+    // The base is constructed once through the user initializer, then copied once.
+    for (const char* name : {"runCopySame", "runCrossHost"}) {
+        INFO("probe: " << name);
+        auto run = jit->lookup_symbol<int(*)()>(name);
+        REQUIRE(run != nullptr);
+        CHECK(run() == 42);
+        CHECK(get_built() == 1);
+        CHECK(get_copies() == 1);
+    }
+}

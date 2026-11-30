@@ -181,20 +181,18 @@
       assignment body, not by the default-construction call itself. The
       separate failed-assignment lifetime bug above remains deferred.
 
-- [ ] **Nested-base initialization can type-check a spurious default base call.**
-      A non-static `Host::Derived : public Inner` with
-      `Derived(parent : Host&) : Inner(parent) {}` fails with 00503/00912
-      ("No constructor found with 0 argument(s)") when `Inner` needs its hidden
-      parent. Giving `Derived` an explicit
-      `Derived(other : const Derived&) : Inner(other) {}` avoids the failure.
-      The base-initializer injection in `gen_constructor.cpp` runs in the symbol
-      pass even for generated copy constructors; their bodies are later handled
-      directly by copy codegen. Reproduce with `Host::Inner` containing an int,
-      a default constructor, and a const-reference copy constructor, then
-      construct `Derived(this)` inside a Host method. This is a separate
-      constructor-synthesis gate, not evidence that copying a derived source
-      should use the caller's enclosing instance. The nested-copy regression
-      supplies an explicit derived copy constructor to isolate that binding.
+- [x] **Nested-base initialization can type-check a spurious default base call.**
+      Fixed: `symbol_resolver::visit_constructor` in `gen_constructor.cpp` no
+      longer injects the ordinary initializer block (including zero-argument base
+      calls) into compiler-generated copy constructors, mirroring the type pass.
+      Their bodies are emitted directly by copy codegen, so the synthesized call
+      only produced 00503/00912 when a non-static `Host::Derived : public Inner`
+      had `Derived(parent : Host&) : Inner(parent) {}` and no explicit copy.
+      Regression: `Non-static inner base: generated derived copy does not
+      default-initialize its base` (`[gen][nested][inner][copy][base]`) in
+      `test-gen-nested-structs.cpp`, covering same-host and cross-host generated
+      copies with exactly one base copy and retained source parent. The explicit
+      derived-copy case remains covered separately.
 
 - [ ] **KDI advertises C2 constructor symbols absent from plain struct libraries.**
       `kdi_builder::visit_constructor` in `kdi_exporter.cpp` always records
