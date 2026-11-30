@@ -194,16 +194,19 @@
       copies with exactly one base copy and retained source parent. The explicit
       derived-copy case remains covered separately.
 
-- [ ] **KDI advertises C2 constructor symbols absent from plain struct libraries.**
-      `kdi_builder::visit_constructor` in `kdi_exporter.cpp` always records
-      `mangled_name_c2`. A library exporting `struct Host { Host(t : int) {} }`
-      can emit its C1 entry without that C2 entry. Check with
-      `klangc --dyn-lib` followed by `kditool check-symbols file.kdi file.so`;
-      the nested-copy tooling fixture reports a missing top-level Host C2,
-      not just nested constructors. It reports four absent C2 entries in total,
-      while `nm -D --defined-only` confirms all four actual C1 entries. Native
-      producer/consumer copy calls use those C1 entries and pass. Align advertised
-      alternate entries with emitted symbols separately from parent binding.
+- [x] **KDI advertised C2/D2 constructor and destructor symbols absent from plain
+      struct libraries.** Fixed: `kdi_builder::visit_constructor` and
+      `visit_destructor` in `kdi_exporter.cpp` always recorded
+      `mangled_name_c2` / `mangled_name_d2`. A library exporting
+      `struct Host { Host(t : int) {} ~Host() {} }` emitted only its C1/D1 entries,
+      so `klangc --dyn-lib` followed by `kditool check-symbols file.kdi file.so`
+      reported every C2 and D2 as missing (four C2 entries in the nested-copy
+      tooling fixture). The exporter now records a variant only when the module
+      defines it, and keeps a provider's entries for imported records; an empty
+      field means the variant is unavailable. Regression: `check-symbols:
+      advertised constructor and destructor variants exist in the .so`
+      (`[ctor-variants]`, `test-prod-lib.cpp`). Separate C1/C2 and D1/D2 bodies
+      for types with virtual bases remain future lifecycle work.
 
 - [ ] **STATIC candidate: constness of union array-alternative assignment.**
       In `gen_operators_assign.cpp`, the `union_moe` array-alternative branch

@@ -2104,6 +2104,14 @@ void kdi_builder::visit_function(function& fn) {
     }
 }
 
+// The compiler currently defines only the C1/D1 bodies. A C2/D2 entry is advertised
+// only when this module really defines that symbol; a declaration is not a definition.
+static std::string defined_variant_symbol(llvm::Module& module, const std::string& symbol) {
+    if (symbol.empty()) return {};
+    const auto* function = module.getFunction(symbol);
+    return function && !function->isDeclaration() ? symbol : std::string{};
+}
+
 void kdi_builder::visit_constructor(constructor& ctor) {
     if (!in_aggregate()) return;
     if (!is_exported(ctor.get_visibility()) && !ctor.is_deleted()) return;
@@ -2128,10 +2136,13 @@ void kdi_builder::visit_constructor(constructor& ctor) {
     kc.is_private          = ctor.get_visibility() == PRIVATE;
     kc.params              = to_kdi_params(ctor);
     kc.mangled_name        = ctor.get_mangled_name();
-    if (auto ctx = ctor.get_context())
-        kc.mangled_name_c2 = mangler(ctx).mangle_constructor_c2(ctor);
-    else
-        kc.mangled_name_c2 = kc.mangled_name;
+    if (auto imported = dynamic_cast<const imported_constructor*>(&ctor);
+        imported && imported->get_kdi_constructor()) {
+        kc.mangled_name_c2 = imported->get_c2_mangled_name();
+    } else if (auto ctx = ctor.get_context()) {
+        kc.mangled_name_c2 = defined_variant_symbol(
+            _ctx.module(), mangler(ctx).mangle_constructor_c2(ctor));
+    }
     {
         auto* llvm_fn = _ctx.module().getFunction(kc.mangled_name);
         kc.llvm_def = llvm_fn_prototype(llvm_fn);
@@ -2168,10 +2179,13 @@ void kdi_builder::visit_destructor(destructor& dtor) {
     kd.is_compiler_generated = dtor.is_compiler_generated();
     kd.vtable_slot           = dtor.get_vtable_slot();
     kd.mangled_name          = dtor.get_mangled_name();
-    if (auto ctx = dtor.get_context())
-        kd.mangled_name_d2 = mangler(ctx).mangle_destructor_d2(dtor);
-    else
-        kd.mangled_name_d2 = kd.mangled_name;
+    if (auto imported = dynamic_cast<const imported_destructor*>(&dtor);
+        imported && imported->get_kdi_destructor()) {
+        kd.mangled_name_d2 = imported->get_d2_mangled_name();
+    } else if (auto ctx = dtor.get_context()) {
+        kd.mangled_name_d2 = defined_variant_symbol(
+            _ctx.module(), mangler(ctx).mangle_destructor_d2(dtor));
+    }
     {
         auto* llvm_fn = _ctx.module().getFunction(kd.mangled_name);
         kd.llvm_def = llvm_fn_prototype(llvm_fn);

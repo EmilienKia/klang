@@ -384,7 +384,8 @@ Constructor = {
   ?"is_private"          : bool,   -- private deleted constructor metadata; absent means false
   "params"               : array[Param],
   "mangled_name"         : text,     -- C1 variant; may be empty when deleted
-  "mangled_name_c2"      : text,     -- C2 variant; may be empty when deleted
+  "mangled_name_c2"      : text,     -- C2 variant; empty when deleted or when the producer exports
+                                     -- no distinct C2 body (unavailable: do not infer or substitute)
   ?"throws_spec"         : array[Type], -- absent: unknown; empty: no checked exceptions
   "llvm_def"             : text,     -- empty for deleted constructors; otherwise C1 prototype
   ?"doc"                 : DocFunction
@@ -418,7 +419,8 @@ Destructor = {
   ?"is_virtual"             : bool,
   ?"is_compiler_generated"  : bool,
   "mangled_name"            : text,  -- D1 variant
-  "mangled_name_d2"         : text,  -- D2 variant
+  "mangled_name_d2"         : text,  -- D2 variant; empty when the producer exports no distinct D2
+                                     -- body (unavailable: do not infer or substitute)
   "llvm_def"                : text,  -- mandatory LLVM IR prototype of D1 variant
   ?"doc"                    : DocFunction
 }

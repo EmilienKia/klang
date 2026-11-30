@@ -840,7 +840,9 @@ KdiConstructor {
   is_private         : bool        -- absent means false; private deleted constructor metadata
   params             : [KdiParam]
   mangled_name       : string      -- C1 variant; may be empty when deleted
-  mangled_name_c2    : string      -- C2 variant; may be empty when deleted
+  mangled_name_c2    : string      -- C2 variant; empty when deleted or when the producer
+                                   -- exports no distinct C2 body (variant unavailable:
+                                   -- consumers must not infer or substitute another symbol)
   throws_spec        : [KdiType]?  -- absent: unknown; present empty: no checked exceptions
   llvm_def           : string      -- empty when deleted, else C1 prototype, e.g.
                                    -- "declare void @_ZN7CounterC1Ev
@@ -900,7 +902,9 @@ KdiDestructor {
   is_virtual     : bool
   is_compiler_generated : bool
   mangled_name   : string          -- D1 variant
-  mangled_name_d2: string          -- D2 (base-subobject) variant
+  mangled_name_d2: string          -- D2 (base-subobject) variant; empty when the producer
+                                   -- exports no distinct D2 body (variant unavailable:
+                                   -- consumers must not infer or substitute another symbol)
   llvm_def       : string          -- LLVM IR prototype of the D1 variant, e.g.
                                    -- "declare void @_ZN7CounterD1Ev
                                    --   (%struct.Counter* %this)"
