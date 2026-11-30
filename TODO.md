@@ -172,17 +172,40 @@
       containing an owner: check whether assignment aliases its resource and
       later releases it twice. That ownership failure is not runtime-confirmed.
 
-- [ ] **Confirmed: nested aggregate construction omits its enclosing argument.**
-      A non-static `Host.Inner` containing a copy-constructed `Part` fails even
-      without copying: construct `Inner` inside a `Host` instance method.
-      The emitted C1 call has too few arguments for its injected `Host&`
-      parameter and fails LLVM verification with internal error 0F055.
-      Generated, manual and explicit nested-copy variants also fail resolution:
-      "No constructor found with 1 argument(s); available constructors have:
-      2 parameter(s)". Their top-level controls return 42 with one copy and
-      two destructions. Fix enclosing-instance argument assembly and copy
-      recognition consistently; a generated-copy-only ABI shortcut does not
-      establish correct ordinary nested construction or manual copying.
+- [x] **Nested aggregate copy recognition and enclosing-instance binding.**
+      Hidden parent parameters no longer count as explicit copy arguments.
+      Native copy calls retain their parent parameter and obtain it from the
+      already-evaluated source, including manual, by-value, heap and imported
+      copies. Ordinary parent injection is independent of constructor order.
+      The earlier no-copy module's 0F055 was caused by its emitted generated
+      assignment body, not by the default-construction call itself. The
+      separate failed-assignment lifetime bug above remains deferred.
+
+- [ ] **Nested-base initialization can type-check a spurious default base call.**
+      A non-static `Host::Derived : public Inner` with
+      `Derived(parent : Host&) : Inner(parent) {}` fails with 00503/00912
+      ("No constructor found with 0 argument(s)") when `Inner` needs its hidden
+      parent. Giving `Derived` an explicit
+      `Derived(other : const Derived&) : Inner(other) {}` avoids the failure.
+      The base-initializer injection in `gen_constructor.cpp` runs in the symbol
+      pass even for generated copy constructors; their bodies are later handled
+      directly by copy codegen. Reproduce with `Host::Inner` containing an int,
+      a default constructor, and a const-reference copy constructor, then
+      construct `Derived(this)` inside a Host method. This is a separate
+      constructor-synthesis gate, not evidence that copying a derived source
+      should use the caller's enclosing instance. The nested-copy regression
+      supplies an explicit derived copy constructor to isolate that binding.
+
+- [ ] **KDI advertises C2 constructor symbols absent from plain struct libraries.**
+      `kdi_builder::visit_constructor` in `kdi_exporter.cpp` always records
+      `mangled_name_c2`. A library exporting `struct Host { Host(t : int) {} }`
+      can emit its C1 entry without that C2 entry. Check with
+      `klangc --dyn-lib` followed by `kditool check-symbols file.kdi file.so`;
+      the nested-copy tooling fixture reports a missing top-level Host C2,
+      not just nested constructors. It reports four absent C2 entries in total,
+      while `nm -D --defined-only` confirms all four actual C1 entries. Native
+      producer/consumer copy calls use those C1 entries and pass. Align advertised
+      alternate entries with emitted symbols separately from parent binding.
 
 - [ ] **STATIC candidate: constness of union array-alternative assignment.**
       In `gen_operators_assign.cpp`, the `union_moe` array-alternative branch

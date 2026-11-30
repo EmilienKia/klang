@@ -127,8 +127,8 @@ void symbol_resolver::visit_constructor(constructor& ctor) {
         }
 
         // Detect copy constructor: single non-this param whose type is a ref to this struct
-        if (ctor.get_parameter_size() == 1 && !ctor.is_compiler_generated()) {
-            auto p0 = ctor.get_parameter(0);
+        if (!ctor.is_compiler_generated()) {
+            auto p0 = ctor.copy_source_parameter();
             if (p0) {
                 auto ptype = p0->get_type();
                 if (type::is_const(ptype)) ptype = type::remove_const(ptype);

@@ -121,6 +121,9 @@ protected:
     std::unordered_set<function*> _resolving_functions;
     std::unordered_set<function*> _resolved_functions;
 
+    // Keep injected parents distinct from explicit arguments when a copy overload wins.
+    std::unordered_set<std::shared_ptr<expression>> _implicit_constructor_parent_arguments;
+
     struct deferred_binary_template {
         std::shared_ptr<function> recipe;
         std::vector<template_argument> args;
@@ -836,6 +839,9 @@ protected:
 
     void resolve_parameter_type(parameter& param);
     void ensure_template_type_ready(const std::shared_ptr<type>& t, const element& scope);
+    std::vector<std::shared_ptr<expression>> bind_inner_constructor_arguments(
+        const std::shared_ptr<aggregate>& owner,
+        std::vector<std::shared_ptr<expression>> arguments, const element& scope);
 
     /**
      * Choose the best-matching constructor among a list of candidates given a set of arguments.

@@ -488,6 +488,9 @@ protected:
     llvm::Value* create_call_or_invoke(llvm::FunctionCallee callee,
                                        llvm::ArrayRef<llvm::Value*> args,
                                        const llvm::Twine& name = "");
+    llvm::Value* create_constructor_call(const constructor& ctor, llvm::Function* callee,
+                                        llvm::ArrayRef<llvm::Value*> args,
+                                        const llvm::Twine& name = "");
 
     /**
      * Return a pointer to the calling thread's exception-dispatch slot.

@@ -1241,6 +1241,9 @@ static ~StructName() { /* called after main */ }
 
 `struct Inner { … }` (without `static`) — contains a hidden `__parent__` field (pointer to the enclosing instance).
 - Instantiation inside a method of the enclosing struct: `__parent__` = `this` automatically.
+- Copy construction retains the source's enclosing instance, even in another
+  outer instance or outside an outer method. The source is the only explicit
+  copy argument; the enclosing instance must outlive the copy.
 - Access to enclosing struct fields via automatic name resolution (through `__parent__`).
 - Shadowing: an inner field hides an outer field. Explicit access: `Outer::fieldName`.
 

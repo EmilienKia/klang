@@ -1452,6 +1452,7 @@ void implementation_generator::visit_enumeration(enumeration& en) {
     llvm::Value* base_table = nullptr;
     llvm::ArrayType* base_arr_ty = nullptr;
     llvm::Function* copy_fn = nullptr;
+    std::shared_ptr<constructor> copy_ctor;
     if (inherited) {
         auto* base_accessor = ensure_enum_object_table_accessor_reference(base, _context);
         auto* base_global = base_accessor ? nullptr : ensure_enum_object_table_reference(base, _context);
@@ -1467,8 +1468,9 @@ void implementation_generator::visit_enumeration(enumeration& en) {
         // constructor whose compiler-generated status is absent from old KDI.
         const bool constant_base = base->is_imported() && !base->has_runtime_table();
         auto copy = !constant_base && object ? object->get_copy_constructor() : nullptr;
+        copy_ctor = copy;
         if (copy && !copy->is_deleted()) {
-            auto param = copy->get_parameter(0);
+            auto param = copy->copy_source_parameter();
             auto ref = param ? std::dynamic_pointer_cast<reference_type>(type::remove_const(param->get_type())) : nullptr;
             if (!ref || (!type::is_const(ref->get_subtype()) && !copy->is_compiler_generated()))
                 throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
@@ -1501,7 +1503,7 @@ void implementation_generator::visit_enumeration(enumeration& en) {
         if (i < inherited) {
             auto* source = _builder->CreateInBoundsGEP(base_arr_ty, base_table, indices, "base_enum_slot");
             if (copy_fn) {
-                create_call_or_invoke(copy_fn->getFunctionType(), copy_fn, {slot, source});
+                create_constructor_call(*copy_ctor, copy_fn, {slot, source});
             } else {
                 auto* value = _builder->CreateLoad(arr_ty->getElementType(), source);
                 _builder->CreateStore(value, slot);

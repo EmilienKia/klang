@@ -226,8 +226,8 @@ bool implementation_generator::emit_union_payload_copy(
         for (const auto& ctor : agg->constructors()) {
             if (!ctor || !agg->is_copy_constructor(*ctor)) continue;
             has_copy = true;
-            if (ctor->get_parameter_size() != 1 || !ctor->get_parameter(0)) continue;
-            auto param = type::canonical(ctor->get_parameter(0)->get_type());
+            if (!ctor->copy_source_parameter()) continue;
+            auto param = type::canonical(ctor->copy_source_parameter()->get_type());
             if (!type::is_reference(param)) continue;
             const bool param_const = type::is_const(param->get_subtype());
             if (source_const && !param_const) continue;
@@ -259,7 +259,7 @@ bool implementation_generator::emit_union_payload_copy(
                     "LLVM declaration not found for union payload copy constructor of '{}'",
                     {st->to_string()});
             }
-            create_call_or_invoke(llvm_ctor->getFunctionType(), llvm_ctor, {dest, source});
+            create_constructor_call(*selected, llvm_ctor, {dest, source});
             return true;
         }
     }
@@ -708,7 +708,7 @@ void implementation_generator::emit_value_copy_or_move(llvm::Value* dest, llvm::
         if (auto cc = selected_copy ? selected_copy : agg->get_copy_constructor()) {
             auto cc_it = _context->_functions.find(cc->shared_as<k::model::function>());
             if (cc_it != _context->_functions.end()) {
-                create_call_or_invoke(cc_it->second->getFunctionType(), cc_it->second, {dest, src});
+                create_constructor_call(*cc, cc_it->second, {dest, src});
                 return;
             }
             throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031), lexeme,

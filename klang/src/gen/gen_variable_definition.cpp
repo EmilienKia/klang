@@ -638,44 +638,9 @@ void type_reference_resolver::validate_struct_variable(var_init_context& ctx) {
     std::vector<std::shared_ptr<expression>> ctor_args =
         ctx.init_expr ? ctx.init_expr->arguments() : std::vector<std::shared_ptr<expression>>{};
 
-    // Step 2: For inner (non-static nested) structs
-    // For non-static inner structs: the constructor's first parameter is __parent__.
-    // If we are inside a method of the direct enclosing struct, auto-prepend 'this'.
-    if (struct_model && struct_model->is_inner()) {
-        auto outer_struct = struct_model->get_enclosing_structure();
-        auto var_elem = dynamic_cast<const element*>(&ctx.var);
-        bool in_outer_method = false;
-        if (var_elem) {
-            auto enclosing_func = var_elem->ancestor<function>();
-            if (enclosing_func && enclosing_func->is_member() && !enclosing_func->is_static()) {
-                auto owner_st = enclosing_func->get_owner();
-                if (owner_st == outer_struct) {
-                    in_outer_method = true;
-                }
-            }
-        }
-        if (in_outer_method) {
-            auto this_sym = symbol_expression::from_identifier(k::name("this"));
-            auto func_elem = dynamic_cast<const element*>(&ctx.var);
-            if (func_elem) {
-                auto enclosing_func = func_elem->ancestor<function>();
-                if (enclosing_func && enclosing_func->get_this_parameter()) {
-                    this_sym->set_target(std::const_pointer_cast<parameter>(enclosing_func->get_this_parameter()));
-                    this_sym->set_type(enclosing_func->get_this_parameter()->get_type());
-                }
-            }
-            bool needs_inject = true;
-            if (!struct_model->constructors().empty()) {
-                size_t n_params = struct_model->constructors()[0]->parameters().size();
-                if (ctor_args.size() == n_params) needs_inject = false;
-            }
-            if (needs_inject) {
-                ctor_args.insert(ctor_args.begin(), this_sym);
-                if (ctx.init_expr) {
-                    ctx.init_expr->arguments(ctor_args);
-                }
-            }
-        }
+    if (auto scope = dynamic_cast<const element*>(&ctx.var)) {
+        ctor_args = bind_inner_constructor_arguments(struct_model, std::move(ctor_args), *scope);
+        if (ctx.init_expr) ctx.init_expr->arguments(ctor_args);
     }
 
     // Step 3: Detect direct struct copy (single arg of same struct type, by value or by ref)

@@ -111,6 +111,33 @@ llvm::Value* implementation_generator::create_call_or_invoke(
     return _builder->CreateCall(fn_type, callee, args, name);
 }
 
+llvm::Value* implementation_generator::create_constructor_call(
+    const constructor& ctor, llvm::Function* callee,
+    llvm::ArrayRef<llvm::Value*> arguments, const llvm::Twine& name) {
+    std::vector<llvm::Value*> args(arguments.begin(), arguments.end());
+    if (args.size() == 2 && ctor.argument_parameter_offset(1)) {
+        auto owner = ctor.get_owner();
+        auto st = owner ? owner->get_struct_type() : nullptr;
+        auto field = st ? st->get_member("__parent__") : std::nullopt;
+        if (!field || !args[1]->getType()->isPointerTy()) {
+            throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F030),
+                ctor.get_first_lexeme(), "Cannot bind enclosing instance for copy constructor '{}'",
+                {ctor.get_fq_name()});
+        }
+        auto* address = _builder->CreateStructGEP(_context->get_llvm_type(st), args[1],
+                                                field->index, "copy_parent_slot");
+        auto* parent = _builder->CreateLoad(
+            _context->get_llvm_type(ctor.parameters().front()->get_type()), address, "copy_parent");
+        args.insert(args.begin() + 1, parent);
+    }
+    auto* value = create_call_or_invoke(callee->getFunctionType(), callee, args, name);
+    if (auto* call = llvm::dyn_cast<llvm::CallBase>(value)) {
+        call->setCallingConv(callee->getCallingConv());
+        call->setAttributes(callee->getAttributes());
+    }
+    return value;
+}
+
 llvm::Value* implementation_generator::create_call_or_invoke(
     llvm::FunctionCallee callee, llvm::ArrayRef<llvm::Value*> args,
     const llvm::Twine& name)
@@ -2919,9 +2946,8 @@ void type_reference_resolver::check_union_payload_copy_contract(
         std::shared_ptr<constructor> selected;
         bool selected_const = true;
         for (const auto& ctor : agg->constructors()) {
-            if (!ctor || !agg->is_copy_constructor(*ctor) || ctor->get_parameter_size() != 1
-                || !ctor->get_parameter(0)) continue;
-            auto param = type::canonical(ctor->get_parameter(0)->get_type());
+            if (!ctor || !agg->is_copy_constructor(*ctor) || !ctor->copy_source_parameter()) continue;
+            auto param = type::canonical(ctor->copy_source_parameter()->get_type());
             if (!type::is_reference(param)) continue;
             const bool param_const = type::is_const(param->get_subtype());
             if (value_const && !param_const) continue;

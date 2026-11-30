@@ -210,7 +210,8 @@ void type_reference_resolver::visit_array_init_expression(array_init_expression&
             auto struct_model = st_type->get_struct();
             if (!struct_model) return;
             auto [best_ctor, adapted_args] = get_best_matching_constructor(
-                struct_model->constructors(), expr._uniform_ctor_args);
+                struct_model->constructors(),
+                bind_inner_constructor_arguments(struct_model, expr._uniform_ctor_args, expr));
             if (!best_ctor) {
                 throw_error(static_cast<unsigned int>(k::diag::type_diag::ERR_ARRAY_ALLOC_NOT_ARRAY), expr.first_lexeme(),
                     "No matching constructor for uniform array init of type '{}'",
@@ -984,7 +985,7 @@ void implementation_generator::visit_array_init_expression(array_init_expression
                             arg->accept(*this);
                             if (_value) args.push_back(_value);
                         }
-                        create_call_or_invoke(ctor_it->second->getFunctionType(), ctor_it->second, args, "");
+                        create_constructor_call(*ctor, ctor_it->second, args);
                         _builder->CreateStore(_builder->getInt32(i + 1), size_ptr);
                     }
                 }
@@ -1295,7 +1296,7 @@ void implementation_generator::visit_designated_struct_init_expression(designate
                         if (a) a->accept(*this);
                         if (_value) args.push_back(_value);
                     }
-                    create_call_or_invoke(ctor_it->second->getFunctionType(), ctor_it->second, args, "");
+                    create_constructor_call(*m.resolved_constructor, ctor_it->second, args);
                 }
             } else if (type::is_primitive(mem_type) && !m.args.empty() && m.args[0]) {
                 _value = nullptr;
@@ -1567,7 +1568,7 @@ void implementation_generator::visit_new_expression(new_expression& expr) {
                             arg->accept(*this);
                             if (_value) args.push_back(_value);
                         }
-                        create_call_or_invoke(ctor_it->second->getFunctionType(), ctor_it->second, args, "");
+                        create_constructor_call(*ctor, ctor_it->second, args);
                     }
                 }
             } else if (type::is_primitive(elem_type)) {
@@ -1643,7 +1644,7 @@ void implementation_generator::visit_new_expression(new_expression& expr) {
                                 arg->accept(*this);
                                 if (_value) args.push_back(_value);
                             }
-                            create_call_or_invoke(ctor_it->second->getFunctionType(), ctor_it->second, args, "");
+                            create_constructor_call(*ctor, ctor_it->second, args);
                         }
                     }
                 } else if (type::is_primitive(elem_type)) {
@@ -1745,7 +1746,7 @@ void implementation_generator::visit_new_expression(new_expression& expr) {
                         }
                         // else: default constructor (no extra args)
 
-                        create_call_or_invoke(ctor_it->second->getFunctionType(), ctor_it->second, args, "");
+                        create_constructor_call(*ctor, ctor_it->second, args);
                     }
                 }
             }
@@ -1784,7 +1785,7 @@ void implementation_generator::visit_new_expression(new_expression& expr) {
                     arg->accept(*this);
                     if (_value) args.push_back(_value);
                 }
-                create_call_or_invoke(ctor_it->second->getFunctionType(), ctor_it->second, args, "");
+                create_constructor_call(*ctor, ctor_it->second, args);
             }
         }
     } else if (type::is_primitive(alloc_type)) {

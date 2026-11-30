@@ -40,6 +40,70 @@
 
 namespace fs = std::filesystem;
 
+TEST_CASE("Imported inner copies retain the provider enclosing-instance ABI",
+          "[import][kdi][nested][inner][copy][e2e]") {
+    auto result = build_exec_with_lib(R"K(
+        module nested_copy_provider;
+        public:
+        struct Part {
+            value : int = 35;
+            Part() {}
+            Part(other : const Part&) : value(other.value) {}
+            ~Part() {}
+        }
+        struct Host {
+            marker : int = 7;
+            struct Inner {
+                part : Part;
+                read() : int { return part.value + marker; }
+            }
+            struct Manual {
+                part : Part;
+                Manual() {}
+                Manual(other : const Manual&) : part(other.part) {}
+                read() : int { return part.value + marker; }
+            }
+            static struct Static {
+                value : int = 42;
+                read() : int { return value; }
+            }
+            make() : Inner! { return new Inner(); }
+            makeValue() : Inner { value : Inner; return value; }
+            makeManual() : Manual! { return new Manual(); }
+        }
+    )K", R"K(
+        module nested_copy_consumer;
+        import nested_copy_provider;
+        consume(value : Host::Inner) : int { return value.read(); }
+        main() : int {
+            host : Host;
+            source : Host::Inner! = host.make();
+            manual : Host::Manual! = host.makeManual();
+            copied : Host::Inner = *source;
+            copiedManual : Host::Manual(*manual);
+            otherHost : Host;
+            otherHost.marker = 100;
+            explicitParent : Host::Manual(otherHost, *manual);
+            if (explicitParent.read() != 135) return 2;
+            ordinary : Host::Inner(host);
+            returned : Host::Inner = host.makeValue();
+            temporary : Host::Inner = Host::Inner(copied);
+            plain : Host::Static;
+            staticCopy : Host::Static = plain;
+            result : int = copied.read() + copiedManual.read()
+                + consume(*source) + staticCopy.read() + ordinary.read()
+                + returned.read() + temporary.read();
+            delete source;
+            delete manual;
+            if (result != 294) return 1;
+            return 42;
+        }
+    )K");
+    INFO(result.out);
+    INFO(result.err);
+    CHECK(result.exit_code == 42);
+}
+
 namespace {
 
 constexpr const char* REDIRECT_LIB_SRC = R"K(

@@ -1504,8 +1504,7 @@ bool klass::has_abstract_vtable_slots() const {
 
 bool aggregate::is_copy_constructor(const constructor& ctor) const {
     if (ctor.is_copy_constructor()) return true;
-    if (ctor.get_parameter_size() != 1) return false;
-    auto p0 = ctor.get_parameter(0);
+    auto p0 = ctor.copy_source_parameter();
     if (!p0) return false;
     auto pt = type::canonical(type::remove_const(p0->get_type()));
     auto ref = std::dynamic_pointer_cast<reference_type>(pt);
@@ -1516,6 +1515,12 @@ bool aggregate::is_copy_constructor(const constructor& ctor) const {
     if (auto unres = std::dynamic_pointer_cast<unresolved_type>(sub))
         return unres->type_id().to_string() == get_short_name();
     return false;
+}
+
+size_t constructor::argument_parameter_offset(size_t argument_count) const {
+    auto owner = get_owner();
+    return argument_count == 1 && has_parent_parameter()
+        && owner && owner->is_copy_constructor(*this) ? 1 : 0;
 }
 
 std::shared_ptr<constructor> aggregate::get_copy_constructor() const {

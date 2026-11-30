@@ -3396,7 +3396,8 @@ void type_reference_resolver::visit_new_expression(new_expression& expr) {
                 return;
             }
             auto [best_ctor, adapted_args] = get_best_matching_constructor(
-                struct_model->constructors(), expr._uniform_ctor_args);
+                struct_model->constructors(),
+                bind_inner_constructor_arguments(struct_model, expr._uniform_ctor_args, expr));
             if (!best_ctor) {
                 throw_error(static_cast<unsigned int>(k::diag::type_diag::ERR_ARRAY_ALLOC_NOT_ARRAY), expr.first_lexeme(),
                     "No matching constructor for uniform array init of type '{}'",
@@ -3773,7 +3774,8 @@ void type_reference_resolver::visit_new_expression(new_expression& expr) {
                 "Cannot 'new' abstract class '{}': abstract classes cannot be directly instantiated",
                 {st->get_short_name()});
         }
-        auto [best_ctor, adapted_args] = get_best_matching_constructor(st->constructors(), expr.arguments());
+        auto [best_ctor, adapted_args] = get_best_matching_constructor(st->constructors(),
+            bind_inner_constructor_arguments(st, expr.arguments(), expr));
         if (!best_ctor) {
             auto diag = k::log::diagnostic::make_error(static_cast<unsigned int>(k::diag::type_diag::ERR_NEW_ARRAY_BAD_INIT),
                 "!!! No matching constructor found for 'new {}': none of the available constructors "

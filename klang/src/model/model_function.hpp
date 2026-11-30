@@ -689,6 +689,14 @@ public:
 
     bool is_copy_constructor() const { return _is_copy_constructor; }
     void set_copy_constructor(bool v) { _is_copy_constructor = v; }
+    bool has_parent_parameter() const {
+        return !_parameters.empty() && _parameters.front()->get_short_name() == "__parent__";
+    }
+    std::shared_ptr<parameter> copy_source_parameter() const {
+        const size_t offset = has_parent_parameter() ? 1 : 0;
+        return _parameters.size() == offset + 1 ? _parameters[offset] : nullptr;
+    }
+    size_t argument_parameter_offset(size_t argument_count) const;
     bool is_memberwise_copy() const { return _is_memberwise_copy; }
     void set_memberwise_copy(bool v) { _is_memberwise_copy = v; }
     /** True for a generated copy constructor that is a plain memcpy of the object. */

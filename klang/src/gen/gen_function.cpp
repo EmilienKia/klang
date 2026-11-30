@@ -2396,7 +2396,7 @@ bool implementation_generator::emit_copy_assignment_operator(function& function,
                     }
                 }
                 _builder->CreateStore(llvm::Constant::getNullValue(st_llvm_type), this_ptr);
-                create_call_or_invoke(copy_it->second->getFunctionType(), copy_it->second, {this_ptr, other_ptr});
+                create_constructor_call(*copy_ctor, copy_it->second, {this_ptr, other_ptr});
                 _builder->CreateBr(done_bb);
                 _builder->SetInsertPoint(done_bb);
             } else if (!emit_scalar_union_wrapper_copy(this_ptr, other_ptr, st, true, true)) {

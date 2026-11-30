@@ -442,7 +442,7 @@ void implementation_generator::visit_load_value_expression(load_value_expression
                                 expr.first_lexeme(), "LLVM declaration not found for selected copy constructor of type '{}'",
                                 {st_type_nc->to_string()});
                         }
-                        create_call_or_invoke(it->second->getFunctionType(), it->second, {staging, src_ptr});
+                        create_constructor_call(*ctor, it->second, {staging, src_ptr});
                     } else {
                         emit_value_copy_or_move(staging, src_ptr, st_type_nc,
                             /*destroy_dest_first=*/false, expr.first_lexeme(), "by-value copy",

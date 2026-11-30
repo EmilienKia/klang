@@ -273,34 +273,8 @@ void type_reference_resolver::visit_constructor_invocation_expression(constructo
             return;
         }
 
-        // For non-static inner structs: auto-inject __parent__ if constructing from the outer struct context
-        if (st && st->is_inner()) {
-            auto outer_struct = st->get_enclosing_structure();
-            auto var_elem = dynamic_cast<const element*>(var_def.get());
-            bool in_outer_method = false;
-            if (var_elem) {
-                auto enclosing_func = var_elem->ancestor<function>();
-                if (enclosing_func && enclosing_func->is_member() && !enclosing_func->is_static()) {
-                    if (enclosing_func->get_owner() == outer_struct) in_outer_method = true;
-                }
-            }
-            if (in_outer_method) {
-                bool needs_inject = true;
-                if (!st->constructors().empty()) {
-                    if (ctor_args.size() == st->constructors()[0]->parameters().size()) needs_inject = false;
-                }
-                if (needs_inject) {
-                    auto this_sym = symbol_expression::from_identifier(k::name("this"));
-                    auto enclosing_func = var_elem->ancestor<function>();
-                    if (enclosing_func && enclosing_func->get_this_parameter()) {
-                        this_sym->set_target(std::const_pointer_cast<parameter>(enclosing_func->get_this_parameter()));
-                        this_sym->set_type(enclosing_func->get_this_parameter()->get_type());
-                    }
-                    ctor_args.insert(ctor_args.begin(), this_sym);
-                    expr.arguments(ctor_args);
-                }
-            }
-        }
+        ctor_args = bind_inner_constructor_arguments(st, std::move(ctor_args), expr);
+        expr.arguments(ctor_args);
 
         // ── Direct struct copy: if single arg has the same struct type (by value or by ref),
         //    allow direct aggregate copy without a constructor.
@@ -587,8 +561,9 @@ void type_reference_resolver::visit_temporary_construction_expression(temporary_
             {st->get_short_name(), std::to_string(expr.size())});
     }
 
+    auto bound_arguments = bind_inner_constructor_arguments(st, expr.arguments(), expr);
     auto [best_constructor, adapted_args] = get_best_matching_constructor(
-        constructors, expr.arguments(), false, expr.first_lexeme(), true);
+        constructors, bound_arguments, false, expr.first_lexeme(), true);
     if (!best_constructor) {
         throw_error(static_cast<unsigned int>(k::diag::type_diag::ERR_NEW_CTOR_ARG_MISMATCH), expr.first_lexeme(),
             "No matching constructor found for temporary construction of '{}' with {} argument(s)",
@@ -929,7 +904,7 @@ void implementation_generator::visit_constructor_invocation_expression(construct
                 "this indicates a compiler bug in the declaration pass",
                 {st_type->to_string()});
         }
-        _value = create_call_or_invoke(llvm_func->getFunctionType(), llvm_func, args);
+        _value = create_constructor_call(*function, llvm_func, args);
 
     } else if (type::is_owner(var_type)) {
         // Owner type member init: _buf(buf) — move the owner pointer.
@@ -1553,7 +1528,7 @@ void implementation_generator::visit_temporary_construction_expression(temporary
                 "Internal error: LLVM constructor function object is null for type '{}'",
                 {st_type->to_string()});
         }
-        create_call_or_invoke(llvm_ctor->getFunctionType(), llvm_ctor, args, "");
+        create_constructor_call(*ctor, llvm_ctor, args);
     }
 
     // Register the temporary for destructor cleanup at full-expression boundary,

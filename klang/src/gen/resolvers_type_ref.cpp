@@ -4327,13 +4327,47 @@ type_reference_resolver::compute_cast_weight(const std::shared_ptr<expression>& 
     return CAST_IMPOSSIBLE;
 }
 
+std::vector<std::shared_ptr<expression>>
+type_reference_resolver::bind_inner_constructor_arguments(
+    const std::shared_ptr<aggregate>& owner,
+    std::vector<std::shared_ptr<expression>> arguments, const element& scope) {
+    if (!owner || !owner->is_inner()) return arguments;
+    auto outer = owner->get_enclosing_aggregate();
+    const auto value_type = [](std::shared_ptr<type> value) {
+        value = type::canonical(type::remove_const(value));
+        if (type::is_reference(value)) value = value->get_subtype();
+        return type::canonical(type::remove_const(value));
+    };
+    if (arguments.size() == 1 && arguments.front()
+        && type::are_equal(value_type(arguments.front()->get_type()), owner->get_struct_type()))
+        return arguments;
+    if (!arguments.empty() && arguments.front() && outer
+        && type::are_equal(value_type(arguments.front()->get_type()), outer->get_struct_type())) {
+        const bool accepts_explicit_parent = std::any_of(
+            owner->constructors().begin(), owner->constructors().end(), [&](const auto& ctor) {
+                const auto& params = ctor->parameters();
+                return params.size() >= arguments.size()
+                    && std::all_of(params.begin() + arguments.size(), params.end(),
+                        [](const auto& parameter) { return parameter->has_default_expr(); });
+            });
+        if (accepts_explicit_parent) return arguments;
+    }
+    auto enclosing = scope.ancestor<function>();
+    if (enclosing && enclosing->is_member() && !enclosing->is_static()
+        && enclosing->get_owner() == outer && enclosing->get_this_parameter()) {
+        auto receiver = symbol_expression::from_identifier(k::name("this"));
+        receiver->set_target(std::const_pointer_cast<parameter>(enclosing->get_this_parameter()));
+        receiver->set_type(enclosing->get_this_parameter()->get_type());
+        _implicit_constructor_parent_arguments.insert(receiver);
+        arguments.insert(arguments.begin(), receiver);
+    }
+    return arguments;
+}
+
 /**
- * Rank already-prepared constructor candidates without resolving types, adapting
- * arguments, reporting, or throwing. Parameter types and per-argument conversion
- * weights are supplied by the caller.
- *
- * Ordering: lowest max cast_weight, then fewest defaulted parameters, then a
- * non-template over a template instance, then the more specific template.
+ * Rank prepared candidates using caller-supplied conversion weights, without
+ * resolving or adapting arguments here. Rank by conversion, defaults, then
+ * non-template preference and template specificity.
  */
 type_reference_resolver::constructor_rank_result
 type_reference_resolver::rank_constructor_candidates(
@@ -4346,9 +4380,10 @@ type_reference_resolver::rank_constructor_candidates(
 
     auto ctor_is_callable = [&](const std::shared_ptr<constructor>& ctor) -> bool {
         const auto& params = ctor->parameters();
-        if (params.size() == arg_count) return true;
-        if (params.size() < arg_count) return false;
-        for (size_t i = arg_count; i < params.size(); ++i) {
+        const size_t offset = ctor->argument_parameter_offset(arg_count);
+        if (params.size() == arg_count + offset) return true;
+        if (params.size() < arg_count + offset) return false;
+        for (size_t i = arg_count + offset; i < params.size(); ++i) {
             if (!params[i]->has_default_expr()) return false;
         }
         return true;
@@ -4378,14 +4413,15 @@ type_reference_resolver::rank_constructor_candidates(
 
     for (auto& ctor : arity_matched) {
         const auto& params = ctor->parameters();
-        const size_t total_params = params.size();
+        const size_t offset = ctor->argument_parameter_offset(arg_count);
+        const size_t total_params = params.size() - offset;
         const size_t defaults_used = total_params - arg_count;
 
         cast_weight max_weight = CAST_NONE;
         bool has_impossible = false;
         std::vector<size_t> failed_indices;
         for (size_t i = 0; i < arg_count; ++i) {
-            cast_weight w = weigh_parameter(*ctor, i);
+            cast_weight w = weigh_parameter(*ctor, i + offset);
             if (w == CAST_IMPOSSIBLE) {
                 has_impossible = true;
                 failed_indices.push_back(i);
@@ -4573,7 +4609,10 @@ type_reference_resolver::get_best_matching_constructor(
             }
         }
 
-        auto deduction = deduce_template_arguments(*ti, ctor->parameters(), arg_types);
+        auto deduction_params = ctor->parameters();
+        if (ctor->argument_parameter_offset(arg_count))
+            deduction_params.erase(deduction_params.begin());
+        auto deduction = deduce_template_arguments(*ti, deduction_params, arg_types);
         if (!deduction.success) continue;
 
         size_t constraint_error_index = 0;
@@ -4654,7 +4693,7 @@ type_reference_resolver::get_best_matching_constructor(
     const auto weigh_parameter = [&](const constructor& ctor, size_t index) -> cast_weight {
         const auto& param = ctor.parameters()[index];
         resolve_parameter_type(*param);
-        return compute_cast_weight(args[index], param->get_type());
+        return compute_cast_weight(args[index - ctor.argument_parameter_offset(arg_count)], param->get_type());
     };
     auto ranking = rank_constructor_candidates(candidates, template_specificity, arg_count, weigh_parameter);
 
@@ -4737,13 +4776,18 @@ type_reference_resolver::get_best_matching_constructor(
         return {nullptr, {}};
     }
     const auto& params = best_ctor->parameters();
+    const size_t parameter_offset = best_ctor->argument_parameter_offset(arg_count);
     std::vector<std::shared_ptr<expression>> adapted_args;
     for (size_t i = 0; i < arg_count; ++i) {
-        auto adapted = adapt_type(args[i], params[i]->get_type());
+        auto adapted = adapt_type(args[i], params[i + parameter_offset]->get_type());
         adapted_args.push_back(adapted ? adapted : args[i]);
     }
-    for (size_t i = arg_count; i < params.size(); ++i) {
+    for (size_t i = arg_count + parameter_offset; i < params.size(); ++i) {
         adapted_args.push_back(params[i]->get_default_expr()->clone());
+    }
+    if (best_ctor->has_parent_parameter() && best_ctor->get_owner()->is_copy_constructor(*best_ctor)
+        && !args.empty() && _implicit_constructor_parent_arguments.contains(args.front())) {
+        adapted_args.erase(adapted_args.begin());
     }
     return {best_ctor, std::move(adapted_args)};
 }
@@ -5612,8 +5656,8 @@ std::shared_ptr<expression> type_reference_resolver::adapt_reference_load_value(
                     candidates.push_back(ctor);
                     continue;
                 }
-                if (ctor->get_parameter_size() != 1 || !ctor->get_parameter(0)) continue;
-                auto param = type::canonical(type::remove_const(ctor->get_parameter(0)->get_type()));
+                if (!ctor->copy_source_parameter()) continue;
+                auto param = type::canonical(type::remove_const(ctor->copy_source_parameter()->get_type()));
                 if (!type::is_drain(param)) continue;
                 auto drained = type::canonical(type::remove_const(param->get_subtype()));
                 if (type::are_equal(drained, value_type)) candidates.push_back(ctor);

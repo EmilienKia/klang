@@ -558,6 +558,15 @@ KdiLayoutField = one of:
     size_bits: uint }          -- total bit-size of the block
 ```
 
+Importers must retain nested aggregates' `enclosing_fq_name` relationship and
+use `parent_ref.llvm_field_index` for the hidden enclosing-instance field.
+Constructor `params` describe explicit source parameters, excluding the hidden
+parent. A non-static inner constructor's native `llvm_def` still includes that
+parent argument after the destination receiver. Copy invocation supplies it
+from the source object's parent field, without changing the provider ABI.
+Static nested aggregates have no hidden parent. These rules use the existing
+schema version `0.1`; they introduce no fields or encoding changes.
+
 ---
 
 ## KdiVtable
