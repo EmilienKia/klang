@@ -669,6 +669,18 @@ protected:
     void visit_global_variable_definition(global_variable_definition&) override;
     void visit_parameter(parameter &) override;
     void resolve_redirect(function& fn);
+    /**
+     * Ordered steps composed by visit_function. They are an internal seam, not
+     * a declaration-only path: the body-symbol catch-up covers parameter and
+     * block symbols and must precede parameter typing.
+     */
+    void ensure_function_this_parameter(function& fn);
+    void catch_up_instantiated_body_symbols(function& fn);
+    void resolve_function_signature(function& fn);
+    void resolve_function_implementation(function& fn);
+    /** Fallback initializers for members absent from the mem-initializer list. */
+    void inject_constructor_fallback_member_inits(
+        constructor& ctor, aggregate& owner, const std::shared_ptr<block>& blck);
     void visit_function(function&) override;
     void visit_constructor(constructor &) override;
     void visit_destructor(destructor&) override;
@@ -836,6 +848,24 @@ protected:
         const std::unordered_map<const constructor*, size_t>& template_specificity,
         size_t arg_count,
         const std::function<cast_weight(const constructor&, size_t)>& weigh_parameter);
+
+    /** Instance of a member-template constructor produced for one deduction key. */
+    struct materialized_constructor {
+        std::shared_ptr<constructor> concrete;   // null when no instance could be defined
+        bool needs_body_resolution = false;      // newly created and not replaced by an authoritative constructor
+    };
+
+    /**
+     * Find or create the concrete instance of a member-template constructor, run
+     * its declaration passes and substitute an authoritative non-template
+     * constructor having the same signature. Body typing is left to the caller.
+     */
+    materialized_constructor materialize_member_template_constructor(
+        const std::shared_ptr<constructor>& recipe,
+        const std::shared_ptr<aggregate>& owner,
+        tpl_info& ti,
+        const std::vector<template_argument>& deduced_args,
+        const std::string& key);
 
     void resolve_parameter_type(parameter& param);
     void ensure_template_type_ready(const std::shared_ptr<type>& t, const element& scope);

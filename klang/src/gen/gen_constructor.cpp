@@ -393,6 +393,14 @@ void type_reference_resolver::visit_constructor(constructor& ctor) {
     // mem-initializer-list). Fall through to the standard injection logic below.
     // (do NOT return early here)
 
+    inject_constructor_fallback_member_inits(ctor, *st, blck);
+    visit_function(ctor);
+}
+
+void type_reference_resolver::inject_constructor_fallback_member_inits(
+        constructor& ctor, aggregate& st_ref, const std::shared_ptr<block>& blck) {
+    auto* st = &st_ref;
+
     // Step 2: Resolve each member-initializer expression type
     // Note : the statements for explicit member_inits and base inits were already injected by
     // symbol_resolver::visit_constructor (in struct member declaration order).
@@ -474,8 +482,6 @@ void type_reference_resolver::visit_constructor(constructor& ctor) {
             }
         }
     }
-
-    visit_function(ctor);
 }
 
 void signature_resolver::visit_destructor(destructor& dtor) {

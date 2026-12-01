@@ -4515,6 +4515,75 @@ type_reference_resolver::rank_constructor_candidates(
     return result;
 }
 
+type_reference_resolver::materialized_constructor
+type_reference_resolver::materialize_member_template_constructor(
+    const std::shared_ptr<constructor>& recipe,
+    const std::shared_ptr<aggregate>& owner,
+    tpl_info& ti,
+    const std::vector<template_argument>& deduced_args,
+    const std::string& key) {
+    materialized_constructor result;
+    auto& concrete = result.concrete;
+    bool newly_instantiated = false;
+    if (auto it = ti.instantiations.find(key); it != ti.instantiations.end()) {
+        if (auto* cached = std::get_if<std::shared_ptr<function>>(&it->second)) {
+            concrete = std::dynamic_pointer_cast<constructor>(*cached);
+        }
+    }
+    if (!concrete) {
+        concrete = std::dynamic_pointer_cast<constructor>(
+            owner->define_function(owner->get_short_name(), false));
+        if (!concrete) return result;
+
+        concrete->set_visibility(recipe->get_visibility());
+        concrete->set_aliasing(recipe->get_aliasing());
+        concrete->set_compiler_generated(recipe->is_compiler_generated());
+        auto subst = template_instantiator::build_substitution_map_public(ti, deduced_args);
+        auto val_subst = template_instantiator::build_value_substitution_map_public(ti, deduced_args);
+        auto pack_subst = template_instantiator::build_pack_substitution_map_public(ti, deduced_args);
+        template_instantiator::populate_constructor_from_template_public(
+            concrete, *recipe, subst, val_subst, pack_subst, recipe->is_generic());
+        concrete->set_tpl_instantiation_info(recipe->get_short_name(), deduced_args);
+        concrete->mark_instantiation();
+        ti.instantiations[key] = std::static_pointer_cast<function>(concrete);
+        newly_instantiated = true;
+    }
+
+    if (newly_instantiated) {
+        symbol_resolver sr(*this, _context, _unit);
+        concrete->accept(sr);
+        aggregate_type_resolver atr(*this, _context, _unit);
+        concrete->accept(atr);
+        signature_resolver sigr(*this, _context, _unit);
+        concrete->accept(sigr);
+        concrete->update_mangled_name();
+        // A non-template constructor may already own this signature, either
+        // locally or in the producer. Preserve it rather than emit a duplicate.
+        std::shared_ptr<constructor> authoritative;
+        for (const auto& existing : owner->constructors()) {
+            if (existing != concrete && !existing->is_template()
+                && (!existing->is_instantiation()
+                    || std::dynamic_pointer_cast<imported_constructor>(existing))
+                && existing->get_mangled_name() == concrete->get_mangled_name()
+                && scope_lookup::same_parameter_signature(*existing, *concrete)) {
+                authoritative = existing;
+                break;
+            }
+        }
+        if (authoritative) {
+            owner->_constructors.erase(std::remove(owner->_constructors.begin(),
+                owner->_constructors.end(), concrete), owner->_constructors.end());
+            owner->_children.erase(std::remove(owner->_children.begin(),
+                owner->_children.end(), concrete), owner->_children.end());
+            concrete = authoritative;
+            ti.instantiations[key] = std::static_pointer_cast<function>(concrete);
+        } else {
+            result.needs_body_resolution = true;
+        }
+    }
+    return result;
+}
+
 std::pair<std::shared_ptr<constructor>/*best_constructor*/, std::vector<std::shared_ptr<expression>>/*adapted_args*/>
 /**
  * Choose the best-matching constructor among candidates given a set of arguments.
@@ -4623,63 +4692,13 @@ type_reference_resolver::get_best_matching_constructor(
         }
 
         std::string key = build_instantiation_key(deduction.deduced_args);
-        std::shared_ptr<constructor> concrete;
-        bool newly_instantiated = false;
-        if (auto it = ti->instantiations.find(key); it != ti->instantiations.end()) {
-            if (auto* cached = std::get_if<std::shared_ptr<function>>(&it->second)) {
-                concrete = std::dynamic_pointer_cast<constructor>(*cached);
-            }
-        }
-        if (!concrete) {
-            concrete = std::dynamic_pointer_cast<constructor>(
-                owner->define_function(owner->get_short_name(), false));
-            if (!concrete) continue;
-
-            concrete->set_visibility(ctor->get_visibility());
-            concrete->set_aliasing(ctor->get_aliasing());
-            concrete->set_compiler_generated(ctor->is_compiler_generated());
-            auto subst = template_instantiator::build_substitution_map_public(*ti, deduction.deduced_args);
-            auto val_subst = template_instantiator::build_value_substitution_map_public(*ti, deduction.deduced_args);
-            auto pack_subst = template_instantiator::build_pack_substitution_map_public(*ti, deduction.deduced_args);
-            template_instantiator::populate_constructor_from_template_public(
-                concrete, *ctor, subst, val_subst, pack_subst, ctor->is_generic());
-            concrete->set_tpl_instantiation_info(ctor->get_short_name(), deduction.deduced_args);
-            concrete->mark_instantiation();
-            ti->instantiations[key] = std::static_pointer_cast<function>(concrete);
-            newly_instantiated = true;
-        }
-
-        if (newly_instantiated) {
-            symbol_resolver sr(*this, _context, _unit);
-            concrete->accept(sr);
-            aggregate_type_resolver atr(*this, _context, _unit);
-            concrete->accept(atr);
-            signature_resolver sigr(*this, _context, _unit);
-            concrete->accept(sigr);
-            concrete->update_mangled_name();
-            // A non-template constructor may already own this signature, either
-            // locally or in the producer. Preserve it rather than emit a duplicate.
-            std::shared_ptr<constructor> authoritative;
-            for (const auto& existing : owner->constructors()) {
-                if (existing != concrete && !existing->is_template()
-                    && (!existing->is_instantiation()
-                        || std::dynamic_pointer_cast<imported_constructor>(existing))
-                    && existing->get_mangled_name() == concrete->get_mangled_name()
-                    && scope_lookup::same_parameter_signature(*existing, *concrete)) {
-                    authoritative = existing;
-                    break;
-                }
-            }
-            if (authoritative) {
-                owner->_constructors.erase(std::remove(owner->_constructors.begin(),
-                    owner->_constructors.end(), concrete), owner->_constructors.end());
-                owner->_children.erase(std::remove(owner->_children.begin(),
-                    owner->_children.end(), concrete), owner->_children.end());
-                concrete = authoritative;
-                ti->instantiations[key] = std::static_pointer_cast<function>(concrete);
-            } else {
-                concrete->accept(*this);
-            }
+        auto materialized = materialize_member_template_constructor(
+            ctor, owner, *ti, deduction.deduced_args, key);
+        auto concrete = std::move(materialized.concrete);
+        if (!concrete) continue;
+        // Single point where a newly materialized body is typed (eagerly today).
+        if (materialized.needs_body_resolution) {
+            concrete->accept(*this);
         }
         if (concrete->is_instantiation()
             && !std::dynamic_pointer_cast<imported_constructor>(concrete)) {

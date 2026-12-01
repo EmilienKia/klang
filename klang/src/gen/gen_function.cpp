@@ -1024,21 +1024,7 @@ void type_reference_resolver::resolve_redirect(function& fn) {
     if (target->is_redirected()) fn.set_redirect_target(target->get_redirect_target());
 }
 
-void type_reference_resolver::visit_function(function& fn) {
-    // Skip template definitions — they are not instantiated yet.
-    if (fn.is_template()) {
-        trace("[type_reference_resolver::visit_function] skipping template '{}'", {fn.get_short_name()});
-        return;
-    }
-    if (auto owner = fn.get_owner(); owner && owner->is_template()) {
-        return;
-    }
-    if (_resolved_functions.contains(&fn) || !_resolving_functions.insert(&fn).second) return;
-    auto finish_resolution = k::make_scope_exit([this, &fn] {
-        _resolving_functions.erase(&fn);
-    });
-    trace("[type_reference_resolver::visit_function] '{}'", {fn.get_short_name()});
-
+void type_reference_resolver::ensure_function_this_parameter(function& fn) {
     if (fn.is_member() && !fn.is_static()) {
         if (!fn.get_this_parameter()) {
             // Ensure the owning aggregate has a resolved struct_type (needed for 'this' type).
@@ -1060,9 +1046,13 @@ void type_reference_resolver::visit_function(function& fn) {
         }
         fn.get_this_parameter()->accept(*this);
     }
+}
 
+void type_reference_resolver::catch_up_instantiated_body_symbols(function& fn) {
     // Both free-function and aggregate instantiations reach this entry point.
     // Nested non-template members also inherit the skipped Pass A from their owner.
+    // The catch-up covers parameter initializers/defaults and the block, and must
+    // precede parameter typing: it is not a body-isolated step.
     bool instantiated_body = fn.is_instantiation();
     for (auto owner = fn.get_owner(); owner; owner = owner->ancestor<aggregate>()) {
         if (owner->is_instantiation()) {
@@ -1074,7 +1064,9 @@ void type_reference_resolver::visit_function(function& fn) {
         instantiated_body_symbol_resolver symbols(*this, _context, _unit);
         symbols.resolve_body(fn);
     }
+}
 
+void type_reference_resolver::resolve_function_signature(function& fn) {
     for(auto param : fn.parameters()) {
         param->accept(*this);
     }
@@ -1200,7 +1192,9 @@ void type_reference_resolver::visit_function(function& fn) {
     if (!fn.is_extern()) {
         fn.update_mangled_name();
     }
+}
 
+void type_reference_resolver::resolve_function_implementation(function& fn) {
     // Redirected functions have no body to visit
     if (fn.is_redirected()) {
         resolve_redirect(fn);
@@ -1253,6 +1247,27 @@ void type_reference_resolver::visit_function(function& fn) {
             }
         }
     }
+}
+
+void type_reference_resolver::visit_function(function& fn) {
+    // Skip template definitions — they are not instantiated yet.
+    if (fn.is_template()) {
+        trace("[type_reference_resolver::visit_function] skipping template '{}'", {fn.get_short_name()});
+        return;
+    }
+    if (auto owner = fn.get_owner(); owner && owner->is_template()) {
+        return;
+    }
+    if (_resolved_functions.contains(&fn) || !_resolving_functions.insert(&fn).second) return;
+    auto finish_resolution = k::make_scope_exit([this, &fn] {
+        _resolving_functions.erase(&fn);
+    });
+    trace("[type_reference_resolver::visit_function] '{}'", {fn.get_short_name()});
+
+    ensure_function_this_parameter(fn);
+    catch_up_instantiated_body_symbols(fn);
+    resolve_function_signature(fn);
+    resolve_function_implementation(fn);
     _resolved_functions.insert(&fn);
 }
 
