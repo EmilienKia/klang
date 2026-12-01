@@ -225,7 +225,9 @@ struct NonCopyable {
 A struct or class that declares no copy constructor still copies correctly when its bases and members
 can be copied implicitly:
 
-- If every base and member is trivially copyable, the value is copied bytewise.
+- If every base and member is trivially copyable, the value is copied bytewise. The generated
+  constructor takes `const T&` and is exported as an ordinary copy constructor, so a `const` source
+  (including one of an imported type) can be copied.
 - If at least one base or member has its own copy constructor (for instance a `k::String` member) and
   none of the others owns or aliases a resource (owner, pointer, link, view, union), the compiler
   synthesizes a *memberwise* copy constructor. It copies the object bytewise, then re-initialises each

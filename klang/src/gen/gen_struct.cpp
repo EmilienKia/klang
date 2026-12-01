@@ -810,7 +810,7 @@ void symbol_resolver::visit_aggregate(aggregate& st) {
             auto copy_ctor = constructor::make_shared(st.shared_as<aggregate>());
             copy_ctor->set_compiler_generated(true);
             copy_ctor->set_copy_constructor(true);
-            copy_ctor->append_parameter("other", st_type->get_reference());
+            copy_ctor->append_parameter("other", st_type->get_const()->get_reference());
             st._constructors.push_back(copy_ctor);
             st._children.push_back(copy_ctor);
             copy_ctor->accept(*this);
