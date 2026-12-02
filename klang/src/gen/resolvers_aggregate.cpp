@@ -1627,6 +1627,11 @@ void aggregate_type_resolver::resolve() {
     // constructor yet, so the result does not depend on the declaration order.
     for (const auto& agg : aggregates) {
         auto agg_type = agg->get_struct_type();
+        // Symbol resolution may not recognize the source type of '-> default' yet: flag it now
+        // that member and parameter types are resolved so that it is emitted as a real copy.
+        if (auto declared = agg->get_copy_constructor(); declared && declared->is_defaulted()) {
+            declared->set_copy_constructor(true);
+        }
         if (!agg_type || !aggregate_needs_memberwise_copy(*agg)) continue;
         // An earlier pass may have generated a bytewise copy before member types were resolved:
         // replace it, the memberwise one takes a const reference like a user-written copy.

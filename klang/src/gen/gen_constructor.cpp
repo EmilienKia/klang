@@ -126,8 +126,10 @@ void symbol_resolver::visit_constructor(constructor& ctor) {
             }
         }
 
-        // Detect copy constructor: single non-this param whose type is a ref to this struct
-        if (!ctor.is_compiler_generated()) {
+        // Detect copy constructor: single non-this param whose type is a ref to this struct.
+        // An explicitly defaulted copy constructor (-> default) is flagged as well so that it is
+        // generated as a copy (bytewise or memberwise) instead of a default construction.
+        if (!ctor.is_compiler_generated() || ctor.is_defaulted()) {
             auto p0 = ctor.copy_source_parameter();
             if (p0) {
                 auto ptype = p0->get_type();

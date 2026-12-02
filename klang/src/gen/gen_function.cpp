@@ -2157,8 +2157,8 @@ bool implementation_generator::emit_constructor_pre_block(function& function, ll
 
     // ── Generated copy constructor: emit memberwise copy at IR level ──────
     if (ctor->is_copy_constructor() && ctor->is_compiler_generated()) {
-        // Load the 'other' parameter (first explicit param, type Struct&)
-        auto other_param = ctor->get_parameter("other");
+        // Load the copy source parameter (first explicit param, type Struct&)
+        auto other_param = ctor->copy_source_parameter();
         if (other_param) {
             auto other_alloca_it = _context->_parameter_variables.find(
                 std::const_pointer_cast<parameter>(other_param));

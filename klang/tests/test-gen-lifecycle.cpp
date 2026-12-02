@@ -1904,6 +1904,47 @@ TEST_CASE("Lifecycle Cat8: no memberwise copy when a member is not implicitly co
     CHECK(has_type_not_copyable);
 }
 
+TEST_CASE("Lifecycle Cat8: a defaulted copy constructor copies the scalar state of a class",
+          "[gen][lifecycle][cat8][value-semantics][class-copy][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_lifecycle_class_defaulted_scalar_copy;
+
+        interface Rules {
+            const get() : int;
+        }
+        class Fixed : public Rules {
+        private:
+            _o : int;
+        public:
+            Fixed() { _o = 0; }
+            Fixed(o : int) { _o = o; }
+            Fixed(source : const Fixed&) -> default;
+            override const get() : int { return _o; }
+        }
+        class Zone {
+        private:
+            _f : Fixed;
+        public:
+            Zone(f : const Fixed&) { _f = f; }
+            Zone(other : const Zone&) { _f = other._f; }
+            const get() : int { return _f.get(); }
+        }
+
+        run() : int {
+            a : Fixed(7);
+            b : Fixed = a;
+            z : Zone(a);
+            z2 : Zone = z;
+            return b.get() * 100 + z2.get();
+        }
+    )SRC");
+    REQUIRE(jit);
+
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run() == 707);
+}
+
 TEST_CASE("Lifecycle Cat8: throwing memberwise copy destroys only the completed prefix once",
           "[gen][lifecycle][cat8][value-semantics][memberwise-copy][exceptions][regression]") {
     auto jit = gen_jit(R"SRC(
