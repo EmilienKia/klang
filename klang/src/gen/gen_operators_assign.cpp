@@ -1092,6 +1092,13 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
                 {source_type ? source_type->to_string() : "?",
                  target_type ? target_type->to_string() : "?"});
         }
+        if (!type::is_drain(source_type) && !std::dynamic_pointer_cast<temporary_construction_expression>(right)) {
+            if (find_class_without_copy(dest_arr->get_subtype(), _unit.get_root_namespace())) {
+                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE), expr.first_lexeme(),
+                    "Type '{}' is not copyable: array assignment requires a copy constructor{}",
+                    {target_type->to_string(), class_copy_opt_in_advice(dest_arr->get_subtype(), _unit.get_root_namespace())});
+            }
+        }
         auto member = std::dynamic_pointer_cast<member_of_object_expression>(left);
         auto parent_type = member && member->sub_expr() ? member->sub_expr()->get_type() : nullptr;
         if (type::is_reference(parent_type)) parent_type = parent_type->get_subtype();
@@ -1308,7 +1315,7 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
                         && type::is_reference(source_type)
                         && !std::dynamic_pointer_cast<temporary_construction_expression>(right)) {
                         auto first_copy = agg->get_copy_constructor();
-                        if (first_copy && !first_copy->is_generated_bytewise_copy()) {
+                        if (copy_constructor_requires_binding_checks(first_copy)) {
                             std::vector<std::shared_ptr<constructor>> copies;
                             for (const auto& ctor : agg->constructors()) {
                                 if (ctor && agg->is_copy_constructor(*ctor)) copies.push_back(ctor);
@@ -1353,6 +1360,15 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
                     src_inner = src_inner->get_subtype();
                 }
                 src_inner = type::canonical(type::remove_const(src_inner));
+                // A copy from an lvalue union (not a move) cannot copy a class without copy constructor.
+                auto reject_uncopyable_class = [&](const std::shared_ptr<struct_type>& payload) {
+                    if (!type::is_reference(source_type)
+                        || !find_class_without_copy(payload, _unit.get_root_namespace())) return;
+                    throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                        expr.first_lexeme(),
+                        "Type '{}' is not copyable: a copy requires a copy constructor{}",
+                        {payload->to_string(), class_copy_opt_in_advice(payload, _unit.get_root_namespace())});
+                };
                 if (auto src_st = std::dynamic_pointer_cast<struct_type>(src_inner)) {
                     if (!src_st->get_struct()
                         && type::are_equal(type::canonical(type::remove_const(src_st)),
@@ -1366,7 +1382,7 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
                                     {st_type->to_string()});
                             }
                             check_union_payload_copy_contract(src_st, source_const, expr.first_lexeme());
-
+                            reject_uncopyable_class(src_st);
                         }
                         expr.set_type(ref_target_type);
                         return;
@@ -1402,6 +1418,7 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
                                 const bool source_const = type::is_reference(source_type)
                                     && type::is_const(source_type->get_subtype());
                                 check_union_payload_copy_contract(src_st, source_const, expr.first_lexeme());
+                                reject_uncopyable_class(src_st);
                             }
                             expr.set_type(ref_target_type);
                             return;
@@ -1422,6 +1439,14 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
                 throw_error(static_cast<unsigned int>(k::diag::statement_diag::ERR_RETURN_TYPE_MISMATCH),
                             expr.first_lexeme(), "Return expression type must be compatible to the expected function return type");
             }
+            if (type::is_reference(source_type)
+                && !std::dynamic_pointer_cast<temporary_construction_expression>(right)
+                && find_class_without_copy(target_type, _unit.get_root_namespace())) {
+                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                    expr.first_lexeme(),
+                    "Type '{}' is not copyable: returning this value requires a copy constructor{}",
+                    {target_type->to_string(), class_copy_opt_in_advice(target_type, _unit.get_root_namespace())});
+            }
             if (type::is_reference(source_type) && st_type && st_type->get_struct()) {
                 auto owner = st_type->get_struct();
                 auto first_copy = owner->get_copy_constructor();
@@ -1431,7 +1456,7 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
                     check_union_payload_copy_contract(st_type,
                         type::is_const(source_type->get_subtype()), expr.first_lexeme());
                 }
-                if (first_copy && !first_copy->is_generated_bytewise_copy()) {
+                if (copy_constructor_requires_binding_checks(first_copy)) {
                     std::vector<std::shared_ptr<constructor>> copies;
                     for (const auto& ctor : owner->constructors()) {
                         if (ctor && owner->is_copy_constructor(*ctor)) copies.push_back(ctor);

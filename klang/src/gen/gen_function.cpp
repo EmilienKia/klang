@@ -815,6 +815,108 @@ void signature_resolver::visit_function(function& fn) {
 
 namespace {
 
+std::vector<std::shared_ptr<return_statement>> collect_return_statements(const std::shared_ptr<statement>& root) {
+    std::vector<std::shared_ptr<return_statement>> returns;
+    std::function<void(const std::shared_ptr<statement>&)> scan;
+    scan = [&](const std::shared_ptr<statement>& stmt) {
+        if (!stmt) return;
+        if (auto ret = std::dynamic_pointer_cast<return_statement>(stmt)) {
+            returns.push_back(ret);
+            return;
+        }
+        // Every nested statement kind must be visited: a return hidden in an
+        // unvisited body would write into the sret slot aliased by the candidate,
+        // which the candidate's cleanup would then destroy.
+        if (auto sub_block = std::dynamic_pointer_cast<k::model::block>(stmt)) {
+            for (auto& nested : sub_block->get_statements()) scan(nested);
+        } else if (auto if_stmt = std::dynamic_pointer_cast<if_else_statement>(stmt)) {
+            scan(if_stmt->get_then_stmt());
+            scan(if_stmt->get_else_stmt());
+        } else if (auto while_stmt = std::dynamic_pointer_cast<while_statement>(stmt)) {
+            scan(while_stmt->get_nested_stmt());
+        } else if (auto switch_stmt = std::dynamic_pointer_cast<switch_statement>(stmt)) {
+            scan(switch_stmt->get_body_stmt());
+        } else if (auto case_stmt = std::dynamic_pointer_cast<case_statement>(stmt)) {
+            scan(case_stmt->get_nested_stmt());
+        } else if (auto default_stmt = std::dynamic_pointer_cast<default_statement>(stmt)) {
+            scan(default_stmt->get_nested_stmt());
+        } else if (auto for_stmt = std::dynamic_pointer_cast<for_statement>(stmt)) {
+            scan(for_stmt->get_nested_stmt());
+        } else if (auto foreach_stmt = std::dynamic_pointer_cast<foreach_statement>(stmt)) {
+            scan(foreach_stmt->get_nested_stmt());
+        } else if (auto try_stmt = std::dynamic_pointer_cast<try_catch_statement>(stmt)) {
+            scan(try_stmt->get_try_body());
+            for (auto& clause : try_stmt->get_catch_clauses()) {
+                if (clause) scan(clause->get_body());
+            }
+            scan(try_stmt->get_finally_body());
+        }
+    };
+    scan(root);
+    return returns;
+}
+
+std::shared_ptr<symbol_expression> returned_variable_symbol(const std::shared_ptr<expression>& expr) {
+    auto sym = std::dynamic_pointer_cast<symbol_expression>(expr);
+    if (!sym) {
+        // Could be wrapped in a load_value_expression
+        if (auto lv = std::dynamic_pointer_cast<load_value_expression>(expr))
+            sym = std::dynamic_pointer_cast<symbol_expression>(lv->sub_expr());
+    }
+    return sym;
+}
+
+std::shared_ptr<variable_statement> find_nrvo_candidate(function& fn) {
+    // Named return variable: guaranteed NRVO.
+    if (fn.has_named_return_var()) return fn.get_named_return_var();
+    // Otherwise scan all return statements: when every one returns the same named local
+    // variable, it is the candidate.
+    auto blk = fn.get_block();
+    if (!blk) return nullptr;
+    std::shared_ptr<variable_statement> nrvo_var;
+    bool nrvo_eligible = true;
+    for (auto& ret : collect_return_statements(blk)) {
+        auto expr = ret->get_expression();
+        if (!expr) continue;
+        auto sym = returned_variable_symbol(expr);
+        auto var_stmt = sym && sym->is_variable_def()
+            ? std::dynamic_pointer_cast<variable_statement>(sym->get_variable_def()) : nullptr;
+        if (!var_stmt || !type::is_struct(var_stmt->get_type())) {
+            nrvo_eligible = false;
+        } else if (!nrvo_var) {
+            nrvo_var = var_stmt;
+        } else if (nrvo_var != var_stmt) {
+            nrvo_eligible = false; // different variables in different returns
+        }
+    }
+    return nrvo_eligible ? nrvo_var : nullptr;
+}
+
+/**
+ * A returned local of a class without copy constructor that is not the NRVO candidate:
+ * codegen would copy it into the return slot, and a class is never copied implicitly.
+ */
+std::shared_ptr<return_statement> find_class_return_needing_copy(function& fn, const std::shared_ptr<ns>& root) {
+    auto blk = fn.get_block();
+    if (!blk || !type::is_struct(fn.get_return_type()) || fn.has_named_return_var()) return nullptr;
+    const auto candidate = find_nrvo_candidate(fn);
+    for (auto& ret : collect_return_statements(blk)) {
+        auto expr = ret->get_expression();
+        auto sym = expr ? returned_variable_symbol(expr) : nullptr;
+        auto var_stmt = sym && sym->is_variable_def()
+            ? std::dynamic_pointer_cast<variable_statement>(sym->get_variable_def()) : nullptr;
+        if (var_stmt && var_stmt != candidate && type::is_struct(var_stmt->get_type())
+            && find_class_without_copy(var_stmt->get_type(), root)) {
+            return ret;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+namespace {
+
 // Catch up bodies cloned after Pass A without repeating declaration, layout,
 // or constructor-initializer synthesis. Keep concrete targets installed by cloning.
 class instantiated_body_symbol_resolver : public symbol_resolver {
@@ -1208,6 +1310,14 @@ void type_reference_resolver::resolve_function_implementation(function& fn) {
         auto pop_function = k::make_scope_exit([this] { _function_stack.pop_back(); });
         if (fn._block) {
             visit_block(*fn._block);
+            if (auto ret = find_class_return_needing_copy(fn, _unit.get_root_namespace())) {
+                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                    ret->get_first_lexeme(),
+                    "Type '{}' is not copyable: returning a local here needs a copy because it is not the "
+                    "only value returned by '{}'{}",
+                    {fn.get_return_type()->to_string(), fn.get_short_name(),
+                     class_copy_opt_in_advice(fn.get_return_type(), _unit.get_root_namespace())});
+            }
         }
     }
 
@@ -1727,80 +1837,7 @@ void implementation_generator::visit_function(function &function) {
         _sret_ptr = sret_arg;
 
         // Step 4: Perform NRVO analysis (Named Return Value Optimization)
-        // Named return variable: guaranteed NRVO — skip heuristic scan
-        if (function.has_named_return_var()) {
-            _nrvo_candidate = function.get_named_return_var();
-        } else {
-        // NRVO analysis: scan all return statements in the function body.
-        // If every return returns the same named local variable, it's an NRVO candidate.
-        auto blk = function.get_block();
-        if (blk) {
-            std::shared_ptr<variable_statement> nrvo_var;
-            bool nrvo_eligible = true;
-            std::function<void(const std::shared_ptr<k::model::statement>&)> scan_returns;
-            scan_returns = [&](const std::shared_ptr<k::model::statement>& stmt) {
-                if (!stmt) return;
-                if (auto ret = std::dynamic_pointer_cast<return_statement>(stmt)) {
-                    if (auto expr = ret->get_expression()) {
-                        // Check if expression is a symbol_expression referring to a local variable_statement
-                        auto sym = std::dynamic_pointer_cast<symbol_expression>(expr);
-                        if (!sym) {
-                            // Could be wrapped in a load_value_expression or cast
-                            if (auto lv = std::dynamic_pointer_cast<load_value_expression>(expr))
-                                sym = std::dynamic_pointer_cast<symbol_expression>(lv->sub_expr());
-                        }
-                        if (sym && sym->is_variable_def()) {
-                            auto var_def = sym->get_variable_def();
-                            auto var_stmt = std::dynamic_pointer_cast<variable_statement>(var_def);
-                            if (var_stmt && type::is_struct(var_stmt->get_type())) {
-                                if (!nrvo_var) {
-                                    nrvo_var = var_stmt;
-                                } else if (nrvo_var != var_stmt) {
-                                    nrvo_eligible = false; // different variables in different returns
-                                }
-                            } else {
-                                nrvo_eligible = false;
-                            }
-                        } else {
-                            nrvo_eligible = false;
-                        }
-                    }
-                    return;
-                }
-                // Every nested statement kind must be visited: a return hidden in an
-                // unvisited body would write into the sret slot aliased by the candidate,
-                // which the candidate's cleanup would then destroy.
-                if (auto sub_block = std::dynamic_pointer_cast<k::model::block>(stmt)) {
-                    for (auto& nested : sub_block->get_statements()) scan_returns(nested);
-                } else if (auto if_stmt = std::dynamic_pointer_cast<if_else_statement>(stmt)) {
-                    scan_returns(if_stmt->get_then_stmt());
-                    scan_returns(if_stmt->get_else_stmt());
-                } else if (auto while_stmt = std::dynamic_pointer_cast<while_statement>(stmt)) {
-                    scan_returns(while_stmt->get_nested_stmt());
-                } else if (auto switch_stmt = std::dynamic_pointer_cast<switch_statement>(stmt)) {
-                    scan_returns(switch_stmt->get_body_stmt());
-                } else if (auto case_stmt = std::dynamic_pointer_cast<case_statement>(stmt)) {
-                    scan_returns(case_stmt->get_nested_stmt());
-                } else if (auto default_stmt = std::dynamic_pointer_cast<default_statement>(stmt)) {
-                    scan_returns(default_stmt->get_nested_stmt());
-                } else if (auto for_stmt = std::dynamic_pointer_cast<for_statement>(stmt)) {
-                    scan_returns(for_stmt->get_nested_stmt());
-                } else if (auto foreach_stmt = std::dynamic_pointer_cast<foreach_statement>(stmt)) {
-                    scan_returns(foreach_stmt->get_nested_stmt());
-                } else if (auto try_stmt = std::dynamic_pointer_cast<try_catch_statement>(stmt)) {
-                    scan_returns(try_stmt->get_try_body());
-                    for (auto& clause : try_stmt->get_catch_clauses()) {
-                        if (clause) scan_returns(clause->get_body());
-                    }
-                    scan_returns(try_stmt->get_finally_body());
-                }
-            };
-            scan_returns(blk);
-            if (nrvo_eligible && nrvo_var) {
-                _nrvo_candidate = nrvo_var;
-            }
-        }
-        } // end else (heuristic NRVO when no named return var)
+        _nrvo_candidate = find_nrvo_candidate(function);
     }
 
     if (_nrvo_candidate) {

@@ -5613,6 +5613,20 @@ std::shared_ptr<expression> type_reference_resolver::adapt_union_value_copy(
     return adapted;
 }
 
+/**
+ * True when @p expr names a by-value local variable directly returned by a return statement.
+ * Parameters and static or thread-local variables are not local statements. That the local is
+ * really elided (NRVO) is verified once the whole function body is resolved
+ * (find_class_return_needing_copy).
+ */
+static bool is_returned_local_value(const std::shared_ptr<expression>& expr) {
+    auto sym = std::dynamic_pointer_cast<symbol_expression>(expr);
+    if (!sym || !sym->is_variable_def()) return false;
+    if (!std::dynamic_pointer_cast<return_statement>(expr->parent<element>())) return false;
+    auto local = std::dynamic_pointer_cast<variable_statement>(sym->get_variable_def());
+    return local && local->get_type() && !type::is_reference(local->get_type());
+}
+
 std::shared_ptr<expression> type_reference_resolver::adapt_reference_load_value(const std::shared_ptr<expression>& expr) {
     if (!expr) return nullptr;
     auto type = expr->get_type();
@@ -5633,13 +5647,21 @@ std::shared_ptr<expression> type_reference_resolver::adapt_reference_load_value(
             check_union_payload_copy_contract(st, type::is_const(type->get_subtype()), expr->first_lexeme());
         }
         auto first_copy = agg ? agg->get_copy_constructor() : nullptr;
+        if (!std::dynamic_pointer_cast<temporary_construction_expression>(expr)
+            && !is_returned_local_value(expr)
+            && find_class_without_copy(value_type, _unit.get_root_namespace())) {
+            throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                expr->first_lexeme(),
+                "Type '{}' is not copyable: a copy requires a copy constructor{}",
+                {value_type->to_string(), class_copy_opt_in_advice(value_type, _unit.get_root_namespace())});
+        }
         if (agg && (!first_copy || first_copy->is_compiler_generated())
             && !std::dynamic_pointer_cast<temporary_construction_expression>(expr)
             && scalar_union_wrapper(agg, _unit.get_root_namespace())) {
             check_union_payload_copy_contract(st, type::is_const(type->get_subtype()),
                                               expr->first_lexeme());
         }
-        if (first_copy && !first_copy->is_generated_bytewise_copy()
+        if (copy_constructor_requires_binding_checks(first_copy)
             && !std::dynamic_pointer_cast<temporary_construction_expression>(expr)) {
             auto access_site = expr->parent<element>();
             std::vector<std::shared_ptr<constructor>> copies;

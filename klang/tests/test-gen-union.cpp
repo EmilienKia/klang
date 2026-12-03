@@ -1582,6 +1582,8 @@ TEST_CASE("Default aggregate copy rechecks owners after destination destruction"
         }
         class Trigger {
         public:
+            Trigger() {}
+            Trigger(other: const Trigger&) -> default;
             ~Trigger() { if (slot != null) *slot = new Resource(); }
         }
         union Storage { value: Payload; trigger: Trigger; }
@@ -1629,6 +1631,8 @@ TEST_CASE("Default aggregate copy redispatches a reentrantly changed source",
         }
         class Trigger {
         public:
+            Trigger() {}
+            Trigger(other: const Trigger&) -> default;
             ~Trigger() { rewriteSource(); }
         }
         union Storage { value: Payload; trigger: Trigger; number: int; }
@@ -1674,6 +1678,8 @@ TEST_CASE("Union copy reads reentrantly changed default fields without reevaluat
         }
         class Trigger {
         public:
+            Trigger() {}
+            Trigger(other: const Trigger&) -> default;
             ~Trigger() {
                 if (field != null) { ++drops; *field = 37; }
             }
@@ -1720,6 +1726,8 @@ TEST_CASE("Union copy redispatches when the first source payload becomes live",
         }
         class Trigger {
         public:
+            Trigger() {}
+            Trigger(other: const Trigger&) -> default;
             ~Trigger() { replaceSource(); }
         }
         union Storage { value: Payload; trigger: Trigger; }
@@ -1762,6 +1770,8 @@ TEST_CASE("Inherited union copy redispatches a reentrantly changed source",
         drops: int = 0;
         class Trigger {
         public:
+            Trigger() {}
+            Trigger(other: const Trigger&) -> default;
             ~Trigger() { replaceSource(); }
         }
         union Base { number: int; intermediate: byte; trigger: Trigger; }
@@ -1802,6 +1812,8 @@ TEST_CASE("Throwing destination cleanup leaves union copy inactive",
         drops: int = 0;
         class Trigger {
         public:
+            Trigger() {}
+            Trigger(other: const Trigger&) -> default;
             ~Trigger() { replaceAndFail(); }
         }
         union Storage { number: int; trigger: Trigger; }
@@ -3979,6 +3991,7 @@ TEST_CASE("Escaped first class owner in a local union array is released once",
         public:
             owned: Resource!;
             Payload() { ++constructs; }
+            Payload(other: const Payload&) -> default;
             ~Payload() { ++parentDrops; }
         }
         union Storage { value: Payload; number: int; }

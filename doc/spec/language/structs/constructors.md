@@ -222,7 +222,7 @@ struct NonCopyable {
 
 ### Implicit copy constructor
 
-A struct or class that declares no copy constructor still copies correctly when its bases and members
+A **struct** that declares no copy constructor still copies correctly when its bases and members
 can be copied implicitly:
 
 - If every base and member is trivially copyable, the value is copied bytewise. The generated
@@ -231,7 +231,7 @@ can be copied implicitly:
 - If at least one base or member has its own copy constructor (for instance a `k::String` member) and
   none of the others owns or aliases a resource (owner, pointer, link, view, union), the compiler
   synthesizes a *memberwise* copy constructor. It copies the object bytewise, then re-initialises each
-  such base or member through its own copy constructor. Classes receive it as well as structs. The
+  such base or member through its own copy constructor. The
   compiler-generated copy assignment of a struct then destroys the old value and copy-constructs the
   new one. The synthesized constructor takes `const T&`, like a user-written copy constructor, and is
   exported as an ordinary copy constructor.
@@ -239,6 +239,29 @@ can be copied implicitly:
   synthesized: copying an lvalue of that type is rejected (`00F06`) until a copy constructor is declared.
 - A constructor-call initializer (`a : Box = Box()`) is a prvalue, not an lvalue copy: it is moved into
   the variable and never requires a copy constructor.
+
+A **class** never receives an implicit copy constructor, not even a bytewise one: copying a class
+lvalue (initialisation, constructor expression, assignment or by-value argument) is rejected
+(`00F06`) unless the class declares a copy constructor. Constructing a class and moving a prvalue
+never need one, and a by-value return of a local variable elides the copy when that local is the one
+returned by every `return` of the function (NRVO). Returning anything else by value (a global or
+static variable, a parameter, a referenced object, a second local) copies it and therefore needs a
+copy constructor. A class is copyable through one of:
+
+- a user-written copy constructor, whose body is responsible for the whole copy;
+- an explicitly defaulted copy constructor, `Box(other : const Box&) -> default;` (generated); or
+- the `@CopyConstructor` annotation (generated).
+
+The two generated opt-ins behave like the struct *memberwise* copy above when a base or member has
+its own copy constructor (the declared visibility and source qualification are kept); otherwise the
+object is copied bytewise. Bytewise generation does not waive access or reference-binding rules:
+a mutable source may bind to a `const` reference, but a `const` source must not bind to a mutable
+reference. Copying an lvalue through a temporary (`Box(source)`) or into a named return variable
+still requires an accessible copy constructor accepting that source.
+
+A struct or union that has a class base, member or alternative without a
+copy constructor receives no implicit copy constructor or copy assignment either, and copying it is
+rejected the same way.
 
 A memberwise copy that throws part-way destroys the bases and members already copied, in the
 reverse of the copy order, and rethrows. Subobjects not copied yet are not destroyed, and the

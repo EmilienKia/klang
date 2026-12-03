@@ -39,6 +39,8 @@ public:
         _afterOffset = ZoneOffset::utc();
     }
 
+    ZoneTransition(other : const ZoneTransition&) -> default;
+
     ZoneTransition(instant: const time::Instant&, beforeOffset: const ZoneOffset&, afterOffset: const ZoneOffset&) {
         _instant = instant;
         _beforeOffset = beforeOffset;

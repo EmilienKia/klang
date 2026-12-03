@@ -236,10 +236,18 @@ void type_reference_resolver::visit_constructor_invocation_expression(constructo
                 && !std::dynamic_pointer_cast<temporary_construction_expression>(ctor_args[0])) {
                 auto source = type::canonical(type::remove_const(ctor_args[0]->get_type()));
                 const bool by_reference = type::is_reference(source) || type::is_drain(source);
+                const bool moved = type::is_drain(source);
                 const bool source_const = by_reference && type::is_const(source->get_subtype());
                 if (by_reference) source = type::canonical(type::remove_const(source->get_subtype()));
-                if (source && type::are_equal(source, st_type))
+                if (source && type::are_equal(source, st_type)) {
                     check_union_payload_copy_contract(st_type, source_const, expr.first_lexeme());
+                    if (!moved && find_class_without_copy(st_type, _unit.get_root_namespace())) {
+                        throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                            expr.first_lexeme(),
+                            "Type '{}' is not copyable: a copy requires a copy constructor{}",
+                            {st_type->to_string(), class_copy_opt_in_advice(st_type, _unit.get_root_namespace())});
+                    }
+                }
             }
             if (ctor_args.size() == 1 && ctor_args[0] &&
                 (type::is_reference(ctor_args[0]->get_type()) || type::is_drain(ctor_args[0]->get_type()))) {
@@ -303,7 +311,7 @@ void type_reference_resolver::visit_constructor_invocation_expression(constructo
                 // For lvalue copies: reject non-trivial structs that have no copy constructor.
                 if (is_lvalue_copy && st) {
                     auto copy_ctor = st->get_copy_constructor();
-                    if (copy_ctor && !copy_ctor->is_generated_bytewise_copy()) {
+                    if (copy_constructor_requires_binding_checks(copy_ctor)) {
                         auto [selected, adapted] = get_best_matching_constructor(
                             copy_constructors_of(*st), ctor_args, true, expr.first_lexeme());
                         check_constructor_visibility(*selected, expr);
@@ -324,11 +332,13 @@ void type_reference_resolver::visit_constructor_invocation_expression(constructo
                     // Check for a resource-referencing field (owner/pointer/link/view,
                     // recursively through nested struct members) — such a field makes
                     // shallow copy unsafe even without a direct owner-typed field.
-                    if (!has_cc && !is_prvalue_init && aggregate_type_has_resource_field(st_type)) {
+                    if (!has_cc && !is_prvalue_init
+                        && (aggregate_type_has_resource_field(st_type)
+                            || find_class_without_copy(st_type, _unit.get_root_namespace()))) {
                         throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
                             expr.first_lexeme(),
-                            "Type '{}' is not copyable: variable initialisation from a lvalue requires a copy constructor",
-                            {st_type->to_string()});
+                            "Type '{}' is not copyable: variable initialisation from a lvalue requires a copy constructor{}",
+                            {st_type->to_string(), class_copy_opt_in_advice(st_type, _unit.get_root_namespace())});
                     }
                 }
                 // Direct copy: null constructor signals aggregate store in impl_gen
@@ -438,6 +448,12 @@ void type_reference_resolver::visit_temporary_construction_expression(temporary_
                 const bool source_const = (type::is_reference(source) || type::is_drain(source))
                     && type::is_const(source->get_subtype());
                 check_union_payload_copy_contract(st_type, source_const, expr.first_lexeme());
+                if (!type::is_drain(source) && find_class_without_copy(st_type, _unit.get_root_namespace())) {
+                    throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                        expr.first_lexeme(),
+                        "Type '{}' is not copyable: a copy requires a copy constructor{}",
+                        {st_type->to_string(), class_copy_opt_in_advice(st_type, _unit.get_root_namespace())});
+                }
             }
             expr.set_type(st_type->get_reference());
             return;
@@ -530,8 +546,14 @@ void type_reference_resolver::visit_temporary_construction_expression(temporary_
         if (is_direct_copy) {
             if (type::is_reference(arg_type) &&
                 !std::dynamic_pointer_cast<temporary_construction_expression>(expr.argument(0))) {
+                if (find_class_without_copy(st_type, _unit.get_root_namespace())) {
+                    throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                        expr.first_lexeme(),
+                        "Type '{}' is not copyable: a copy requires a copy constructor{}",
+                        {st_type->to_string(), class_copy_opt_in_advice(st_type, _unit.get_root_namespace())});
+                }
                 auto copy_ctor = st->get_copy_constructor();
-                if (copy_ctor && !copy_ctor->is_generated_bytewise_copy()) {
+                if (copy_constructor_requires_binding_checks(copy_ctor)) {
                     auto [selected, adapted] = get_best_matching_constructor(
                         copy_constructors_of(*st), expr.arguments(), true, expr.first_lexeme());
                     check_constructor_visibility(*selected, expr);

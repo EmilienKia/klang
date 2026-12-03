@@ -1596,7 +1596,7 @@ namespace lang {
 ```
 
 - `@NoArgConstructor`: generates a default 0-argument constructor on structs and classes. Calls the default constructor of base classes if present.
-- `@CopyConstructor`: generates a copy constructor taking `const Aggregate&`.
+- `@CopyConstructor`: generates a copy constructor taking `const Aggregate&`. A class is never copyable implicitly: it needs a user-written copy constructor, an explicitly defaulted one (`T(other : const T&) -> default;`) or this annotation. The last two are generated.
 - `@AllArgsConstructor`: generates a constructor taking all non-static member fields in declaration order. Calls the default constructor of base classes if present.
 - `@CopyAssigner`: generates a copy assignment operator (`operator=`) taking `const Aggregate&` and returning `this` reference.
 - `@Getter`: generates a const getter returning `const T&` (default `PUBLIC`), and a mutable getter returning `T&` (default `PROTECTED`).

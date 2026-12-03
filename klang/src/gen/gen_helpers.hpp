@@ -977,6 +977,79 @@ inline bool aggregate_type_has_resource_field(const std::shared_ptr<type>& t) {
     return false;
 }
 
+/** True for the implicit root base ::k::Object, which is never a copy obstacle (local or imported). */
+inline bool is_implicit_root_object(const aggregate& agg) {
+    return is_k_object(agg)
+        || (agg.get_short_name() == "Object"
+            && (agg.get_fq_name() == "k::Object" || agg.get_fq_name() == "::k::Object"));
+}
+
+inline std::shared_ptr<union_type_def> find_union_by_struct_type(
+    const std::shared_ptr<ns>& start_ns,
+    const std::shared_ptr<struct_type>& st);
+
+inline std::shared_ptr<aggregate> find_class_without_copy(const std::shared_ptr<type>& t,
+                                                          const std::shared_ptr<ns>& root = nullptr);
+
+/** First class without copy constructor among the bases and members of @p st (not @p st itself). */
+inline std::shared_ptr<aggregate> find_subobject_class_without_copy(const aggregate& st,
+                                                                    const std::shared_ptr<ns>& root = nullptr) {
+    for (auto& bs : st.get_bases()) {
+        if (bs.base && bs.base->get_struct_type()) {
+            if (auto found = find_class_without_copy(bs.base->get_struct_type(), root)) return found;
+        }
+    }
+    for (auto& entry : st.variables()) {
+        auto mv = std::dynamic_pointer_cast<member_variable_definition>(entry.second);
+        if (!mv) continue;
+        if (auto found = find_class_without_copy(mv->get_type(), root)) return found;
+    }
+    return nullptr;
+}
+
+/**
+ * First class reachable by value from @p t (through arrays, unions, struct bases and members)
+ * that has no copy constructor. A class is never copied implicitly, even bytewise: it needs a
+ * copy constructor (user-written, explicitly defaulted or @CopyConstructor). A struct with its
+ * own user-written copy constructor is responsible for its sub-objects, and structs keep their
+ * implicit copy rules. @p root locates union definitions that are not linked to their type yet.
+ */
+inline std::shared_ptr<aggregate> find_class_without_copy(const std::shared_ptr<type>& t,
+                                                          const std::shared_ptr<ns>& root) {
+    auto nt = type::remove_const(type::canonical(t));
+    if (!nt) return nullptr;
+    if (auto arr = std::dynamic_pointer_cast<sized_array_type>(nt)) {
+        return find_class_without_copy(arr->get_subtype(), root);
+    }
+    auto st_type = std::dynamic_pointer_cast<struct_type>(nt);
+    auto st = st_type ? st_type->get_struct() : nullptr;
+    if (!st) {
+        if (!st_type) return nullptr;
+        auto un = st_type->get_union();
+        if (!un && root) un = find_union_by_struct_type(root, st_type);
+        if (!un) return nullptr;
+        for (const auto* alt : un->all_alternatives_ptrs()) {
+            if (!alt || !alt->resolved_type) continue;
+            if (auto found = find_class_without_copy(alt->resolved_type, root)) return found;
+        }
+        return nullptr;
+    }
+    auto copy = st->get_copy_constructor();
+    if (st->is_class()) return copy || is_implicit_root_object(*st) ? nullptr : st;
+    if (copy && !copy->is_compiler_generated()) return nullptr;
+    return find_subobject_class_without_copy(*st, root);
+}
+
+/** Advice appended to a "not copyable" diagnostic when a class without copy constructor is the cause. */
+inline std::string class_copy_opt_in_advice(const std::shared_ptr<type>& t,
+                                            const std::shared_ptr<ns>& root = nullptr) {
+    auto cls = find_class_without_copy(t, root);
+    if (!cls) return {};
+    return "; class '" + cls->get_short_name() + "' is never copied implicitly: declare a defaulted copy "
+           "constructor ('" + cls->get_short_name() + "(other: const " + cls->get_short_name()
+           + "&) -> default;') or annotate it with @CopyConstructor";
+}
+
 /** How a member or base sub-object is copied by a synthesized memberwise copy constructor. */
 enum class member_copy_kind {
     plain,        ///< copied bytewise
@@ -984,7 +1057,11 @@ enum class member_copy_kind {
     blocked       ///< owns or aliases a resource: cannot be copied implicitly
 };
 
-inline bool aggregate_needs_memberwise_copy(const aggregate& st);
+inline bool aggregate_needs_memberwise_copy(const aggregate& st, const std::shared_ptr<constructor>& copy);
+
+inline bool aggregate_needs_memberwise_copy(const aggregate& st) {
+    return aggregate_needs_memberwise_copy(st, st.get_copy_constructor());
+}
 
 inline member_copy_kind member_copy_kind_of(const std::shared_ptr<type>& t) {
     auto nt = type::canonical(type::remove_const(t));
@@ -1003,6 +1080,9 @@ inline member_copy_kind member_copy_kind_of(const std::shared_ptr<type>& t) {
     if (!st_type) return member_copy_kind::plain;
     auto agg = st_type->get_struct();
     if (!agg) return member_copy_kind::blocked; // unions are handled by their own lifecycle
+    if (agg->is_class() && !agg->get_copy_constructor() && !is_implicit_root_object(*agg)) {
+        return member_copy_kind::blocked;
+    }
     if (auto copy = agg->get_copy_constructor()) {
         if (copy->is_deleted()) return member_copy_kind::blocked;
         if (!copy->is_compiler_generated() || copy->is_memberwise_copy()) return member_copy_kind::constructed;
@@ -1015,12 +1095,14 @@ inline member_copy_kind member_copy_kind_of(const std::shared_ptr<type>& t) {
  * True when a local struct or class must copy its sub-objects through their own copy
  * constructors: at least one base or member needs one (for instance a k::String), and
  * every other base or member can be copied bytewise. A bytewise copy of such a type would
- * duplicate the owned resources. It holds when the type has no copy constructor, or only
- * a compiler-generated bytewise one, which is then upgraded to a memberwise copy.
+ * duplicate the owned resources. The selected generated copy is upgraded independently
+ * of any other copy overloads. A null copy requests implicit struct synthesis.
  */
-inline bool aggregate_needs_memberwise_copy(const aggregate& st) {
+inline bool aggregate_needs_memberwise_copy(const aggregate& st, const std::shared_ptr<constructor>& copy) {
     if (st.is_imported() || !(st.is_struct() || st.is_class()) || st.has_virtual_bases()) return false;
-    if (auto copy = st.get_copy_constructor()) {
+    // A class is upgraded only when its copy constructor was explicitly requested.
+    if (st.is_class() && !copy) return false;
+    if (copy) {
         if (copy->is_deleted() || !copy->is_compiler_generated() || copy->is_memberwise_copy()) return false;
     }
     bool constructed = false;
@@ -1492,6 +1574,14 @@ inline void emit_union_value_cleanup(
     builder->SetInsertPoint(done);
     builder->CreateStore(builder->getInt32(-1), disc_ptr);
     builder->CreateStore(builder->getInt32(0), live_ptr);
+}
+
+inline bool copy_constructor_requires_binding_checks(const std::shared_ptr<constructor>& ctor) {
+    if (!ctor) return false;
+    const auto owner = ctor->get_owner();
+    // A bytewise body does not waive an explicitly requested copy's contract.
+    return !ctor->is_generated_bytewise_copy() || ctor->is_defaulted()
+        || (owner && owner->is_class());
 }
 
 // Copy-initialising an aggregate from an lvalue of its own type chooses among its

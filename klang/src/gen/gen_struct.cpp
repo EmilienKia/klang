@@ -802,6 +802,11 @@ void symbol_resolver::visit_aggregate(aggregate& st) {
         if (needs_copy_ctor && st_type && !aggregate_type_is_trivially_copyable(st_type)) {
             needs_copy_ctor = false;
         }
+        // A class base or member without a copy constructor is never copied implicitly, so the
+        // struct holding it has no implicit copy either (see find_class_without_copy()).
+        if (needs_copy_ctor && st_type && find_class_without_copy(st_type, _unit.get_root_namespace())) {
+            needs_copy_ctor = false;
+        }
         if (needs_copy_ctor && !st.get_copy_constructor()) {
             warn(static_cast<unsigned int>(k::diag::structure_diag::WARN_IMPLICIT_COPY_CTOR_GENERATED), st_lexeme,
                 "struct '{}' has bases or struct members but no copy constructor; "
@@ -826,7 +831,7 @@ void symbol_resolver::visit_aggregate(aggregate& st) {
             has_user_asgn = true;
             break;
         }
-        if (!has_user_asgn && st_type) {
+        if (!has_user_asgn && st_type && !find_class_without_copy(st_type, _unit.get_root_namespace())) {
             // Generate: operator=(other: StructType&) : StructType& { memberwise copy }
             auto copy_asgn = st.define_function("__operator_aS_", false);
             copy_asgn->set_operator(true);

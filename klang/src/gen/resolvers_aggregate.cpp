@@ -1627,29 +1627,51 @@ void aggregate_type_resolver::resolve() {
     // constructor yet, so the result does not depend on the declaration order.
     for (const auto& agg : aggregates) {
         auto agg_type = agg->get_struct_type();
-        // Symbol resolution may not recognize the source type of '-> default' yet: flag it now
-        // that member and parameter types are resolved so that it is emitted as a real copy.
-        if (auto declared = agg->get_copy_constructor(); declared && declared->is_defaulted()) {
-            declared->set_copy_constructor(true);
+        auto copies = copy_constructors_of(*agg);
+        // Source types can still be unresolved during symbol resolution.
+        for (const auto& declared : copies) {
+            if (declared->is_defaulted()) declared->set_copy_constructor(true);
         }
-        if (!agg_type || !aggregate_needs_memberwise_copy(*agg)) continue;
-        // An earlier pass may have generated a bytewise copy before member types were resolved:
-        // replace it, the memberwise one takes a const reference like a user-written copy.
-        if (auto existing = agg->get_copy_constructor()) {
-            if (existing->is_memberwise_copy()) continue;
-            std::erase(agg->_constructors, existing);
-            std::erase(agg->_children, std::static_pointer_cast<element>(existing));
+        if (copies.empty()) copies.push_back(nullptr);
+        for (const auto& existing : copies) {
+            // Explicitly generated copies cannot bypass an uncopyable class sub-object.
+            if (existing && !existing->is_deleted() && !existing->is_memberwise_copy()
+                && (existing->is_defaulted() || (agg->is_class() && existing->is_compiler_generated()))) {
+                if (auto cls = find_subobject_class_without_copy(*agg, _unit.get_root_namespace())) {
+                    throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                        agg->get_first_lexeme(),
+                        "Type '{}' cannot have a generated copy constructor: it contains class '{}' by value, "
+                        "which has no copy constructor; declare a defaulted copy constructor ('{}(other: const {}&) -> default;') "
+                        "or annotate it with @CopyConstructor",
+                        {agg->get_short_name(), cls->get_short_name(), cls->get_short_name(), cls->get_short_name()});
+                }
+            }
+            if (!agg_type || !aggregate_needs_memberwise_copy(*agg, existing)) continue;
+            std::shared_ptr<type> source_type = agg_type->get_const()->get_reference();
+            std::optional<visibility> declared_visibility;
+            if (existing) {
+                declared_visibility = existing->get_visibility();
+                // Only source constness is needed before its nominal type is resolved.
+                if (auto source = existing->copy_source_parameter();
+                    source && type::is_reference(source->get_type())
+                    && !type::is_const(source->get_type()->get_subtype())) {
+                    source_type = agg_type->get_reference();
+                }
+                std::erase(agg->_constructors, existing);
+                std::erase(agg->_children, std::static_pointer_cast<element>(existing));
+            }
+            auto copy_ctor = constructor::make_shared(agg);
+            copy_ctor->set_compiler_generated(true);
+            copy_ctor->set_copy_constructor(true);
+            copy_ctor->set_memberwise_copy(true);
+            if (declared_visibility) copy_ctor->set_visibility(*declared_visibility);
+            copy_ctor->append_parameter("other", source_type);
+            agg->_constructors.push_back(copy_ctor);
+            agg->_children.push_back(copy_ctor);
+            symbol_resolver sr(*this, _context, _unit);
+            copy_ctor->accept(sr);
+            copy_ctor->accept(*this);
         }
-        auto copy_ctor = constructor::make_shared(agg);
-        copy_ctor->set_compiler_generated(true);
-        copy_ctor->set_copy_constructor(true);
-        copy_ctor->set_memberwise_copy(true);
-        copy_ctor->append_parameter("other", agg_type->get_const()->get_reference());
-        agg->_constructors.push_back(copy_ctor);
-        agg->_children.push_back(copy_ctor);
-        symbol_resolver sr(*this, _context, _unit);
-        copy_ctor->accept(sr);
-        copy_ctor->accept(*this);
     }
     trace("[aggregate_type_resolver::resolve] done");
 }

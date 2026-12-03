@@ -672,7 +672,7 @@ void type_reference_resolver::validate_struct_variable(var_init_context& ctx) {
             // For lvalue copies: reject non-trivial structs that have no copy constructor.
             if (is_lvalue_copy && struct_model) {
                 auto copy_ctor = struct_model->get_copy_constructor();
-                if (copy_ctor && !copy_ctor->is_generated_bytewise_copy()) {
+                if (copy_constructor_requires_binding_checks(copy_ctor)) {
                     auto [selected, adapted] = get_best_matching_constructor(
                         copy_constructors_of(*struct_model), ctor_args, true, ctx.var_lexeme);
                     if (auto var_elem = dynamic_cast<const element*>(&ctx.var))
@@ -697,11 +697,13 @@ void type_reference_resolver::validate_struct_variable(var_init_context& ctx) {
                 // Check for a resource-referencing field (owner/pointer/link/view,
                 // recursively through nested struct members) — such a field makes
                 // shallow copy unsafe even without a direct owner-typed field.
-                if (!has_cc && !is_prvalue_init && aggregate_type_has_resource_field(st_type)) {
+                if (!has_cc && !is_prvalue_init
+                    && (aggregate_type_has_resource_field(st_type)
+                        || find_class_without_copy(st_type, _unit.get_root_namespace()))) {
                     throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
                         ctx.var_lexeme,
-                        "Type '{}' is not copyable: variable initialisation from a lvalue requires a copy constructor",
-                        {st_type->to_string()});
+                        "Type '{}' is not copyable: variable initialisation from a lvalue requires a copy constructor{}",
+                        {st_type->to_string(), class_copy_opt_in_advice(st_type, _unit.get_root_namespace())});
                 }
             }
             // Direct copy: null constructor signals value copy in impl_gen (emit_value_copy_or_move)

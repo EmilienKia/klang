@@ -590,6 +590,7 @@ TEST_CASE("imported aggregates holding a String are copyable and accept construc
         public:
             H() { _n = k::String("d"); }
             H(n : const k::String&) { _n = n; }
+            H(other : const H&) -> default;
             const name() : k::String { return _n; }
         }
         public struct S { public: n : k::String; }

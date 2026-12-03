@@ -1736,7 +1736,12 @@ TEST_CASE("Lifecycle Cat8: implicit memberwise copy of struct and class aggregat
 
         struct Wrapper { t : Tracked; v : int; }
         struct Derived : Wrapper { extra : Tracked; }
-        class Holder { public: w : Wrapper; }
+        class Holder {
+        public:
+            w : Wrapper;
+            Holder() {}
+            Holder(other : Holder&) -> default;
+        }
 
         run() : int {
             a : Wrapper;
@@ -1904,6 +1909,263 @@ TEST_CASE("Lifecycle Cat8: no memberwise copy when a member is not implicitly co
     CHECK(has_type_not_copyable);
 }
 
+TEST_CASE("Lifecycle Cat8: a class without an explicit copy declaration cannot be copied from an lvalue",
+          "[gen][lifecycle][cat8][value-semantics][class-copy][error][regression]") {
+    const std::string_view classes = R"SRC(
+        struct Tracked {
+            Tracked() {}
+            Tracked(other : const Tracked&) {}
+        }
+        class WithMember { public: t : Tracked; }
+        class Plain { public: n : int; }
+        struct Wrapper { p : Plain; }
+        struct Grid { cells : Plain[2]; }
+        union Slot { empty : byte; value : Plain; }
+    )SRC";
+
+    auto copy_rejected = [&](const std::string& module_name, const std::string& body) {
+        test_logger logger;
+        const bool ok = compile_collect_diagnostics(
+            "module " + module_name + ";\n" + std::string(classes) + body, nullptr, logger);
+        bool has_type_not_copyable = false;
+        for (const auto& diag : logger.diagnostics) {
+            if (diag.code == static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE)) {
+                has_type_not_copyable = true;
+                break;
+            }
+        }
+        return !ok && has_type_not_copyable;
+    };
+
+    SECTION("initialisation from an lvalue, class with a member needing its copy constructor") {
+        CHECK(copy_rejected("gen_lifecycle_class_no_copy_member",
+            "test() : void { a : WithMember; b : WithMember = a; }"));
+    }
+    SECTION("initialisation from an lvalue, class with scalar members only") {
+        CHECK(copy_rejected("gen_lifecycle_class_no_copy_plain",
+            "test() : void { a : Plain; b : Plain = a; }"));
+    }
+    SECTION("copy construction expression") {
+        CHECK(copy_rejected("gen_lifecycle_class_no_copy_construct",
+            "test() : void { a : Plain; b : Plain(a); }"));
+    }
+    SECTION("copy construction of a temporary") {
+        CHECK(copy_rejected("gen_lifecycle_class_no_copy_temporary",
+            "test() : void { a : Plain; b : Plain = Plain(a); }"));
+    }
+    SECTION("assignment") {
+        CHECK(copy_rejected("gen_lifecycle_class_no_copy_assign",
+            "test() : void { a : Plain; b : Plain; b = a; }"));
+    }
+    SECTION("copy of a struct holding a class member") {
+        CHECK(copy_rejected("gen_lifecycle_class_no_copy_struct_member",
+            "test() : void { a : Wrapper; b : Wrapper = a; }"));
+    }
+    SECTION("copy of a struct holding an array of classes") {
+        CHECK(copy_rejected("gen_lifecycle_class_no_copy_array_member",
+            "test() : void { a : Grid; b : Grid = a; }"));
+    }
+    SECTION("initialisation of an array of classes from element lvalues") {
+        CHECK(copy_rejected("gen_lifecycle_class_no_copy_array_init",
+            "test() : void { a : Plain[2]; b : Plain[2] {a[0], a[1]}; }"));
+    }
+    SECTION("assignment of an array of classes") {
+        CHECK(copy_rejected("gen_lifecycle_class_no_copy_array_assign",
+            "test() : void { a : Plain[2]; b : Plain[2]; b = a; }"));
+    }
+    SECTION("copy of a union with a class alternative") {
+        CHECK(copy_rejected("gen_lifecycle_class_no_copy_union",
+            "test() : void { a : Slot; b : Slot = a; }"));
+    }
+    SECTION("assignment of a union with a class alternative") {
+        CHECK(copy_rejected("gen_lifecycle_class_no_copy_union_assign",
+            "test() : void { a : Slot; b : Slot; b = a; }"));
+    }
+    SECTION("by-value argument") {
+        CHECK(copy_rejected("gen_lifecycle_class_no_copy_argument",
+            "take(p : Plain) : void {} test() : void { a : Plain; take(a); }"));
+    }
+}
+
+TEST_CASE("Lifecycle Cat8: a generated copy constructor needs copyable class sub-objects",
+          "[gen][lifecycle][cat8][value-semantics][class-copy][error][regression]") {
+    const std::string_view classes = R"SRC(
+        class Plain { public: n : int; Plain() { n = 3; } }
+    )SRC";
+
+    auto compile = [&](const std::string& module_name, const std::string& body, bool& not_copyable) {
+        test_logger logger;
+        const bool ok = compile_collect_diagnostics(
+            "module " + module_name + ";\n" + std::string(classes) + body, nullptr, logger);
+        not_copyable = false;
+        for (const auto& diag : logger.diagnostics) {
+            if (diag.code == static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE)) {
+                not_copyable = true;
+                break;
+            }
+        }
+        return ok;
+    };
+
+    SECTION("a defaulted class copy cannot copy a class member without a copy constructor") {
+        bool not_copyable = false;
+        CHECK_FALSE(compile("gen_lifecycle_class_defaulted_outer_member",
+            "class Outer { public: p : Plain; Outer() {} Outer(other : const Outer&) -> default; }",
+            not_copyable));
+        CHECK(not_copyable);
+    }
+    SECTION("a defaulted struct copy cannot copy a class member without a copy constructor") {
+        bool not_copyable = false;
+        CHECK_FALSE(compile("gen_lifecycle_struct_defaulted_outer_member",
+            "struct Outer { p : Plain; Outer() {} Outer(other : const Outer&) -> default; }",
+            not_copyable));
+        CHECK(not_copyable);
+    }
+    SECTION("a user-written class copy owns the copy of its members") {
+        bool not_copyable = false;
+        CHECK(compile("gen_lifecycle_class_user_copy_outer_member",
+            "class Outer { public: p : Plain; n : int; Outer() { n = 1; } "
+            "Outer(other : const Outer&) { n = other.n; } }",
+            not_copyable));
+        CHECK_FALSE(not_copyable);
+    }
+}
+
+TEST_CASE("Lifecycle Cat8: a class without a copy declaration only leaves a function through NRVO",
+          "[gen][lifecycle][cat8][value-semantics][class-copy][error][regression]") {
+    const std::string_view classes = R"SRC(
+        class Plain {
+        public:
+            n : int;
+            Plain() { n = 7; }
+            Plain(value : int) { n = value; }
+        }
+        shared : Plain;
+    )SRC";
+
+    auto compiles = [&](const std::string& module_name, const std::string& body, bool& not_copyable) {
+        test_logger logger;
+        const bool ok = compile_collect_diagnostics(
+            "module " + module_name + ";\n" + std::string(classes) + body, nullptr, logger);
+        not_copyable = false;
+        for (const auto& diag : logger.diagnostics) {
+            if (diag.code == static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE)) {
+                not_copyable = true;
+                break;
+            }
+        }
+        return ok;
+    };
+    auto rejected = [&](const std::string& module_name, const std::string& body) {
+        bool not_copyable = false;
+        return !compiles(module_name, body, not_copyable) && not_copyable;
+    };
+
+    SECTION("the only returned local is built in place") {
+        bool not_copyable = false;
+        CHECK(compiles("gen_lifecycle_class_return_single",
+            "pick(c : bool) : Plain { a : Plain(1); if (c) { return a; } return a; }", not_copyable));
+    }
+    SECTION("two different locals are copied") {
+        CHECK(rejected("gen_lifecycle_class_return_two_locals",
+            "pick(c : bool) : Plain { a : Plain(1); b : Plain(2); if (c) { return a; } return b; }"));
+    }
+    SECTION("two different locals are copied with a deduced return type") {
+        CHECK(rejected("gen_lifecycle_class_return_two_locals_deduced",
+            "pick(c : bool) { a : Plain(1); b : Plain(2); if (c) { return a; } return b; }"));
+    }
+    SECTION("a local mixed with another operand is copied") {
+        CHECK(rejected("gen_lifecycle_class_return_mixed",
+            "pick(c : bool) : Plain { a : Plain(1); if (c) { return a; } return Plain(2); }"));
+    }
+    SECTION("a global is copied") {
+        CHECK(rejected("gen_lifecycle_class_return_global", "get() : Plain { return shared; }"));
+    }
+    SECTION("a global copied into a named return still needs a copy constructor") {
+        CHECK(rejected("gen_lifecycle_class_return_named_global", "get() result : Plain { return shared; }"));
+    }
+    SECTION("a named return can be constructed from a prvalue") {
+        bool not_copyable = false;
+        CHECK(compiles("gen_lifecycle_class_return_named_prvalue",
+            "get() result : Plain { return Plain(2); }", not_copyable));
+    }
+    SECTION("a static local is copied") {
+        CHECK(rejected("gen_lifecycle_class_return_static", "get() : Plain { static s : Plain; return s; }"));
+    }
+    SECTION("a by-value parameter is copied") {
+        CHECK(rejected("gen_lifecycle_class_return_parameter", "pass(p : Plain) : Plain { return p; }"));
+    }
+    SECTION("a referenced object is copied") {
+        CHECK(rejected("gen_lifecycle_class_return_reference",
+            "get(p : const Plain&) : Plain { return p; }"));
+    }
+}
+
+TEST_CASE("Lifecycle Cat8: a class without a copy declaration is still constructed and returned by value",
+          "[gen][lifecycle][cat8][value-semantics][class-copy][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_lifecycle_class_no_copy_control;
+
+        class Plain {
+        public:
+            n : int;
+            Plain() { n = 7; }
+            Plain(value : int) { n = value; }
+        }
+        make(value : int) : Plain { return Plain(value); }
+        local(value : int) : Plain { p : Plain(value); return p; }
+
+        run() : int {
+            a : Plain;
+            b : Plain = Plain(5);
+            c : Plain = make(3);
+            d : Plain = local(2);
+            return a.n * 1000 + b.n * 100 + c.n * 10 + d.n;
+        }
+    )SRC");
+    REQUIRE(jit);
+
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run() == 7532);
+}
+
+TEST_CASE("Lifecycle Cat8: a defaulted class copy constructor copies members through their copy constructors",
+          "[gen][lifecycle][cat8][value-semantics][memberwise-copy][class-copy][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_lifecycle_class_defaulted_copy;
+
+        live   : int = 0;
+        copies : int = 0;
+
+        struct Tracked {
+            Tracked()                       { ++live; }
+            Tracked(other : const Tracked&) { ++live; ++copies; }
+            ~Tracked()                      { --live; }
+        }
+        class Holder {
+        public:
+            t : Tracked;
+            Holder() {}
+            Holder(other : const Holder&) -> default;
+        }
+
+        run() : int {
+            copies = 0;
+            {
+                a : Holder;
+                b : Holder = a;
+            }
+            return copies * 10 + live;
+        }
+    )SRC");
+    REQUIRE(jit);
+
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run() == 10);
+}
+
 TEST_CASE("Lifecycle Cat8: a defaulted copy constructor copies the scalar state of a class",
           "[gen][lifecycle][cat8][value-semantics][class-copy][regression]") {
     auto jit = gen_jit(R"SRC(
@@ -1943,6 +2205,181 @@ TEST_CASE("Lifecycle Cat8: a defaulted copy constructor copies the scalar state 
     auto run = jit->lookup_symbol<int(*)()>("run");
     REQUIRE(run != nullptr);
     CHECK(run() == 707);
+}
+
+TEST_CASE("Lifecycle Cat8: a defaulted class copy keeps its declared visibility and source type",
+          "[gen][lifecycle][cat8][value-semantics][class-copy][error][regression]") {
+    auto compile = [&](const std::string& module_name, const std::string& source, bool& visibility_denied) {
+        test_logger logger;
+        const bool ok = compile_collect_diagnostics("module " + module_name + ";\n" + source, nullptr, logger);
+        visibility_denied = false;
+        for (const auto& diag : logger.diagnostics) {
+            if (diag.code == static_cast<unsigned int>(k::diag::function_diag::ERR_FUNC_CTOR_VISIBILITY_MISMATCH)) {
+                visibility_denied = true;
+                break;
+            }
+        }
+        return ok;
+    };
+
+    // The member with a user-written copy makes the defaulted class copy memberwise.
+    const std::string counted = R"SRC(
+        struct Counted {
+            Counted() {}
+            Counted(other : const Counted&) {}
+        }
+    )SRC";
+
+    const std::string private_copy = counted + R"SRC(
+        class Sealed {
+        public:
+            n : int;
+            t : Counted;
+            Sealed() { n = 1; }
+        private:
+            Sealed(other : const Sealed&) -> default;
+        public:
+            copy_of(o : const Sealed&) : int { c : Sealed = o; return c.n; }
+        }
+    )SRC";
+
+    SECTION("a private defaulted copy is rejected outside the class") {
+        bool denied = false;
+        CHECK_FALSE(compile("gen_lifecycle_class_defaulted_private_outside",
+            private_copy + "test() : void { a : Sealed; b : Sealed = a; }", denied));
+        CHECK(denied);
+    }
+    SECTION("the same copy is accepted inside a member function") {
+        bool denied = false;
+        CHECK(compile("gen_lifecycle_class_defaulted_private_inside", private_copy, denied));
+        CHECK_FALSE(denied);
+    }
+
+    const std::string mutable_source = counted + R"SRC(
+        class Mutable {
+        public:
+            n : int;
+            t : Counted;
+            Mutable() { n = 1; }
+            Mutable(other : Mutable&) -> default;
+        }
+    )SRC";
+
+    SECTION("a mutable-only defaulted copy still rejects a const source") {
+        bool denied = false;
+        CHECK_FALSE(compile("gen_lifecycle_class_defaulted_mutable_const_source",
+            mutable_source + "test(src : const Mutable&) : void { b : Mutable(src); }", denied));
+    }
+    SECTION("a mutable-only user-written copy rejects a const source (control)") {
+        bool denied = false;
+        CHECK_FALSE(compile("gen_lifecycle_class_user_mutable_const_source",
+            counted + R"SRC(
+            class UserMutable {
+            public:
+                n : int;
+                UserMutable() { n = 1; }
+                UserMutable(other : UserMutable&) { n = other.n; }
+            }
+            test(src : const UserMutable&) : void { b : UserMutable(src); }
+            )SRC", denied));
+    }
+    SECTION("a mutable-only defaulted copy accepts a mutable source") {
+        bool denied = false;
+        CHECK(compile("gen_lifecycle_class_defaulted_mutable_source",
+            mutable_source + "test() : void { a : Mutable; b : Mutable(a); }", denied));
+    }
+
+    const std::string scalar_mutable_source = R"SRC(
+        class Scalar {
+        public:
+            n : int;
+            Scalar() { n = 1; }
+            Scalar(other : Scalar&) -> default;
+        }
+    )SRC";
+    SECTION("a bytewise defaulted copy rejects const during initialisation") {
+        bool denied = false;
+        CHECK_FALSE(compile("gen_lifecycle_class_bytewise_const_init",
+            scalar_mutable_source + "test(src : const Scalar&) : void { b : Scalar = src; }", denied));
+    }
+    SECTION("a bytewise defaulted copy rejects const during temporary construction") {
+        bool denied = false;
+        CHECK_FALSE(compile("gen_lifecycle_class_bytewise_const_temporary",
+            scalar_mutable_source + "test(src : const Scalar&) : void { b : Scalar = Scalar(src); }", denied));
+    }
+    SECTION("a bytewise defaulted copy rejects const in a by-value argument") {
+        bool denied = false;
+        CHECK_FALSE(compile("gen_lifecycle_class_bytewise_const_argument",
+            scalar_mutable_source + "take(v : Scalar) : void {} test(src : const Scalar&) : void { take(src); }",
+            denied));
+    }
+    SECTION("a bytewise defaulted copy rejects const during assignment") {
+        bool denied = false;
+        CHECK_FALSE(compile("gen_lifecycle_class_bytewise_const_assignment",
+            scalar_mutable_source + "test(src : const Scalar&) : void { b : Scalar; b = src; }", denied));
+    }
+    SECTION("a bytewise defaulted copy accepts a mutable source") {
+        bool denied = false;
+        CHECK(compile("gen_lifecycle_class_bytewise_mutable",
+            scalar_mutable_source + "test() : void { a : Scalar; b : Scalar = a; }", denied));
+    }
+
+    const std::string scalar_private_copy = R"SRC(
+        class ScalarPrivate {
+        public:
+            n : int;
+            ScalarPrivate() { n = 1; }
+        private:
+            ScalarPrivate(other : const ScalarPrivate&) -> default;
+        public:
+            copy_of(o : const ScalarPrivate&) : int { c : ScalarPrivate = o; return c.n; }
+        }
+    )SRC";
+    SECTION("a private bytewise defaulted copy is rejected outside the class") {
+        bool denied = false;
+        CHECK_FALSE(compile("gen_lifecycle_class_bytewise_private_outside",
+            scalar_private_copy + "test() : void { a : ScalarPrivate; b : ScalarPrivate = a; }", denied));
+        CHECK(denied);
+    }
+    SECTION("a private bytewise defaulted copy works inside its class") {
+        bool denied = false;
+        CHECK(compile("gen_lifecycle_class_bytewise_private_inside", scalar_private_copy, denied));
+        CHECK_FALSE(denied);
+    }
+}
+
+TEST_CASE("Lifecycle Cat8: every defaulted class copy overload copies its source",
+          "[gen][lifecycle][cat8][value-semantics][class-copy][regression]") {
+    for (bool memberwise : {false, true}) {
+        for (bool mutable_first : {false, true}) {
+            CAPTURE(memberwise, mutable_first);
+            const std::string mutable_copy = "Both(src : Both&) -> default;\n";
+            const std::string const_copy = "Both(src : const Both&) -> default;\n";
+            const std::string source = R"SRC(
+                module gen_lifecycle_class_defaulted_overloads;
+                copies : int = 0;
+                struct Leaf {
+                    value : int;
+                    Leaf() {}
+                    Leaf(src : const Leaf&) { value = src.value; ++copies; }
+                }
+                class Both {
+                public:
+            )SRC" + std::string(memberwise ? "n : Leaf;\n" : "n : int;\n")
+                + "Both() {}\n"
+                + (mutable_first ? mutable_copy + const_copy : const_copy + mutable_copy)
+                + "}\nread(src : const Both&) : int { b : Both = src; return b.n"
+                + (memberwise ? ".value" : "") + "; }\n"
+                + "run() : int { copies = 0; a : Both; a.n"
+                + (memberwise ? ".value" : "") + " = 7; b : Both = a; v : int = read(a); return b.n"
+                + (memberwise ? ".value" : "") + " * 100 + v * 10 + copies; }";
+            auto jit = gen_jit(source);
+            REQUIRE(jit);
+            auto run = jit->lookup_symbol<int(*)()>("run");
+            REQUIRE(run != nullptr);
+            CHECK(run() == (memberwise ? 772 : 770));
+        }
+    }
 }
 
 TEST_CASE("Lifecycle Cat8: throwing memberwise copy destroys only the completed prefix once",
