@@ -20,6 +20,8 @@
 
 #include "helpers.hpp"
 
+#include "../src/errors.hpp"
+
 //
 // If-then-else
 //
@@ -420,5 +422,45 @@ TEST_CASE("Continue outside loop is an error", "[gen][continue]") {
                 return 0;
             }
         )SRC"));
+    }
+}
+
+TEST_CASE("Break and continue cannot cross a lambda boundary", "[gen][break][continue][lambda]") {
+    SECTION("break in a lambda declared inside a loop") {
+        try {
+            gen_jit_throws(R"SRC(
+                module gen_statements_15;
+                bad() : int {
+                    i : int = 0;
+                    while (i < 3) {
+                        ++i;
+                        callback : *(int):int = [](x : int):int { break; return x; };
+                    }
+                    return i;
+                }
+            )SRC");
+            FAIL("Expected a break diagnostic inside a lambda");
+        } catch (const k::log::compiler_error& error) {
+            CHECK(error.get_diagnostic().code == static_cast<unsigned int>(k::diag::model_diag::ERR_BREAK_NOT_IN_LOOP));
+        }
+    }
+
+    SECTION("continue in a lambda declared inside a loop") {
+        try {
+            gen_jit_throws(R"SRC(
+                module gen_statements_16;
+                bad() : int {
+                    i : int = 0;
+                    while (i < 3) {
+                        ++i;
+                        callback : *(int):int = [](x : int):int { continue; return x; };
+                    }
+                    return i;
+                }
+            )SRC");
+            FAIL("Expected a continue diagnostic inside a lambda");
+        } catch (const k::log::compiler_error& error) {
+            CHECK(error.get_diagnostic().code == static_cast<unsigned int>(k::diag::model_diag::ERR_CONTINUE_NOT_IN_LOOP));
+        }
     }
 }

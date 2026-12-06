@@ -2081,6 +2081,7 @@ namespace k::model {
         // Verify that the break statement is inside a loop (while or for)
         bool in_loop = false;
         for (auto it = _contexts.rbegin(); it != _contexts.rend(); ++it) {
+            if (std::dynamic_pointer_cast<model::function>((*it)->content)) break; // jumps never cross a function or lambda boundary
             if (std::dynamic_pointer_cast<while_context>(*it) && std::dynamic_pointer_cast<model::while_statement>((*it)->content)) {
                 in_loop = true;
                 break;
@@ -2113,6 +2114,7 @@ namespace k::model {
         // Verify that the continue statement is inside a loop (while or for)
         bool in_loop = false;
         for (auto it = _contexts.rbegin(); it != _contexts.rend(); ++it) {
+            if (std::dynamic_pointer_cast<model::function>((*it)->content)) break; // jumps never cross a function or lambda boundary
             if (std::dynamic_pointer_cast<while_context>(*it) && std::dynamic_pointer_cast<model::while_statement>((*it)->content)) {
                 in_loop = true;
                 break;
