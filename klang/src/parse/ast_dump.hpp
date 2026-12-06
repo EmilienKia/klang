@@ -565,6 +565,28 @@ class ast_dump_visitor : public k::parse::ast_visitor {
             stmt.nested_stmt->visit(*this);
         }
 
+        virtual void visit_switch_statement(ast::switch_statement& stmt) override {
+            prefix() << "switch ( ";
+            stmt.selector_expr->visit(*this);
+            _stm << " ) " << std::endl;
+            auto pf = prefix_inc();
+            stmt.body_stmt->visit(*this);
+        }
+
+        virtual void visit_case_statement(ast::case_statement& stmt) override {
+            prefix() << "case ";
+            stmt.value_expr->visit(*this);
+            _stm << " :" << std::endl;
+            auto pf = prefix_inc();
+            stmt.nested_stmt->visit(*this);
+        }
+
+        virtual void visit_default_statement(ast::default_statement& stmt) override {
+            prefix() << "default :" << std::endl;
+            auto pf = prefix_inc();
+            stmt.nested_stmt->visit(*this);
+        }
+
         virtual void visit_for_statement(ast::for_statement& stmt) override {
             prefix() << "for ( ";
             stmt.decl_expr->visit(*this);

@@ -85,7 +85,8 @@ literals accept `0` through the maximum of their width (`0xFFFFFFFFu`).
 Compile-time integer constants support the full 128 bits: `long long` literals,
 arithmetic, shifts (`1LL << 100`) and comparisons preserve the value at that width.
 Casts follow the destination type's conversion rules. Constants of `long long` type
-can be used as template value arguments. Arithmetic wraps modulo 2¹²⁸ (two's complement); division or
+can be used as template value arguments and in
+`switch` case labels. Arithmetic wraps modulo 2¹²⁸ (two's complement); division or
 modulo by zero, `MIN / -1` and a shift count outside `0 … 127` are not constant
 expressions.
 

@@ -115,6 +115,16 @@ enum class statement_diag : unsigned int {
     ERR_RETURN_TYPE_INCONSISTENT_DEDUCTION        = 0x0E08,
     ERR_RETURN_VOID_AND_NONVOID                   = 0x0E09,
     ERR_RETURN_DEDUCTION_CYCLE                    = 0x0E0A,
+    // Switch statement diagnostics
+    ERR_SWITCH_SELECTOR_NOT_INTEGRAL              = 0x0E0B,
+    ERR_CASE_VALUE_NOT_CONSTANT                   = 0x0E0C,
+    ERR_CASE_VALUE_NOT_INTEGRAL                   = 0x0E0D,
+    ERR_CASE_VALUE_OUT_OF_RANGE                   = 0x0E0E,
+    ERR_CASE_VALUE_ENUM_MISMATCH                  = 0x0E0F,
+    ERR_CASE_DUPLICATE_VALUE                      = 0x0E10,
+    ERR_SWITCH_DUPLICATE_DEFAULT                  = 0x0E11,
+    ERR_SWITCH_JUMP_BYPASSES_INIT                 = 0x0E12,
+    ERR_SWITCH_JUMP_INTO_TRY                      = 0x0E13,
 };
 
 // ────────────────────────────────────────────────────────────────────────────

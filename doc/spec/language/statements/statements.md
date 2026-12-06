@@ -24,6 +24,9 @@ Statement:
     | IfElseStatement
     | WhileStatement
     | ForStatement
+    | SwitchStatement
+    | CaseStatement
+    | DefaultStatement
     | VariableDecl ';'
     | ExpressionStatement
 BlockStatement:
@@ -34,6 +37,12 @@ BreakStatement:
     'break' ';'
 ContinueStatement:
     'continue' ';'
+SwitchStatement:
+    'switch' '(' Expression ')' Statement
+CaseStatement:
+    'case' ConditionalExpr ':' Statement
+DefaultStatement:
+    'default' ':' Statement
 ```
 ---
 ## 2. Block statement
@@ -44,7 +53,7 @@ Variables declared inside a block are destroyed when the block exits.
 BlockStatement:
     '{' { Statement } '}'
 ```
-Blocks are used as the body of functions, `if`/`else` branches, `while` and `for` loops.
+Blocks are used as the body of functions, `if`/`else` branches, loops, and switches.
 **Example:**
 ```k
 {
@@ -204,6 +213,7 @@ For owner-typed local variables (`T!`, `T[N]!`):
 | `if` / `else` | [If Statement](if.md) |
 | `while`   | [While Statement](while.md) |
 | `for`     | [For Statement](for.md) |
+| `switch`  | [Switch Statement](switch.md) |
 | `return`  | [Return Statement](return.md) |
 | `break`   | [Break Statement](break.md) |
 | `continue`| [Continue Statement](continue.md) |

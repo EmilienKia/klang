@@ -22,12 +22,15 @@
 
 #include "../model/imported.hpp"
 #include "../model/mangler.hpp"
+#include "../model/constant_apint.hpp"
 #include "../common/llvm_scope_exit.hpp"
 #include "../errors.hpp"
 
+#include <llvm/ADT/SmallString.h>
 #include <functional>
 #include <limits>
 #include <optional>
+#include <map>
 #include <set>
 
 namespace k::model::gen {
@@ -184,6 +187,21 @@ static lex::opt_any_lexeme get_statement_debug_lexeme(const statement& stmt)
     if (auto for_stmt = dynamic_cast<const for_statement*>(&stmt)) {
         if (auto ast_for = for_stmt->get_ast_for_stmt()) {
             return lex::any_lexeme{ast_for->for_kw};
+        }
+    }
+    if (auto switch_stmt = dynamic_cast<const switch_statement*>(&stmt)) {
+        if (auto ast_switch = switch_stmt->get_ast_switch_stmt()) {
+            return lex::any_lexeme{ast_switch->switch_kw};
+        }
+    }
+    if (auto case_stmt = dynamic_cast<const case_statement*>(&stmt)) {
+        if (auto ast_case = case_stmt->get_ast_case_stmt()) {
+            return lex::any_lexeme{ast_case->case_kw};
+        }
+    }
+    if (auto default_stmt = dynamic_cast<const default_statement*>(&stmt)) {
+        if (auto ast_default = default_stmt->get_ast_default_stmt()) {
+            return lex::any_lexeme{ast_default->default_kw};
         }
     }
     if (auto try_stmt = dynamic_cast<const try_catch_statement*>(&stmt)) {
@@ -703,7 +721,14 @@ void implementation_generator::visit_block(block& blk) {
     // an owner type (owner variables must be freed at scope exit), or a union with
     // non-trivially-destructible alternatives, in declaration order.
     std::vector<std::shared_ptr<variable_statement>> dtor_vars;
-    for (auto& stmt : blk.get_statements()) {
+    for (auto& block_stmt : blk.get_statements()) {
+        // A variable declared directly under case/default labels belongs to this block.
+        std::shared_ptr<statement> stmt = block_stmt;
+        while (stmt) {
+            if (auto c = std::dynamic_pointer_cast<case_statement>(stmt)) stmt = c->get_nested_stmt();
+            else if (auto d = std::dynamic_pointer_cast<default_statement>(stmt)) stmt = d->get_nested_stmt();
+            else break;
+        }
         if (auto var_stmt = std::dynamic_pointer_cast<variable_statement>(stmt)) {
             auto vt = type::canonical(type::remove_const(var_stmt->get_type()));
             // Struct with destructor
@@ -1339,8 +1364,8 @@ void declaration_generator::visit_break_statement(break_statement& stmt) {
  * Generate LLVM IR for a break statement.
  *
  * Steps:
- *   1. Emit cleanup for all block-scoped variables between the break and the loop boundary.
- *   2. Branch to the loop exit block.
+ *   1. Emit cleanup for all block-scoped variables between the break and the innermost loop or switch.
+ *   2. Branch to the loop or switch exit block.
  *   3. Create a new unreachable basic block for any code following the break.
  */
 void implementation_generator::visit_break_statement(break_statement& stmt) {
@@ -1402,10 +1427,10 @@ void implementation_generator::visit_continue_statement(continue_statement& stmt
     set_debug_location(continue_lexeme);
 
     // Emit cleanup for all scopes between the continue and the loop boundary.
-    size_t loop_depth = _loop_cleanup_depth.top();
+    size_t loop_depth = _continue_cleanup_depth.top();
     size_t current_depth = _cleanup_vars_stack.size();
 
-    size_t loop_finally_depth_cont = _loop_finally_depth.top();
+    size_t loop_finally_depth_cont = _continue_finally_depth.top();
     size_t current_finally_depth_cont = _finally_stack.size();
     emit_early_exit_cleanup(current_depth > loop_depth ? current_depth - loop_depth : 0,
         current_finally_depth_cont > loop_finally_depth_cont ? current_finally_depth_cont - loop_finally_depth_cont : 0,
@@ -3466,6 +3491,356 @@ void implementation_generator::visit_if_else_statement(if_else_statement& stmt) 
 }
 
 //
+// Switch, case and default
+//
+
+void symbol_resolver::visit_switch_statement(switch_statement& stmt)
+{
+    stmt.get_selector_expr()->accept(*this);
+    stmt.get_body_stmt()->accept(*this);
+}
+
+void symbol_resolver::visit_case_statement(case_statement& stmt)
+{
+    stmt.get_value_expr()->accept(*this);
+    stmt.get_nested_stmt()->accept(*this);
+}
+
+void symbol_resolver::visit_default_statement(default_statement& stmt)
+{
+    stmt.get_nested_stmt()->accept(*this);
+}
+
+namespace {
+
+/** Integral shape of a switch selector: a primitive integer/bool/char, possibly through an enum. */
+struct switch_selector_info {
+    std::shared_ptr<primitive_type> prim;
+    std::shared_ptr<enumeration> enum_def;
+};
+
+std::optional<switch_selector_info> classify_switch_selector(std::shared_ptr<type> t)
+{
+    // Strip const and references, then aliases, then const again.
+    for (int guard = 0; t && guard < 16; ++guard) {
+        t = type::remove_const(t);
+        if (auto ref = std::dynamic_pointer_cast<reference_type>(t)) {
+            t = ref->get_subtype();
+        } else {
+            break;
+        }
+    }
+    t = type::remove_const(type::canonical(t));
+    if (auto prim = std::dynamic_pointer_cast<primitive_type>(t)) {
+        if (prim->is_float()) return std::nullopt;
+        return switch_selector_info{prim, nullptr};
+    }
+    if (auto en = std::dynamic_pointer_cast<enum_type>(t)) {
+        if (en->is_object_backed() || !en->get_underlying_type() || en->get_underlying_type()->is_float()) return std::nullopt;
+        return switch_selector_info{en->get_underlying_type(), en->get_enumeration()};
+    }
+    return std::nullopt;
+}
+
+/** True when the statement, once its case/default labels are unwrapped, declares a local variable. */
+bool declares_local_variable(std::shared_ptr<statement> stmt)
+{
+    while(stmt) {
+        if(std::dynamic_pointer_cast<variable_statement>(stmt)) return true;
+        if(auto c = std::dynamic_pointer_cast<case_statement>(stmt)) stmt = c->get_nested_stmt();
+        else if(auto d = std::dynamic_pointer_cast<default_statement>(stmt)) stmt = d->get_nested_stmt();
+        else return false;
+    }
+    return false;
+}
+
+/** True when jumping to the label bypasses no initialization nor enters a try body (into_try tells which). */
+bool jump_target_check(const std::shared_ptr<statement>& label, const std::shared_ptr<switch_statement>& sw,
+                       bool& into_try)
+{
+    into_try = false;
+    std::shared_ptr<statement> child = label;
+    for (auto cur = label->get_parent_stmt(); cur && cur != sw; child = cur, cur = cur->get_parent_stmt()) {
+        if (std::dynamic_pointer_cast<try_catch_statement>(cur) || std::dynamic_pointer_cast<catch_clause>(cur)) {
+            into_try = true;
+            return false;
+        }
+        if (auto blk = std::dynamic_pointer_cast<block>(cur)) {
+            // Variables of a block are always direct children, initialized in order.
+            for (auto& sibling : blk->get_statements()) {
+                if (sibling == child) break;
+                if (declares_local_variable(sibling)) return false;
+            }
+        } else if (auto for_stmt = std::dynamic_pointer_cast<for_statement>(cur)) {
+            if (child == for_stmt->get_nested_stmt() && for_stmt->get_decl_stmt()) return false;
+        } else if (auto foreach_stmt = std::dynamic_pointer_cast<foreach_statement>(cur)) {
+            if (child == foreach_stmt->get_nested_stmt()) return false;
+        } else if (auto if_stmt = std::dynamic_pointer_cast<if_else_statement>(cur)) {
+            if (if_stmt->has_cond_var() && (child == if_stmt->get_then_stmt() || child == if_stmt->get_else_stmt())) return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+void type_reference_resolver::visit_switch_statement(switch_statement& stmt)
+{
+    auto ast = stmt.get_ast_switch_stmt();
+    auto switch_lexeme = lex::any_lexeme(ast->switch_kw);
+    stmt.clear_labels();
+
+    // Resolve the selector, evaluated once at runtime.
+    auto selector = stmt.get_selector_expr();
+    selector->accept(*this);
+    auto info = classify_switch_selector(selector->get_type());
+    if(!info) {
+        throw_error(static_cast<unsigned int>(k::diag::statement_diag::ERR_SWITCH_SELECTOR_NOT_INTEGRAL),
+            selector->get_interest_lexeme() ? *selector->get_interest_lexeme() : switch_lexeme,
+            "Switch selector must have an integral type (integer, char, bool or integral enum), got '{}'",
+            {selector->get_type() ? selector->get_type()->to_string() : "<unknown>"});
+    }
+    if(type::is_reference(type::remove_const(selector->get_type()))) {
+        // Load the referenced value.
+        auto target = type::remove_const(selector->get_type());
+        auto cast = adapt_type(selector, std::dynamic_pointer_cast<reference_type>(target)->get_subtype());
+        if(cast && cast != selector) {
+            stmt.set_selector_expr(cast);
+            selector = cast;
+        }
+    }
+
+    // Integral promotion: types narrower than int are promoted to int, case values
+    // are converted to (and checked against) the promoted type.
+    auto promoted = info->prim;
+    auto int_prim = std::dynamic_pointer_cast<primitive_type>(_context->from_type(primitive_type::INT));
+    const bool needs_promotion = int_prim && (promoted->is_boolean() || promoted->type_size() < int_prim->type_size());
+    if(needs_promotion) {
+        promoted = int_prim;
+        auto cast = adapt_type(selector, int_prim);
+        if(cast && cast != selector) {
+            stmt.set_selector_expr(cast);
+        }
+    }
+
+    // Resolve the body; labels register themselves on this switch.
+    stmt.get_body_stmt()->accept(*this);
+
+    // Validate labels: constants, conversions, duplicates and jump targets.
+    const auto& prim = promoted;
+    const size_t bits = prim->is_boolean() ? 1 : prim->type_size();
+    std::map<std::string, std::shared_ptr<case_statement>> seen;
+    for(auto& label : stmt.get_case_labels()) {
+        auto value_expr = label->get_value_expr();
+        auto label_lexeme = lex::any_lexeme(label->get_ast_case_stmt()->case_kw);
+        auto value_lexeme = value_expr->get_interest_lexeme() ? *value_expr->get_interest_lexeme() : label_lexeme;
+
+        if(!value_expr->is_constant()) {
+            throw_error(static_cast<unsigned int>(k::diag::statement_diag::ERR_CASE_VALUE_NOT_CONSTANT),
+                value_lexeme, "Case value must be a compile-time constant expression");
+        }
+        const auto& cv = value_expr->get_constant_value();
+
+        if(cv.is_enum()) {
+            const auto& ev = cv.get_enum();
+            if(info->enum_def && ev.enum_def != info->enum_def) {
+                throw_error(static_cast<unsigned int>(k::diag::statement_diag::ERR_CASE_VALUE_ENUM_MISMATCH),
+                    value_lexeme, "Case value belongs to enum '{}' but the switch selector is of enum '{}'",
+                    {ev.enum_def ? ev.enum_def->get_short_name() : "<unknown>", info->enum_def->get_short_name()});
+            }
+        }
+        auto exact = k::model::to_apint(cv);
+        if(!exact) {
+            throw_error(static_cast<unsigned int>(k::diag::statement_diag::ERR_CASE_VALUE_NOT_INTEGRAL),
+                value_lexeme, "Case value must be an integral constant (integer, char, bool or enum entry)");
+        }
+
+        const bool target_signed = !(prim->is_boolean() || prim->is_unsigned());
+        llvm::SmallString<48> value_text;
+        exact->value.toString(value_text, 10, exact->is_signed);
+        if(!exact->fits_in(static_cast<unsigned>(bits), target_signed)) {
+            throw_error(static_cast<unsigned int>(k::diag::statement_diag::ERR_CASE_VALUE_OUT_OF_RANGE),
+                value_lexeme, "Case value {} is out of range of the promoted switch selector type '{}'",
+                {std::string(value_text.str()), prim->to_string()});
+        }
+
+        const llvm::APInt value_bits = exact->resized(static_cast<unsigned>(bits));
+        label->set_value_bits(value_bits);
+
+        llvm::SmallString<40> key;
+        value_bits.toString(key, 10, false);
+        if(!seen.emplace(std::string(key.str()), label).second) {
+            throw_error(static_cast<unsigned int>(k::diag::statement_diag::ERR_CASE_DUPLICATE_VALUE),
+                value_lexeme, "Duplicate case value {} in switch statement",
+                {std::string(value_text.str())});
+        }
+    }
+
+    // Jumps must not bypass initializations nor enter try/catch/finally bodies.
+    auto check_jump = [&](const std::shared_ptr<statement>& label, const lex::any_lexeme& lexeme) {
+        bool into_try = false;
+        if(!jump_target_check(label, stmt.shared_as<switch_statement>(), into_try)) {
+            if(into_try) {
+                throw_error(static_cast<unsigned int>(k::diag::statement_diag::ERR_SWITCH_JUMP_INTO_TRY), lexeme,
+                    "Switch label cannot be located inside a try, catch or finally body of the switch: the jump would enter it");
+            }
+            throw_error(static_cast<unsigned int>(k::diag::statement_diag::ERR_SWITCH_JUMP_BYPASSES_INIT), lexeme,
+                "Switch label jumps over the initialization of a variable still in scope at the label");
+        }
+    };
+    for(auto& label : stmt.get_case_labels()) {
+        check_jump(label, lex::any_lexeme(label->get_ast_case_stmt()->case_kw));
+    }
+    if(auto def = stmt.get_default_label()) {
+        check_jump(def, lex::any_lexeme(def->get_ast_default_stmt()->default_kw));
+    }
+}
+
+void type_reference_resolver::visit_case_statement(case_statement& stmt)
+{
+    auto sw = stmt.get_switch();
+    if(!sw) {
+        throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_CASE_LABEL_NOT_IN_SWITCH),
+            lex::any_lexeme(stmt.get_ast_case_stmt()->case_kw), "'case' label is not inside a switch statement of the same function");
+    }
+    stmt.get_value_expr()->accept(*this);
+    sw->add_case_label(stmt.shared_as<case_statement>());
+    stmt.get_nested_stmt()->accept(*this);
+}
+
+void type_reference_resolver::visit_default_statement(default_statement& stmt)
+{
+    auto sw = stmt.get_switch();
+    if(!sw) {
+        throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_DEFAULT_LABEL_NOT_IN_SWITCH),
+            lex::any_lexeme(stmt.get_ast_default_stmt()->default_kw), "'default' label is not inside a switch statement of the same function");
+    }
+    if(sw->get_default_label()) {
+        throw_error(static_cast<unsigned int>(k::diag::statement_diag::ERR_SWITCH_DUPLICATE_DEFAULT),
+            lex::any_lexeme(stmt.get_ast_default_stmt()->default_kw), "Switch statement has more than one 'default' label");
+    }
+    sw->set_default_label(stmt.shared_as<default_statement>());
+    stmt.get_nested_stmt()->accept(*this);
+}
+
+void declaration_generator::visit_switch_statement(switch_statement& stmt) {
+    stmt.get_body_stmt()->accept(*this);
+}
+
+void declaration_generator::visit_case_statement(case_statement& stmt) {
+    stmt.get_nested_stmt()->accept(*this);
+}
+
+void declaration_generator::visit_default_statement(default_statement& stmt) {
+    stmt.get_nested_stmt()->accept(*this);
+}
+
+/**
+ * Generate LLVM IR for a switch statement.
+ *
+ * Steps:
+ *   1. Evaluate the selector once.
+ *   2. Pre-create one basic block per label and emit an LLVM switch to them.
+ *   3. Visit the body: each label falls through from the previous code and
+ *      starts its block. Code before the first label is unreachable.
+ *   4. 'break' targets the end block (pushed on the loop-exit stacks, but not
+ *      on the continue ones, so 'continue' still reaches the enclosing loop).
+ */
+void implementation_generator::visit_switch_statement(switch_statement& stmt) {
+    auto switch_lexeme = get_statement_debug_lexeme(stmt);
+    set_debug_location(switch_lexeme);
+
+    llvm::Function* func = _builder->GetInsertBlock()->getParent();
+
+    _value = nullptr;
+    stmt.get_selector_expr()->accept(*this);
+    llvm::Value* selector_value = _value;
+    _value = nullptr;
+    emit_expression_temporaries_cleanup(switch_lexeme);
+
+    auto* int_type = llvm::cast<llvm::IntegerType>(selector_value->getType());
+    auto case_labels = stmt.get_case_labels();
+    auto default_label = stmt.get_default_label();
+
+    llvm::BasicBlock* end_block = llvm::BasicBlock::Create(**_context, "switch-end");
+    llvm::BasicBlock* default_block = default_label ? llvm::BasicBlock::Create(**_context, "switch-default") : end_block;
+
+    std::map<const statement*, llvm::BasicBlock*> label_blocks;
+    if(default_label) label_blocks[default_label.get()] = default_block;
+
+    set_debug_location(switch_lexeme);
+    auto* switch_inst = _builder->CreateSwitch(selector_value, default_block, case_labels.size());
+    for(auto& label : case_labels) {
+        auto* block = llvm::BasicBlock::Create(**_context, "switch-case");
+        label_blocks[label.get()] = block;
+        switch_inst->addCase(llvm::ConstantInt::get(**_context, *label->get_value_bits()), block);
+    }
+
+    // Code located before the first label is unreachable.
+    llvm::BasicBlock* dead_block = llvm::BasicBlock::Create(**_context, "switch-unreachable");
+    func->insert(func->end(), dead_block);
+    _builder->SetInsertPoint(dead_block);
+
+    _switch_label_blocks.push_back({});
+    _switch_label_blocks.back() = label_blocks;
+    _switch_placed_labels.push_back({});
+
+    _loop_exit_blocks.push(end_block);
+    _loop_cleanup_depth.push(_cleanup_vars_stack.size());
+    _loop_finally_depth.push(_finally_stack.size());
+
+    stmt.get_body_stmt()->accept(*this);
+
+    _loop_finally_depth.pop();
+    _loop_cleanup_depth.pop();
+    _loop_exit_blocks.pop();
+
+    // Labels never reached by the body traversal still need a valid block.
+    for(auto& [label, block] : _switch_label_blocks.back()) {
+        if(_switch_placed_labels.back().contains(label)) continue;
+        if(!_builder->GetInsertBlock()->getTerminator()) _builder->CreateBr(block);
+        func->insert(func->end(), block);
+        _builder->SetInsertPoint(block);
+    }
+    _switch_placed_labels.pop_back();
+    _switch_label_blocks.pop_back();
+
+    if(!_builder->GetInsertBlock()->getTerminator()) {
+        set_debug_location(switch_lexeme);
+        _builder->CreateBr(end_block);
+    }
+    func->insert(func->end(), end_block);
+    _builder->SetInsertPoint(end_block);
+}
+
+static void enter_switch_label(llvm::IRBuilder<>& builder, llvm::LLVMContext&,
+                               std::map<const statement*, llvm::BasicBlock*>& blocks,
+                               std::set<const statement*>& placed, const statement* label)
+{
+    auto it = blocks.find(label);
+    if(it == blocks.end()) return;
+    llvm::Function* func = builder.GetInsertBlock()->getParent();
+    if(!builder.GetInsertBlock()->getTerminator()) builder.CreateBr(it->second);
+    func->insert(func->end(), it->second);
+    builder.SetInsertPoint(it->second);
+    placed.insert(label);
+}
+
+void implementation_generator::visit_case_statement(case_statement& stmt) {
+    if(!_switch_label_blocks.empty()) {
+        enter_switch_label(*_builder, **_context, _switch_label_blocks.back(), _switch_placed_labels.back(), &stmt);
+    }
+    stmt.get_nested_stmt()->accept(*this);
+}
+
+void implementation_generator::visit_default_statement(default_statement& stmt) {
+    if(!_switch_label_blocks.empty()) {
+        enter_switch_label(*_builder, **_context, _switch_label_blocks.back(), _switch_placed_labels.back(), &stmt);
+    }
+    stmt.get_nested_stmt()->accept(*this);
+}
+
+//
 // While
 //
 
@@ -3558,12 +3933,16 @@ void implementation_generator::visit_while_statement(while_statement& stmt) {
     _loop_continue_blocks.push(while_block);
     _loop_cleanup_depth.push(_cleanup_vars_stack.size());
     _loop_finally_depth.push(_finally_stack.size());
+    _continue_cleanup_depth.push(_cleanup_vars_stack.size());
+    _continue_finally_depth.push(_finally_stack.size());
 
     stmt.get_nested_stmt()->accept(*this);
 
     body_debug_scope.reset();
 
     // Pop loop exit context
+    _continue_finally_depth.pop();
+    _continue_cleanup_depth.pop();
     _loop_finally_depth.pop();
     _loop_cleanup_depth.pop();
     _loop_continue_blocks.pop();
@@ -4124,11 +4503,15 @@ void implementation_generator::visit_foreach_statement(foreach_statement& stmt)
     _loop_continue_blocks.push(step_block);
     _loop_cleanup_depth.push(depth_before_loopvar);
     _loop_finally_depth.push(_finally_stack.size());
+    _continue_cleanup_depth.push(depth_before_loopvar);
+    _continue_finally_depth.push(_finally_stack.size());
 
     stmt.get_nested_stmt()->accept(*this);
 
     body_debug_scope.reset();
 
+    _continue_finally_depth.pop();
+    _continue_cleanup_depth.pop();
     _loop_finally_depth.pop();
     _loop_cleanup_depth.pop();
     _loop_continue_blocks.pop();
@@ -4236,12 +4619,16 @@ void implementation_generator::visit_for_statement(for_statement& stmt) {
     _loop_continue_blocks.push(step_block);
     _loop_cleanup_depth.push(_cleanup_vars_stack.size());
     _loop_finally_depth.push(_finally_stack.size());
+    _continue_cleanup_depth.push(_cleanup_vars_stack.size());
+    _continue_finally_depth.push(_finally_stack.size());
 
     stmt.get_nested_stmt()->accept(*this);
 
     body_debug_scope.reset();
 
     // Pop loop context
+    _continue_finally_depth.pop();
+    _continue_cleanup_depth.pop();
     _loop_finally_depth.pop();
     _loop_cleanup_depth.pop();
     _loop_continue_blocks.pop();

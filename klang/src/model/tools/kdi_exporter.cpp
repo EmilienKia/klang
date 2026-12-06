@@ -198,6 +198,15 @@ public:
     void visit_while_statement(while_statement& stmt) override {
         walk(stmt.get_test_expr()); walk(stmt.get_nested_stmt());
     }
+    void visit_switch_statement(switch_statement& stmt) override {
+        walk(stmt.get_selector_expr()); walk(stmt.get_body_stmt());
+    }
+    void visit_case_statement(case_statement& stmt) override {
+        walk(stmt.get_value_expr()); walk(stmt.get_nested_stmt());
+    }
+    void visit_default_statement(default_statement& stmt) override {
+        walk(stmt.get_nested_stmt());
+    }
     void visit_for_statement(for_statement& stmt) override {
         walk(stmt.get_decl_stmt()); walk(stmt.get_test_expr());
         walk(stmt.get_step_expr()); walk(stmt.get_nested_stmt());

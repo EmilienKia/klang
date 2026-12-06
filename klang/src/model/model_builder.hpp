@@ -67,6 +67,7 @@ protected:
     typedef context return_context;
     typedef context if_else_context;
     typedef context while_context;
+    typedef context switch_context;
     typedef context for_context;
     typedef context foreach_context;
     typedef context break_context;
@@ -162,6 +163,9 @@ protected:
     void visit_catch_clause(parse::ast::catch_clause &) override;
     void visit_if_else_statement(parse::ast::if_else_statement &) override;
     void visit_while_statement(parse::ast::while_statement &) override;
+    void visit_switch_statement(parse::ast::switch_statement &) override;
+    void visit_case_statement(parse::ast::case_statement &) override;
+    void visit_default_statement(parse::ast::default_statement &) override;
     void visit_for_statement(parse::ast::for_statement &) override;
     void visit_foreach_statement(parse::ast::foreach_statement &) override;
     void visit_expression_statement(parse::ast::expression_statement &) override;

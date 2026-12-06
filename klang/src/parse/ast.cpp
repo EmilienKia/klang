@@ -787,6 +787,54 @@ lex::opt_any_lexeme while_statement::get_interest_lexeme() const {
 }
 
 //
+// switch_statement / case_statement / default_statement
+//
+
+lex::opt_any_lexeme switch_statement::get_first_lexeme() const {
+    return {switch_kw};
+}
+
+lex::opt_any_lexeme switch_statement::get_last_lexeme() const {
+    if (body_stmt) return body_stmt->get_last_lexeme();
+    if (close_paren) return lex::opt_any_lexeme{*close_paren};
+    if (selector_expr) return selector_expr->get_last_lexeme();
+    return lex::opt_any_lexeme{switch_kw};
+}
+
+lex::opt_any_lexeme switch_statement::get_interest_lexeme() const {
+    return {switch_kw};
+}
+
+lex::opt_any_lexeme case_statement::get_first_lexeme() const {
+    return {case_kw};
+}
+
+lex::opt_any_lexeme case_statement::get_last_lexeme() const {
+    if (nested_stmt) return nested_stmt->get_last_lexeme();
+    if (colon) return lex::opt_any_lexeme{*colon};
+    if (value_expr) return value_expr->get_last_lexeme();
+    return lex::opt_any_lexeme{case_kw};
+}
+
+lex::opt_any_lexeme case_statement::get_interest_lexeme() const {
+    return {case_kw};
+}
+
+lex::opt_any_lexeme default_statement::get_first_lexeme() const {
+    return {default_kw};
+}
+
+lex::opt_any_lexeme default_statement::get_last_lexeme() const {
+    if (nested_stmt) return nested_stmt->get_last_lexeme();
+    if (colon) return lex::opt_any_lexeme{*colon};
+    return lex::opt_any_lexeme{default_kw};
+}
+
+lex::opt_any_lexeme default_statement::get_interest_lexeme() const {
+    return {default_kw};
+}
+
+//
 // for_statement
 //
 
@@ -1357,6 +1405,18 @@ void ast::while_statement::visit(ast_visitor &visitor) {
     visitor.visit_while_statement(*this);
 }
 
+void ast::switch_statement::visit(ast_visitor &visitor) {
+    visitor.visit_switch_statement(*this);
+}
+
+void ast::case_statement::visit(ast_visitor &visitor) {
+    visitor.visit_case_statement(*this);
+}
+
+void ast::default_statement::visit(ast_visitor &visitor) {
+    visitor.visit_default_statement(*this);
+}
+
 void ast::for_statement::visit(ast_visitor &visitor) {
     visitor.visit_for_statement(*this);
 }
@@ -1605,6 +1665,18 @@ void default_ast_visitor::visit_if_else_statement(ast::if_else_statement &) {
 }
 
 void default_ast_visitor::visit_while_statement(ast::while_statement &) {
+
+}
+
+void default_ast_visitor::visit_switch_statement(ast::switch_statement &) {
+
+}
+
+void default_ast_visitor::visit_case_statement(ast::case_statement &) {
+
+}
+
+void default_ast_visitor::visit_default_statement(ast::default_statement &) {
 
 }
 

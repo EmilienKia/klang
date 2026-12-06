@@ -48,6 +48,8 @@ namespace k::lex {
         {"for", keyword::FOR},
         {"break", keyword::BREAK},
         {"continue", keyword::CONTINUE},
+        {"switch", keyword::SWITCH},
+        {"case", keyword::CASE},
 
         {"struct", keyword::STRUCT},
         {"class", keyword::CLASS},

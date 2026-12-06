@@ -39,7 +39,7 @@ Grammar notation used here:
     `static` `const` `abstract` `final` `override`
     `public` `protected` `private`
     `this` `return`
-    `if` `else` `while` `for` `break` `continue`
+    `if` `else` `while` `for` `switch` `case` `break` `continue`
     `new` `delete` `default` `enum` `union`
     `operator` `annotation`
     `template` `typename` `generic`
@@ -303,9 +303,13 @@ See [Types — §9.7](basic/types.md#97-arrays-of-indirection-types).*
     [BlockStatement](#blockstatement)
     | [ReturnStatement](#returnstatement)
     | [BreakStatement](#breakstatement)
+    | [ContinueStatement](#continuestatement)
     | [IfElseStatement](#ifelsestatement)
     | [WhileStatement](#whilestatement)
     | [ForStatement](#forstatement)
+    | [SwitchStatement](#switchstatement)
+    | [CaseStatement](#casestatement)
+    | [DefaultStatement](#defaultstatement)
     | [ThrowStatement](#throwstatement)
     | [TryCatchStatement](#trycatchstatement)
     | [UsingDecl](#usingdecl)
@@ -317,6 +321,8 @@ See [Types — §9.7](basic/types.md#97-arrays-of-indirection-types).*
     `'return'` `[` [Expression](#expression) `]` `';'`
 <a id="breakstatement"></a>**BreakStatement:**
     `'break'` `';'`
+<a id="continuestatement"></a>**ContinueStatement:**
+    `'continue'` `';'`
 <a id="ifelsestatement"></a>**IfElseStatement:**
     `'if'` `'('` [Expression](#expression) `')'` [Statement](#statement) `[` `'else'` [Statement](#statement) `]`
     | `'if'` `'('` [IfCondVarDecl](#ifcondvardecl) `')'` [Statement](#statement) `[` `'else'` [Statement](#statement) `]`
@@ -336,6 +342,12 @@ See [Types — §9.7](basic/types.md#97-arrays-of-indirection-types).*
     `'for'` `'('` `[` [ForInit](#forinit) `]` `';'` `[` [Expression](#expression) `]` `';'` `[` [Expression](#expression) `]` `')'` [Statement](#statement)
 <a id="forinit"></a>**ForInit:**
     {{ [Specifier](#specifier) }} [Identifier](#identifier) `':'` [TypeSpec](#typespec) `[` [Initialiser](#initialiser) `]`
+<a id="switchstatement"></a>**SwitchStatement:**
+    `'switch'` `'('` [Expression](#expression) `')'` [Statement](#statement)
+<a id="casestatement"></a>**CaseStatement:**
+    `'case'` [ConditionalExpr](#conditionalexpr) `':'` [Statement](#statement)
+<a id="defaultstatement"></a>**DefaultStatement:**
+    `'default'` `':'` [Statement](#statement)
 <a id="expressionstatement"></a>**ExpressionStatement:**
     `[` [Expression](#expression) `]` `';'`
 <a id="throwstatement"></a>**ThrowStatement:**
@@ -344,7 +356,7 @@ See [Types — §9.7](basic/types.md#97-arrays-of-indirection-types).*
     `'try'` [BlockStatement](#blockstatement) {{ [CatchClause](#catchclause) }}
 <a id="catchclause"></a>**CatchClause:**
     `'catch'` `'('` `[` `'const'` `]` [Identifier](#identifier) `':'` [TypeSpec](#typespec) `')'` [BlockStatement](#blockstatement)
-*Full description of each:* [If](statements/if.md) - [While](statements/while.md) - [For](statements/for.md) - [Return](statements/return.md) - [Break](statements/break.md) - [Exception Handling](statements/exceptions.md)
+*Full description of each:* [If](statements/if.md) - [While](statements/while.md) - [For](statements/for.md) - [Switch](statements/switch.md) - [Return](statements/return.md) - [Break](statements/break.md) - [Exception Handling](statements/exceptions.md)
 ### Expressions
 *Full description:* [Expressions](expressions/expressions.md)
 <a id="expression"></a>**Expression:**

@@ -137,6 +137,8 @@ struct keyword : public lexeme {
         FOR,
         BREAK,
         CONTINUE,
+        SWITCH,
+        CASE,
         STRUCT,
         CLASS,
         INTERFACE,

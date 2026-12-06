@@ -1203,6 +1203,45 @@ std::shared_ptr<statement> template_instantiator::clone_statement(
         return new_ws;
     }
 
+    // Switch statement and labels
+    if (auto sws = dynamic_cast<const switch_statement*>(&src)) {
+        auto new_sws = std::make_shared<switch_statement>(parent_stmt);
+        new_sws->_ast_node = sws->get_ast_node();
+        new_sws->_documentation = sws->get_documentation();
+        if (sws->get_selector_expr()) {
+            new_sws->set_selector_expr(clone_and_substitute_expr(
+                std::const_pointer_cast<expression>(sws->get_selector_expr()), subst, val_subst));
+        }
+        if (sws->get_body_stmt()) {
+            new_sws->set_body_stmt(clone_statement(*sws->get_body_stmt(), new_sws, subst, val_subst));
+        }
+        return new_sws;
+    }
+
+    if (auto cs = dynamic_cast<const case_statement*>(&src)) {
+        auto new_cs = std::make_shared<case_statement>(parent_stmt);
+        new_cs->_ast_node = cs->get_ast_node();
+        new_cs->_documentation = cs->get_documentation();
+        if (cs->get_value_expr()) {
+            new_cs->set_value_expr(clone_and_substitute_expr(
+                std::const_pointer_cast<expression>(cs->get_value_expr()), subst, val_subst));
+        }
+        if (cs->get_nested_stmt()) {
+            new_cs->set_nested_stmt(clone_statement(*cs->get_nested_stmt(), new_cs, subst, val_subst));
+        }
+        return new_cs;
+    }
+
+    if (auto ds = dynamic_cast<const default_statement*>(&src)) {
+        auto new_ds = std::make_shared<default_statement>(parent_stmt);
+        new_ds->_ast_node = ds->get_ast_node();
+        new_ds->_documentation = ds->get_documentation();
+        if (ds->get_nested_stmt()) {
+            new_ds->set_nested_stmt(clone_statement(*ds->get_nested_stmt(), new_ds, subst, val_subst));
+        }
+        return new_ds;
+    }
+
     // Expression statement
     if (auto es = dynamic_cast<const expression_statement*>(&src)) {
         auto new_es = std::make_shared<expression_statement>(parent_stmt);
@@ -1217,7 +1256,16 @@ std::shared_ptr<statement> template_instantiator::clone_statement(
 
     // Variable statement
     if (auto vs = dynamic_cast<const variable_statement*>(&src)) {
-        auto new_vs = variable_statement::make_shared(parent_stmt, vs->get_short_name());
+        // A variable directly under case/default labels is declared in the nearest enclosing block.
+        std::shared_ptr<statement> var_parent = parent_stmt;
+        std::shared_ptr<block> owning_block = std::dynamic_pointer_cast<block>(parent_stmt);
+        for (auto cur = parent_stmt; !owning_block && cur
+                 && (std::dynamic_pointer_cast<case_statement>(cur) || std::dynamic_pointer_cast<default_statement>(cur));
+             cur = cur->get_parent_stmt()) {
+            owning_block = std::dynamic_pointer_cast<block>(cur->get_parent_stmt());
+        }
+        if (owning_block) var_parent = owning_block;
+        auto new_vs = variable_statement::make_shared(var_parent, vs->get_short_name());
         new_vs->_ast_node = vs->get_ast_node();
         new_vs->_documentation = vs->get_documentation();
         new_vs->set_type(substitute_type(std::const_pointer_cast<type>(vs->get_type()), subst));
@@ -1241,11 +1289,11 @@ std::shared_ptr<statement> template_instantiator::clone_statement(
             static_cast<variable_definition*>(new_vs.get())->set_init_expr(cloned_init);
         }
         // Register in the block's variable holder if parent is a block
-        if (auto blk = std::dynamic_pointer_cast<block>(parent_stmt)) {
+        if (owning_block) {
             // The variable is already created with the parent; it needs to be
             // registered in the block's variable map. append_variable would
             // create a new one, so we manually register.
-            blk->_vars[vs->get_short_name()] = new_vs;
+            owning_block->_vars[vs->get_short_name()] = new_vs;
         }
         return new_vs;
     }
@@ -1563,6 +1611,17 @@ void expand_pack_in_statement(
         expand_pack_in_statement(std::const_pointer_cast<statement>(ifs->get_else_stmt()), pack_expansion_names);
     } else if (auto ws = std::dynamic_pointer_cast<while_statement>(stmt)) {
         expand_pack_in_statement(std::const_pointer_cast<statement>(ws->get_nested_stmt()), pack_expansion_names);
+    } else if (auto sws = std::dynamic_pointer_cast<switch_statement>(stmt)) {
+        if (sws->get_selector_expr()) {
+            auto expr = sws->get_selector_expr();
+            expand_pack_in_expr(expr, pack_expansion_names);
+            if (expr) sws->set_selector_expr(expr);
+        }
+        expand_pack_in_statement(std::const_pointer_cast<statement>(sws->get_body_stmt()), pack_expansion_names);
+    } else if (auto cs = std::dynamic_pointer_cast<case_statement>(stmt)) {
+        expand_pack_in_statement(std::const_pointer_cast<statement>(cs->get_nested_stmt()), pack_expansion_names);
+    } else if (auto ds = std::dynamic_pointer_cast<default_statement>(stmt)) {
+        expand_pack_in_statement(std::const_pointer_cast<statement>(ds->get_nested_stmt()), pack_expansion_names);
     } else if (auto fs = std::dynamic_pointer_cast<for_statement>(stmt)) {
         expand_pack_in_statement(std::const_pointer_cast<statement>(fs->get_nested_stmt()), pack_expansion_names);
     } else if (auto vs = std::dynamic_pointer_cast<variable_statement>(stmt)) {
@@ -2986,6 +3045,18 @@ static void resolve_symbols_in_stmt(const std::shared_ptr<statement>& stmt) {
             resolve_symbols_in_expr(
                 std::const_pointer_cast<expression>(ws->get_test_expr()));
         resolve_symbols_in_stmt(ws->get_nested_stmt());
+    } else if (auto sws = std::dynamic_pointer_cast<switch_statement>(stmt)) {
+        if (sws->get_selector_expr())
+            resolve_symbols_in_expr(
+                std::const_pointer_cast<expression>(sws->get_selector_expr()));
+        resolve_symbols_in_stmt(sws->get_body_stmt());
+    } else if (auto cs = std::dynamic_pointer_cast<case_statement>(stmt)) {
+        if (cs->get_value_expr())
+            resolve_symbols_in_expr(
+                std::const_pointer_cast<expression>(cs->get_value_expr()));
+        resolve_symbols_in_stmt(cs->get_nested_stmt());
+    } else if (auto ds = std::dynamic_pointer_cast<default_statement>(stmt)) {
+        resolve_symbols_in_stmt(ds->get_nested_stmt());
     } else if (auto fs = std::dynamic_pointer_cast<for_statement>(stmt)) {
         if (fs->get_decl_stmt())
             resolve_symbols_in_stmt(fs->get_decl_stmt());

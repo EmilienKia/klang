@@ -170,7 +170,8 @@ Keyword
     | 'static' | 'const'   | 'abstract'  | 'final'  | 'override'
     | 'public' | 'protected' | 'private'
     | 'this'   | 'return'
-    | 'if'     | 'else'    | 'while'     | 'for'    | 'break'   | 'continue'
+    | 'if'     | 'else'    | 'while'     | 'for'    | 'switch'  | 'case'
+    | 'break'  | 'continue'
     | 'new'    | 'delete'  | 'default'   | 'enum'   | 'union'
     | 'operator'
     | 'template' | 'typename' | 'generic'
@@ -814,6 +815,9 @@ Statement
     | IfElseStatement
     | WhileStatement
     | ForStatement
+    | SwitchStatement
+    | CaseStatement
+    | DefaultStatement
     | ThrowStatement
     | TryCatchStatement
     | UsingDecl
@@ -836,6 +840,18 @@ BreakStatement
 
 ContinueStatement
     = 'continue' , ';'
+    ;
+
+SwitchStatement
+    = 'switch' , '(' , Expression , ')' , Statement
+    ;
+
+CaseStatement
+    = 'case' , ConditionalExpr , ':' , Statement
+    ;
+
+DefaultStatement
+    = 'default' , ':' , Statement
     ;
 
 IfElseStatement

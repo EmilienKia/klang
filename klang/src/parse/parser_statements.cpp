@@ -600,6 +600,94 @@ std::shared_ptr<ast::while_statement> parser::parse_while_statement() {
     return res;
 }
 
+std::shared_ptr<ast::switch_statement> parser::parse_switch_statement() {
+    lex::lex_holder holder(_lexer);
+
+    auto lswitch = _lexer.get();
+    if(lswitch != lex::keyword::SWITCH) {
+        holder.rollback();
+        return {};
+    }
+
+    auto lpopen = _lexer.get();
+    if(lpopen != lex::punctuator::PARENTHESIS_OPEN) {
+        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_SWITCH_EXPECT_OPEN_PAREN), lpopen, "Switch statement expect an open parenthesis '(' after the 'switch' keyword for the selector expression");
+    }
+
+    auto selector = parse_expression();
+    if(!selector) {
+        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_SWITCH_EXPECT_SELECTOR), _lexer.pick_current(), "Switch statement expect a selector expression after the open parenthesis '('");
+    }
+
+    auto lpclose = _lexer.get();
+    if(lpclose != lex::punctuator::PARENTHESIS_CLOSE) {
+        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_SWITCH_EXPECT_CLOSE_PAREN), lpclose, "Switch statement expect a close parenthesis ')' after the selector expression");
+    }
+
+    auto body = parse_statement();
+    if(!body) {
+        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_SWITCH_EXPECT_BODY), lpclose, "Switch statement expect a statement after the close parenthesis ')'");
+    }
+
+    auto res = std::make_shared<ast::switch_statement>(lex::as<lex::keyword>(lswitch), selector, body);
+    res->set_open_paren(lex::as<lex::punctuator>(lpopen));
+    res->set_close_paren(lex::as<lex::punctuator>(lpclose));
+    return res;
+}
+
+std::shared_ptr<ast::case_statement> parser::parse_case_statement() {
+    lex::lex_holder holder(_lexer);
+
+    auto lcase = _lexer.get();
+    if(lcase != lex::keyword::CASE) {
+        holder.rollback();
+        return {};
+    }
+
+    auto value = parse_conditional_expr();
+    if(!value) {
+        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_CASE_EXPECT_VALUE), _lexer.pick_current(), "Case label expect a constant expression after the 'case' keyword");
+    }
+
+    auto lcolon = _lexer.get();
+    if(lcolon != lex::operator_::COLON) {
+        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_CASE_EXPECT_COLON), lcolon, "Case label expect a colon ':' after its constant expression");
+    }
+
+    auto nested_stmt = parse_statement();
+    if(!nested_stmt) {
+        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_CASE_EXPECT_STATEMENT), _lexer.pick_current(), "Case label expect a statement after the colon ':'");
+    }
+
+    auto res = std::make_shared<ast::case_statement>(lex::as<lex::keyword>(lcase), value, nested_stmt);
+    res->set_colon(lex::as<lex::operator_>(lcolon));
+    return res;
+}
+
+std::shared_ptr<ast::default_statement> parser::parse_default_statement() {
+    lex::lex_holder holder(_lexer);
+
+    auto ldefault = _lexer.get();
+    if(ldefault != lex::keyword::DEFAULT) {
+        holder.rollback();
+        return {};
+    }
+
+    auto lcolon = _lexer.get();
+    if(lcolon != lex::operator_::COLON) {
+        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_DEFAULT_LABEL_EXPECT_COLON), lcolon, "Default label expect a colon ':' after the 'default' keyword");
+    }
+
+    auto nested_stmt = parse_statement();
+    if(!nested_stmt) {
+        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_DEFAULT_LABEL_EXPECT_STATEMENT), _lexer.pick_current(), "Default label expect a statement after the colon ':'");
+    }
+
+    auto res = std::make_shared<ast::default_statement>(lex::as<lex::keyword>(ldefault), nested_stmt);
+    res->set_colon(lex::as<lex::operator_>(lcolon));
+    return res;
+}
+
 std::shared_ptr<ast::foreach_statement> parser::parse_foreach_statement()
 {
     lex::lex_holder holder(_lexer);
@@ -776,6 +864,18 @@ std::shared_ptr<ast::statement> parser::parse_statement()
 
     if(auto while_stmt = parse_while_statement()) {
         return while_stmt;
+    }
+
+    if(auto switch_stmt = parse_switch_statement()) {
+        return switch_stmt;
+    }
+
+    if(auto case_stmt = parse_case_statement()) {
+        return case_stmt;
+    }
+
+    if(auto default_stmt = parse_default_statement()) {
+        return default_stmt;
     }
 
     if(auto foreach_stmt = parse_foreach_statement()) {

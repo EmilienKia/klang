@@ -92,6 +92,46 @@ void continue_statement::accept(model_visitor &visitor) {
 
 
 //
+// Switch statement and labels
+//
+void switch_statement::accept(model_visitor &visitor) {
+    visitor.visit_switch_statement(*this);
+}
+
+std::vector<std::shared_ptr<case_statement>> switch_statement::get_case_labels() const {
+    std::vector<std::shared_ptr<case_statement>> result;
+    for (const auto& weak : _case_labels) {
+        if (auto label = weak.lock()) result.push_back(std::move(label));
+    }
+    return result;
+}
+
+void case_statement::accept(model_visitor &visitor) {
+    visitor.visit_case_statement(*this);
+}
+
+// Labels belong to the nearest switch; a function (lambda) body boundary stops the walk
+// because a function is not a statement.
+static std::shared_ptr<switch_statement> find_enclosing_switch(const std::shared_ptr<statement>& start) {
+    for (auto current = start; current; current = current->get_parent_stmt()) {
+        if (auto sw = std::dynamic_pointer_cast<switch_statement>(current)) return sw;
+    }
+    return nullptr;
+}
+
+std::shared_ptr<switch_statement> case_statement::get_switch() {
+    return find_enclosing_switch(get_parent_stmt());
+}
+
+void default_statement::accept(model_visitor &visitor) {
+    visitor.visit_default_statement(*this);
+}
+
+std::shared_ptr<switch_statement> default_statement::get_switch() {
+    return find_enclosing_switch(get_parent_stmt());
+}
+
+//
 // Throw statement
 //
 void throw_statement::accept(model_visitor &visitor) {

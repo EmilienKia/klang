@@ -433,6 +433,32 @@ public:
         stmt.get_nested_stmt()->accept(*this);
     }
 
+    void visit_switch_statement(switch_statement& stmt) override {
+        prefix() << "switch ( ";
+        if(auto sel = stmt.get_selector_expr()) {
+            sel->accept(*this);
+        }
+        _stm << " ) " << std::endl;
+        auto pf = prefix_inc();
+        stmt.get_body_stmt()->accept(*this);
+    }
+
+    void visit_case_statement(case_statement& stmt) override {
+        prefix() << "case ";
+        if(auto val = stmt.get_value_expr()) {
+            val->accept(*this);
+        }
+        _stm << " :" << std::endl;
+        auto pf = prefix_inc();
+        stmt.get_nested_stmt()->accept(*this);
+    }
+
+    void visit_default_statement(default_statement& stmt) override {
+        prefix() << "default :" << std::endl;
+        auto pf = prefix_inc();
+        stmt.get_nested_stmt()->accept(*this);
+    }
+
     void visit_for_statement(for_statement& stmt) override {
         prefix() << "for ( ";
         if(auto& var = stmt.get_decl_stmt()) {

@@ -125,7 +125,7 @@ static bool is_k_keyword(const std::string& str) {
     static const std::unordered_set<std::string> keywords = {
         "module", "import", "namespace", "public", "protected", "private",
         "static", "const", "abstract", "final", "return", "this",
-        "if", "else", "while", "for", "break", "continue",
+        "if", "else", "while", "for", "break", "continue", "switch", "case",
         "struct", "class", "interface", "default", "delete", "new", "enum", "operator",
         "bool", "byte", "char", "short", "int", "long", "float", "double", "unsigned",
         "using", "friend", "annotation", "override", "template", "typename", "generic",

@@ -386,6 +386,9 @@ public:
      * WhileStatement = 'while' , '(' , Expression , ')' , Statement ;
      */
     std::shared_ptr<ast::while_statement> parse_while_statement();
+    std::shared_ptr<ast::switch_statement> parse_switch_statement();
+    std::shared_ptr<ast::case_statement> parse_case_statement();
+    std::shared_ptr<ast::default_statement> parse_default_statement();
 
     /**
      * ForStatement = 'for' , '(' , ( VariableDecl | ';' ) ,

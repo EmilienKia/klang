@@ -25,6 +25,8 @@ ContinueStatement:
 - In a `while` loop, control jumps back to the **condition** expression.
 - In a `for` loop, control jumps to the **step** expression (if any), then back to the condition.
 - In nested loops, only the innermost loop is affected; the outer loop continues normally.
+- A `switch` does not change the target: `continue` inside a switch continues
+  the innermost enclosing loop, if one exists.
 - Code after a `continue` in the same block is unreachable.
 ---
 ## 3. Continue and local variable destruction

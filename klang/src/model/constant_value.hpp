@@ -218,7 +218,7 @@ public:
      * `bits` is the two's complement value sign-extended (signed source types) or
      * zero-extended (unsigned source types), `is_signed` tells how to interpret it.
      * nullopt for non-integral constants. Use it, not get_int64(), whenever the value
-     * may be a 128-bit one (e.g. to build an llvm::APInt).
+     * may be a 128-bit one (e.g. to build an llvm::APInt, see constant_apint.hpp).
      */
     struct integer_bits_t {
         uint128_t bits;

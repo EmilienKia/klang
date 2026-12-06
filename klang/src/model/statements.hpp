@@ -20,6 +20,8 @@
 #ifndef KLANG_MODEL_STATEMENTS_HPP
 #define KLANG_MODEL_STATEMENTS_HPP
 
+#include <optional>
+#include <llvm/ADT/APInt.h>
 #include "model.hpp"
 #include "../parse/ast.hpp"
 
@@ -285,6 +287,155 @@ public:
     lex::opt_any_lexeme get_interest_lexeme() const override;
 };
 
+
+class case_statement;
+class default_statement;
+
+/**
+ * Switch statement.
+ *
+ * The labels (case/default) belong to the nearest enclosing switch, at any depth of the
+ * body statement. They are registered by the type-reference resolver, which owns the
+ * validation of the label set.
+ */
+class switch_statement : public statement
+{
+protected:
+    std::shared_ptr<expression> _selector_expr;
+    std::shared_ptr<statement> _body_stmt;
+    std::vector<std::weak_ptr<case_statement>> _case_labels;
+    std::weak_ptr<default_statement> _default_label;
+
+public:
+    switch_statement() = delete;
+    switch_statement(const std::shared_ptr<statement>& parent) : statement(parent) {}
+
+    void accept(model_visitor& visitor) override;
+
+    void set_ast_switch_stmt(const std::shared_ptr<k::parse::ast::switch_statement> &ast) {
+        _ast_node = ast;
+    }
+
+    std::shared_ptr<k::parse::ast::switch_statement> get_ast_switch_stmt() const {
+        return get_ast_node_as<k::parse::ast::switch_statement>();
+    }
+
+    void set_selector_expr(const std::shared_ptr<expression> &selector_expr) {
+        _selector_expr = selector_expr;
+        set_this_as_parent_to(_selector_expr);
+    }
+
+    const std::shared_ptr<expression> &get_selector_expr() const {
+        return _selector_expr;
+    }
+
+    void set_body_stmt(const std::shared_ptr<statement> &body_stmt) {
+        _body_stmt = body_stmt;
+        set_this_as_parent_to(_body_stmt);
+    }
+
+    const std::shared_ptr<statement> &get_body_stmt() const {
+        return _body_stmt;
+    }
+
+    /** Forget the labels registered by a previous resolution pass. */
+    void clear_labels() {
+        _case_labels.clear();
+        _default_label.reset();
+    }
+
+    void add_case_label(const std::shared_ptr<case_statement>& label) { _case_labels.push_back(label); }
+    void set_default_label(const std::shared_ptr<default_statement>& label) { _default_label = label; }
+
+    /** Registered case labels in source order (expired entries skipped). */
+    std::vector<std::shared_ptr<case_statement>> get_case_labels() const;
+    std::shared_ptr<default_statement> get_default_label() const { return _default_label.lock(); }
+};
+
+/**
+ * Case label: `case <constant-expression> : <statement>`.
+ */
+class case_statement : public statement
+{
+protected:
+    std::shared_ptr<expression> _value_expr;
+    std::shared_ptr<statement> _nested_stmt;
+    /** Case value converted to the selector type, as two's complement bits of the selector width. */
+    std::optional<llvm::APInt> _value_bits;
+
+public:
+    case_statement() = delete;
+    case_statement(const std::shared_ptr<statement>& parent) : statement(parent) {}
+
+    void accept(model_visitor& visitor) override;
+
+    void set_ast_case_stmt(const std::shared_ptr<k::parse::ast::case_statement> &ast) {
+        _ast_node = ast;
+    }
+
+    std::shared_ptr<k::parse::ast::case_statement> get_ast_case_stmt() const {
+        return get_ast_node_as<k::parse::ast::case_statement>();
+    }
+
+    void set_value_expr(const std::shared_ptr<expression> &value_expr) {
+        _value_expr = value_expr;
+        set_this_as_parent_to(_value_expr);
+    }
+
+    const std::shared_ptr<expression> &get_value_expr() const {
+        return _value_expr;
+    }
+
+    void set_nested_stmt(const std::shared_ptr<statement> &nested_stmt) {
+        _nested_stmt = nested_stmt;
+        set_this_as_parent_to(_nested_stmt);
+    }
+
+    const std::shared_ptr<statement> &get_nested_stmt() const {
+        return _nested_stmt;
+    }
+
+    void set_value_bits(std::optional<llvm::APInt> bits) { _value_bits = bits; }
+    const std::optional<llvm::APInt>& get_value_bits() const { return _value_bits; }
+
+    /** Nearest enclosing switch statement, or nullptr when the label is not inside a switch. */
+    std::shared_ptr<switch_statement> get_switch();
+};
+
+/**
+ * Default label: `default : <statement>`.
+ */
+class default_statement : public statement
+{
+protected:
+    std::shared_ptr<statement> _nested_stmt;
+
+public:
+    default_statement() = delete;
+    default_statement(const std::shared_ptr<statement>& parent) : statement(parent) {}
+
+    void accept(model_visitor& visitor) override;
+
+    void set_ast_default_stmt(const std::shared_ptr<k::parse::ast::default_statement> &ast) {
+        _ast_node = ast;
+    }
+
+    std::shared_ptr<k::parse::ast::default_statement> get_ast_default_stmt() const {
+        return get_ast_node_as<k::parse::ast::default_statement>();
+    }
+
+    void set_nested_stmt(const std::shared_ptr<statement> &nested_stmt) {
+        _nested_stmt = nested_stmt;
+        set_this_as_parent_to(_nested_stmt);
+    }
+
+    const std::shared_ptr<statement> &get_nested_stmt() const {
+        return _nested_stmt;
+    }
+
+    /** Nearest enclosing switch statement, or nullptr when the label is not inside a switch. */
+    std::shared_ptr<switch_statement> get_switch();
+};
 
 /**
  * For statement

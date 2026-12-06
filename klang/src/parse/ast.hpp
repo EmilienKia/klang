@@ -504,6 +504,9 @@ namespace k::parse {
         struct return_statement;
         struct break_statement;
         struct continue_statement;
+        struct switch_statement;
+        struct case_statement;
+        struct default_statement;
         struct throw_statement;
         struct try_catch_statement;
         struct catch_clause;
@@ -1400,6 +1403,76 @@ namespace k::parse {
 
             /** True when this if uses condition variable(s) and a separate test expression. */
             bool has_cond_var_with_test() const { return !cond_var_decls.empty() && test_expr != nullptr; }
+
+            void visit(ast_visitor &visitor) override;
+            lex::opt_any_lexeme get_first_lexeme() const override;
+            lex::opt_any_lexeme get_last_lexeme() const override;
+            lex::opt_any_lexeme get_interest_lexeme() const override;
+        };
+
+        /**
+         * Switch statement: multi-way branch on an integral or enum selector.
+         * Syntax: 'switch' '(' Expr ')' Statement
+         * Semantics: the selector is evaluated once; control jumps to the matching 'case' label
+         * (or to 'default') found in the nested statement, at any depth, and then falls through.
+         */
+        struct switch_statement : statement {
+            lex::keyword switch_kw;
+            std::shared_ptr<expression> selector_expr;
+            std::shared_ptr<statement> body_stmt;
+            std::optional<lex::punctuator> open_paren, close_paren;
+
+            switch_statement(const lex::keyword &switch_kw,
+                             const std::shared_ptr<expression>& selector_expr,
+                             const std::shared_ptr<statement> &body_stmt)
+                    : switch_kw(switch_kw), selector_expr(selector_expr), body_stmt(body_stmt) {}
+
+            void set_open_paren(const lex::punctuator& p) { open_paren = p; }
+            void set_close_paren(const lex::punctuator& p) { close_paren = p; }
+
+            void visit(ast_visitor &visitor) override;
+            lex::opt_any_lexeme get_first_lexeme() const override;
+            lex::opt_any_lexeme get_last_lexeme() const override;
+            lex::opt_any_lexeme get_interest_lexeme() const override;
+        };
+
+        /**
+         * Case label: labeled statement attached to the nearest enclosing switch.
+         * Syntax: 'case' ConstantExpr ':' Statement
+         */
+        struct case_statement : statement {
+            lex::keyword case_kw;
+            std::shared_ptr<expression> value_expr;
+            std::shared_ptr<statement> nested_stmt;
+            std::optional<lex::operator_> colon;
+
+            case_statement(const lex::keyword &case_kw,
+                           const std::shared_ptr<expression>& value_expr,
+                           const std::shared_ptr<statement> &nested_stmt)
+                    : case_kw(case_kw), value_expr(value_expr), nested_stmt(nested_stmt) {}
+
+            void set_colon(const lex::operator_& c) { colon = c; }
+
+            void visit(ast_visitor &visitor) override;
+            lex::opt_any_lexeme get_first_lexeme() const override;
+            lex::opt_any_lexeme get_last_lexeme() const override;
+            lex::opt_any_lexeme get_interest_lexeme() const override;
+        };
+
+        /**
+         * Default label: labeled statement attached to the nearest enclosing switch.
+         * Syntax: 'default' ':' Statement
+         */
+        struct default_statement : statement {
+            lex::keyword default_kw;
+            std::shared_ptr<statement> nested_stmt;
+            std::optional<lex::operator_> colon;
+
+            default_statement(const lex::keyword &default_kw,
+                              const std::shared_ptr<statement> &nested_stmt)
+                    : default_kw(default_kw), nested_stmt(nested_stmt) {}
+
+            void set_colon(const lex::operator_& c) { colon = c; }
 
             void visit(ast_visitor &visitor) override;
             lex::opt_any_lexeme get_first_lexeme() const override;
@@ -2559,6 +2632,9 @@ namespace k::parse {
         virtual void visit_catch_clause(ast::catch_clause &) = 0;
         virtual void visit_if_else_statement(ast::if_else_statement &) = 0;
         virtual void visit_while_statement(ast::while_statement &) = 0;
+        virtual void visit_switch_statement(ast::switch_statement &) = 0;
+        virtual void visit_case_statement(ast::case_statement &) = 0;
+        virtual void visit_default_statement(ast::default_statement &) = 0;
         virtual void visit_for_statement(ast::for_statement &) = 0;
         virtual void visit_foreach_statement(ast::foreach_statement &) = 0;
         virtual void visit_expression_statement(ast::expression_statement &) = 0;
@@ -2634,6 +2710,9 @@ namespace k::parse {
         void visit_catch_clause(ast::catch_clause &) override;
         void visit_if_else_statement(ast::if_else_statement &) override;
         void visit_while_statement(ast::while_statement &) override;
+        void visit_switch_statement(ast::switch_statement &) override;
+        void visit_case_statement(ast::case_statement &) override;
+        void visit_default_statement(ast::default_statement &) override;
         void visit_for_statement(ast::for_statement &) override;
         void visit_foreach_statement(ast::foreach_statement &) override;
         void visit_expression_statement(ast::expression_statement &) override;

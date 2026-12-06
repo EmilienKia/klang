@@ -845,6 +845,37 @@ void k_source_emitter::emit_statement(const std::shared_ptr<statement>& stmt, in
         return;
     }
 
+    // Switch statement and labels
+    if (auto sws = std::dynamic_pointer_cast<switch_statement>(stmt)) {
+        indent(ind);
+        _os << "switch (";
+        emit_expression(sws->get_selector_expr());
+        _os << ") ";
+        if (auto nested_blk = std::dynamic_pointer_cast<block>(sws->get_body_stmt())) {
+            emit_block(*nested_blk, ind);
+        } else {
+            _os << "\n";
+            emit_statement(sws->get_body_stmt(), ind + 1);
+        }
+        return;
+    }
+
+    if (auto cs = std::dynamic_pointer_cast<case_statement>(stmt)) {
+        indent(ind);
+        _os << "case ";
+        emit_expression(cs->get_value_expr());
+        _os << ":\n";
+        emit_statement(cs->get_nested_stmt(), ind + 1);
+        return;
+    }
+
+    if (auto ds = std::dynamic_pointer_cast<default_statement>(stmt)) {
+        indent(ind);
+        _os << "default:\n";
+        emit_statement(ds->get_nested_stmt(), ind + 1);
+        return;
+    }
+
     // For statement
     if (auto fs = std::dynamic_pointer_cast<for_statement>(stmt)) {
         indent(ind);

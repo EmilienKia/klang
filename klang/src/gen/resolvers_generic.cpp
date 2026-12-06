@@ -476,6 +476,23 @@ void generic_constraint_validator::validate_statement_tree(
         return;
     }
 
+    if (auto switch_stmt = std::dynamic_pointer_cast<switch_statement>(stmt)) {
+        validate_expression_tree(switch_stmt->get_selector_expr(), pnames, pdescs);
+        validate_statement_tree(switch_stmt->get_body_stmt(), pnames, pdescs);
+        return;
+    }
+
+    if (auto case_stmt = std::dynamic_pointer_cast<case_statement>(stmt)) {
+        validate_expression_tree(case_stmt->get_value_expr(), pnames, pdescs);
+        validate_statement_tree(case_stmt->get_nested_stmt(), pnames, pdescs);
+        return;
+    }
+
+    if (auto default_stmt = std::dynamic_pointer_cast<default_statement>(stmt)) {
+        validate_statement_tree(default_stmt->get_nested_stmt(), pnames, pdescs);
+        return;
+    }
+
     if (auto for_stmt = std::dynamic_pointer_cast<for_statement>(stmt)) {
         validate_statement_tree(for_stmt->get_decl_stmt(), pnames, pdescs);
         validate_expression_tree(for_stmt->get_test_expr(), pnames, pdescs);

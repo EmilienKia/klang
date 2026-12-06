@@ -22,6 +22,8 @@
 #include <optional>
 #include <stack>
 #include <variant>
+#include <map>
+#include <set>
 #include <vector>
 
 #include <llvm/ADT/STLExtras.h>
@@ -176,6 +178,9 @@ public:
     void visit_catch_clause(catch_clause&) override;
     void visit_if_else_statement(if_else_statement&) override;
     void visit_while_statement(while_statement&) override;
+    void visit_switch_statement(switch_statement&) override;
+    void visit_case_statement(case_statement&) override;
+    void visit_default_statement(default_statement&) override;
     void visit_for_statement(for_statement&) override;
     void visit_foreach_statement(foreach_statement&) override;
     void visit_expression_statement(expression_statement&) override;
@@ -242,14 +247,26 @@ protected:
     /** Innermost exception-context depth belonging to each cleanup scope. */
     std::stack<unsigned> _cleanup_scope_depth_stack;
 
-    /** Stack of loop exit blocks for 'break' statements. */
+    /** Stack of loop or switch exit blocks for 'break' statements. */
     std::stack<llvm::BasicBlock*> _loop_exit_blocks;
 
     /** Stack of loop continue blocks for 'continue' statements. */
     std::stack<llvm::BasicBlock*> _loop_continue_blocks;
 
-    /** Stack: cleanup stack depth at each loop entry (for scoped cleanup on break/continue). */
+    /**
+     * Stack: cleanup stack depth at each loop or switch entry (for scoped cleanup on break).
+     * Loops and switches push here; only loops push to the continue stacks below.
+     */
     std::stack<size_t> _loop_cleanup_depth;
+
+    /** Per active switch: label statement -> pre-created basic block. */
+    std::vector<std::map<const statement*, llvm::BasicBlock*>> _switch_label_blocks;
+
+    /** Per active switch: labels whose block has been inserted in the function. */
+    std::vector<std::set<const statement*>> _switch_placed_labels;
+
+    /** Stack: cleanup stack depth at each loop entry (for scoped cleanup on continue). */
+    std::stack<size_t> _continue_cleanup_depth;
 
     /** Parallel stack: for each cleanup block, the list of owner-typed PARAMETERS to destroy (function body only). */
     std::stack<std::vector<std::shared_ptr<parameter>>> _owner_params_stack;
@@ -419,8 +436,11 @@ protected:
     /** On early exit, end catches and emit finally blocks up to the relevant boundary. */
     std::stack<finally_context> _finally_stack;
 
-    /** Stack: finally stack depth at each loop entry (for break/continue scoping). */
+    /** Stack: finally stack depth at each loop or switch entry (for break scoping). */
     std::stack<size_t> _loop_finally_depth;
+
+    /** Stack: finally stack depth at each loop entry (for continue scoping). */
+    std::stack<size_t> _continue_finally_depth;
 
     /**
      * Emit a function call or invoke instruction depending on exception context.
@@ -676,6 +696,9 @@ public:
     void visit_catch_clause(catch_clause&) override;
     void visit_if_else_statement(if_else_statement&) override;
     void visit_while_statement(while_statement&) override;
+    void visit_switch_statement(switch_statement&) override;
+    void visit_case_statement(case_statement&) override;
+    void visit_default_statement(default_statement&) override;
     void visit_for_statement(for_statement&) override;
     void visit_foreach_statement(foreach_statement&) override;
     void visit_expression_statement(expression_statement&) override;

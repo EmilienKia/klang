@@ -45,7 +45,9 @@ They may **not** be used as ordinary identifiers.
 | `else`      | Alternative branch of an `if` statement |
 | `while`     | Condition-controlled loop |
 | `for`       | Counter-controlled loop |
-| `break`     | Exit the innermost enclosing loop |
+| `switch`    | Dispatch to a constant-value label |
+| `case`      | Constant-value label in a switch |
+| `break`     | Exit the innermost enclosing loop or switch |
 | `new`       | Dynamic allocation operator — allocates and constructs an object, returns a `T!` owner |
 | `delete`    | Dynamic deallocation operator — destroys and frees the object owned by a `T!` variable |
 | `operator`  | Declares an operator overload function (member or non-member) |
@@ -61,7 +63,7 @@ Keyword: (one of)
     static   const    abstract   final   override   threadlocal
     public   protected   private
     this     return
-    if       else     while    for      break
+    if       else     while    for      switch   case     break
     new      delete   default  enum
     operator
 ```
@@ -81,7 +83,8 @@ Keyword: (one of)
 - `new` allocates a dynamic object and returns a `T!` owner. See [Dynamic Allocation](../memory/new-delete.md).
 - `delete` destroys and frees the object owned by a `T!` variable. See [Dynamic Allocation](../memory/new-delete.md).
 - `enum` declares an enumeration type. See [Enumerations](../enums/enums.md).
-- `default` marks the default entry in an enum declaration. See [Enumerations](../enums/enums.md).
+- `default` marks the default entry in an enum declaration or the fallback label
+  in a switch. See [Enumerations](../enums/enums.md) and [Switch Statement](../statements/switch.md).
 - All other keywords are used in declarations or statements as described in the relevant reference sections.
 
 ---

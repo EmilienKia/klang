@@ -66,7 +66,7 @@
           and print it from the guard, in line with the "optional stack trace" of the diagnostic above;
         - a `--debug`-only mode that omits the guard.
     - [ ] `catch(...)` catch-all clause (catch any `Throwable`)
-- Switch/case statements and expression
+- Switch/case expression
 - With-block - temporary change 'this' scope for a block of code (e.g. `with (obj) { ... }` to access members directly)
 - Add static code decoration and constraint (usage example : units of measurement)
 - member reordering optimization
@@ -90,6 +90,44 @@
   - [ ] Thread-local callable state (for thread factories, event handlers)
 
 #### Current bugs and gaps to fix
+
+- [ ] **Mixed floating-point and wide integer constants may not fold.**
+      `constant_value::as_numeric` cannot represent a 128-bit integer outside
+      the 64-bit range, so constant evaluation of a floating-point operation
+      involving such a value can defer rather than fold. Reproduce with a
+      floating-point conversion or operation on `1LL << 100` and extend the
+      evaluator without losing precision silently.
+
+- [ ] **The documented `lu` integer suffix is not recognized.**
+      The `INT_LONG_SUFFIX` state in `klang/src/lex/lexer.cpp` terminates the
+      literal before `u`, while `doc/spec/language/grammar.ebnf` and
+      `doc/spec/language/expressions/literals.md` list `lu` for unsigned long.
+      For example, `1lu` is tokenized as a long literal followed by an identifier.
+
+- [ ] **Designated enum object-init integers are not checked against the field type.**
+      `klang/src/gen/gen_struct.cpp` truncates/extends a validated literal to the
+      target field width without a narrowing diagnostic (e.g. `500` into a `byte`
+      field).
+
+- [ ] **Local static initialization is eager despite the language reference.**
+      `doc/spec/language/statements/statements.md` says initialization occurs
+      when the declaration is first reached, but local statics are registered
+      in the unit's global constructor (`klang/src/gen/gen_unit.cpp`); see
+      `klang/tests/test-gen-static-local.cpp` for the asserted global-init
+      behavior. A side-effecting initializer runs even if its function is never
+      called. Reconcile implementation and specification.
+
+- [ ] **Template instantiator statement walkers skip some statement kinds.**
+      `template_instantiator::clone_statement` has no `foreach_statement` case and
+      silently returns `nullptr` for any statement kind it does not know, and
+      `expand_pack_in_statement` does not descend into `try`/`foreach` bodies.
+      Found while adding `switch` support; a template body with a `foreach` loop
+      should be used to reproduce.
+
+- [ ] **Conflicting `char` documentation.** `doc/spec/language/basic/keywords.md`
+      describes `char` as an 8-bit signed alias of `byte`, while
+      `doc/spec/language/grammar.ebnf` describes it as a 32-bit unsigned Unicode
+      scalar value. Reconcile the keyword reference with the implemented type.
 
 - [x] **Root-qualified imported base classes are not found.** Fixed:
       `scope_lookup::lookup_structure_or_import` now treats a leading `::` as a

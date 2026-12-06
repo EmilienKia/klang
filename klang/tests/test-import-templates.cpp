@@ -211,6 +211,60 @@ TEST_CASE("Imported free array operator templates resolve for both operands",
     CHECK(test() == -2);
 }
 
+TEST_CASE("Imported function template keeps switch labels with a labeled local variable",
+          "[import][template][switch][regression]") {
+    auto lib = compile_model(R"K(
+        module imported_switch_template;
+
+        template<typename T>
+        pick(x : T) : int {
+            r : int = 0;
+            switch(x) {
+                default: r = 7;
+                    break;
+                case 3: break;
+                case 1:
+                case 2: local : int = 20; r = local + 1;
+                    break;
+            }
+            return r;
+        }
+    )K");
+    REQUIRE(lib);
+    k::model::kdi_builder builder(*lib->get_context_for_test());
+    lib->get_unit()->accept(builder);
+    auto file = builder.take();
+    auto path = fs::current_path() / "imported_switch_template.kdi";
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove(path, ec); }
+    } cleanup{path};
+    REQUIRE(kdi::kdi_write_cbor_file(file, path.string()));
+
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_explicit_path("imported_switch_template", path);
+    auto comp = k::compiler::create();
+    comp->set_file_resolver(resolver);
+    comp->parse_source("imported_switch_template_consumer.k", R"K(
+        module imported_switch_template_consumer;
+        import imported_switch_template;
+
+        test() : int {
+            return pick<int>(1) * 10000 + pick<int>(2) * 100 + pick<int>(3) + pick<int>(9) * 1000000;
+        }
+    )K", false, false);
+    REQUIRE_FALSE(comp->has_compilation_error());
+    std::string load_error;
+    REQUIRE_FALSE(llvm::sys::DynamicLibrary::LoadLibraryPermanently(
+        (std::string(KLANG_STDLIB_LIB_DIR) + "/libk.so").c_str(), &load_error));
+    INFO(load_error);
+    auto jit = comp->to_jit();
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test);
+    CHECK(test() == 7 * 1000000 + 21 * 10000 + 21 * 100 + 0);
+}
+
 TEST_CASE("import template return prvalues adopt resources and clean intermediate getters",
           "[import][template][return-prvalue][lifecycle][regression]") {
     const bool is_class = GENERATE(false, true);

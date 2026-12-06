@@ -65,7 +65,7 @@ struct   class    interface   annotation   namespace   module   import   using  
 static   const    abstract   final   override   threadlocal
 public   protected   private
 this     return
-if       else     while    for      break    continue
+if       else     while    for      switch   case     break    continue
 new      delete   default  enum     union
 operator
 template typename generic
@@ -641,7 +641,23 @@ test expressions are skipped, and control goes to `else` (or continues after the
 
 Init variable scoped to the loop. Omitted condition = infinite loop.
 
-### 9.7 Return
+### 9.7 Switch
+
+> Details: [switch.md](statements/switch.md)
+
+```
+'switch' '(' Expression ')' Statement
+'case' ConstantExpression ':' Statement
+'default' ':' Statement
+```
+
+The selector is evaluated once. Its value selects a matching integral constant
+`case`, or `default` when no case matches. Execution falls through subsequent
+labels unless interrupted. If no label matches and there is no default, execution
+continues after the switch. Labels do not introduce scopes. A switch may have
+at most one default, and case values must be distinct after conversion.
+
+### 9.8 Return
 
 > Details: [return.md](statements/return.md)
 
@@ -654,7 +670,7 @@ Init variable scoped to the loop. Omitted condition = infinite loop.
 - The return expression is evaluated **before** local variable destruction.
 - With a [named return variable](#104-named-return-variables): `return;` returns the named variable; reaching `}` also does.
 
-### 9.8 Break
+### 9.9 Break
 
 > Details: [break.md](statements/break.md)
 
@@ -662,9 +678,9 @@ Init variable scoped to the loop. Omitted condition = infinite loop.
 'break' ';'
 ```
 
-- Exits the **innermost** enclosing `while` or `for` loop.
-- Local variables scoped inside the loop are destroyed in reverse declaration order before the loop exits.
-- Using `break` outside a loop is a compile-time error.
+- Exits the **innermost** enclosing `while`, `for`, or `switch`.
+- Local variables in exited scopes are destroyed in reverse declaration order.
+- Using `break` outside a loop or switch is a compile-time error.
 
 ---
 
@@ -1119,7 +1135,7 @@ static StructName() { /* called at program startup */ }
 
 - **Local variables**: on block exit, reverse declaration order.
 - **`return`**: expression evaluated first, then destructors in reverse order.
-- **`break`**: loop-scoped destructors in reverse order, then loop exits.
+- **`break`**: destructors in exited scopes run in reverse order, then the loop or switch exits.
 - **Global variables**: after `main`, reverse initialization order.
 - **Owner variables (`T!`)**: on explicit `delete` or on scope exit.
 - **Dynamic arrays**: destructors in reverse order (last → first), then `free`.
@@ -2144,8 +2160,8 @@ Rules:
     before the control flow exit takes effect.
   - If exiting from a catch body, `__cxa_end_catch()` is called before the
     finally block executes.
-  - For `break`/`continue`, only finally blocks between the statement and the
-    enclosing loop boundary are emitted.
+  - For `break`/`continue`, only finally blocks between the statement and its
+    target loop or switch boundary are emitted.
   - For nested try-finally, all finally blocks are emitted in order (innermost
     first).
 
