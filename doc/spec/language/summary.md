@@ -432,7 +432,8 @@ Four forms:
 
 #### Integers
 Decimal, hexadecimal (`0x`), octal (`0…`), binary (`0b`).
-Suffixes: (none)=`int`, `u`=`unsigned int`, `s`=`short`, `l`=`long`, `ul`/`lu`=`unsigned long`, `b`=`byte`, `ub`=`unsigned byte`.
+Suffixes: (none)=`int`, `u`=`unsigned int`, `s`=`short`, `l`=`long`, `ul`/`lu`=`unsigned long`, `ll`/`l128`=`long long`, `ull`/`ul128`=`unsigned long long`, `b`=`byte`, `ub`=`unsigned byte`.
+Literals are never widened: the exact value must fit the literal's type or compilation fails (`2147483648` is an error, `2147483648L` is valid). The signed minimum is valid only directly negated (`-2147483648`). `long long` (128-bit) constants are exact on all 128 bits (`1LL << 100`).
 
 #### Floating-Point
 Format: `digits.digits[exponent][suffix]`. Suffix: (none)=`float`, `d`=`double`.

@@ -1677,29 +1677,12 @@ void implementation_generator::visit_cast_expression(cast_expression& expr) {
                 const auto& cval = expr.sub_expr()->get_constant_value();
                 if (cval.is_integer() || cval.is_bool()) {
                     size_t tgt_bits = tgt->type_size();
-                    if (src->is_unsigned() && tgt->is_signed()) {
-                        uint64_t uval = cval.get_uint64();
-                        if (tgt_bits >= 64) {
-                            if (uval <= static_cast<uint64_t>(INT64_MAX)) {
-                                is_safe_const_cast = true;
-                            }
-                        } else {
-                            uint64_t max_signed = (1ULL << (tgt_bits - 1)) - 1ULL;
-                            if (uval <= max_signed) {
-                                is_safe_const_cast = true;
-                            }
-                        }
-                    } else if (src->is_signed() && tgt->is_unsigned()) {
-                        int64_t sval = cval.get_int64();
-                        if (sval >= 0) {
-                            if (tgt_bits >= 64) {
-                                is_safe_const_cast = true;
-                            } else {
-                                uint64_t max_unsigned = (tgt_bits == 64) ? ~0ULL : ((1ULL << tgt_bits) - 1ULL);
-                                if (static_cast<uint64_t>(sval) <= max_unsigned) {
-                                    is_safe_const_cast = true;
-                                }
-                            }
+                    const auto exact = cval.integer_bits();
+                    if (exact && (src->is_unsigned() != tgt->is_unsigned())) {
+                        const bool negative = exact->is_signed && static_cast<int128_t>(exact->bits) < 0;
+                        if (!negative) {
+                            const size_t value_bits = tgt->is_signed() ? tgt_bits - 1 : tgt_bits;
+                            is_safe_const_cast = value_bits >= 128 || (exact->bits >> value_bits) == 0;
                         }
                     }
                 }

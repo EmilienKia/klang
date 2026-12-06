@@ -1145,10 +1145,8 @@ namespace k::lex {
                             push_integer_and_reset();
                             lex_state = START;
                         } else {
-                            // TODO handle byte size here
-                            warn(static_cast<unsigned int>(k::diag::lexer_diag::WARN_BAD_BIGINT_SUFFIX), "Bad big integer suffix '{}', expect character 'B'", {std::string{get_content()} + c}, pos);
-                            // TODO/ERROR Bad integer suffix, expect character 'B'.
-                            size = LONGLONG;
+                            // A lone 'b' is the byte suffix; 'bi' is the big integer suffix.
+                            size = BYTE;
                             push_integer_and_reset(false);
                             lex_state = START;
                             continue;

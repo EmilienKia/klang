@@ -50,11 +50,44 @@ IntegerSuffix:
     'u'                  -- unsigned int (32-bit)
     | 'l'               -- signed long (64-bit)
     | 'ul' | 'lu'       -- unsigned long (64-bit)
+    | 'll' | 'l128'     -- signed long long (128-bit)
+    | 'ull' | 'ul128'   -- unsigned long long (128-bit)
     | 's'               -- signed short (16-bit)
     | 'b'               -- signed byte (8-bit)
+    | 'ub'              -- unsigned byte (8-bit)
 ```
 
 The default type of an unsuffixed integer literal is `int` (32-bit signed).
+
+### Range
+
+The magnitude of an integer literal is validated exactly against the range of its
+type (size and signedness), whatever its base. A literal is never widened
+automatically: `2147483648` is an error, while `2147483648L` or `2147483648u` is
+valid. A literal that does not fit its type, has no digits, or contains a character
+that is not a digit of its base is a compile-time error reported at the literal, in
+every context (expressions, constant evaluation, template value arguments, enum
+entry values, array sizes, KDI export).
+
+The magnitude of the minimum signed value is accepted only when the literal is the
+direct operand of unary `-`, so `-2147483648`, `-128b` and `-9223372036854775808L`
+are valid whereas `2147483648`, `1 - 2147483648` and `-2147483649` are not. Unsigned
+literals accept `0` through the maximum of their width (`0xFFFFFFFFu`).
+
+| Type | Range |
+|------|-------|
+| `byte` / `unsigned byte` | -128 … 127 / 0 … 255 |
+| `short` / `unsigned short` | -32768 … 32767 / 0 … 65535 |
+| `int` / `unsigned int` | -2³¹ … 2³¹-1 / 0 … 2³²-1 |
+| `long` / `unsigned long` | -2⁶³ … 2⁶³-1 / 0 … 2⁶⁴-1 |
+| `long long` / `unsigned long long` | -2¹²⁷ … 2¹²⁷-1 / 0 … 2¹²⁸-1 |
+
+Compile-time integer constants support the full 128 bits: `long long` literals,
+arithmetic, shifts (`1LL << 100`) and comparisons preserve the value at that width.
+Casts follow the destination type's conversion rules. Constants of `long long` type
+can be used as template value arguments. Arithmetic wraps modulo 2¹²⁸ (two's complement); division or
+modulo by zero, `MIN / -1` and a shift count outside `0 … 127` are not constant
+expressions.
 
 ### Type of integer literals
 
@@ -65,7 +98,12 @@ The default type of an unsuffixed integer literal is `int` (32-bit signed).
 | `s`    | `short` |
 | `l`    | `long` |
 | `ul`/`lu` | `unsigned long` |
+| `ll`/`l128` | `long long` |
+| `ull`/`ul128` | `unsigned long long` |
 | `b`    | `byte` |
+| `ub`   | `unsigned byte` |
+
+A lone `b` suffix is the byte suffix; `bi` is the big-integer suffix.
 
 ### Examples
 

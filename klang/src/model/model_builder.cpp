@@ -31,6 +31,7 @@
 #include <sstream>
 #include <iomanip>
 #include "../errors.hpp"
+#include "integer_literals.hpp"
 
 namespace k::model {
 
@@ -1113,7 +1114,7 @@ namespace k::model {
                 auto& lit = *ast_entry->literal_value;
                 if (lit.index() == lex::any_literal_type_index::INTEGER) {
                     auto& int_lit = lit.get<lex::integer>();
-                    re.explicit_value = static_cast<int64_t>(int_lit.to_unsigned_int());
+                    re.explicit_value = integer_literal_to_i64(int_lit);
                 } else {
                     throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_ENUM_ENTRY_VALUE_NOT_INT), ast_entry->name, "Enum entry '{}' value must be an integer literal", {re.name});
                 }
@@ -1275,7 +1276,7 @@ namespace k::model {
                 if (auto val = std::dynamic_pointer_cast<model::value_expression>(size_expr)) {
                     if (val->is_literal()
                         && std::holds_alternative<lex::integer>(val->any_literal())) {
-                        arr_size = val->any_literal().get<lex::integer>().to_unsigned_int();
+                        arr_size = integer_literal_array_size(val->any_literal().get<lex::integer>());
                     }
                 }
             }
@@ -2514,6 +2515,15 @@ namespace k::model {
     }
 
     void model_builder::visit_literal_expr(parse::ast::literal_expr &expr) {
+        if (std::holds_alternative<lex::integer>(expr.literal)) {
+            // Rejects out-of-range or malformed literals before any later consumer sees them.
+            auto& int_lit = expr.literal.get<lex::integer>();
+            if (auto conv = int_lit.convert(); !conv) {
+                auto error = make_integer_literal_error(int_lit, conv.error);
+                logger_relay::report(error.get_diagnostic());
+                throw parse::parsing_error(error.get_diagnostic());
+            }
+        }
         _expr = model::value_expression::from_literal(expr.literal);
         if (_expr) {
             _expr->set_ast_expression(expr.shared_as<parse::ast::literal_expr>());

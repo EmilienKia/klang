@@ -21,6 +21,7 @@
 #include "../common/unicode.hpp"
 
 #include <charconv>
+#include <cstdint>
 
 namespace k::lex {
 
@@ -118,75 +119,117 @@ void decode_literal_body(std::string_view body, std::vector<char32_t>& out) {
 //
 // Integer literal
 //
-k::value_type integer::value()const {
-    auto view = int_content();
-    const char* first = view.data();
-    const char* last  = first + view.size();
+namespace {
 
+const char* integer_error_text(integer_error error) {
+    switch (error) {
+        case integer_error::malformed: return "malformed integer literal";
+        case integer_error::out_of_range: return "integer literal out of range";
+        case integer_error::unsupported_size: return "unsupported integer literal size";
+        default: return "invalid integer literal";
+    }
+}
+
+[[noreturn]] void throw_integer_error(const integer& lit, integer_error error) {
+    throw integer_literal_error(error,
+        std::string(integer_error_text(error)) + " '" + std::string(lit.content) + "'");
+}
+
+int digit_value(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+} // namespace
+
+integer_conversion integer::convert() const {
+    integer_conversion res;
+    const unsigned width = static_cast<unsigned>(size);
+    if (size != BYTE && size != SHORT && size != INT && size != LONG && size != LONGLONG) {
+        res.error = integer_error::unsupported_size;
+        return res;
+    }
+
+    auto digits = int_content();
+    bool explicit_negative = false;
+    if (!digits.empty() && (digits.front() == '-' || digits.front() == '+')) {
+        explicit_negative = digits.front() == '-';
+        digits.remove_prefix(1);
+    }
+    if (digits.empty()) {
+        res.error = integer_error::malformed;
+        return res;
+    }
+    for (char c : digits) {
+        const int d = digit_value(c);
+        if (d < 0 || d >= static_cast<int>(base)) {
+            res.error = integer_error::malformed;
+            return res;
+        }
+    }
+
+    constexpr integer_magnitude max_magnitude = ~integer_magnitude{0};
+    integer_magnitude magnitude = 0;
+    for (char c : digits) {
+        const auto d = static_cast<integer_magnitude>(digit_value(c));
+        if (magnitude > (max_magnitude - d) / static_cast<integer_magnitude>(base)) {
+            res.error = integer_error::out_of_range;
+            return res;
+        }
+        magnitude = magnitude * static_cast<integer_magnitude>(base) + d;
+    }
+
+    const integer_magnitude mask = width == 128 ? max_magnitude
+                                                : ((integer_magnitude{1} << width) - 1);
+    integer_magnitude limit;
+    if (unsigned_num) {
+        limit = explicit_negative ? 0 : mask;
+    } else {
+        const integer_magnitude signed_min = integer_magnitude{1} << (width - 1);
+        limit = (explicit_negative || negated) ? signed_min : signed_min - 1;
+    }
+    if (magnitude > limit) {
+        res.error = integer_error::out_of_range;
+        return res;
+    }
+
+    res.bits = (explicit_negative ? integer_magnitude{0} - magnitude : magnitude) & mask;
+    res.negative = !unsigned_num && ((res.bits >> (width - 1)) & 1) != 0;
+    return res;
+}
+
+k::value_type integer::value()const {
+    const auto conv = convert();
+    if (!conv) throw_integer_error(*this, conv.error);
+
+    const auto low = static_cast<std::uint64_t>(conv.bits);
     switch (size) {
-        case BYTE: {
-            // std::from_chars doesn't support char types directly; parse as int then cast.
-            int tmp = 0;
-            std::from_chars(first, last, tmp, base);
-            if (unsigned_num)
-                return static_cast<unsigned char>(tmp);
-            else
-                return static_cast<char>(tmp);
-        }
-        case SHORT: {
-            if (unsigned_num) {
-                unsigned short res = 0;
-                std::from_chars(first, last, res, base);
-                return res;
-            } else {
-                short res = 0;
-                std::from_chars(first, last, res, base);
-                return res;
-            }
-        }
-        case INT: {
-            if (unsigned_num) {
-                unsigned int res = 0;
-                std::from_chars(first, last, res, base);
-                return res;
-            } else {
-                int res = 0;
-                std::from_chars(first, last, res, base);
-                return res;
-            }
-        }
-        case LONG: {
-            if (unsigned_num) {
-                unsigned long res = 0;
-                std::from_chars(first, last, res, base);
-                return res;
-            } else {
-                long res = 0;
-                std::from_chars(first, last, res, base);
-                return res;
-            }
-        }
-        case LONGLONG: {
-            if (unsigned_num) {
-                unsigned long long res = 0;
-                std::from_chars(first, last, res, base);
-                return res;
-            } else {
-                long long res = 0;
-                std::from_chars(first, last, res, base);
-                return res;
-            }
-        }
-        default:
-            return {};
+        case BYTE:
+            if (unsigned_num) return static_cast<unsigned char>(low);
+            return static_cast<char>(static_cast<std::int8_t>(low));
+        case SHORT:
+            if (unsigned_num) return static_cast<unsigned short>(low);
+            return static_cast<short>(static_cast<std::int16_t>(low));
+        case INT:
+            if (unsigned_num) return static_cast<unsigned int>(low);
+            return static_cast<int>(static_cast<std::int32_t>(low));
+        case LONG:
+            if (unsigned_num) return static_cast<unsigned long>(low);
+            return static_cast<long>(static_cast<std::int64_t>(low));
+        default: // LONGLONG: 128 bits, exact
+            if (unsigned_num) return static_cast<k::uint128_t>(conv.bits);
+            return static_cast<k::int128_t>(conv.bits);
     }
 }
 
 unsigned int integer::to_unsigned_int() const {
-    unsigned int res;
-    auto view = int_content();
-    std::from_chars(view.data(), view.data() + view.size(), res, base);
-    return res;
+    const auto conv = convert();
+    if (!conv) throw_integer_error(*this, conv.error);
+    if (conv.negative && !unsigned_num) throw_integer_error(*this, integer_error::out_of_range);
+    if ((conv.bits >> 32) != 0) throw_integer_error(*this, integer_error::out_of_range);
+    return static_cast<unsigned int>(conv.bits);
 }
 
 //

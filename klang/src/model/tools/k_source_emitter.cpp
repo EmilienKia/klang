@@ -381,6 +381,8 @@ void k_source_emitter::emit_value(const k::value_type& val) {
             } else {
                 _os << "0";
             }
+        } else if constexpr (std::is_same_v<T, k::int128_t> || std::is_same_v<T, k::uint128_t>) {
+            _os << k::int128_to_string(v);
         } else {
             _os << v;
         }

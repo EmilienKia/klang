@@ -3028,3 +3028,27 @@ TEST_CASE("Enum explicit underlying type rejects out-of-range entry values",
         enum TooSmall : byte { A = 1000; }
     )"));
 }
+
+TEST_CASE("Enum entry values reject out-of-range integer literals",
+          "[gen][enum][integer-literal][regression]") {
+    try {
+        gen_jit_throws(R"(
+            module gen_enum_57;
+            enum Big { A = 2147483647; B = 2147483648; }
+        )");
+        FAIL("Expected an out-of-range diagnostic");
+    } catch (const k::log::compiler_error& error) {
+        CHECK(error.get_diagnostic().code ==
+              static_cast<unsigned int>(k::diag::model_diag::ERR_INTEGER_LITERAL_OUT_OF_RANGE));
+    }
+}
+
+TEST_CASE("Enum entry values accept the maximum int literal",
+          "[gen][enum][integer-literal][regression]") {
+    auto comp = compile_model(R"(
+        module gen_enum_58;
+        enum Max { A = 2147483647; }
+    )");
+    REQUIRE(comp != nullptr);
+    REQUIRE(find_enum(comp, "Max") != nullptr);
+}

@@ -855,8 +855,23 @@ namespace k::parse {
             unary_prefix_expr(const unary_prefix_expr&) = default;
             unary_prefix_expr(unary_prefix_expr&&) = default;
 
-            unary_prefix_expr(const lex::operator_& op, const expr_ptr &expr) : unary_expression(expr), op(op) {}
-            unary_prefix_expr(lex::operator_&& op, expr_ptr &&expr) : unary_expression(expr), op(op) {}
+            unary_prefix_expr(const lex::operator_& op, const expr_ptr &expr) : unary_expression(expr), op(op) {
+                mark_negated_integer_operand();
+            }
+            unary_prefix_expr(lex::operator_&& op, expr_ptr &&expr) : unary_expression(expr), op(op) {
+                mark_negated_integer_operand();
+            }
+
+        private:
+            // A directly negated integer literal may use the magnitude of the signed minimum.
+            void mark_negated_integer_operand() {
+                if (op.type != lex::operator_::MINUS) return;
+                auto lit = std::dynamic_pointer_cast<literal_expr>(_expr);
+                if (lit && std::holds_alternative<lex::integer>(lit->literal))
+                    lit->literal.get<lex::integer>().negated = true;
+            }
+
+        public:
 
             void visit(ast_visitor &visitor) override;
             lex::opt_any_lexeme get_first_lexeme() const override;

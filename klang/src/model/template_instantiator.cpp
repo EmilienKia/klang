@@ -197,6 +197,8 @@ std::string build_instantiation_key(const std::vector<template_argument>& args) 
                     } else {
                         oss << "AV:null";
                     }
+                } else if constexpr (std::is_same_v<T, k::int128_t> || std::is_same_v<T, k::uint128_t>) {
+                    oss << k::int128_to_string(v);
                 } else {
                     oss << v;
                 }
@@ -310,7 +312,7 @@ std::string build_instantiated_name(const std::string& base_name,
                         oss << "_Anull";
                     }
                 } else {
-                    oss << escape_name_component(std::to_string(v));
+                    oss << escape_name_component(k::numeric_to_string(v));
                 }
             }, *args[i].value_arg);
         } else {

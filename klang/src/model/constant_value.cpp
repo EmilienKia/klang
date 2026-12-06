@@ -25,6 +25,7 @@
 #include "../parse/ast.hpp"
 
 #include <sstream>
+#include <stdexcept>
 
 namespace k::model {
 
@@ -215,10 +216,46 @@ bool constant_value::is_integer() const {
                std::holds_alternative<unsigned int>(*sc) ||
                std::holds_alternative<long>(*sc) ||
                std::holds_alternative<unsigned long>(*sc) ||
-               std::holds_alternative<long long>(*sc) ||
-               std::holds_alternative<unsigned long long>(*sc);
+               std::holds_alternative<int128_t>(*sc) ||
+               std::holds_alternative<uint128_t>(*sc);
     }
     return false;
+}
+
+bool constant_value::is_int128() const {
+    if (auto* sc = std::get_if<scalar_t>(&_storage)) {
+        return std::holds_alternative<int128_t>(*sc) || std::holds_alternative<uint128_t>(*sc);
+    }
+    return false;
+}
+
+bool constant_value::is_zero() const {
+    if (is_float()) return get_double() == 0.0;
+    if (auto bits = integer_bits()) return bits->bits == 0;
+    return false;
+}
+
+std::optional<constant_value::integer_bits_t> constant_value::integer_bits() const {
+    if (auto* sc = std::get_if<scalar_t>(&_storage)) {
+        return std::visit([](auto&& x) -> std::optional<integer_bits_t> {
+            using T = std::decay_t<decltype(x)>;
+            if constexpr (std::is_same_v<T, bool>) {
+                return integer_bits_t{x ? uint128_t{1} : uint128_t{0}, false};
+            } else if constexpr (std::is_integral_v<T>) {
+                if constexpr (std::is_signed_v<T>) {
+                    return integer_bits_t{static_cast<uint128_t>(static_cast<int128_t>(x)), true};
+                } else {
+                    return integer_bits_t{static_cast<uint128_t>(x), false};
+                }
+            } else {
+                return std::nullopt;
+            }
+        }, *sc);
+    }
+    if (auto* ev = std::get_if<enum_value>(&_storage)) {
+        return integer_bits_t{static_cast<uint128_t>(static_cast<int128_t>(ev->raw_value)), true};
+    }
+    return std::nullopt;
 }
 
 bool constant_value::is_signed_integer() const {
@@ -227,7 +264,7 @@ bool constant_value::is_signed_integer() const {
                std::holds_alternative<short>(*sc) ||
                std::holds_alternative<int>(*sc) ||
                std::holds_alternative<long>(*sc) ||
-               std::holds_alternative<long long>(*sc);
+               std::holds_alternative<int128_t>(*sc);
     }
     return false;
 }
@@ -238,7 +275,7 @@ bool constant_value::is_unsigned_integer() const {
                std::holds_alternative<unsigned short>(*sc) ||
                std::holds_alternative<unsigned int>(*sc) ||
                std::holds_alternative<unsigned long>(*sc) ||
-               std::holds_alternative<unsigned long long>(*sc);
+               std::holds_alternative<uint128_t>(*sc);
     }
     return false;
 }
@@ -288,7 +325,21 @@ bool constant_value::get_bool() const {
     return false;
 }
 
+namespace {
+/** Throws when a 128-bit constant cannot be narrowed to 64 bits without losing bits. */
+void require_fits_64_bits(const constant_value& value) {
+    if (!value.is_int128()) return;
+    const auto bits = *value.integer_bits();
+    const auto high = static_cast<uint64_t>(bits.bits >> 64);
+    const bool sign_extended = bits.is_signed && high == ~uint64_t{0} && ((bits.bits >> 63) & 1) != 0;
+    if (high != 0 && !sign_extended) {
+        throw std::range_error("128-bit constant does not fit in 64 bits");
+    }
+}
+} // namespace
+
 int64_t constant_value::get_int64() const {
+    require_fits_64_bits(*this);
     if (auto* sc = std::get_if<scalar_t>(&_storage)) {
         return std::visit([](auto&& x) -> int64_t {
             using T = std::decay_t<decltype(x)>;
@@ -307,6 +358,7 @@ int64_t constant_value::get_int64() const {
 }
 
 uint64_t constant_value::get_uint64() const {
+    require_fits_64_bits(*this);
     if (auto* sc = std::get_if<scalar_t>(&_storage)) {
         return std::visit([](auto&& x) -> uint64_t {
             using T = std::decay_t<decltype(x)>;
@@ -377,6 +429,19 @@ std::shared_ptr<array_value> constant_value::get_array() const {
     return nullptr;
 }
 
+std::optional<constant_value> constant_value::same_integer_type_from_bits(uint128_t bits) const {
+    auto* sc = std::get_if<scalar_t>(&_storage);
+    if (!sc || !is_integer()) return std::nullopt;
+    return std::visit([&](auto&& x) -> std::optional<constant_value> {
+        using T = std::decay_t<decltype(x)>;
+        if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+            return constant_value(static_cast<T>(bits));
+        } else {
+            return std::nullopt;
+        }
+    }, *sc);
+}
+
 bool constant_value::as_numeric(bool& is_float, int64_t& ival, double& fval) const {
     if (auto* sc = std::get_if<scalar_t>(&_storage)) {
         return std::visit([&](auto&& x) -> bool {
@@ -393,6 +458,17 @@ bool constant_value::as_numeric(bool& is_float, int64_t& ival, double& fval) con
                 is_float = false;
                 ival = x ? 1 : 0;
                 fval = x ? 1.0 : 0.0;
+                return true;
+            } else if constexpr (std::is_same_v<T, int128_t> || std::is_same_v<T, uint128_t>) {
+                // Only values that are exact in 64 bits are exposed as int64; wider ones
+                // are reported as non-numeric so that callers never see truncated bits.
+                const bool fits = std::is_same_v<T, int128_t>
+                    ? (x >= static_cast<int128_t>(INT64_MIN) && x <= static_cast<int128_t>(INT64_MAX))
+                    : (x <= static_cast<uint128_t>(UINT64_MAX));
+                if (!fits) return false;
+                is_float = false;
+                ival = static_cast<int64_t>(x);
+                fval = static_cast<double>(x);
                 return true;
             } else if constexpr (std::is_integral_v<T>) {
                 is_float = false;
@@ -455,7 +531,7 @@ std::string constant_value::dump() const {
             else if constexpr (std::is_same_v<T, bool>) return x ? "true" : "false";
             else if constexpr (std::is_same_v<T, std::string>) return "\"" + x + "\"";
             else if constexpr (std::is_same_v<T, char>) return std::string("'") + x + "'";
-            else return std::to_string(x);
+            else return numeric_to_string(x);
         }, *sc);
     }
     if (auto* ev = std::get_if<enum_value>(&_storage)) {

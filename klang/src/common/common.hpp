@@ -25,6 +25,8 @@
 #include <variant>
 #include <memory>
 
+#include "int128.hpp"
+
 namespace k::model {
     class aggregate_value;  // Forward declaration for k::model::aggregate_value
 }
@@ -138,7 +140,7 @@ typedef std::variant<std::monostate,
         short, unsigned short,
         int, unsigned int,
         long, unsigned long,
-        long long, unsigned long long,
+        int128_t, uint128_t, // K 'long long' / 'unsigned long long' (128 bits)
         float, double,
         std::string,
         std::shared_ptr<k::model::aggregate_value>> value_type;

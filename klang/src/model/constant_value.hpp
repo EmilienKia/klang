@@ -132,7 +132,7 @@ public:
         short, unsigned short,
         int, unsigned int,
         long, unsigned long,
-        long long, unsigned long long,
+        int128_t, uint128_t,
         float, double,
         std::string
     >;
@@ -158,8 +158,10 @@ public:
     constant_value(unsigned int v) : _storage(scalar_t(v)) {}
     constant_value(long v) : _storage(scalar_t(v)) {}
     constant_value(unsigned long v) : _storage(scalar_t(v)) {}
-    constant_value(long long v) : _storage(scalar_t(v)) {}
-    constant_value(unsigned long long v) : _storage(scalar_t(v)) {}
+    constant_value(long long v) : _storage(scalar_t(static_cast<int128_t>(v))) {}
+    constant_value(unsigned long long v) : _storage(scalar_t(static_cast<uint128_t>(v))) {}
+    constant_value(int128_t v) : _storage(scalar_t(v)) {}
+    constant_value(uint128_t v) : _storage(scalar_t(v)) {}
     constant_value(float v) : _storage(scalar_t(v)) {}
     constant_value(double v) : _storage(scalar_t(v)) {}
     constant_value(const std::string& v) : _storage(scalar_t(v)) {}
@@ -186,6 +188,7 @@ public:
     bool is_array() const;
 
     bool get_bool() const;
+    /** Throw std::range_error for 128-bit constants that do not fit in 64 bits. */
     int64_t get_int64() const;
     uint64_t get_uint64() const;
     double get_double() const;
@@ -196,6 +199,32 @@ public:
     std::shared_ptr<array_value> get_array() const;
 
     bool as_numeric(bool& is_float, int64_t& ival, double& fval) const;
+
+    /**
+     * Rebuilds an integer constant of the same C++ type as this one from the low bits
+     * of `bits` (two's-complement wrap at the operand width). Returns nullopt for
+     * non-integer constants.
+     */
+    std::optional<constant_value> same_integer_type_from_bits(uint128_t bits) const;
+
+    /** True for K 'long long' / 'unsigned long long' constants (stored on 128 bits). */
+    bool is_int128() const;
+
+    /** True for a numeric (integer, bool, enum or float) constant equal to zero; exact on 128 bits. */
+    bool is_zero() const;
+
+    /**
+     * Exact integer value of an integer, bool or enum constant, on 128 bits:
+     * `bits` is the two's complement value sign-extended (signed source types) or
+     * zero-extended (unsigned source types), `is_signed` tells how to interpret it.
+     * nullopt for non-integral constants. Use it, not get_int64(), whenever the value
+     * may be a 128-bit one (e.g. to build an llvm::APInt).
+     */
+    struct integer_bits_t {
+        uint128_t bits;
+        bool is_signed;
+    };
+    std::optional<integer_bits_t> integer_bits() const;
 
     bool operator==(const constant_value& other) const;
     bool operator!=(const constant_value& other) const { return !(*this == other); }

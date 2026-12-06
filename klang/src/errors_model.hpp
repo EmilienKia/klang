@@ -100,6 +100,10 @@ enum class model_diag : unsigned int {
     // Thread-local variable diagnostics
     ERR_THREADLOCAL_AND_STATIC                    = 0x0446,
     ERR_THREADLOCAL_BAD_SCOPE                     = 0x0447,
+    // Integer literal validation errors
+    ERR_INTEGER_LITERAL_OUT_OF_RANGE              = 0x0450,
+    ERR_INTEGER_LITERAL_MALFORMED                 = 0x0451,
+    ERR_INTEGER_LITERAL_UNSUPPORTED               = 0x0452,
 };
 
 // ────────────────────────────────────────────────────────────────────────────

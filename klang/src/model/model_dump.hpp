@@ -536,6 +536,8 @@ public:
                     _stm << "<<no-value>>";
                 } else if constexpr (std::is_same_v<T, std::string>) {
                     _stm << "\"" << v << "\"";
+                } else if constexpr (std::is_same_v<T, k::int128_t> || std::is_same_v<T, k::uint128_t>) {
+                    _stm << k::int128_to_string(v);
                 } else {
                     _stm << v;
                 }

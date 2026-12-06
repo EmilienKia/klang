@@ -194,7 +194,8 @@ BinaryDigit
     ;
 
 IntegerSuffix
-    = 'u' | 'l' | 'ul' | 'lu' | 's' | 'b'
+    = 'u' | 'l' | 'ul' | 'lu' | 'll' | 'l128' | 'ull' | 'ul128'
+    | 's' | 'b' | 'ub'
     ;
 
 IntegerLiteral

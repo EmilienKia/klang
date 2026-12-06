@@ -21,6 +21,7 @@
  */
 
 #include <catch2/catch_all.hpp>
+#include <map>
 
 #include "helpers.hpp"
 #include "../src/gen/resolvers_aggregate.hpp"
@@ -4750,6 +4751,113 @@ TEST_CASE("import template — template_origin with value parameter metadata",
     };
     search_ns(kdi.unit.root_ns);
     REQUIRE(found_origin);
+}
+
+TEST_CASE("import template — 128-bit and 64-bit value args are exported exactly",
+          "[import][template][model][int128]") {
+    TmpKdi lib(R"K(
+        module tplwidemeta;
+
+        template<long long N>
+        struct WideHolder {
+            val : int;
+        }
+
+        template<unsigned long long N>
+        struct UWideHolder {
+            val : int;
+        }
+
+        template<long N>
+        struct LongHolder {
+            val : int;
+        }
+
+        use_it() : int {
+            a : WideHolder<1ll << 100>;
+            b : WideHolder<-(1ll << 100)>;
+            c : WideHolder<-170141183460469231731687303715884105728ll>;
+            d : UWideHolder<340282366920938463463374607431768211455ull>;
+            e : LongHolder<-5l>;
+            return a.val + b.val + c.val + d.val + e.val;
+        }
+    )K");
+
+    auto kdi = kdi::kdi_read_cbor_file(lib.kdi_path);
+
+    std::map<std::string, std::pair<int, bool>> seen; // value text -> (bits, signed)
+    std::function<void(const kdi::kdi_namespace&)> search_ns =
+        [&](const kdi::kdi_namespace& ns) {
+        for (const auto& agg : ns.aggregates) {
+            if (!agg.template_origin.has_value() || agg.template_origin->args.size() != 1) continue;
+            const auto& arg = agg.template_origin->args[0];
+            if (!arg.value_arg.has_value() || !arg.value_type.has_value()) continue;
+            auto* it = std::get_if<kdi::kdi_int_type>(&arg.value_type->value);
+            REQUIRE(it != nullptr);
+            seen[*arg.value_arg] = {static_cast<int>(it->bits), it->is_signed};
+        }
+        for (const auto& child : ns.namespaces) search_ns(child);
+    };
+    search_ns(kdi.unit.root_ns);
+
+    REQUIRE(seen.count("1267650600228229401496703205376") == 1);
+    CHECK(seen["1267650600228229401496703205376"] == std::make_pair(128, true));
+    REQUIRE(seen.count("-1267650600228229401496703205376") == 1);
+    CHECK(seen["-1267650600228229401496703205376"] == std::make_pair(128, true));
+    REQUIRE(seen.count("-170141183460469231731687303715884105728") == 1);
+    CHECK(seen["-170141183460469231731687303715884105728"] == std::make_pair(128, true));
+    REQUIRE(seen.count("340282366920938463463374607431768211455") == 1);
+    CHECK(seen["340282366920938463463374607431768211455"] == std::make_pair(128, false));
+    REQUIRE(seen.count("-5") == 1);
+    CHECK(seen["-5"] == std::make_pair(64, true));
+}
+
+TEST_CASE("cross-module template — 128-bit and 64-bit value args survive KDI import",
+          "[import][e2e][template][cross-tpl][int128]") {
+    auto result = build_exec_with_lib(
+        R"K(
+            module widearg_lib;
+
+            template<long long N>
+            pick() : int {
+                if (N == (1ll << 100)) { return 1; }
+                if (N == -(1ll << 100)) { return 2; }
+                if (N == -170141183460469231731687303715884105728ll) { return 4; }
+                return 0;
+            }
+
+            template<unsigned long long N>
+            pick_u() : int {
+                if (N == 340282366920938463463374607431768211455ull) { return 8; }
+                return 0;
+            }
+
+            template<long N>
+            pick_l() : int {
+                if (N == -5l) { return 16; }
+                return 0;
+            }
+
+            wide_pos() : int { return pick<1ll << 100>(); }
+            wide_neg() : int { return pick<-(1ll << 100)>(); }
+            wide_min() : int { return pick<-170141183460469231731687303715884105728ll>(); }
+            wide_umax() : int { return pick_u<340282366920938463463374607431768211455ull>(); }
+            long_neg() : int { return pick_l<-5l>(); }
+        )K",
+        R"K(
+            module widearg_exe;
+            import widearg_lib;
+
+            main() : int {
+                return widearg_lib::wide_pos() + widearg_lib::wide_neg()
+                     + widearg_lib::wide_min() + widearg_lib::wide_umax()
+                     + widearg_lib::long_neg();
+            }
+        )K");
+
+    if (!result.out.empty()) INFO("stdout: " << result.out);
+    if (!result.err.empty()) INFO("stderr: " << result.err);
+    REQUIRE( result.exit_code == 31 );
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
