@@ -194,9 +194,11 @@ BinaryDigit
     = '0' | '1'
     ;
 
+(* Suffix letters are case-insensitive; the unsigned marker 'u' comes first.
+   In hexadecimal literals 'b' is a hex digit, so only the non-hex forms take 'b'. *)
 IntegerSuffix
-    = 'u' | 'l' | 'ul' | 'lu' | 'll' | 'l128' | 'ull' | 'ul128'
-    | 's' | 'b' | 'ub'
+    = 'i' | 'u' | 'ui' | 'l' | 'l64' | 'ul' | 'ul64' | 'll' | 'l128' | 'ull' | 'ul128'
+    | 's' | 'us' | 'b' | 'ub'
     ;
 
 IntegerLiteral

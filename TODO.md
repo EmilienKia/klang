@@ -98,11 +98,16 @@
       floating-point conversion or operation on `1LL << 100` and extend the
       evaluator without losing precision silently.
 
-- [ ] **The documented `lu` integer suffix is not recognized.**
-      The `INT_LONG_SUFFIX` state in `klang/src/lex/lexer.cpp` terminates the
-      literal before `u`, while `doc/spec/language/grammar.ebnf` and
-      `doc/spec/language/expressions/literals.md` list `lu` for unsigned long.
-      For example, `1lu` is tokenized as a long literal followed by an identifier.
+- [ ] **Big-integer literal suffixes have no model type.** The lexer recognizes
+      `bi` and `ubi` as `BIGINT`, but `context::from_literal` has no corresponding
+      type (`klang/src/model/context.cpp`). The literal reference mentions `bi`;
+      reconcile the documented behavior with the model and add semantic tests.
+
+- [ ] **Numeric prefixes without digits swallow the following character.**
+      In `klang/src/lex/lexer.cpp`, the `BIN_PREFIX`, `OCTAL_PREFIX` and `HEXA_PREFIX`
+      states warn on a non-digit but neither emit a literal nor switch state, so the
+      character is consumed. For example, `0b;` drops the `;`, and `0xl` or `0xi` drops
+      the suffix letter. Found by source reading; not reproduced at runtime.
 
 - [ ] **Designated enum object-init integers are not checked against the field type.**
       `klang/src/gen/gen_struct.cpp` truncates/extends a validated literal to the

@@ -56,7 +56,7 @@ Grammar notation used here:
     | `'0b'` BinaryDigit {{ BinaryDigit }} `[` [IntegerSuffix](#integersuffix) `]`
 <a id="integersuffix"></a>**IntegerSuffix:**
     *(one of)*
-    `u` `l` `ul` `lu` `ll` `l128` `ull` `ul128` `s` `b` `ub`
+    `i` `u` `ui` `l` `l64` `ul` `ul64` `ll` `l128` `ull` `ul128` `s` `us` `b` `ub`
 <a id="floatliteral"></a>**FloatLiteral:**
     FloatContent `[` [FloatSuffix](#floatsuffix) `]`
 <a id="floatsuffix"></a>**FloatSuffix:**

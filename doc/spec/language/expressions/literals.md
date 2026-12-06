@@ -47,12 +47,14 @@ BinaryLiteral:
     | '0B' BinaryDigit { BinaryDigit }
 
 IntegerSuffix:
-    'u'                  -- unsigned int (32-bit)
-    | 'l'               -- signed long (64-bit)
-    | 'ul' | 'lu'       -- unsigned long (64-bit)
+    'i'                  -- int (32-bit), explicit form of the default
+    | 'u' | 'ui'         -- unsigned int (32-bit)
+    | 'l' | 'l64'        -- signed long (64-bit)
+    | 'ul' | 'ul64'      -- unsigned long (64-bit)
     | 'll' | 'l128'     -- signed long long (128-bit)
     | 'ull' | 'ul128'   -- unsigned long long (128-bit)
     | 's'               -- signed short (16-bit)
+    | 'us'              -- unsigned short (16-bit)
     | 'b'               -- signed byte (8-bit)
     | 'ub'              -- unsigned byte (8-bit)
 ```
@@ -94,17 +96,37 @@ expressions.
 
 | Suffix | Type |
 |--------|------|
-| (none) | `int` |
-| `u`    | `unsigned int` |
-| `s`    | `short` |
-| `l`    | `long` |
-| `ul`/`lu` | `unsigned long` |
+| (none), `i` | `int` |
+| `u`, `ui` | `unsigned int` |
+| `s` | `short` |
+| `us` | `unsigned short` |
+| `l`, `l64` | `long` |
+| `ul`, `ul64` | `unsigned long` |
 | `ll`/`l128` | `long long` |
 | `ull`/`ul128` | `unsigned long long` |
 | `b`    | `byte` |
 | `ub`   | `unsigned byte` |
 
-A lone `b` suffix is the byte suffix; `bi` is the big-integer suffix.
+The `i` suffix is valid on every integer base (decimal, `0x`, `0o`/`0`, `0b`) and
+has the same type as an unsuffixed literal.
+
+The spellings `bi` and `ubi` lex as big-integer suffixes, but no type is assigned to
+them yet: they are not supported primitive literal suffixes. Because `bi` is read
+greedily, `5bi` is never `5b` followed by the identifier `i`.
+
+Suffix letters are case-insensitive (`UL`, `uLL`, `Ui`, …), and the unsigned marker
+`u` always comes first: `ul`, `ull`, `ul128`, `ui`, `us` and `ub` are suffixes,
+whereas the reversed `lu` and `llu` are not. The lexer reads `1lu` as the `long`
+literal `1l` followed by the identifier `u`, which is a syntax error in a literal
+context (e.g. `return 1lu;`). A separate identifier named `lu` or `llu` remains valid
+(`1l + lu`).
+
+Letter ambiguities are resolved as follows:
+
+- In a hexadecimal literal, `b` is a hex digit, so `0x5b` is the `int` 91, not a byte
+  literal. A byte suffix can still follow hex digits (`0x5ub` is the unsigned byte 5).
+- A leading `0b` always starts a binary literal, so `0b` alone is not a zero byte.
+  Write a binary digit before the suffix, e.g. `0b0b` for a zero byte.
 
 ### Examples
 

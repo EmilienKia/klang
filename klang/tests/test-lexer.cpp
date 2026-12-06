@@ -674,6 +674,61 @@ TEST_CASE( "Lex one integer", "[lexer][integer]" ) {
             REQUIRE(l.unsigned_num);
             REQUIRE(l.size == integer_size::LONGLONG);
         }
+
+        SECTION("Lex case-insensitive unsigned-first long suffixes", "[unsigned][long][longlong]") {
+            struct expectation { const char* text; integer_size size; };
+            for (auto [text, size] : {expectation{"7UL", integer_size::LONG},
+                                      expectation{"7Ul", integer_size::LONG},
+                                      expectation{"7uL", integer_size::LONG},
+                                      expectation{"7ULL", integer_size::LONGLONG},
+                                      expectation{"7uLl", integer_size::LONGLONG},
+                                      expectation{"7UL128", integer_size::LONGLONG}}) {
+                CAPTURE(text);
+                lexer case_lex(log);
+                k::source src{text};
+                auto lexemes = case_lex.parse(src);
+                REQUIRE(lexemes.size() == 1);
+                REQUIRE(std::holds_alternative<integer>(lexemes[0]));
+                integer l = std::get<integer>(lexemes[0]);
+                REQUIRE(l.content == text);
+                REQUIRE(l.int_content() == "7");
+                REQUIRE(l.unsigned_num);
+                REQUIRE(l.size == size);
+            }
+        }
+
+        SECTION("Reversed lu is a signed long followed by identifier u", "[unsigned][long]") {
+            for (const char* text : {"123lu", "123LU", "123lU"}) {
+                CAPTURE(text);
+                lexer case_lex(log);
+                k::source src{text};
+                auto lexemes = case_lex.parse(src);
+                REQUIRE(lexemes.size() == 2);
+                REQUIRE(std::holds_alternative<integer>(lexemes[0]));
+                integer l = std::get<integer>(lexemes[0]);
+                REQUIRE(l.int_content() == "123");
+                REQUIRE(!l.unsigned_num);
+                REQUIRE(l.size == integer_size::LONG);
+                REQUIRE(std::holds_alternative<identifier>(lexemes[1]));
+                REQUIRE(std::get<identifier>(lexemes[1]).content.size() == 1);
+            }
+        }
+
+        SECTION("Reversed llu is a signed long long followed by identifier u", "[unsigned][longlong]") {
+            for (const char* text : {"123llu", "123LLU"}) {
+                CAPTURE(text);
+                lexer case_lex(log);
+                k::source src{text};
+                auto lexemes = case_lex.parse(src);
+                REQUIRE(lexemes.size() == 2);
+                REQUIRE(std::holds_alternative<integer>(lexemes[0]));
+                integer l = std::get<integer>(lexemes[0]);
+                REQUIRE(l.int_content() == "123");
+                REQUIRE(!l.unsigned_num);
+                REQUIRE(l.size == integer_size::LONGLONG);
+                REQUIRE(std::holds_alternative<identifier>(lexemes[1]));
+            }
+        }
     }
 
     SECTION("Lex hexadecimal", "[hexadecimal]") {
