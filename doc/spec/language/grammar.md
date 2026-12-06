@@ -246,7 +246,8 @@ Grammar notation used here:
     [TypeSpec](#typespec) {{ `','` [TypeSpec](#typespec) }}
 *Full description:* [Function References](functions/function_references.md)
 <a id="fundamentaltypespec"></a>**FundamentalTypeSpec:**
-    `[` `'unsigned'` `]` `(` `'byte'` | `'char'` | `'short'` | `'int'` | `'long'` | `'float'` | `'double'` `)`
+    `'char'`
+    | `[` `'unsigned'` `]` `(` `'byte'` | `'short'` | `'int'` | `'long'` | `'float'` | `'double'` `)`
     | `'bool'`
 <a id="typesuffix"></a>**TypeSuffix:**
     `'['` `[` [IntegerLiteral](#integerliteral) `]` `']'`     -- array (sized or unsized)

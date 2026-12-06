@@ -243,11 +243,11 @@ if (c == 1) { /* ... */ }
 
 | All values ≥ 0 | Range | Underlying type |
 |:-:|-------------|-----------------|
-| ✔ | 0 … 255 | `byte` (unsigned 8-bit) |
+| ✔ | 0 … 255 | `unsigned byte` (unsigned 8-bit) |
 | ✔ | 0 … 65 535 | `unsigned short` |
 | ✔ | 0 … 4 294 967 295 | `unsigned int` |
 | ✔ | 0 … 2⁶⁴−1 | `unsigned long` |
-| ✘ | −128 … 127 | `char` (signed 8-bit) |
+| ✘ | −128 … 127 | `byte` (signed 8-bit) |
 | ✘ | −32 768 … 32 767 | `short` |
 | ✘ | −2³¹ … 2³¹−1 | `int` |
 | ✘ | everything else | `long` |

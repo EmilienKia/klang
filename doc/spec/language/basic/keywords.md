@@ -15,7 +15,7 @@ They may **not** be used as ordinary identifiers.
 | `annotation`| Annotation type declaration |
 | `bool`      | Boolean primitive type |
 | `byte`      | 8-bit signed integer type |
-| `char`      | 8-bit signed character type (alias of `byte`) |
+| `char`      | 32-bit unsigned Unicode character type |
 | `short`     | 16-bit signed integer type |
 | `int`       | 32-bit signed integer type |
 | `long`      | 64-bit signed integer type |

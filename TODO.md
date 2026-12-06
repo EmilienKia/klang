@@ -124,11 +124,6 @@
       Found while adding `switch` support; a template body with a `foreach` loop
       should be used to reproduce.
 
-- [ ] **Conflicting `char` documentation.** `doc/spec/language/basic/keywords.md`
-      describes `char` as an 8-bit signed alias of `byte`, while
-      `doc/spec/language/grammar.ebnf` describes it as a 32-bit unsigned Unicode
-      scalar value. Reconcile the keyword reference with the implemented type.
-
 - [x] **Root-qualified imported base classes are not found.** Fixed:
       `scope_lookup::lookup_structure_or_import` now treats a leading `::` as a
       root marker (the scope chain is not searched, and a repeated module name
