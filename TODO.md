@@ -91,6 +91,16 @@
 
 #### Current bugs and gaps to fix
 
+- [ ] **Generic constraint validator leaks `if` condition variables into the enclosing scope.**
+      In `klang/src/gen/resolvers_generic.cpp` (`generic_constraint_validator::validate_statement_tree`,
+      the `if_else_statement` branch, ~line 455), condition variables are passed to
+      `declare_local` without `push_scope()`/`pop_scope()`, so they land in the enclosing
+      scope and shadow same-named outer locals after the `if`. Repro reasoning: in
+      `generic<class T> f(v : T*) : int { p : Counter; if(p : T* = v; p != null) {} return p.n; }`
+      the trailing `p.n` resolves to the erased `T*` slot and should raise a false
+      `ERR_GENERIC_MEMBER_ACCESS_ON_ERASED_PARAM`. Confirmed by code reading only; not run.
+      Add a nested validator scope around the `if` branch.
+
 - [ ] **Mixed floating-point and wide integer constants may not fold.**
       `constant_value::as_numeric` cannot represent a 128-bit integer outside
       the 64-bit range, so constant evaluation of a floating-point operation
