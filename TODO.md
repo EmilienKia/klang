@@ -66,7 +66,7 @@
           and print it from the guard, in line with the "optional stack trace" of the diagnostic above;
         - a `--debug`-only mode that omits the guard.
     - [ ] `catch(...)` catch-all clause (catch any `Throwable`)
-- Switch/case statements and expression
+- Switch/case expression
 - With-block - temporary change 'this' scope for a block of code (e.g. `with (obj) { ... }` to access members directly)
 - Add static code decoration and constraint (usage example : units of measurement)
 - member reordering optimization
@@ -90,6 +90,54 @@
   - [ ] Thread-local callable state (for thread factories, event handlers)
 
 #### Current bugs and gaps to fix
+
+- [ ] **Generic constraint validator leaks `if` condition variables into the enclosing scope.**
+      In `klang/src/gen/resolvers_generic.cpp` (`generic_constraint_validator::validate_statement_tree`,
+      the `if_else_statement` branch, ~line 455), condition variables are passed to
+      `declare_local` without `push_scope()`/`pop_scope()`, so they land in the enclosing
+      scope and shadow same-named outer locals after the `if`. Repro reasoning: in
+      `generic<class T> f(v : T*) : int { p : Counter; if(p : T* = v; p != null) {} return p.n; }`
+      the trailing `p.n` resolves to the erased `T*` slot and should raise a false
+      `ERR_GENERIC_MEMBER_ACCESS_ON_ERASED_PARAM`. Confirmed by code reading only; not run.
+      Add a nested validator scope around the `if` branch.
+
+- [ ] **Mixed floating-point and wide integer constants may not fold.**
+      `constant_value::as_numeric` cannot represent a 128-bit integer outside
+      the 64-bit range, so constant evaluation of a floating-point operation
+      involving such a value can defer rather than fold. Reproduce with a
+      floating-point conversion or operation on `1LL << 100` and extend the
+      evaluator without losing precision silently.
+
+- [ ] **Big-integer literal suffixes have no model type.** The lexer recognizes
+      `bi` and `ubi` as `BIGINT`, but `context::from_literal` has no corresponding
+      type (`klang/src/model/context.cpp`). The literal reference mentions `bi`;
+      reconcile the documented behavior with the model and add semantic tests.
+
+- [ ] **Numeric prefixes without digits swallow the following character.**
+      In `klang/src/lex/lexer.cpp`, the `BIN_PREFIX`, `OCTAL_PREFIX` and `HEXA_PREFIX`
+      states warn on a non-digit but neither emit a literal nor switch state, so the
+      character is consumed. For example, `0b;` drops the `;`, and `0xl` or `0xi` drops
+      the suffix letter. Found by source reading; not reproduced at runtime.
+
+- [ ] **Designated enum object-init integers are not checked against the field type.**
+      `klang/src/gen/gen_struct.cpp` truncates/extends a validated literal to the
+      target field width without a narrowing diagnostic (e.g. `500` into a `byte`
+      field).
+
+- [ ] **Local static initialization is eager despite the language reference.**
+      `doc/spec/language/statements/statements.md` says initialization occurs
+      when the declaration is first reached, but local statics are registered
+      in the unit's global constructor (`klang/src/gen/gen_unit.cpp`); see
+      `klang/tests/test-gen-static-local.cpp` for the asserted global-init
+      behavior. A side-effecting initializer runs even if its function is never
+      called. Reconcile implementation and specification.
+
+- [ ] **Template instantiator statement walkers skip some statement kinds.**
+      `template_instantiator::clone_statement` has no `foreach_statement` case and
+      silently returns `nullptr` for any statement kind it does not know, and
+      `expand_pack_in_statement` does not descend into `try`/`foreach` bodies.
+      Found while adding `switch` support; a template body with a `foreach` loop
+      should be used to reproduce.
 
 - [x] **Root-qualified imported base classes are not found.** Fixed:
       `scope_lookup::lookup_structure_or_import` now treats a leading `::` as a

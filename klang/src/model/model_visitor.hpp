@@ -77,6 +77,9 @@ public:
     virtual void visit_catch_clause(catch_clause&) =0;
     virtual void visit_if_else_statement(if_else_statement&) =0;
     virtual void visit_while_statement(while_statement&) =0;
+    virtual void visit_switch_statement(switch_statement&) =0;
+    virtual void visit_case_statement(case_statement&) =0;
+    virtual void visit_default_statement(default_statement&) =0;
     virtual void visit_for_statement(for_statement&) =0;
     virtual void visit_foreach_statement(foreach_statement&) =0;
     virtual void visit_expression_statement(expression_statement&) =0;
@@ -204,6 +207,9 @@ public:
     void visit_catch_clause(catch_clause&) override;
     void visit_if_else_statement(if_else_statement&) override;
     void visit_while_statement(while_statement&) override;
+    void visit_switch_statement(switch_statement&) override;
+    void visit_case_statement(case_statement&) override;
+    void visit_default_statement(default_statement&) override;
     void visit_for_statement(for_statement&) override;
     void visit_foreach_statement(foreach_statement&) override;
     void visit_expression_statement(expression_statement&) override;

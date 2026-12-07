@@ -19,6 +19,7 @@
 #include "generators.hpp"
 #include "gen_helpers.hpp"
 #include "../model/expressions.hpp"
+#include "../model/integer_literals.hpp"
 #include "../model/statements.hpp"
 #include "../model/operators.hpp"
 #include "../model/mangler.hpp"
@@ -54,7 +55,12 @@ void type_reference_resolver::visit_value_expression(value_expression& expr)
     if (expr.is_literal()) {
         auto type = _context->from_literal(expr.any_literal());
         expr.set_type(type);
-        expr.set_constant_value(constant_value(expr.get_literal().value()));
+        if (std::holds_alternative<lex::integer>(expr.any_literal())) {
+            expr.set_constant_value(constant_value(
+                integer_literal_constant(expr.any_literal().get<lex::integer>())));
+        } else {
+            expr.set_constant_value(constant_value(expr.get_literal().value()));
+        }
     } else {
         if (expr.get_type()) {
             auto current = expr.get_type();
@@ -92,8 +98,8 @@ void type_reference_resolver::visit_value_expression(value_expression& expr)
             else if constexpr (std::is_same_v<T, unsigned int>)   return _context->from_type(primitive_type::UNSIGNED_INT);
             else if constexpr (std::is_same_v<T, long>)      return _context->from_type(primitive_type::LONG);
             else if constexpr (std::is_same_v<T, unsigned long>)  return _context->from_type(primitive_type::UNSIGNED_LONG);
-            else if constexpr (std::is_same_v<T, long long>)     return _context->from_type(primitive_type::LONG_LONG);
-            else if constexpr (std::is_same_v<T, unsigned long long>) return _context->from_type(primitive_type::UNSIGNED_LONG_LONG);
+            else if constexpr (std::is_same_v<T, k::int128_t>)     return _context->from_type(primitive_type::LONG_LONG);
+            else if constexpr (std::is_same_v<T, k::uint128_t>) return _context->from_type(primitive_type::UNSIGNED_LONG_LONG);
             else if constexpr (std::is_same_v<T, float>)     return _context->from_type(primitive_type::FLOAT);
             else if constexpr (std::is_same_v<T, double>)    return _context->from_type(primitive_type::DOUBLE);
             else return {};
@@ -238,7 +244,7 @@ void symbol_resolver::visit_symbol_expression(symbol_expression& symbol)
                 is_function_callee = (parent_invoc->callee_expr().get() == &symbol);
             }
             bool is_ctor_arg = std::dynamic_pointer_cast<constructor_invocation_expression>(parent_expr) != nullptr;
-            if (!is_function_callee && !is_ctor_arg) {
+            if (!is_function_callee && !is_ctor_arg && !_defer_unresolved_symbols) {
                 throw_error(static_cast<unsigned int>(k::diag::symbol_diag::ERR_UNRESOLVED_IDENTIFIER), symbol.first_lexeme(),
                     "Undefined symbol '{}': no variable, parameter or function with this name is visible in the current scope",
                     {symbol.get_name().to_string()});

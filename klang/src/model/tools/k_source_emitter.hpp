@@ -52,6 +52,7 @@ class constructor;
 class destructor;
 class expression;
 class statement;
+class variable_statement;
 class block;
 class parameter;
 class member_variable_definition;
@@ -175,6 +176,8 @@ private:
 
     void emit_statement(const std::shared_ptr<statement>& stmt, int indent);
     void emit_block(const block& blk, int indent);
+    /** Emit '[const ]name : Type[(args) | = init]' without indentation nor terminator. */
+    void emit_variable_declaration(const variable_statement& var);
 
     // ── Expression emission ──────────────────────────────────────────────────
 

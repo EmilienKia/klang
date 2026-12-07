@@ -381,6 +381,8 @@ void k_source_emitter::emit_value(const k::value_type& val) {
             } else {
                 _os << "0";
             }
+        } else if constexpr (std::is_same_v<T, k::int128_t> || std::is_same_v<T, k::uint128_t>) {
+            _os << k::int128_to_string(v);
         } else {
             _os << v;
         }
@@ -751,6 +753,30 @@ void k_source_emitter::emit_expression(const std::shared_ptr<expression>& expr) 
 // Statement emission
 // ═════════════════════════════════════════════════════════════════════════════
 
+void k_source_emitter::emit_variable_declaration(const variable_statement& vs) {
+    if (vs.is_const()) {
+        _os << "const ";
+    }
+    _os << vs.get_short_name() << " : ";
+    emit_type(vs.get_type());
+    if (auto init = vs.get_init_expr()) {
+        // Check if it's a constructor_invocation_expression (don't emit as "= ctor(...)")
+        if (auto cie = std::dynamic_pointer_cast<constructor_invocation_expression>(init)) {
+            if (!cie->arguments().empty()) {
+                _os << "(";
+                for (size_t i = 0; i < cie->arguments().size(); ++i) {
+                    if (i > 0) _os << ", ";
+                    emit_expression(cie->arguments()[i]);
+                }
+                _os << ")";
+            }
+        } else {
+            _os << " = ";
+            emit_expression(init);
+        }
+    }
+}
+
 void k_source_emitter::emit_statement(const std::shared_ptr<statement>& stmt, int ind) {
     if (!stmt) return;
 
@@ -763,27 +789,7 @@ void k_source_emitter::emit_statement(const std::shared_ptr<statement>& stmt, in
     // Variable statement
     if (auto vs = std::dynamic_pointer_cast<variable_statement>(stmt)) {
         indent(ind);
-        if (vs->is_const()) {
-            _os << "const ";
-        }
-        _os << vs->get_short_name() << " : ";
-        emit_type(vs->get_type());
-        if (auto init = vs->get_init_expr()) {
-            // Check if it's a constructor_invocation_expression (don't emit as "= ctor(...)")
-            if (auto cie = std::dynamic_pointer_cast<constructor_invocation_expression>(init)) {
-                if (!cie->arguments().empty()) {
-                    _os << "(";
-                    for (size_t i = 0; i < cie->arguments().size(); ++i) {
-                        if (i > 0) _os << ", ";
-                        emit_expression(cie->arguments()[i]);
-                    }
-                    _os << ")";
-                }
-            } else {
-                _os << " = ";
-                emit_expression(init);
-            }
-        }
+        emit_variable_declaration(*vs);
         _os << ";\n";
         return;
     }
@@ -840,6 +846,57 @@ void k_source_emitter::emit_statement(const std::shared_ptr<statement>& stmt, in
             _os << "\n";
             emit_statement(ws->get_nested_stmt(), ind + 1);
         }
+        return;
+    }
+
+    // Switch statement and labels
+    if (auto sws = std::dynamic_pointer_cast<switch_statement>(stmt)) {
+        indent(ind);
+        _os << "switch (";
+        const auto& header_vars = sws->get_cond_vars();
+        for (size_t i = 0; i < header_vars.size(); ++i) {
+            if (i > 0) _os << "; ";
+            emit_variable_declaration(*header_vars[i]);
+        }
+        // An omitted selector dispatches on the final variable: no trailing ';'.
+        if (auto selector = sws->get_source_selector_expr()) {
+            if (!header_vars.empty()) _os << "; ";
+            emit_expression(selector);
+        }
+        _os << ") ";
+        if (auto nested_blk = std::dynamic_pointer_cast<block>(sws->get_body_stmt())) {
+            emit_block(*nested_blk, ind);
+        } else {
+            _os << "\n";
+            emit_statement(sws->get_body_stmt(), ind + 1);
+        }
+        return;
+    }
+
+    if (auto cs = std::dynamic_pointer_cast<case_statement>(stmt)) {
+        // An undecided 'case a : T : stmt' is written in its binding form, which parses back to both readings.
+        if (cs->get_alternative()) {
+            emit_statement(cs->get_alternative(), ind);
+            return;
+        }
+        indent(ind);
+        _os << "case ";
+        if (cs->has_binding()) _os << cs->get_binding_name() << " : ";
+        // A bare name keeps its value reading: it is re-resolved when the source is parsed again.
+        if (cs->get_value_expr()) {
+            emit_expression(cs->get_value_expr());
+        } else {
+            emit_type(cs->get_label_type());
+        }
+        _os << ":\n";
+        emit_statement(cs->get_nested_stmt(), ind + 1);
+        return;
+    }
+
+    if (auto ds = std::dynamic_pointer_cast<default_statement>(stmt)) {
+        indent(ind);
+        _os << "default:\n";
+        emit_statement(ds->get_nested_stmt(), ind + 1);
         return;
     }
 

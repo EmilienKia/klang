@@ -313,3 +313,19 @@ TEST_CASE("Array .size — passed as function argument", "[gen][array-size]") {
     REQUIRE(test() == 7);
 }
 
+
+TEST_CASE("Array size literals are range checked",
+          "[gen][array-size][integer-literal][regression]") {
+    SECTION("size above int maximum") {
+        REQUIRE_THROWS_AS(gen_jit_throws(R"SRC(
+            module gen_array_size_range_01;
+            f() : int { a : int[4294967296L]; return 0; }
+        )SRC"), k::log::compiler_error);
+    }
+    SECTION("size beyond any literal type") {
+        REQUIRE_THROWS_AS(gen_jit_throws(R"SRC(
+            module gen_array_size_range_02;
+            f() : int { a : int[99999999999999999999999999999999999999999L]; return 0; }
+        )SRC"), k::log::compiler_error);
+    }
+}

@@ -54,8 +54,8 @@ Primitive types are built-in types that represent scalar values.
 |-------------------|------|--------|-------|
 | `bool`            | 1    | —      | `false` / `true` |
 | `byte`            | 8    | yes    | −128 … 127 |
-| `char`            | 8    | yes    | −128 … 127 (character alias) |
 | `unsigned byte`   | 8    | no     | 0 … 255 |
+| `char`            | 32   | no     | 0 … 4 294 967 295 (Unicode code point) |
 | `short`           | 16   | yes    | −32 768 … 32 767 |
 | `unsigned short`  | 16   | no     | 0 … 65 535 |
 | `int`             | 32   | yes    | −2 147 483 648 … 2 147 483 647 |
@@ -63,8 +63,10 @@ Primitive types are built-in types that represent scalar values.
 | `long`            | 64   | yes    | −2⁶³ … 2⁶³−1 |
 | `unsigned long`   | 64   | no     | 0 … 2⁶⁴−1 |
 
-`byte` and `char` refer to the same underlying 8-bit signed integer type.
-`unsigned` is a modifier that makes the following integer type unsigned.
+`byte` is a signed 8-bit integer; `unsigned byte` is its unsigned counterpart.
+`char` is a distinct 32-bit unsigned Unicode character type (UTF-32). It has
+no signed or unsigned variant, and `unsigned char` is not a valid type.
+`unsigned` is a modifier for `byte`, `short`, `int`, and `long`.
 
 ### Floating-point types
 
@@ -1126,7 +1128,8 @@ TypeSpec:
     | QualifiedIdentifier { TypeSuffix }
 
 FundamentalTypeSpec:
-    [ 'unsigned' ] ( 'byte' | 'char' | 'short' | 'int' | 'long' | 'float' | 'double' )
+    'char'
+    | [ 'unsigned' ] ( 'byte' | 'short' | 'int' | 'long' | 'float' | 'double' )
     | 'bool'
 
 TypeSuffix:
@@ -1181,7 +1184,8 @@ A narrower integer or float type is widened to a broader one automatically.
 
 | From        | To                     |
 |-------------|------------------------|
-| `byte`/`char` | `short`, `int`, `long` |
+| `byte`      | `short`, `int`, `long` |
+| `char`      | `unsigned int`, `long` |
 | `short`     | `int`, `long`          |
 | `int`       | `long`                 |
 | `float`     | `double`               |

@@ -22,6 +22,8 @@
 #include <optional>
 #include <stack>
 #include <variant>
+#include <map>
+#include <set>
 #include <vector>
 
 #include <llvm/ADT/STLExtras.h>
@@ -176,6 +178,9 @@ public:
     void visit_catch_clause(catch_clause&) override;
     void visit_if_else_statement(if_else_statement&) override;
     void visit_while_statement(while_statement&) override;
+    void visit_switch_statement(switch_statement&) override;
+    void visit_case_statement(case_statement&) override;
+    void visit_default_statement(default_statement&) override;
     void visit_for_statement(for_statement&) override;
     void visit_foreach_statement(foreach_statement&) override;
     void visit_expression_statement(expression_statement&) override;
@@ -242,14 +247,38 @@ protected:
     /** Innermost exception-context depth belonging to each cleanup scope. */
     std::stack<unsigned> _cleanup_scope_depth_stack;
 
-    /** Stack of loop exit blocks for 'break' statements. */
+    /** Stack of loop or switch exit blocks for 'break' statements. */
     std::stack<llvm::BasicBlock*> _loop_exit_blocks;
 
     /** Stack of loop continue blocks for 'continue' statements. */
     std::stack<llvm::BasicBlock*> _loop_continue_blocks;
 
-    /** Stack: cleanup stack depth at each loop entry (for scoped cleanup on break/continue). */
+    /**
+     * Stack: cleanup stack depth at each loop or switch entry (for scoped cleanup on break).
+     * Loops and switches push here; only loops push to the continue stacks below.
+     */
     std::stack<size_t> _loop_cleanup_depth;
+
+    /** Per active switch: label statement -> pre-created basic block. */
+    std::vector<std::map<const statement*, llvm::BasicBlock*>> _switch_label_blocks;
+
+    /** Per active switch: labels whose block has been inserted in the function. */
+    std::vector<std::set<const statement*>> _switch_placed_labels;
+
+    /**
+     * Hidden slot of each type-case binding label: the adjusted pointer of the successful cast,
+     * stored by the label dispatch or by the fallthrough from the preceding binding label.
+     * The user-visible binding variable is only a copy of it.
+     */
+    std::map<const case_statement*, llvm::AllocaInst*> _case_binding_slots;
+    /** Static binding labels whose statement is being generated, with the depth of their switch. */
+    std::vector<std::pair<case_statement*, size_t>> _case_binding_regions;
+
+    /** Per active switch: the selected object a binding designates (the selector itself, or the hidden variable). */
+    std::vector<llvm::Value*> _switch_binding_objects;
+
+    /** Stack: cleanup stack depth at each loop entry (for scoped cleanup on continue). */
+    std::stack<size_t> _continue_cleanup_depth;
 
     /** Parallel stack: for each cleanup block, the list of owner-typed PARAMETERS to destroy (function body only). */
     std::stack<std::vector<std::shared_ptr<parameter>>> _owner_params_stack;
@@ -419,8 +448,11 @@ protected:
     /** On early exit, end catches and emit finally blocks up to the relevant boundary. */
     std::stack<finally_context> _finally_stack;
 
-    /** Stack: finally stack depth at each loop entry (for break/continue scoping). */
+    /** Stack: finally stack depth at each loop or switch entry (for break scoping). */
     std::stack<size_t> _loop_finally_depth;
+
+    /** Stack: finally stack depth at each loop entry (for continue scoping). */
+    std::stack<size_t> _continue_finally_depth;
 
     /**
      * Emit a function call or invoke instruction depending on exception context.
@@ -676,6 +708,9 @@ public:
     void visit_catch_clause(catch_clause&) override;
     void visit_if_else_statement(if_else_statement&) override;
     void visit_while_statement(while_statement&) override;
+    void visit_switch_statement(switch_statement&) override;
+    void visit_case_statement(case_statement&) override;
+    void visit_default_statement(default_statement&) override;
     void visit_for_statement(for_statement&) override;
     void visit_foreach_statement(foreach_statement&) override;
     void visit_expression_statement(expression_statement&) override;
@@ -1025,6 +1060,32 @@ protected:
      * After this call, the builder's insert point is in the "allocation succeeded" block.
      */
     void emit_alloc_null_check(llvm::Value* alloc_result, const std::string& label);
+
+    /** Call the runtime RTTI cast helper; the result is null when the dynamic type does not match. */
+    llvm::Value* emit_rtti_adjust_call(std::shared_ptr<struct_type> src_st_type,
+                                       std::shared_ptr<struct_type> tgt_st_type,
+                                       llvm::Value* base_raw,
+                                       const lex::opt_any_lexeme& lexeme);
+
+    /** Emit the run-time test of a switch type label (i1: the selector matches the label type). */
+    llvm::Value* emit_case_type_test(const case_statement::type_match& match,
+                                     llvm::Value* selector_value,
+                                     const lex::opt_any_lexeme& lexeme,
+                                     llvm::Value** adjusted = nullptr,
+                                     llvm::Value* object = nullptr);
+
+    /** Upcast a class pointer to a base subobject pointer, a null pointer staying null when it may be null. */
+    llvm::Value* emit_binding_upcast(llvm::Value* ptr, const std::shared_ptr<struct_type>& src,
+                                     const std::shared_ptr<struct_type>& tgt, bool nullable);
+
+    /** Copy the pointer of the preceding binding label into the hidden slot of a label entered by fallthrough. */
+    void emit_case_binding_fallthrough(case_statement& label);
+
+    /** Create the visible binding variable of a label from its hidden slot, at the label entry. */
+    void emit_case_static_slot(case_statement& label);
+    void emit_case_binding_refresh(case_statement& label);
+    void emit_case_dispatch_refresh(const statement& label);
+    void emit_case_binding_variable(case_statement& label);
 
     /** Emit RTTI-based dynamic cast IR for a cast_expression whose types require it. */
     void emit_dynamic_cast(cast_expression& expr,

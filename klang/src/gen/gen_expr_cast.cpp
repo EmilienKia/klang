@@ -1677,29 +1677,12 @@ void implementation_generator::visit_cast_expression(cast_expression& expr) {
                 const auto& cval = expr.sub_expr()->get_constant_value();
                 if (cval.is_integer() || cval.is_bool()) {
                     size_t tgt_bits = tgt->type_size();
-                    if (src->is_unsigned() && tgt->is_signed()) {
-                        uint64_t uval = cval.get_uint64();
-                        if (tgt_bits >= 64) {
-                            if (uval <= static_cast<uint64_t>(INT64_MAX)) {
-                                is_safe_const_cast = true;
-                            }
-                        } else {
-                            uint64_t max_signed = (1ULL << (tgt_bits - 1)) - 1ULL;
-                            if (uval <= max_signed) {
-                                is_safe_const_cast = true;
-                            }
-                        }
-                    } else if (src->is_signed() && tgt->is_unsigned()) {
-                        int64_t sval = cval.get_int64();
-                        if (sval >= 0) {
-                            if (tgt_bits >= 64) {
-                                is_safe_const_cast = true;
-                            } else {
-                                uint64_t max_unsigned = (tgt_bits == 64) ? ~0ULL : ((1ULL << tgt_bits) - 1ULL);
-                                if (static_cast<uint64_t>(sval) <= max_unsigned) {
-                                    is_safe_const_cast = true;
-                                }
-                            }
+                    const auto exact = cval.integer_bits();
+                    if (exact && (src->is_unsigned() != tgt->is_unsigned())) {
+                        const bool negative = exact->is_signed && static_cast<int128_t>(exact->bits) < 0;
+                        if (!negative) {
+                            const size_t value_bits = tgt->is_signed() ? tgt_bits - 1 : tgt_bits;
+                            is_safe_const_cast = value_bits >= 128 || (exact->bits >> value_bits) == 0;
                         }
                     }
                 }
@@ -1789,6 +1772,54 @@ void implementation_generator::visit_cast_expression(cast_expression& expr) {
 //  4. If expr.null_is_fatal(): emit the established non-null failure path.
 //
 /**
+ * Emit the call to the runtime cast helper for a source pointer.
+ * Returns the adjusted pointer, or null when the dynamic object does not match the target.
+ */
+llvm::Value* implementation_generator::emit_rtti_adjust_call(
+        std::shared_ptr<struct_type> src_st_type,
+        std::shared_ptr<struct_type> tgt_st_type,
+        llvm::Value* base_raw,
+        const lex::opt_any_lexeme& lexeme)
+{
+    auto& llvm_ctx  = _builder->getContext();
+    auto* ptr_ty    = llvm::PointerType::get(llvm_ctx, 0);
+
+    auto src_st = src_st_type->get_struct();
+    auto tgt_st = tgt_st_type->get_struct();
+
+    // Find the RTTI global for the target class/annotation
+    auto tgt_vt = tgt_st->get_vtable();
+    std::string rtti_name = tgt_vt && !tgt_vt->rtti_symbol.empty()
+        ? tgt_vt->rtti_symbol : mangler::mangle_rtti(tgt_st->get_name());
+    llvm::GlobalVariable* tgt_rtti_gv = _context->module().getNamedGlobal(rtti_name);
+    if (!tgt_rtti_gv && has_external_rtti_definition(tgt_st)) {
+        tgt_rtti_gv = get_or_declare_typeinfo_global(_context->module(), rtti_name, true);
+    }
+    if (!tgt_rtti_gv) {
+        throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F041), lexeme,
+            "emit_dynamic_cast: RTTI global '{}' not found in module",
+            {rtti_name});
+    }
+    if (tgt_vt) tgt_vt->llvm_rtti_global = tgt_rtti_gv;
+
+    std::string source_rtti_name = mangler::mangle_rtti(src_st->get_name());
+    llvm::GlobalVariable* source_rtti_gv =
+        _context->module().getNamedGlobal(source_rtti_name);
+    if (!source_rtti_gv) {
+        source_rtti_gv = new llvm::GlobalVariable(
+            _context->module(), aggregate_rtti_value_type(llvm_ctx), true,
+            llvm::GlobalValue::ExternalLinkage, nullptr, source_rtti_name);
+    }
+
+    auto* cast_fn_type = llvm::FunctionType::get(
+        ptr_ty, {ptr_ty, ptr_ty, ptr_ty}, false);
+    auto cast_fn = _context->module().getOrInsertFunction(
+        "__k_dynamic_cast_adjust", cast_fn_type);
+    return _builder->CreateCall(
+        cast_fn, {base_raw, source_rtti_gv, tgt_rtti_gv}, "dyncast_result");
+}
+
+/**
  * Emit RTTI-based dynamic cast IR for a cast_expression.
  *
  * Steps:
@@ -1870,37 +1901,9 @@ void implementation_generator::emit_dynamic_cast(
         }
     }
 
-    // ── 2. Find the RTTI global for the target class/annotation ─────────────
-    auto tgt_vt = tgt_st->get_vtable();
-    std::string rtti_name = tgt_vt && !tgt_vt->rtti_symbol.empty()
-        ? tgt_vt->rtti_symbol : mangler::mangle_rtti(tgt_st->get_name());
-    llvm::GlobalVariable* tgt_rtti_gv = _context->module().getNamedGlobal(rtti_name);
-    if (!tgt_rtti_gv && has_external_rtti_definition(tgt_st)) {
-        tgt_rtti_gv = get_or_declare_typeinfo_global(_context->module(), rtti_name, true);
-    }
-    if (!tgt_rtti_gv) {
-        throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F041), expr.first_lexeme(),
-            "emit_dynamic_cast: RTTI global '{}' not found in module",
-            {rtti_name});
-    }
-    if (tgt_vt) tgt_vt->llvm_rtti_global = tgt_rtti_gv;
-
-    std::string source_rtti_name = mangler::mangle_rtti(src_st->get_name());
-    llvm::GlobalVariable* source_rtti_gv =
-        _context->module().getNamedGlobal(source_rtti_name);
-    if (!source_rtti_gv) {
-        source_rtti_gv = new llvm::GlobalVariable(
-            _context->module(), aggregate_rtti_value_type(llvm_ctx), true,
-            llvm::GlobalValue::ExternalLinkage, nullptr, source_rtti_name);
-    }
-
-    auto* cast_fn_type = llvm::FunctionType::get(
-        ptr_ty, {ptr_ty, ptr_ty, ptr_ty}, false);
-    auto cast_fn = _context->module().getOrInsertFunction(
-        "__k_dynamic_cast_adjust", cast_fn_type);
+    // ── 2. Call the runtime cast helper ───────────────────────────────────────
     set_debug_location(expr.first_lexeme());
-    llvm::Value* result = _builder->CreateCall(
-        cast_fn, {base_raw, source_rtti_gv, tgt_rtti_gv}, "dyncast_result");
+    llvm::Value* result = emit_rtti_adjust_call(src_st_type, tgt_st_type, base_raw, expr.first_lexeme());
 
     // Step 4: If null_is_fatal: emit a null check + fatal trap
     // ── 8. Fatal-null check for lnk/ref targets ───────────────────────────────

@@ -28,6 +28,7 @@
 #include "../common/operator_names.hpp"
 
 #include "../model/imported.hpp"
+#include "../model/integer_literals.hpp"
 #include "../model/template_instantiator.hpp"
 #include "../parse/ast.hpp"
 
@@ -1206,8 +1207,12 @@ void declaration_generator::visit_enumeration(enumeration& en) {
                 auto ft = field_opt->field_type.lock();
                 if (!ft || !ft->get_llvm_type() || !ft->get_llvm_type()->isIntegerTy())
                     reject_initializer(entry, "designated field is not an integer");
+                const auto conv = checked_integer_literal(int_lit);
+                const uint64_t words[2] = {static_cast<uint64_t>(conv.bits), static_cast<uint64_t>(conv.bits >> 64)};
+                llvm::APInt raw((unsigned) int_lit.size, words);
+                const unsigned field_bits = ft->get_llvm_type()->getIntegerBitWidth();
                 field_values[field_idx] = llvm::ConstantInt::get(
-                    ft->get_llvm_type(), int_lit.to_unsigned_int());
+                    ft->get_llvm_type(), int_lit.unsigned_num ? raw.zextOrTrunc(field_bits) : raw.sextOrTrunc(field_bits));
             }
         }
 

@@ -50,8 +50,9 @@ Examples are included where they clarify the normative text.
 | [If Statement](statements/if.md) | Conditional branching, condition-variable declaration (`if-let`), link/union soft-fail |
 | [While Statement](statements/while.md) | Condition-controlled loop |
 | [For Statement](statements/for.md) | Counter-controlled loop |
+| [Switch Statement](statements/switch.md) | Constant-value dispatch and fallthrough |
 | [Return Statement](statements/return.md) | Function return |
-| [Break Statement](statements/break.md) | Exit the innermost loop |
+| [Break Statement](statements/break.md) | Exit the innermost loop or switch |
 | [Continue Statement](statements/continue.md) | Skip to the next iteration of the innermost loop |
 | [Exception Handling](statements/exceptions.md) | `throw`, `try-catch`, `throws` clause, exception hierarchy constraint |
 

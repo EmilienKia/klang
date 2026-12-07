@@ -25,6 +25,7 @@
 #include "../model/constant_value.hpp"
 #include "../model/constant_evaluator.hpp"
 #include "../model/type.hpp"
+#include "../model/integer_literals.hpp"
 #include "../model/template.hpp"
 #include "../parse/ast.hpp"
 #include "../errors.hpp"
@@ -228,7 +229,9 @@ eval_outcome eval_raw(const expression* expr,
                        unit* unit_ptr);
 
 eval_outcome eval_literal(const literal_expr& lit) {
-    auto val = lit.literal.value().value();
+    k::value_type val = std::holds_alternative<lex::integer>(lit.literal)
+        ? integer_literal_constant(lit.literal.get<lex::integer>())
+        : lit.literal.value().value();
     return std::visit([](auto&& v) -> eval_outcome {
         using T = std::decay_t<decltype(v)>;
         if constexpr (std::is_same_v<T, std::monostate> || std::is_same_v<T, std::nullptr_t>) {
@@ -367,8 +370,7 @@ eval_outcome eval_binary(const binary_operator_expr& be,
                 static_cast<unsigned int>(k::diag::template_diag::ERR_TPL_VALUE_ARG_TYPE_MISMATCH),
                 "logical operator applied to a non-numeric constant value");
         }
-        bool lbool = l.value.is_bool() ? l.value.get_bool()
-            : (l.value.is_float() ? (l.value.get_double() != 0.0) : (l.value.get_int64() != 0));
+        bool lbool = l.value.is_bool() ? l.value.get_bool() : !l.value.is_zero();
         if (op == op_t::DOUBLE_AMPERSAND && !lbool) return eval_outcome::success(constant_value(false));
         if (op == op_t::DOUBLE_PIPE && lbool) return eval_outcome::success(constant_value(true));
         auto r = eval_raw(be.rexpr().get(), context_elem, ctx, unit_ptr);
@@ -378,8 +380,7 @@ eval_outcome eval_binary(const binary_operator_expr& be,
                 static_cast<unsigned int>(k::diag::template_diag::ERR_TPL_VALUE_ARG_TYPE_MISMATCH),
                 "logical operator applied to a non-numeric constant value");
         }
-        bool rbool = r.value.is_bool() ? r.value.get_bool()
-            : (r.value.is_float() ? (r.value.get_double() != 0.0) : (r.value.get_int64() != 0));
+        bool rbool = r.value.is_bool() ? r.value.get_bool() : !r.value.is_zero();
         return eval_outcome::success(constant_value(rbool));
     }
 
@@ -395,7 +396,7 @@ eval_outcome eval_binary(const binary_operator_expr& be,
     }
 
     if (op == op_t::SLASH) {
-        if ((r.value.is_float() && r.value.get_double() == 0.0) || (!r.value.is_float() && r.value.get_int64() == 0)) {
+        if (r.value.is_zero()) {
             return eval_outcome::error(
                 static_cast<unsigned int>(k::diag::template_diag::ERR_TPL_VALUE_ARG_NOT_CONSTANT),
                 "division by zero in template value argument constant expression");
@@ -406,7 +407,7 @@ eval_outcome eval_binary(const binary_operator_expr& be,
                 static_cast<unsigned int>(k::diag::template_diag::ERR_TPL_VALUE_ARG_TYPE_MISMATCH),
                 "operator '%' requires integer constant operands");
         }
-        if (r.value.get_int64() == 0) {
+        if (r.value.is_zero()) {
             return eval_outcome::error(
                 static_cast<unsigned int>(k::diag::template_diag::ERR_TPL_VALUE_ARG_NOT_CONSTANT),
                 "modulo by zero in template value argument constant expression");
@@ -497,8 +498,7 @@ eval_outcome eval_conditional(const conditional_expr& ce,
             static_cast<unsigned int>(k::diag::template_diag::ERR_TPL_VALUE_ARG_TYPE_MISMATCH),
             "ternary condition is not a numeric constant");
     }
-    bool taken = cond.value.is_bool() ? cond.value.get_bool()
-        : (cond.value.is_float() ? (cond.value.get_double() != 0.0) : (cond.value.get_int64() != 0));
+    bool taken = cond.value.is_bool() ? cond.value.get_bool() : !cond.value.is_zero();
     return eval_raw((taken ? ce.mexpr() : ce.rexpr()).get(), context_elem, ctx, unit_ptr);
 }
 

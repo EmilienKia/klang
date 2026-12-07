@@ -4774,7 +4774,7 @@ std::string format_user_type(const std::shared_ptr<type>& t) {
                             else if constexpr (std::is_same_v<T, bool>) res += (v ? "true" : "false");
                             else if constexpr (std::is_same_v<T, std::string>) res += "\"" + v + "\"";
                             else if constexpr (std::is_same_v<T, char>) res += "'" + std::string(1, v) + "'";
-                            else if constexpr (std::is_arithmetic_v<T>) res += std::to_string(v);
+                            else if constexpr (std::is_arithmetic_v<T>) res += k::numeric_to_string(v);
                             else res += "?";
                         }, *targs[i].value_arg);
                     }
@@ -4827,7 +4827,7 @@ std::string format_function_display_name(const std::shared_ptr<function>& fn) {
                     else if constexpr (std::is_same_v<T, bool>) name += (v ? "true" : "false");
                     else if constexpr (std::is_same_v<T, std::string>) name += "\"" + v + "\"";
                     else if constexpr (std::is_same_v<T, char>) name += "'" + std::string(1, v) + "'";
-                    else if constexpr (std::is_arithmetic_v<T>) name += std::to_string(v);
+                    else if constexpr (std::is_arithmetic_v<T>) name += k::numeric_to_string(v);
                     else name += "?";
                 }, *targs[i].value_arg);
             }

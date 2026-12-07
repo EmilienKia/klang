@@ -125,7 +125,7 @@ static bool is_k_keyword(const std::string& str) {
     static const std::unordered_set<std::string> keywords = {
         "module", "import", "namespace", "public", "protected", "private",
         "static", "const", "abstract", "final", "return", "this",
-        "if", "else", "while", "for", "break", "continue",
+        "if", "else", "while", "for", "break", "continue", "switch", "case",
         "struct", "class", "interface", "default", "delete", "new", "enum", "operator",
         "bool", "byte", "char", "short", "int", "long", "float", "double", "unsigned",
         "using", "friend", "annotation", "override", "template", "typename", "generic",
@@ -324,6 +324,13 @@ bool variable_holder::rename_variable(const std::string& old_name, const std::st
     return true;
 }
 
+
+bool variable_holder::erase_variable_if(const std::string& name, const std::shared_ptr<variable_definition>& var) {
+    auto it = _vars.find(name);
+    if (it == _vars.end() || it->second != var) return false;
+    _vars.erase(it);
+    return true;
+}
 
 variable_holder::variable_map_t::const_iterator variable_holder::variable_begin() const {
     return _vars.begin();

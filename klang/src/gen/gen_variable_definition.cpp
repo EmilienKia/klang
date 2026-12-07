@@ -1340,6 +1340,7 @@ void type_reference_resolver::validate_owner_variable(var_init_context& ctx) {
         return;
     }
     // Check owned-type compatibility
+    bool needs_upcast = false;
     auto own_var = std::dynamic_pointer_cast<owner_type>(ctx.var_type);
     auto own_arg = std::dynamic_pointer_cast<owner_type>(effective_arg_type);
     if (own_var && own_arg) {
@@ -1353,6 +1354,7 @@ void type_reference_resolver::validate_owner_variable(var_init_context& ctx) {
             bool is_upcast = src_st && tgt_st &&
                 src_st->get_struct() && tgt_st->get_struct() &&
                 src_st->get_struct()->is_derived_from(tgt_st->get_struct());
+            needs_upcast = is_upcast;
             // Allow sized array owner (T[N]!) to be assigned to unsized array owner (T[]!):
             // both have the same heap layout { i32 count, [0 x T] }, sized arrays just have
             // a compile-time-known count that the unsized representation tracks at runtime.
@@ -1379,6 +1381,15 @@ void type_reference_resolver::validate_owner_variable(var_init_context& ctx) {
         auto move = owner_move_expression::make_shared(arg);
         move->set_type(effective_arg_type);
         ctx.assign_single_init_arg(move);
+        arg = move;
+    }
+    // A derived owner stored as a base owner must point at the base subobject.
+    // 'arg' is the current initialiser: the context keeps the original expression.
+    if (needs_upcast) {
+        auto target = type::remove_const(ctx.var_type);
+        auto upcast = cast_expression::make_shared(arg, target);
+        upcast->set_type(target);
+        ctx.assign_single_init_arg(upcast);
     }
 }
 

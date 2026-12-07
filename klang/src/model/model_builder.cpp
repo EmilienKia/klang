@@ -31,6 +31,7 @@
 #include <sstream>
 #include <iomanip>
 #include "../errors.hpp"
+#include "integer_literals.hpp"
 
 namespace k::model {
 
@@ -1113,7 +1114,7 @@ namespace k::model {
                 auto& lit = *ast_entry->literal_value;
                 if (lit.index() == lex::any_literal_type_index::INTEGER) {
                     auto& int_lit = lit.get<lex::integer>();
-                    re.explicit_value = static_cast<int64_t>(int_lit.to_unsigned_int());
+                    re.explicit_value = integer_literal_to_i64(int_lit);
                 } else {
                     throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_ENUM_ENTRY_VALUE_NOT_INT), ast_entry->name, "Enum entry '{}' value must be an integer literal", {re.name});
                 }
@@ -1275,7 +1276,7 @@ namespace k::model {
                 if (auto val = std::dynamic_pointer_cast<model::value_expression>(size_expr)) {
                     if (val->is_literal()
                         && std::holds_alternative<lex::integer>(val->any_literal())) {
-                        arr_size = val->any_literal().get<lex::integer>().to_unsigned_int();
+                        arr_size = integer_literal_array_size(val->any_literal().get<lex::integer>());
                     }
                 }
             }
@@ -2080,6 +2081,7 @@ namespace k::model {
         // Verify that the break statement is inside a loop (while or for)
         bool in_loop = false;
         for (auto it = _contexts.rbegin(); it != _contexts.rend(); ++it) {
+            if (std::dynamic_pointer_cast<model::function>((*it)->content)) break; // jumps never cross a function or lambda boundary
             if (std::dynamic_pointer_cast<while_context>(*it) && std::dynamic_pointer_cast<model::while_statement>((*it)->content)) {
                 in_loop = true;
                 break;
@@ -2092,9 +2094,13 @@ namespace k::model {
                 in_loop = true;
                 break;
             }
+            if (std::dynamic_pointer_cast<switch_context>(*it) && std::dynamic_pointer_cast<model::switch_statement>((*it)->content)) {
+                in_loop = true;
+                break;
+            }
         }
         if (!in_loop) {
-            throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_BREAK_NOT_IN_LOOP), stmt.break_kw, "'break' statement can only appear inside a loop body (while or for)");
+            throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_BREAK_NOT_IN_LOOP), stmt.break_kw, "'break' statement can only appear inside a loop body (while, for or foreach) or a switch statement");
         }
 
         std::shared_ptr<model::break_statement> break_stmt = std::make_shared<model::break_statement>(parent_scope);
@@ -2112,6 +2118,7 @@ namespace k::model {
         // Verify that the continue statement is inside a loop (while or for)
         bool in_loop = false;
         for (auto it = _contexts.rbegin(); it != _contexts.rend(); ++it) {
+            if (std::dynamic_pointer_cast<model::function>((*it)->content)) break; // jumps never cross a function or lambda boundary
             if (std::dynamic_pointer_cast<while_context>(*it) && std::dynamic_pointer_cast<model::while_statement>((*it)->content)) {
                 in_loop = true;
                 break;
@@ -2358,6 +2365,205 @@ namespace k::model {
         _stmt = while_stmt;
     }
 
+    void model_builder::visit_switch_statement(parse::ast::switch_statement &stmt) {
+        auto parent_scope = current_context_content<statement>();
+        if(!parent_scope) {
+            throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_SWITCH_STMT_BAD_SCOPE), stmt.switch_kw, "'switch' statement cannot appear here; it must be inside a function or block body");
+        }
+
+        auto switch_stmt = std::make_shared<model::switch_statement>(parent_scope);
+        switch_stmt->set_ast_switch_stmt(stmt.shared_as<parse::ast::switch_statement>());
+
+        stack<switch_context> push(_contexts, switch_stmt);
+
+        // Header variables are registered through the variable_holder mechanism, in order.
+        switch_stmt->set_defining_header(true);
+        for(auto& var_decl : stmt.cond_var_decls) {
+            _stmt.reset();
+            var_decl->visit(*this);
+            _stmt.reset();
+        }
+        switch_stmt->set_defining_header(false);
+
+        if(stmt.has_cond_var() && !stmt.selector_expr) {
+            // The final header variable is the selector: it is bound by the type-reference resolver.
+            switch_stmt->set_selector_omitted(true);
+        } else {
+            _expr.reset();
+            if(stmt.selector_expr) {
+                stmt.selector_expr->visit(*this);
+            }
+            if(_expr) {
+                switch_stmt->set_selector_expr(_expr);
+                _expr.reset();
+            } else {
+                throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_SWITCH_STMT_NEEDS_SELECTOR), stmt.switch_kw, "'switch' statement requires a selector expression between the parentheses: 'switch (value) ...'");
+            }
+        }
+
+        _stmt.reset();
+        if(stmt.body_stmt) {
+            stmt.body_stmt->visit(*this);
+        }
+        if(_stmt) {
+            switch_stmt->set_body_stmt(_stmt);
+            switch_stmt->rebuild_binding_scopes();
+            _stmt.reset();
+        } else {
+            throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_SWITCH_STMT_NEEDS_BODY), stmt.switch_kw, "'switch' statement requires a body: 'switch (value) { ... }'");
+        }
+
+        _stmt = switch_stmt;
+    }
+
+    template<typename Contexts>
+    static bool is_inside_switch_context(const Contexts& contexts) {
+        for (auto it = contexts.rbegin(); it != contexts.rend(); ++it) {
+            if (std::dynamic_pointer_cast<model::function>((*it)->content)) return false;
+            if (std::dynamic_pointer_cast<model::switch_statement>((*it)->content)) return true;
+        }
+        return false;
+    }
+
+    // A declaration directly under a label is registered by the declaration builders
+    // in the enclosing block before the label exists. Remember the block counters
+    // so that the label can take it back afterwards.
+    struct label_declaration_snapshot {
+        std::shared_ptr<model::block> blk;
+        size_t statements = 0;
+        size_t variables = 0;
+        size_t aliases = 0;
+        size_t usings = 0;
+    };
+
+    template<typename Contexts>
+    static label_declaration_snapshot snapshot_label_declarations(const Contexts& contexts) {
+        label_declaration_snapshot snap;
+        for (auto it = contexts.rbegin(); it != contexts.rend(); ++it) {
+            if (auto blk = std::dynamic_pointer_cast<model::block>((*it)->content)) {
+                snap.blk = blk;
+                snap.statements = blk->get_statements().size();
+                snap.variables = blk->variables().size();
+                snap.aliases = blk->get_aliases().size();
+                snap.usings = blk->get_using_directives().size();
+                break;
+            }
+        }
+        return snap;
+    }
+
+    // A local variable becomes the label's statement, so it is initialized only when
+    // the label is reached. 'static', 'using' and 'alias' declarations add no statement
+    // (statics are initialized by the global constructor and are visible block-wide),
+    // so an empty block stands for them.
+    static std::shared_ptr<model::statement> take_labeled_declaration(const label_declaration_snapshot& snap,
+                                                                      const std::shared_ptr<model::statement>& label,
+                                                                      const std::shared_ptr<parse::ast::statement>& nested_ast) {
+        if (snap.blk) {
+            auto& list = snap.blk->get_statements();
+            // A local variable adds its statement; a thread-local one adds the access
+            // statement that triggers its lazy per-thread initialization. Both belong
+            // to the label so that they run only when the label is reached.
+            if (list.size() == snap.statements + 1
+                && (std::dynamic_pointer_cast<model::variable_statement>(list.back())
+                    || std::dynamic_pointer_cast<parse::ast::variable_decl>(nested_ast))) {
+                auto taken = list.back();
+                list.pop_back();
+                return taken;
+            }
+        }
+        const bool is_declaration = std::dynamic_pointer_cast<parse::ast::using_decl>(nested_ast)
+            || std::dynamic_pointer_cast<parse::ast::alias_decl>(nested_ast)
+            || std::dynamic_pointer_cast<parse::ast::variable_decl>(nested_ast);
+        if (is_declaration && (!snap.blk || snap.blk->get_statements().size() == snap.statements)) {
+            return std::make_shared<model::block>(label);
+        }
+        return nullptr;
+    }
+
+    void model_builder::visit_case_statement(parse::ast::case_statement &stmt) {
+        auto parent_scope = current_context_content<statement>();
+        if(!parent_scope || !is_inside_switch_context(_contexts)) {
+            throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_CASE_LABEL_NOT_IN_SWITCH), stmt.case_kw, "'case' label can only appear inside a switch statement");
+        }
+
+        auto case_stmt = std::make_shared<model::case_statement>(parent_scope);
+        case_stmt->set_ast_case_stmt(stmt.shared_as<parse::ast::case_statement>());
+        if(stmt.binding_name) {
+            case_stmt->set_binding_name(std::string(stmt.binding_name->content));
+            case_stmt->ensure_binding();
+        }
+
+        _expr.reset();
+        if(stmt.value_expr) {
+            stmt.value_expr->visit(*this);
+        }
+        if(_expr) {
+            case_stmt->set_value_expr(_expr);
+            _expr.reset();
+        }
+        if(stmt.type_spec) {
+            case_stmt->set_label_type(from_type_specifier(*stmt.type_spec));
+        }
+        if(!case_stmt->get_value_expr() && !case_stmt->get_label_type()) {
+            throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_CASE_LABEL_NEEDS_VALUE), stmt.case_kw, "'case' label requires a constant expression or a type: 'case value: ...' or 'case Type: ...'");
+        }
+
+        _stmt.reset();
+        const auto declarations_before = snapshot_label_declarations(_contexts);
+        if(stmt.nested_stmt) {
+            _current_ast_decl = std::dynamic_pointer_cast<parse::ast::declaration>(stmt.nested_stmt);
+            stmt.nested_stmt->visit(*this);
+            _current_ast_decl.reset();
+        }
+        if(!_stmt) {
+            _stmt = take_labeled_declaration(declarations_before, case_stmt, stmt.nested_stmt);
+        }
+        if(_stmt) {
+            case_stmt->set_nested_stmt(_stmt);
+            _stmt.reset();
+        } else {
+            throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_CASE_LABEL_NEEDS_BODY), stmt.case_kw, "'case' label must be followed by a statement or a declaration: 'case value: statement'");
+        }
+
+        if(stmt.alt_binding) {
+            // Binding reading of the same tokens, selected by the symbol resolution.
+            stmt.alt_binding->visit(*this);
+            case_stmt->set_alternative(std::dynamic_pointer_cast<model::case_statement>(_stmt));
+        }
+
+        _stmt = case_stmt;
+    }
+
+    void model_builder::visit_default_statement(parse::ast::default_statement &stmt) {
+        auto parent_scope = current_context_content<statement>();
+        if(!parent_scope || !is_inside_switch_context(_contexts)) {
+            throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_DEFAULT_LABEL_NOT_IN_SWITCH), stmt.default_kw, "'default' label can only appear inside a switch statement");
+        }
+
+        auto default_stmt = std::make_shared<model::default_statement>(parent_scope);
+        default_stmt->set_ast_default_stmt(stmt.shared_as<parse::ast::default_statement>());
+
+        _stmt.reset();
+        const auto declarations_before = snapshot_label_declarations(_contexts);
+        if(stmt.nested_stmt) {
+            _current_ast_decl = std::dynamic_pointer_cast<parse::ast::declaration>(stmt.nested_stmt);
+            stmt.nested_stmt->visit(*this);
+            _current_ast_decl.reset();
+        }
+        if(!_stmt) {
+            _stmt = take_labeled_declaration(declarations_before, default_stmt, stmt.nested_stmt);
+        }
+        if(_stmt) {
+            default_stmt->set_nested_stmt(_stmt);
+            _stmt.reset();
+        } else {
+            throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_DEFAULT_LABEL_NEEDS_BODY), stmt.default_kw, "'default' label must be followed by a statement or a declaration: 'default: statement'");
+        }
+
+        _stmt = default_stmt;
+    }
+
     void model_builder::visit_for_statement(parse::ast::for_statement &stmt) {
         auto parent_scope = current_context_content<statement>();
         if(!parent_scope) {
@@ -2514,6 +2720,15 @@ namespace k::model {
     }
 
     void model_builder::visit_literal_expr(parse::ast::literal_expr &expr) {
+        if (std::holds_alternative<lex::integer>(expr.literal)) {
+            // Rejects out-of-range or malformed literals before any later consumer sees them.
+            auto& int_lit = expr.literal.get<lex::integer>();
+            if (auto conv = int_lit.convert(); !conv) {
+                auto error = make_integer_literal_error(int_lit, conv.error);
+                logger_relay::report(error.get_diagnostic());
+                throw parse::parsing_error(error.get_diagnostic());
+            }
+        }
         _expr = model::value_expression::from_literal(expr.literal);
         if (_expr) {
             _expr->set_ast_expression(expr.shared_as<parse::ast::literal_expr>());

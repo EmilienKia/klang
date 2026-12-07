@@ -600,6 +600,286 @@ std::shared_ptr<ast::while_statement> parser::parse_while_statement() {
     return res;
 }
 
+std::shared_ptr<ast::variable_decl> parser::parse_header_var_decl() {
+    lex::lex_holder holder(_lexer);
+
+    std::vector<lex::keyword> specifiers = parse_specifiers();
+
+    auto lname = _lexer.get();
+    if(!lex::is<lex::identifier>(lname)) {
+        holder.rollback();
+        return {};
+    }
+    auto lcolon = _lexer.get();
+    if(lcolon != lex::operator_::COLON) {
+        holder.rollback();
+        return {};
+    }
+    auto type = parse_type_spec();
+    if(!type) {
+        holder.rollback();
+        return {};
+    }
+
+    bool is_constructor = false;
+    bool is_brace_init = false;
+    ast::expr_ptr init_expr;
+    auto lequal_or_openp = _lexer.get();
+    if(lequal_or_openp == lex::operator_::EQUAL) {
+        init_expr = parse_conditional_expr();
+    } else if(lequal_or_openp == lex::punctuator::PARENTHESIS_OPEN) {
+        std::vector<ast::expr_ptr> paren_args;
+        auto lclose_or_first = _lexer.get();
+        if(lclose_or_first != lex::punctuator::PARENTHESIS_CLOSE) {
+            _lexer.unget();
+            while(true) {
+                auto arg = parse_conditional_expr();
+                paren_args.push_back(arg);
+                auto sep = _lexer.get();
+                if(sep == lex::punctuator::PARENTHESIS_CLOSE) break;
+                if(sep != lex::punctuator::COMMA) break;
+            }
+        }
+        if(paren_args.size() == 1) {
+            init_expr = paren_args[0];
+        } else if(paren_args.size() > 1) {
+            init_expr = std::make_shared<ast::expr_list_expr>(paren_args);
+        }
+        is_constructor = true;
+    } else if(lequal_or_openp == lex::punctuator::BRACE_OPEN) {
+        auto open_brace = lex::as<lex::punctuator>(lequal_or_openp);
+        init_expr = parse_brace_init_list(open_brace);
+        is_brace_init = true;
+    } else {
+        _lexer.unget();
+    }
+
+    return std::make_shared<ast::variable_decl>(
+        specifiers, lex::as<lex::identifier>(lname), type,
+        init_expr, is_constructor, is_brace_init);
+}
+
+std::shared_ptr<ast::switch_statement> parser::parse_switch_statement() {
+    lex::lex_holder holder(_lexer);
+
+    auto lswitch = _lexer.get();
+    if(lswitch != lex::keyword::SWITCH) {
+        holder.rollback();
+        return {};
+    }
+
+    auto lpopen = _lexer.get();
+    if(lpopen != lex::punctuator::PARENTHESIS_OPEN) {
+        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_SWITCH_EXPECT_OPEN_PAREN), lpopen, "Switch statement expect an open parenthesis '(' after the 'switch' keyword for the selector expression");
+    }
+
+    std::vector<std::shared_ptr<ast::variable_decl>> cond_vars;
+    ast::expr_ptr selector;
+    lex::opt_ref_any_lexeme lpclose;
+    bool closed = false;
+    while(true) {
+        lex::lex_holder item_holder(_lexer);
+        auto decl = parse_header_var_decl();
+        if(!decl) {
+            item_holder.rollback();
+            break;
+        }
+        auto lnext = _lexer.get();
+        if(lnext == lex::punctuator::SEMICOLON) {
+            cond_vars.push_back(decl);
+        } else if(lnext == lex::punctuator::PARENTHESIS_CLOSE) {
+            cond_vars.push_back(decl);
+            lpclose = lnext;
+            closed = true;
+            break;
+        } else if(cond_vars.empty()) {
+            // Not a declaration header: read it again as the selector expression.
+            item_holder.rollback();
+            break;
+        } else {
+            throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_SWITCH_EXPECT_CLOSE_PAREN), lnext, "Switch statement expect ';' or ')' after a condition variable declaration");
+        }
+    }
+
+    if(!closed) {
+        selector = parse_expression();
+        if(!selector) {
+            throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_SWITCH_EXPECT_SELECTOR), _lexer.pick_current(), cond_vars.empty()
+                ? "Switch statement expect a selector expression after the open parenthesis '('"
+                : "Switch statement expect a selector expression after the ';' of a condition variable declaration");
+        }
+        lpclose = _lexer.get();
+        if(lpclose != lex::punctuator::PARENTHESIS_CLOSE) {
+            throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_SWITCH_EXPECT_CLOSE_PAREN), lpclose, "Switch statement expect a close parenthesis ')' after the selector expression");
+        }
+    }
+    auto body = parse_statement();
+    if(!body) {
+        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_SWITCH_EXPECT_BODY), lpclose, "Switch statement expect a statement after the close parenthesis ')'");
+    }
+
+    auto res = cond_vars.empty()
+        ? std::make_shared<ast::switch_statement>(lex::as<lex::keyword>(lswitch), selector, body)
+        : std::make_shared<ast::switch_statement>(lex::as<lex::keyword>(lswitch), cond_vars, selector, body);
+    res->set_open_paren(lex::as<lex::punctuator>(lpopen));
+    res->set_close_paren(lex::as<lex::punctuator>(lpclose));
+    return res;
+}
+
+std::shared_ptr<ast::case_statement> parser::parse_case_statement() {
+    lex::lex_holder holder(_lexer);
+
+    auto lcase = _lexer.get();
+    if(lcase != lex::keyword::CASE) {
+        holder.rollback();
+        return {};
+    }
+
+    // Type-case binding: 'case' name ':' TypeSpec ':' statement.
+    // 'case name : statement' (a value or type label followed by a statement) shares its first tokens, and a
+    // variable declaration 'x : T ...' can follow the label, as in 'case FOO: x : int = 5;'. When both readings
+    // are complete, the label reading is parsed and the binding reading is kept as an alternative: the semantic
+    // resolution selects it when the first name is not an existing constant or type.
+    std::shared_ptr<ast::case_statement> alternative;
+    {
+        lex::lex_holder binding_holder(_lexer);
+        auto lname = _lexer.get();
+        if(lex::is<lex::identifier>(lname)) {
+            auto lbind_colon = _lexer.get();
+            if(lbind_colon == lex::operator_::COLON) {
+                lex::lex_holder after_name(_lexer);
+                std::shared_ptr<ast::type_specifier> spec;
+                {
+                    speculation_guard guard(*this);
+                    try {
+                        spec = parse_type_spec();
+                    } catch(const parsing_error&) {
+                        spec = nullptr;
+                    }
+                }
+                lex::opt_ref_any_lexeme lcolon_alt;
+                if(spec) lcolon_alt = _lexer.get();
+                if(spec && lcolon_alt == lex::operator_::COLON) {
+                    lex::lex_holder after_type(_lexer);
+                    bool label_reading = false;
+                    {
+                        after_name.rollback();
+                        speculation_guard guard(*this);
+                        try {
+                            label_reading = parse_statement() != nullptr;
+                        } catch(const parsing_error&) {
+                            label_reading = false;
+                        }
+                    }
+                    after_type.rollback();
+                    if(label_reading) {
+                        // The alternative reading: its statement is never a declaration, a label reading
+                        // followed by a declaration would not parse otherwise.
+                        std::shared_ptr<ast::statement> alt_stmt;
+                        {
+                            speculation_guard guard(*this);
+                            try {
+                                alt_stmt = parse_statement();
+                            } catch(const parsing_error&) {
+                                alt_stmt = nullptr;
+                            }
+                        }
+                        if(alt_stmt && !std::dynamic_pointer_cast<ast::declaration>(alt_stmt)) {
+                            alternative = std::make_shared<ast::case_statement>(lex::as<lex::keyword>(lcase), nullptr, alt_stmt);
+                            alternative->set_binding(lex::as<lex::identifier>(lname), lex::as<lex::operator_>(lbind_colon));
+                            alternative->set_colon(lex::as<lex::operator_>(lcolon_alt));
+                            alternative->set_type_spec(spec);
+                        }
+                    }
+                    if(!label_reading) {
+                        after_name.rollback();
+                        parse_type_spec();
+                        auto lcolon = _lexer.get();
+                        auto nested_stmt = parse_statement();
+                        if(!nested_stmt) {
+                            throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_CASE_EXPECT_STATEMENT), _lexer.pick_current(), "Case label expect a statement after the colon ':'");
+                        }
+                        auto res = std::make_shared<ast::case_statement>(lex::as<lex::keyword>(lcase), nullptr, nested_stmt);
+                        res->set_binding(lex::as<lex::identifier>(lname), lex::as<lex::operator_>(lbind_colon));
+                        res->set_colon(lex::as<lex::operator_>(lcolon));
+                        res->set_type_spec(spec);
+                        return res;
+                    }
+                }
+            }
+        }
+        binding_holder.rollback();
+    }
+
+    // A label made of a type specifier directly followed by ':' is a type label.
+    std::shared_ptr<ast::type_specifier> type_spec;
+    {
+        lex::lex_holder label_holder(_lexer);
+        auto spec = parse_type_spec();
+        if(spec && _lexer.get() == lex::operator_::COLON) {
+            type_spec = spec;
+        }
+        label_holder.rollback();
+    }
+
+    ast::expr_ptr value;
+    if(type_spec) {
+        // A bare name (possibly qualified, without template arguments) can also be a constant:
+        // keep both readings, the semantic resolution selects the right one.
+        auto ident = std::dynamic_pointer_cast<ast::identified_type_specifier>(type_spec);
+        if(ident && !ident->has_explicit_template_args && ident->template_args.empty()) {
+            value = parse_conditional_expr();
+        } else {
+            parse_type_spec();
+        }
+    } else {
+        value = parse_conditional_expr();
+    }
+    if(!value && !type_spec) {
+        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_CASE_EXPECT_VALUE), _lexer.pick_current(), "Case label expect a constant expression or a type after the 'case' keyword");
+    }
+
+    auto lcolon = _lexer.get();
+    if(lcolon != lex::operator_::COLON) {
+        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_CASE_EXPECT_COLON), lcolon, "Case label expect a colon ':' after its constant expression");
+    }
+
+    auto nested_stmt = parse_statement();
+    if(!nested_stmt) {
+        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_CASE_EXPECT_STATEMENT), _lexer.pick_current(), "Case label expect a statement after the colon ':'");
+    }
+
+    auto res = std::make_shared<ast::case_statement>(lex::as<lex::keyword>(lcase), value, nested_stmt);
+    res->set_colon(lex::as<lex::operator_>(lcolon));
+    res->set_type_spec(type_spec);
+    res->alt_binding = alternative;
+    return res;
+}
+
+std::shared_ptr<ast::default_statement> parser::parse_default_statement() {
+    lex::lex_holder holder(_lexer);
+
+    auto ldefault = _lexer.get();
+    if(ldefault != lex::keyword::DEFAULT) {
+        holder.rollback();
+        return {};
+    }
+
+    auto lcolon = _lexer.get();
+    if(lcolon != lex::operator_::COLON) {
+        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_DEFAULT_LABEL_EXPECT_COLON), lcolon, "Default label expect a colon ':' after the 'default' keyword");
+    }
+
+    auto nested_stmt = parse_statement();
+    if(!nested_stmt) {
+        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_DEFAULT_LABEL_EXPECT_STATEMENT), _lexer.pick_current(), "Default label expect a statement after the colon ':'");
+    }
+
+    auto res = std::make_shared<ast::default_statement>(lex::as<lex::keyword>(ldefault), nested_stmt);
+    res->set_colon(lex::as<lex::operator_>(lcolon));
+    return res;
+}
+
 std::shared_ptr<ast::foreach_statement> parser::parse_foreach_statement()
 {
     lex::lex_holder holder(_lexer);
@@ -776,6 +1056,18 @@ std::shared_ptr<ast::statement> parser::parse_statement()
 
     if(auto while_stmt = parse_while_statement()) {
         return while_stmt;
+    }
+
+    if(auto switch_stmt = parse_switch_statement()) {
+        return switch_stmt;
+    }
+
+    if(auto case_stmt = parse_case_statement()) {
+        return case_stmt;
+    }
+
+    if(auto default_stmt = parse_default_statement()) {
+        return default_stmt;
     }
 
     if(auto foreach_stmt = parse_foreach_statement()) {

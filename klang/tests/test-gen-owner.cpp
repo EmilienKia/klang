@@ -183,6 +183,78 @@ TEST_CASE("explicit owner upcast arguments transfer the original source slot",
     CHECK(borrow() == 1112119);
 }
 
+TEST_CASE("implicit owner upcasts in initialization and assignment adjust to the base subobject",
+          "[gen][owner][owner-cast][cast][class][jit]") {
+    auto jit = gen_jit(R"SRC(
+        module owner_implicit_upcast;
+
+        trace : int = 0;
+        destroyedValue : int = 0;
+        class Padding {
+            public padding : long = 123;
+        }
+        class Base {
+            public baseValue : int = 37;
+            ~Base() { trace = trace * 10 + 1; }
+            read() : int { return baseValue; }
+        }
+        class Derived : public Padding, public Base {
+            public derivedValue : int = 19;
+            ~Derived() {
+                destroyedValue = derivedValue;
+                trace = trace * 10 + 2;
+            }
+            override read() : int { return baseValue; }
+        }
+
+        test(kind : int) : int {
+            trace = 0;
+            destroyedValue = 0;
+            result : int = 0;
+            {
+                if (kind == 0) {
+                    o : Base! = new Derived();
+                    result = o->baseValue + o->read() - 37;
+                } else if (kind == 1) {
+                    d : Derived! = new Derived();
+                    o : Base! = d;
+                    if (d != null) { return -1; }
+                    result = o->baseValue + o->read() - 37;
+                } else if (kind == 2) {
+                    o : Base!;
+                    o = new Derived();
+                    result = o->baseValue + o->read() - 37;
+                } else {
+                    d : Derived! = new Derived();
+                    o : Base!;
+                    o = d;
+                    if (d != null) { return -1; }
+                    result = o->baseValue + o->read() - 37;
+                }
+            }
+            return result * 10000 + trace * 100 + destroyedValue;
+        }
+
+        reassign() : int {
+            trace = 0;
+            o : Base! = new Derived();
+            o = new Derived();
+            if (trace != 21) { return -1; }
+            return o->baseValue;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)(int)>("_KFN21owner_implicit_upcast4testEi");
+    auto reassign = jit->lookup_symbol<int(*)()>("_KFN21owner_implicit_upcast8reassignEv");
+    REQUIRE(test);
+    REQUIRE(reassign);
+    for (int kind = 0; kind != 4; ++kind) {
+        CAPTURE(kind);
+        CHECK(test(kind) == 372119);
+    }
+    CHECK(reassign() == 37);
+}
+
 TEST_CASE("template owner members are destroyed once in reverse declaration order",
           "[gen][owner][template][jit][lifecycle]") {
     auto jit = gen_jit(R"SRC(

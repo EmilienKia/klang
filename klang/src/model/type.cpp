@@ -19,6 +19,7 @@
 #include "type.hpp"
 #include "model.hpp"
 #include "context.hpp"
+#include "integer_literals.hpp"
 #include "../common/tools.hpp"
 #include "../parse/ast.hpp"
 
@@ -442,7 +443,7 @@ std::shared_ptr<type> unresolved_type::substitute_ast_type_spec(
     if (auto arr = dynamic_cast<const k::parse::ast::array_type_specifier*>(spec)) {
         auto sub = substitute_ast_type_spec(arr->subtype.get(), subst, definition_namespace);
         if (!sub) return nullptr;
-        if (arr->lex_int) return type::make_pinned_sized_array(sub, arr->lex_int->to_unsigned_int());
+        if (arr->lex_int) return type::make_pinned_sized_array(sub, integer_literal_array_size(*arr->lex_int));
         return type::make_pinned_array(sub);
     }
     if (auto id_spec = dynamic_cast<const k::parse::ast::identified_type_specifier*>(spec)) {

@@ -18,6 +18,7 @@
 
 #include <catch2/catch_all.hpp>
 
+#include "../src/errors.hpp"
 #include "helpers.hpp"
 
 
@@ -979,3 +980,222 @@ TEST_CASE( "uint64 arithmetic", "[gen][uint64][arithmetic]" ) {
     }
 }
 
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Integer literal range validation
+// ─────────────────────────────────────────────────────────────────────────────
+
+namespace {
+
+unsigned int integer_literal_error_code(std::string_view src) {
+    try {
+        gen_jit_throws(src);
+    } catch (const k::log::compiler_error& error) {
+        return error.get_diagnostic().code;
+    }
+    return 0;
+}
+
+constexpr auto out_of_range_code =
+    static_cast<unsigned int>(k::diag::model_diag::ERR_INTEGER_LITERAL_OUT_OF_RANGE);
+
+} // namespace
+
+TEST_CASE("Integer literals accept exact bounds of every width",
+          "[gen][integer-literal][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_int_literal_01;
+        int_max() : int { return 2147483647; }
+        int_min() : int { return -2147483648; }
+        long_max() : long { return 9223372036854775807L; }
+        long_min() : long { return -9223372036854775808L; }
+        short_min() : short { return -32768s; }
+        byte_min() : byte { return -128b; }
+        uint_max() : unsigned int { return 4294967295u; }
+        ulong_max() : unsigned long { return 18446744073709551615ul; }
+        hex_max() : int { return 0x7FFFFFFF; }
+        hex_uint() : unsigned int { return 0xFFFFFFFFu; }
+        bin_min() : int { return -0b10000000000000000000000000000000; }
+        oct_max() : int { return 017777777777; }
+        const_min() : int {
+            v : const int = -2147483648;
+            return v;
+        }
+    )SRC");
+    REQUIRE(jit != nullptr);
+    CHECK(jit->lookup_symbol<int(*)()>("int_max")() == 2147483647);
+    CHECK(jit->lookup_symbol<int(*)()>("int_min")() == INT32_MIN);
+    CHECK(jit->lookup_symbol<int64_t(*)()>("long_max")() == INT64_MAX);
+    CHECK(jit->lookup_symbol<int64_t(*)()>("long_min")() == INT64_MIN);
+    CHECK(jit->lookup_symbol<int16_t(*)()>("short_min")() == INT16_MIN);
+    CHECK(jit->lookup_symbol<int8_t(*)()>("byte_min")() == INT8_MIN);
+    CHECK(jit->lookup_symbol<uint32_t(*)()>("uint_max")() == UINT32_MAX);
+    CHECK(jit->lookup_symbol<uint64_t(*)()>("ulong_max")() == UINT64_MAX);
+    CHECK(jit->lookup_symbol<int(*)()>("hex_max")() == INT32_MAX);
+    CHECK(jit->lookup_symbol<uint32_t(*)()>("hex_uint")() == UINT32_MAX);
+    CHECK(jit->lookup_symbol<int(*)()>("bin_min")() == INT32_MIN);
+    CHECK(jit->lookup_symbol<int(*)()>("oct_max")() == INT32_MAX);
+    CHECK(jit->lookup_symbol<int(*)()>("const_min")() == INT32_MIN);
+}
+
+TEST_CASE("Integer literals beyond their type are rejected with a diagnostic",
+          "[gen][integer-literal][regression]") {
+    SECTION("int above maximum") {
+        CHECK(integer_literal_error_code("module gen_int_literal_02; f() : int { return 2147483648; }")
+              == out_of_range_code);
+    }
+    SECTION("int below minimum") {
+        CHECK(integer_literal_error_code("module gen_int_literal_03; f() : int { return -2147483649; }")
+              == out_of_range_code);
+    }
+    SECTION("signed minimum magnitude is only valid when negated") {
+        CHECK(integer_literal_error_code("module gen_int_literal_05; f() : int { return 1 - 2147483648; }")
+              == out_of_range_code);
+    }
+    SECTION("hexadecimal and binary literals use the same bounds") {
+        CHECK(integer_literal_error_code("module gen_int_literal_06; f() : int { return 0xFFFFFFFF; }")
+              == out_of_range_code);
+        CHECK(integer_literal_error_code("module gen_int_literal_07; f() : int { return 0x100000000u; }")
+              == out_of_range_code);
+    }
+    SECTION("narrow and wide suffixes") {
+        CHECK(integer_literal_error_code("module gen_int_literal_08; f() : byte { return 128b; }")
+              == out_of_range_code);
+        CHECK(integer_literal_error_code("module gen_int_literal_09; f() : short { return 32768s; }")
+              == out_of_range_code);
+        CHECK(integer_literal_error_code("module gen_int_literal_10; f() : long { return 9223372036854775808L; }")
+              == out_of_range_code);
+        CHECK(integer_literal_error_code("module gen_int_literal_11; f() : unsigned long { return 18446744073709551616ul; }")
+              == out_of_range_code);
+    }
+    SECTION("absurdly large literal") {
+        CHECK(integer_literal_error_code(
+                  "module gen_int_literal_12; f() : long { return 99999999999999999999999999999999999999999999999999L; }")
+              == out_of_range_code);
+    }
+    SECTION("constant evaluation path") {
+        CHECK(integer_literal_error_code(R"SRC(
+            module gen_int_literal_13;
+            template<int N> get_n() : int { return N; }
+            main() : int { return get_n<2147483648>(); }
+        )SRC") == out_of_range_code);
+    }
+    SECTION("diagnostic names the literal and carries a source location") {
+        try {
+            gen_jit_throws("module gen_int_literal_14; f() : int { return 2147483648; }");
+            FAIL("Expected an out-of-range diagnostic");
+        } catch (const k::log::compiler_error& error) {
+            CHECK(error.get_diagnostic().message.find("out of range") != std::string::npos);
+            REQUIRE(!error.get_diagnostic().args.empty());
+            CHECK(error.get_diagnostic().args[0] == "2147483648");
+        }
+    }
+}
+
+TEST_CASE("Integer literal constant path keeps exact values",
+          "[gen][integer-literal][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_int_literal_15;
+        template<int N> get_n() : int { return N; }
+        template<long N> get_l() : long { return N; }
+        n_max() : int { return get_n<2147483647>(); }
+        l_big() : long { return get_l<4294967296L>(); }
+    )SRC");
+    REQUIRE(jit != nullptr);
+    CHECK(jit->lookup_symbol<int(*)()>("n_max")() == INT32_MAX);
+    CHECK(jit->lookup_symbol<int64_t(*)()>("l_big")() == 4294967296LL);
+}
+
+TEST_CASE("Negated signed minima and unsigned negation keep their own type in constants",
+          "[gen][integer-literal][constexpr][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_int_literal_16;
+        template<int N> get_i() : int { return N; }
+        template<long N> get_l() : long { return N; }
+        template<short N> get_s() : short { return N; }
+        template<unsigned int N> get_u() : unsigned int { return N; }
+        widen_l(v : long) : long { return v; }
+        widen_i(v : int) : int { return v; }
+        l_from_int_min() : long { return get_l<-2147483648>(); }
+        i_from_int_min() : int { return get_i<-2147483648>(); }
+        l_from_byte_min() : long { return get_l<-128b>(); }
+        s_from_byte_min() : short { return get_s<-128b>(); }
+        l_from_short_min() : long { return get_l<-32768s>(); }
+        l_from_long_min() : long { return get_l<-9223372036854775808L>(); }
+        u_neg() : unsigned int { return get_u<-1u>(); }
+        u_not() : unsigned int { return get_u<~5u>(); }
+        i_not() : int { return get_i<~5>(); }
+        widen_byte_min() : long { return widen_l(-128b); }
+        widen_byte_min_i() : int { return widen_i(-128b); }
+        const_byte_min() : long {
+            v : const byte = -128b;
+            return widen_l(v);
+        }
+        byte_max() : byte { return 127b; }
+    )SRC");
+    REQUIRE(jit != nullptr);
+    CHECK(jit->lookup_symbol<int64_t(*)()>("l_from_int_min")() == INT32_MIN);
+    CHECK(jit->lookup_symbol<int(*)()>("i_from_int_min")() == INT32_MIN);
+    CHECK(jit->lookup_symbol<int64_t(*)()>("l_from_byte_min")() == -128);
+    CHECK(jit->lookup_symbol<int16_t(*)()>("s_from_byte_min")() == -128);
+    CHECK(jit->lookup_symbol<int64_t(*)()>("l_from_short_min")() == -32768);
+    CHECK(jit->lookup_symbol<int64_t(*)()>("l_from_long_min")() == INT64_MIN);
+    CHECK(jit->lookup_symbol<uint32_t(*)()>("u_neg")() == UINT32_MAX);
+    CHECK(jit->lookup_symbol<uint32_t(*)()>("u_not")() == 4294967290u);
+    CHECK(jit->lookup_symbol<int(*)()>("i_not")() == -6);
+    CHECK(jit->lookup_symbol<int64_t(*)()>("widen_byte_min")() == -128);
+    CHECK(jit->lookup_symbol<int(*)()>("widen_byte_min_i")() == -128);
+    CHECK(jit->lookup_symbol<int64_t(*)()>("const_byte_min")() == -128);
+    CHECK(jit->lookup_symbol<int8_t(*)()>("byte_max")() == 127);
+}
+
+TEST_CASE("128-bit integer constants keep every bit",
+          "[gen][integer-literal][constexpr][int128][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_int_literal_17;
+        template<long long N> get_ll() : long long { return N; }
+        template<unsigned long long N> get_ull() : unsigned long long { return N; }
+        template<long N> get_l() : long { return N; }
+        template<bool B> get_b() : int { if (B) { return 1; } return 0; }
+        shifted() : long long { return get_ll<1ll << 100>(); }
+        shifted_top() : long long { return get_ll<1ll << 126>(); }
+        shifted_right() : long long { return get_ll<((1ll << 100) >> 98)>(); }
+        sum() : long long { return get_ll<(1ll << 100) + (1ll << 99)>(); }
+        ll_max() : long long { return get_ll<170141183460469231731687303715884105727ll>(); }
+        ll_min() : long long { return get_ll<-170141183460469231731687303715884105728ll>(); }
+        ull_max() : unsigned long long { return get_ull<340282366920938463463374607431768211455ull>(); }
+        ull_shifted() : unsigned long long { return get_ull<1ull << 127>(); }
+        negated() : long long { return get_ll<-(1ll << 100)>(); }
+        widened() : long long { return get_ll<(long long)(1ul << 40)>(); }
+        truncated() : long { return get_l<(long)((1ll << 64) + 5ll)>(); }
+        greater() : int { return get_b<((1ll << 100) > (1ll << 99))>(); }
+        equal() : int { return get_b<(1ll << 100) == (1ll << 100)>(); }
+        runtime() : long long { return 1ll << 100; }
+    )SRC");
+    REQUIRE(jit != nullptr);
+    using i128 = __int128;
+    using u128 = unsigned __int128;
+    const i128 one = 1;
+    CHECK(jit->lookup_symbol<i128(*)()>("shifted")() == (one << 100));
+    CHECK(jit->lookup_symbol<i128(*)()>("shifted_top")() == (one << 126));
+    CHECK(jit->lookup_symbol<i128(*)()>("shifted_right")() == 4);
+    CHECK(jit->lookup_symbol<i128(*)()>("sum")() == (one << 100) + (one << 99));
+    CHECK(jit->lookup_symbol<i128(*)()>("ll_max")() == static_cast<i128>(~static_cast<u128>(0) >> 1));
+    CHECK(jit->lookup_symbol<i128(*)()>("ll_min")() == -static_cast<i128>(~static_cast<u128>(0) >> 1) - 1);
+    CHECK(jit->lookup_symbol<u128(*)()>("ull_max")() == ~static_cast<u128>(0));
+    CHECK(jit->lookup_symbol<u128(*)()>("ull_shifted")() == (static_cast<u128>(1) << 127));
+    CHECK(jit->lookup_symbol<i128(*)()>("negated")() == -(one << 100));
+    CHECK(jit->lookup_symbol<i128(*)()>("widened")() == (one << 40));
+    CHECK(jit->lookup_symbol<int64_t(*)()>("truncated")() == 5);
+    CHECK(jit->lookup_symbol<int(*)()>("greater")() == 1);
+    CHECK(jit->lookup_symbol<int(*)()>("equal")() == 1);
+    CHECK(jit->lookup_symbol<i128(*)()>("runtime")() == (one << 100));
+}
+
+TEST_CASE("128-bit literal beyond the long long range is rejected",
+          "[gen][integer-literal][int128][regression]") {
+    CHECK_THROWS_AS(gen_jit_throws("module gen_int_literal_18; f() : long long { return 170141183460469231731687303715884105728ll; }"),
+                    k::log::compiler_error);
+    CHECK_THROWS_AS(gen_jit_throws("module gen_int_literal_19; f() : unsigned long long { return 340282366920938463463374607431768211456ull; }"),
+                    k::log::compiler_error);
+}

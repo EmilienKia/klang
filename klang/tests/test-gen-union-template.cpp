@@ -387,7 +387,7 @@ TEST_CASE("Nested union in a template survives a KDI export/import round-trip",
         main() : int {
             if (gen_union_template_12::make_small(7) != 7) return 1;
             if (gen_union_template_12::make_big(-1) != -1) return 2;
-            if (gen_union_template_12::make_big(1234567890123) != 1234567890123) return 3;
+            if (gen_union_template_12::make_big(1234567890123L) != 1234567890123L) return 3;
             return 0;
         }
     )");

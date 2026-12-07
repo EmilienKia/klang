@@ -2,7 +2,7 @@
 
 [← Index](../index.md) · [Statements](statements.md)
 
-The `break` statement terminates execution of the innermost enclosing loop (`while` or `for`).
+The `break` statement terminates execution of the innermost enclosing loop or `switch`.
 
 ---
 
@@ -21,15 +21,18 @@ BreakStatement:
 ```
 ---
 ## 2. Semantics
-- `break` immediately exits the **innermost** enclosing `while` or `for` loop.
-- Execution continues with the first statement after the loop.
-- In nested loops, only the innermost loop is exited; the outer loop continues normally.
+- `break` immediately exits the **innermost** enclosing loop or switch.
+- Execution continues with the first statement after that loop or switch.
+- In nested loops and switches, only the innermost breakable statement is exited.
 - Code after a `break` in the same block is unreachable.
 ---
 ## 3. Break and local variable destruction
-When a `break` is executed inside a block that has live local variables of struct type with destructors (or owner-typed variables), the destructors are invoked in reverse declaration order **before** control is transferred to the statement after the loop.
+When a `break` exits scopes containing live local variables of struct type with
+destructors (or owner-typed variables), the destructors are invoked in reverse
+declaration order **before** control is transferred past the loop or switch.
 
-Only variables scoped **inside** the loop are destroyed. Variables declared before the loop are not affected.
+Only variables in exited scopes are destroyed. Variables declared outside the exited
+loop or switch are not affected.
 
 ```k
 dtor_count : int;
@@ -53,21 +56,22 @@ test_break_dtor() : int {
 }
 ```
 
-For owner-typed local variables (`T!`), if the owner is still non-null when the `break` is reached, the object is automatically deleted (destructor called + memory freed) before the loop exits.
+For owner-typed local variables (`T!`) in exited scopes, a non-null owned
+object is automatically deleted before the loop or switch exits.
 ---
 ## 4. Restrictions
-- `break` can only appear inside the body of a `while` or `for` loop.
-- Using `break` outside a loop is a **compile-time error** (diagnostic `0x042E`).
+- `break` can only appear inside the body of a loop or switch.
+- Using `break` outside a loop or switch is a **compile-time error** (diagnostic `0x042E`).
 
 ```k
 bad() : int {
-    break;       // ERROR: 'break' can only appear inside a loop body
+    break;       // ERROR: 'break' requires an enclosing loop or switch
     return 0;
 }
 
 bad2(x : int) : int {
     if(x > 0) {
-        break;   // ERROR: 'break' can only appear inside a loop body
+        break;   // ERROR: 'break' requires an enclosing loop or switch
     }
     return 0;
 }
@@ -125,5 +129,5 @@ nested_break(n : int) : int {
 // nested_break(5) = 5 * 3 = 15  (inner loop runs at most 3 iterations)
 ```
 ---
-*See also:* [Statements](statements.md) · [While Statement](while.md) · [For Statement](for.md) · [Continue Statement](continue.md) · [Return Statement](return.md)
+*See also:* [Statements](statements.md) · [While Statement](while.md) · [For Statement](for.md) · [Switch Statement](switch.md) · [Continue Statement](continue.md) · [Return Statement](return.md)
 

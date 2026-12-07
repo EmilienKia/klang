@@ -379,6 +379,8 @@ public:
     virtual std::shared_ptr<variable_definition> append_variable(const std::string& name, bool is_static = false, bool is_thread_local = false);
     virtual std::shared_ptr<variable_definition> get_variable(const std::string& name) const;
     virtual bool rename_variable(const std::string& old_name, const std::string& new_name);
+    /** Remove the variable registered under the name, only when it is the given definition. */
+    bool erase_variable_if(const std::string& name, const std::shared_ptr<variable_definition>& var);
 
     typedef std::map<std::string, std::shared_ptr<variable_definition>> variable_map_t;
         

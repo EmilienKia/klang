@@ -91,7 +91,7 @@ void type_reference_resolver::visit_constructor_invocation_expression(constructo
         if (expr.empty()) {
             // Default construction: use the default entry value
             auto def_entry = en->get_default_entry();
-            auto val = value_expression::from_value(static_cast<long long>(def_entry.value));
+            auto val = value_expression::from_value(static_cast<k::int128_t>(def_entry.value));
             val->set_type(et);
             expr.arguments({val});
         } else if (expr.size() == 1) {
@@ -105,7 +105,7 @@ void type_reference_resolver::visit_constructor_invocation_expression(constructo
                 auto entry_name = sym->get_name().back();
                 auto entry = en->get_entry_by_name(entry_name);
                 if (entry.has_value()) {
-                    auto val = value_expression::from_value(static_cast<long long>(entry->value));
+                    auto val = value_expression::from_value(static_cast<k::int128_t>(entry->value));
                     val->set_type(et);
                     expr.assign_argument(0, val);
                 } else {

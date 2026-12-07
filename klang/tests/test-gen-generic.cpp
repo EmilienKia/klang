@@ -542,6 +542,24 @@ TEST_CASE("Validator: member access on a non-erased value inside a generic body 
     REQUIRE(comp);
 }
 
+TEST_CASE("Validator: switch header variables do not leak into the enclosing scope",
+          "[validator][generic][switch][cond-var]") {
+    // The erased 'p' declared in the switch header must not shadow the concrete outer 'p' afterwards.
+    auto comp = compile_model(R"K(
+        module gen_generic_08g;
+
+        struct Counter { public n : int = 0; }
+        generic<class T> get(v : T*) : int {
+            p : Counter;
+            switch(p : T* = v) {
+                default: break;
+            }
+            return p.n;
+        }
+    )K");
+    REQUIRE(comp);
+}
+
 TEST_CASE("Validator: value param in generic declaration rejected at parse time", "[validator][generic][error]") {
     test_logger log;
     k::source src{"generic<typename T, unsigned int N> struct Bad {}"};

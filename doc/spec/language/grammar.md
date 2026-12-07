@@ -39,7 +39,7 @@ Grammar notation used here:
     `static` `const` `abstract` `final` `override`
     `public` `protected` `private`
     `this` `return`
-    `if` `else` `while` `for` `break` `continue`
+    `if` `else` `while` `for` `switch` `case` `break` `continue`
     `new` `delete` `default` `enum` `union`
     `operator` `annotation`
     `template` `typename` `generic`
@@ -56,7 +56,7 @@ Grammar notation used here:
     | `'0b'` BinaryDigit {{ BinaryDigit }} `[` [IntegerSuffix](#integersuffix) `]`
 <a id="integersuffix"></a>**IntegerSuffix:**
     *(one of)*
-    `u` `l` `ul` `lu` `s` `b`
+    `i` `u` `ui` `l` `l64` `ul` `ul64` `ll` `l128` `ull` `ul128` `s` `us` `b` `ub`
 <a id="floatliteral"></a>**FloatLiteral:**
     FloatContent `[` [FloatSuffix](#floatsuffix) `]`
 <a id="floatsuffix"></a>**FloatSuffix:**
@@ -246,7 +246,8 @@ Grammar notation used here:
     [TypeSpec](#typespec) {{ `','` [TypeSpec](#typespec) }}
 *Full description:* [Function References](functions/function_references.md)
 <a id="fundamentaltypespec"></a>**FundamentalTypeSpec:**
-    `[` `'unsigned'` `]` `(` `'byte'` | `'char'` | `'short'` | `'int'` | `'long'` | `'float'` | `'double'` `)`
+    `'char'`
+    | `[` `'unsigned'` `]` `(` `'byte'` | `'short'` | `'int'` | `'long'` | `'float'` | `'double'` `)`
     | `'bool'`
 <a id="typesuffix"></a>**TypeSuffix:**
     `'['` `[` [IntegerLiteral](#integerliteral) `]` `']'`     -- array (sized or unsized)
@@ -303,9 +304,13 @@ See [Types — §9.7](basic/types.md#97-arrays-of-indirection-types).*
     [BlockStatement](#blockstatement)
     | [ReturnStatement](#returnstatement)
     | [BreakStatement](#breakstatement)
+    | [ContinueStatement](#continuestatement)
     | [IfElseStatement](#ifelsestatement)
     | [WhileStatement](#whilestatement)
     | [ForStatement](#forstatement)
+    | [SwitchStatement](#switchstatement)
+    | [CaseStatement](#casestatement)
+    | [DefaultStatement](#defaultstatement)
     | [ThrowStatement](#throwstatement)
     | [TryCatchStatement](#trycatchstatement)
     | [UsingDecl](#usingdecl)
@@ -317,6 +322,8 @@ See [Types — §9.7](basic/types.md#97-arrays-of-indirection-types).*
     `'return'` `[` [Expression](#expression) `]` `';'`
 <a id="breakstatement"></a>**BreakStatement:**
     `'break'` `';'`
+<a id="continuestatement"></a>**ContinueStatement:**
+    `'continue'` `';'`
 <a id="ifelsestatement"></a>**IfElseStatement:**
     `'if'` `'('` [Expression](#expression) `')'` [Statement](#statement) `[` `'else'` [Statement](#statement) `]`
     | `'if'` `'('` [IfCondVarDecl](#ifcondvardecl) `')'` [Statement](#statement) `[` `'else'` [Statement](#statement) `]`
@@ -336,6 +343,18 @@ See [Types — §9.7](basic/types.md#97-arrays-of-indirection-types).*
     `'for'` `'('` `[` [ForInit](#forinit) `]` `';'` `[` [Expression](#expression) `]` `';'` `[` [Expression](#expression) `]` `')'` [Statement](#statement)
 <a id="forinit"></a>**ForInit:**
     {{ [Specifier](#specifier) }} [Identifier](#identifier) `':'` [TypeSpec](#typespec) `[` [Initialiser](#initialiser) `]`
+<a id="switchstatement"></a>**SwitchStatement:**
+    `'switch'` `'('` [Expression](#expression) `')'` [Statement](#statement)
+    | `'switch'` `'('` [IfCondVarDeclList](#ifcondvardecllist) `';'` [Expression](#expression) `')'` [Statement](#statement)
+    | `'switch'` `'('` [IfCondVarDeclList](#ifcondvardecllist) `')'` [Statement](#statement)
+<a id="casestatement"></a>**CaseStatement:**
+    `'case'` [CaseLabel](#caselabel) `':'` [Statement](#statement)
+    | `'case'` [Identifier](#identifier) `':'` [TypeSpec](#typespec) `':'` [Statement](#statement)
+<a id="caselabel"></a>**CaseLabel:**
+    [TypeSpec](#typespec)
+    | [ConditionalExpr](#conditionalexpr)
+<a id="defaultstatement"></a>**DefaultStatement:**
+    `'default'` `':'` [Statement](#statement)
 <a id="expressionstatement"></a>**ExpressionStatement:**
     `[` [Expression](#expression) `]` `';'`
 <a id="throwstatement"></a>**ThrowStatement:**
@@ -344,7 +363,7 @@ See [Types — §9.7](basic/types.md#97-arrays-of-indirection-types).*
     `'try'` [BlockStatement](#blockstatement) {{ [CatchClause](#catchclause) }}
 <a id="catchclause"></a>**CatchClause:**
     `'catch'` `'('` `[` `'const'` `]` [Identifier](#identifier) `':'` [TypeSpec](#typespec) `')'` [BlockStatement](#blockstatement)
-*Full description of each:* [If](statements/if.md) - [While](statements/while.md) - [For](statements/for.md) - [Return](statements/return.md) - [Break](statements/break.md) - [Exception Handling](statements/exceptions.md)
+*Full description of each:* [If](statements/if.md) - [While](statements/while.md) - [For](statements/for.md) - [Switch](statements/switch.md) - [Return](statements/return.md) - [Break](statements/break.md) - [Exception Handling](statements/exceptions.md)
 ### Expressions
 *Full description:* [Expressions](expressions/expressions.md)
 <a id="expression"></a>**Expression:**

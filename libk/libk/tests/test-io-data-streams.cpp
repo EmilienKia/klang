@@ -181,7 +181,7 @@ TEST_CASE("DataStream round-trip long", "[libk][io][data]") {
         test_long() : int {
             baos : k::io::ArrayOutputStream<byte>;
             dos : k::io::DataOutputStream(&baos);
-            dos.writeLong(1234567890123);
+            dos.writeLong(1234567890123L);
             dos.writeLong(-1);
 
             arr : byte[]* = baos.toArray();
@@ -190,7 +190,7 @@ TEST_CASE("DataStream round-trip long", "[libk][io][data]") {
 
             v0 : long = dis.readLong().getResultOr((long) 0);
             v1 : long = dis.readLong().getResultOr((long) 0);
-            if (v0 != 1234567890123) return 1;
+            if (v0 != 1234567890123L) return 1;
             if (v1 != -1) return 2;
             return 0;
         }
@@ -365,7 +365,7 @@ TEST_CASE("DataStream mixed primitives round-trip", "[libk][io][data]") {
             dos.writeByte((byte) 42);
             dos.writeShort((short) 1000);
             dos.writeInt(123456);
-            dos.writeLong(9876543210);
+            dos.writeLong(9876543210L);
 
             arr : byte[]* = baos.toArray();
             bais : k::io::ArrayInputStream<byte>(arr, baos.size());
@@ -381,7 +381,7 @@ TEST_CASE("DataStream mixed primitives round-trip", "[libk][io][data]") {
             if (vByte != (byte) 42) return 2;
             if (vShort != (short) 1000) return 3;
             if (vInt != 123456) return 4;
-            if (vLong != 9876543210) return 5;
+            if (vLong != 9876543210L) return 5;
             return 0;
         }
     )SRC");

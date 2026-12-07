@@ -49,6 +49,9 @@ protected:
     /** Aggregates whose inherited layout or vtable is still being constructed. */
     std::unordered_set<aggregate*> _resolving_aggregates;
 
+    /** True while visiting a case label name that may also denote a type (decided by the type pass). */
+    bool _defer_unresolved_symbols = false;
+
 public:
     symbol_resolver(k::log::logger& logger, std::shared_ptr<context> context, unit& unit) :
     k::log::logger_relay(logger),
@@ -167,6 +170,9 @@ protected:
     void visit_catch_clause(catch_clause&) override;
     void visit_if_else_statement(if_else_statement&) override;
     void visit_while_statement(while_statement&) override;
+    void visit_switch_statement(switch_statement&) override;
+    void visit_case_statement(case_statement&) override;
+    void visit_default_statement(default_statement&) override;
     void visit_for_statement(for_statement&) override;
     void visit_foreach_statement(foreach_statement&) override;
     void visit_expression_statement(expression_statement&) override;
