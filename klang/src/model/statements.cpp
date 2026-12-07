@@ -302,6 +302,29 @@ void for_statement::on_variable_defined(std::shared_ptr<variable_definition> var
 //
 // Foreach statement
 //
+std::shared_ptr<expression> switch_statement::get_source_selector_expr() const {
+    return _owner_var && _owner_var->get_init_expr() ? _owner_var->get_init_expr() : _selector_expr;
+}
+
+std::shared_ptr<variable_holder> switch_statement::get_variable_holder() {
+    return shared_as<variable_holder>();
+}
+
+std::shared_ptr<const variable_holder> switch_statement::get_variable_holder() const {
+    return shared_as<const variable_holder>();
+}
+
+std::shared_ptr<variable_definition> switch_statement::do_create_variable(const std::string &name, bool is_static, bool is_thread_local) {
+    if (is_static || is_thread_local) {
+        std::clog << "A switch hidden variable cannot be declared static or threadlocal : " << name << ", ignore it" << std::endl;
+    }
+    return std::shared_ptr<variable_definition>(variable_statement::make_shared(shared_as<statement>(), name));
+}
+
+void switch_statement::on_variable_defined(std::shared_ptr<variable_definition> var) {
+    _owner_var = std::dynamic_pointer_cast<variable_statement>(var);
+}
+
 void foreach_statement::accept(model_visitor &visitor) {
     visitor.visit_foreach_statement(*this);
 }

@@ -49,6 +49,9 @@ protected:
     /** Aggregates whose inherited layout or vtable is still being constructed. */
     std::unordered_set<aggregate*> _resolving_aggregates;
 
+    /** True while visiting a case label name that may also denote a type (decided by the type pass). */
+    bool _defer_unresolved_symbols = false;
+
 public:
     symbol_resolver(k::log::logger& logger, std::shared_ptr<context> context, unit& unit) :
     k::log::logger_relay(logger),

@@ -647,7 +647,7 @@ Init variable scoped to the loop. Omitted condition = infinite loop.
 
 ```
 'switch' '(' Expression ')' Statement
-'case' ConstantExpression ':' Statement
+'case' ( TypeSpec | ConstantExpression ) ':' Statement
 'default' ':' Statement
 ```
 
@@ -656,6 +656,25 @@ The selector is evaluated once. Its value selects a matching integral constant
 labels unless interrupted. If no label matches and there is no default, execution
 continues after the switch. Labels do not introduce scopes. A switch may have
 at most one default, and case values must be distinct after conversion.
+
+A `case null:` label matches a null nullable pointer or view selector in source
+order; duplicate `null` labels are an error, and no other non-integral value
+labels are permitted.
+
+A `case` label may also be a type: `case T:` is equivalent to `case T&:`, and
+`case T*:`, `case T?:`, `case T+:` must be explicit. Type labels follow normal
+cast compatibility (no object is constructed), respect nullability and
+`const`/mutability (a nullable selector can match a non-null label when its
+runtime value is non-null and cast-compatible; a null value matches only a
+nullable label or `null`, and a label that would drop `const` never matches),
+and bind no variable. Unions, arrays, primitives and owners match by identical
+type only, owners are never moved, and a temporary owner selector lives until
+the switch ends. Type and value labels may be mixed;
+the first matching label in source order wins and `default` applies only when
+none matches. A name that resolves to a value
+(including an enum entry) is a value label; otherwise, if it resolves to a type,
+it is a type label; if it resolves to neither, it is an error. See
+[switch.md](statements/switch.md).
 
 ### 9.8 Return
 

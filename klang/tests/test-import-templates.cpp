@@ -48,6 +48,7 @@
 #include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
+#include <fstream>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -263,6 +264,75 @@ TEST_CASE("Imported function template keeps switch labels with a labeled local v
     auto test = jit->lookup_symbol<int(*)()>("test");
     REQUIRE(test);
     CHECK(test() == 7 * 1000000 + 21 * 10000 + 21 * 100 + 0);
+}
+
+TEST_CASE("Imported function template keeps type case labels and case null",
+          "[import][template][switch][regression]") {
+    auto lib = compile_model(R"K(
+        module imported_switch_type_template;
+
+        template<typename B, typename T>
+        classify(p : B*) : int {
+            switch(p) {
+                case null: return 1;
+                case T*: return 2;
+                case B*: return 3;
+                default: return 4;
+            }
+        }
+    )K");
+    REQUIRE(lib);
+    k::model::kdi_builder builder(*lib->get_context_for_test());
+    lib->get_unit()->accept(builder);
+    auto file = builder.take();
+    auto path = fs::current_path() / "imported_switch_type_template.kdi";
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove(path, ec); }
+    } cleanup{path};
+    REQUIRE(kdi::kdi_write_cbor_file(file, path.string()));
+
+    // The template recipe is exported as source emitted by k_source_emitter.
+    {
+        std::ifstream in(path, std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(bytes.find("case null") != std::string::npos);
+        CHECK(bytes.find("case T*") != std::string::npos);
+    }
+
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_explicit_path("imported_switch_type_template", path);
+    auto comp = k::compiler::create();
+    comp->set_file_resolver(resolver);
+    comp->parse_source("imported_switch_type_template_consumer.k", R"K(
+        module imported_switch_type_template_consumer;
+        import imported_switch_type_template;
+
+        class Base { public Base() {} public dummy() : int { return 0; } }
+        class Derived : public Base { public Derived() : Base() {} }
+        class Other { public Other() {} public dummy() : int { return 0; } }
+
+        test() : int {
+            d : Derived! = new Derived();
+            b : Base! = new Base();
+            pd : Base* = d;
+            pb : Base* = b;
+            pn : Base*;
+            return classify<Base, Derived>(pn) * 1000 + classify<Base, Derived>(pd) * 100
+                 + classify<Base, Derived>(pb) * 10 + classify<Base, Other>(pd);
+        }
+    )K", false, false);
+    REQUIRE_FALSE(comp->has_compilation_error());
+    std::string load_error;
+    REQUIRE_FALSE(llvm::sys::DynamicLibrary::LoadLibraryPermanently(
+        (std::string(KLANG_STDLIB_LIB_DIR) + "/libk.so").c_str(), &load_error));
+    INFO(load_error);
+    auto jit = comp->to_jit();
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test);
+    // null, matching T, Base only after a failed downcast, unrelated T skipped.
+    CHECK(test() == 1000 + 200 + 30 + 3);
 }
 
 TEST_CASE("import template return prvalues adopt resources and clean intermediate getters",

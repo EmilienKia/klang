@@ -244,7 +244,7 @@ void symbol_resolver::visit_symbol_expression(symbol_expression& symbol)
                 is_function_callee = (parent_invoc->callee_expr().get() == &symbol);
             }
             bool is_ctor_arg = std::dynamic_pointer_cast<constructor_invocation_expression>(parent_expr) != nullptr;
-            if (!is_function_callee && !is_ctor_arg) {
+            if (!is_function_callee && !is_ctor_arg && !_defer_unresolved_symbols) {
                 throw_error(static_cast<unsigned int>(k::diag::symbol_diag::ERR_UNRESOLVED_IDENTIFIER), symbol.first_lexeme(),
                     "Undefined symbol '{}': no variable, parameter or function with this name is visible in the current scope",
                     {symbol.get_name().to_string()});

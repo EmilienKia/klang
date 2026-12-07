@@ -435,7 +435,7 @@ public:
 
     void visit_switch_statement(switch_statement& stmt) override {
         prefix() << "switch ( ";
-        if(auto sel = stmt.get_selector_expr()) {
+        if(auto sel = stmt.get_source_selector_expr()) {
             sel->accept(*this);
         }
         _stm << " ) " << std::endl;
@@ -447,6 +447,8 @@ public:
         prefix() << "case ";
         if(auto val = stmt.get_value_expr()) {
             val->accept(*this);
+        } else if(auto label_type = stmt.get_label_type()) {
+            _stm << label_type->to_string();
         }
         _stm << " :" << std::endl;
         auto pf = prefix_inc();

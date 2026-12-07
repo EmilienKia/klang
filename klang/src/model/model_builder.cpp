@@ -2482,8 +2482,12 @@ namespace k::model {
         if(_expr) {
             case_stmt->set_value_expr(_expr);
             _expr.reset();
-        } else {
-            throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_CASE_LABEL_NEEDS_VALUE), stmt.case_kw, "'case' label requires a constant expression: 'case value: ...'");
+        }
+        if(stmt.type_spec) {
+            case_stmt->set_label_type(from_type_specifier(*stmt.type_spec));
+        }
+        if(!case_stmt->get_value_expr() && !case_stmt->get_label_type()) {
+            throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_CASE_LABEL_NEEDS_VALUE), stmt.case_kw, "'case' label requires a constant expression or a type: 'case value: ...' or 'case Type: ...'");
         }
 
         _stmt.reset();

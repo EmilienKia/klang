@@ -691,6 +691,11 @@ protected:
     void visit_while_statement(while_statement&) override;
     void visit_switch_statement(switch_statement&) override;
     void visit_case_statement(case_statement&) override;
+    /** Resolve the declared type of a type case label. */
+    void resolve_case_label_type(case_statement& label, bool bare_name);
+    /** Check each type label of a switch against the selector type and record how it is tested. */
+    void classify_switch_type_labels(switch_statement& sw, const std::shared_ptr<type>& selector_type,
+                                     const lex::any_lexeme& selector_lexeme);
     void visit_default_statement(default_statement&) override;
     void visit_for_statement(for_statement&) override;
     void visit_foreach_statement(foreach_statement&) override;

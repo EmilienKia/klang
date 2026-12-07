@@ -1049,6 +1049,17 @@ protected:
      */
     void emit_alloc_null_check(llvm::Value* alloc_result, const std::string& label);
 
+    /** Call the runtime RTTI cast helper; the result is null when the dynamic type does not match. */
+    llvm::Value* emit_rtti_adjust_call(std::shared_ptr<struct_type> src_st_type,
+                                       std::shared_ptr<struct_type> tgt_st_type,
+                                       llvm::Value* base_raw,
+                                       const lex::opt_any_lexeme& lexeme);
+
+    /** Emit the run-time test of a switch type label (i1: the selector matches the label type). */
+    llvm::Value* emit_case_type_test(const case_statement::type_match& match,
+                                     llvm::Value* selector_value,
+                                     const lex::opt_any_lexeme& lexeme);
+
     /** Emit RTTI-based dynamic cast IR for a cast_expression whose types require it. */
     void emit_dynamic_cast(cast_expression& expr,
                            std::shared_ptr<struct_type> src_st_type,

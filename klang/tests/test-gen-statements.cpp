@@ -1804,3 +1804,898 @@ TEST_CASE("Switch: labeled variable declarations in a template function body", "
     CHECK(test_fn() == 21 + 21 + 7 + 101 + 101 + 7);
     CHECK(dtors() == 2);
 }
+
+//
+// Switch type cases
+//
+
+TEST_CASE("Switch type cases: mixed labels, source order, nullability and dynamic casts", "[gen][switch][switch-type]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_type_01;
+
+        class Base {
+            public val : int;
+            public Base() : val(0) {}
+            public dummy() : int { return 0; }
+        }
+        class DerivedA : public Base { public DerivedA() : Base() {} }
+        class DerivedB : public Base { public DerivedB() : Base() {} }
+        class Other { public Other() {} }
+
+        // Most specific type first, bare name is the reference reading.
+        by_ptr(p : Base*) : int {
+            switch(p) {
+                case DerivedA*: return 1;
+                case DerivedB*: return 2;
+                case Base*: return 3;
+                default: return 4;
+            }
+        }
+        // Null selector: nothing but a nullable label matches.
+        nullable_last(p : Base*) : int {
+            switch(p) {
+                case DerivedA+: return 1;
+                case Base+: return 2;
+                case Base*: return 3;
+                default: return 4;
+            }
+        }
+        by_ref(b : Base&) : int {
+            switch(b) {
+                case DerivedA: return 1;
+                case DerivedB&: return 2;
+                case Base: return 3;
+            }
+            return 9;
+        }
+        // Source order wins over specificity: Base matches everything first.
+        ordered(p : Base*) : int {
+            switch(p) {
+                case Base*: return 1;
+                case DerivedA*: return 2;
+                default: return 3;
+            }
+        }
+        test_a() : int { a : DerivedA(); p : Base* = &a; r : Base& = a; return by_ptr(p) * 10 + by_ref(r); }
+        test_b() : int { b : DerivedB(); p : Base* = &b; r : Base& = b; return by_ptr(p) * 10 + by_ref(r); }
+        test_base() : int { b : Base(); p : Base* = &b; return by_ptr(p) * 10 + by_ref(b); }
+        test_null() : int { return by_ptr(null) * 10 + nullable_last(null); }
+        test_nonnull() : int { b : DerivedA(); p : Base* = &b; return nullable_last(p); }
+        test_order() : int { a : DerivedA(); p : Base* = &a; return ordered(p) * 10 + ordered(null); }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)()>("test_a")() == 11);
+    CHECK(jit->lookup_symbol<int(*)()>("test_b")() == 22);
+    CHECK(jit->lookup_symbol<int(*)()>("test_base")() == 33);
+    CHECK(jit->lookup_symbol<int(*)()>("test_null")() == 13);
+    CHECK(jit->lookup_symbol<int(*)()>("test_nonnull")() == 1);
+    CHECK(jit->lookup_symbol<int(*)()>("test_order")() == 11);
+}
+
+TEST_CASE("Switch type cases: value cases, evaluation, fallthrough, break and nesting", "[gen][switch][switch-type]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_type_02;
+
+        calls : int = 0;
+
+        class Base { public Base() {} public dummy() : int { return 0; } }
+        class Derived : public Base { public Derived() : Base() {} }
+        class Sibling : public Base { public Sibling() : Base() {} }
+        enum Kind { A; B; }
+
+        keep(p : Base*) : Base* { ++calls; return p; }
+
+        // The selector is evaluated once, labels fall through and break leaves the switch.
+        flow(p : Base*) : int {
+            r : int = 0;
+            switch(keep(p)) {
+                case Sibling*: r += 1;
+                case Derived*: r += 10;
+                    break;
+                case Base*: r += 100;
+                default: r += 1000;
+            }
+            return r;
+        }
+        // A nested switch with an integral selector inside a type case.
+        nested(p : Base*, x : int) : int {
+            switch(p) {
+                case Derived*:
+                    switch(x) {
+                        case 1: return 11;
+                        case 2: return 12;
+                    }
+                    return 10;
+                case Base*: return 20;
+            }
+            return 0;
+        }
+        // Enum constants and enum types are told apart by what the name resolves to.
+        kinds(k : Kind) : int {
+            switch(k) {
+                case Kind::A: return 1;
+                case Kind: return 2;
+            }
+            return 0;
+        }
+        test_flow() : int {
+            d : Derived(); s : Sibling();
+            pd : Base* = &d; ps : Base* = &s;
+            return flow(pd) + flow(ps) * 1000 + flow(null) * 100000;
+        }
+        test_calls() : int { calls = 0; d : Derived(); pd : Base* = &d; flow(pd); flow(null); return calls; }
+        test_nested() : int { d : Derived(); b : Base(); pd : Base* = &d; pb : Base* = &b; return nested(pd, 2) * 1000 + nested(pd, 3) * 100 + nested(pb, 1) + nested(null, 1); }
+        test_kinds() : int { return kinds(Kind::A) * 10 + kinds(Kind::B); }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)()>("test_flow")() == 10 + 11 * 1000 + 11 * 100000);
+    CHECK(jit->lookup_symbol<int(*)()>("test_calls")() == 2);
+    CHECK(jit->lookup_symbol<int(*)()>("test_nested")() == 12 * 1000 + 10 * 100 + 20 + 11);
+    CHECK(jit->lookup_symbol<int(*)()>("test_kinds")() == 12);
+}
+
+TEST_CASE("Switch type cases: constness, interfaces and templates", "[gen][switch][switch-type]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_type_03;
+
+        interface Shape { area() : int; }
+        interface Named { id() : int; }
+        class Square : Shape, Named {
+            public Square() {}
+            override area() : int { return 4; }
+            override id() : int { return 7; }
+        }
+        class Circle : Shape {
+            public Circle() {}
+            override area() : int { return 3; }
+        }
+
+        // Interface cross-cast uses the dynamic object.
+        cross(s : Shape*) : int {
+            switch(s) {
+                case Named*: return 1;
+                case Circle*: return 2;
+                default: return 3;
+            }
+        }
+        // A const selector can be matched by const labels.
+        const_labels(s : const Shape*) : int {
+            switch(s) {
+                case const Square*: return 1;
+                case const Shape*: return 2;
+            }
+            return 0;
+        }
+        template<typename T>
+        is_a(s : Shape*) : int {
+            switch(s) {
+                case T*: return 1;
+                default: return 0;
+            }
+        }
+        test_cross() : int {
+            q : Square(); c : Circle();
+            pq : Shape* = &q; pc : Shape* = &c;
+            return cross(pq) * 100 + cross(pc) * 10 + cross(null);
+        }
+        test_const() : int { q : Square(); c : Circle(); pq : const Shape* = &q; pc : const Shape* = &c; return const_labels(pq) * 10 + const_labels(pc); }
+        test_template() : int {
+            q : Square(); c : Circle();
+            pq : Shape* = &q; pc : Shape* = &c;
+            return is_a<Square>(pq) * 100 + is_a<Square>(pc) * 10 + is_a<Circle>(pc);
+        }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)()>("test_cross")() == 100 + 20 + 1);
+    CHECK(jit->lookup_symbol<int(*)()>("test_const")() == 12);
+    CHECK(jit->lookup_symbol<int(*)()>("test_template")() == 101);
+}
+
+TEST_CASE("Switch type cases: diagnostics", "[gen][switch][switch-type]") {
+    SECTION("Case null with a non-nullable selector") {
+        expect_switch_diag(R"SRC(
+            module gen_switch_type_err_02;
+            class A { public A() {} public f() : int { return 0; } }
+            t(p : A+) : int { switch(p) { case null: return 1; } return 0; }
+            )SRC", k::diag::statement_diag::ERR_SWITCH_SELECTOR_NOT_INTEGRAL);
+    }
+    SECTION("Duplicate case null") {
+        expect_switch_diag(R"SRC(
+            module gen_switch_type_err_06;
+            class A { public A() {} public f() : int { return 0; } }
+            t(p : A*) : int { switch(p) { case null: return 1; case null: return 2; } return 0; }
+            )SRC", k::diag::statement_diag::ERR_CASE_DUPLICATE_VALUE);
+    }
+    SECTION("Unknown bare name keeps the unresolved identifier diagnostic") {
+        expect_switch_diag(R"SRC(
+            module gen_switch_type_err_03;
+            class A { public A() {} public f() : int { return 0; } }
+            t(p : A*) : int { switch(p) { case Missing: return 1; } return 0; }
+            )SRC", k::diag::symbol_diag::ERR_UNRESOLVED_IDENTIFIER);
+    }
+    SECTION("Unknown type with an addresser") {
+        expect_switch_diag(R"SRC(
+            module gen_switch_type_err_07;
+            class A { public A() {} public f() : int { return 0; } }
+            t(p : A*) : int { switch(p) { case Missing*: return 1; } return 0; }
+            )SRC", k::diag::statement_diag::ERR_CASE_TYPE_UNRESOLVED);
+    }
+    SECTION("Value case with a class selector") {
+        expect_switch_diag(R"SRC(
+            module gen_switch_type_err_04;
+            class A { public A() {} public f() : int { return 0; } }
+            t(p : A*) : int { switch(p) { case A*: return 1; case 2: return 2; } return 0; }
+            )SRC", k::diag::statement_diag::ERR_SWITCH_SELECTOR_NOT_INTEGRAL);
+    }
+}
+
+TEST_CASE("Switch type cases: case null, const never matching, struct values and T versus T&", "[gen][switch][switch-type]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_type_04;
+
+        class Base { public Base() {} public dummy() : int { return 0; } }
+        class Derived : public Base { public Derived() : Base() {} }
+
+        make() : Derived { return Derived(); }
+        make_base() : Base { return Base(); }
+
+        // 'case null' mixes with type labels in source order.
+        with_null(p : Base*) : int {
+            switch(p) {
+                case null: return 1;
+                case Derived*: return 2;
+                case Base*: return 3;
+            }
+            return 0;
+        }
+        null_after(p : Base*) : int {
+            switch(p) {
+                case Derived&: return 2;
+                case null: return 1;
+                default: return 3;
+            }
+        }
+        null_view(p : Base?) : int {
+            switch(p) { case null: return 1; case Base: return 2; }
+            return 0;
+        }
+        // A const selector never matches a non-const label, whatever the dynamic type.
+        const_sel(p : const Base*) : int {
+            switch(p) {
+                case Derived*: return 1;
+                case const Derived*: return 2;
+                default: return 3;
+            }
+        }
+        // A non-const selector matches const labels.
+        nonconst_sel(p : Base*) : int {
+            switch(p) {
+                case const Derived*: return 1;
+                default: return 2;
+            }
+        }
+        // Struct variables are matched through references; a value never matches a derived label.
+        by_var(d : Derived&) : int {
+            switch(d) {
+                case Base: return 1;
+            }
+            return 0;
+        }
+        by_value() : int {
+            switch(make()) {
+                case Derived: return 1;
+                case Base: return 2;
+            }
+            return 0;
+        }
+        by_base_rvalue() : int {
+            switch(make_base()) {
+                case Derived: return 1;
+                case Base: return 2;
+            }
+            return 0;
+        }
+        by_base_value() : int {
+            b : Base();
+            switch(b) {
+                case Derived: return 1;
+                case Base: return 2;
+            }
+            return 0;
+        }
+        // 'case T' and 'case T&' are the same test.
+        same_ref(p : Base*) : int {
+            switch(p) {
+                case Derived: return 1;
+                case Derived&: return 2;
+                default: return 3;
+            }
+        }
+        test_null() : int { d : Derived(); p : Base* = &d; return with_null(null) * 100 + with_null(p) * 10 + null_after(null); }
+        test_null_after() : int { d : Derived(); p : Base* = &d; return null_after(p) * 10 + null_after(null); }
+        test_view() : int { d : Derived(); v : Base? = &d; n : Base? = null; return null_view(v) * 10 + null_view(n); }
+        test_const() : int { d : Derived(); cp : const Base* = &d; p : Base* = &d; return const_sel(cp) * 10 + nonconst_sel(p); }
+        test_var() : int { d : Derived(); return by_var(d); }
+        test_value() : int { return by_value() * 100 + by_base_rvalue() * 10 + by_base_value(); }
+        test_same() : int { d : Derived(); b : Base(); pd : Base* = &d; pb : Base* = &b; return same_ref(pd) * 10 + same_ref(pb); }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)()>("test_null")() == 100 + 20 + 1);
+    CHECK(jit->lookup_symbol<int(*)()>("test_null_after")() == 21);
+    CHECK(jit->lookup_symbol<int(*)()>("test_view")() == 21);
+    CHECK(jit->lookup_symbol<int(*)()>("test_const")() == 21);
+    CHECK(jit->lookup_symbol<int(*)()>("test_var")() == 1);
+    CHECK(jit->lookup_symbol<int(*)()>("test_value")() == 122);
+    CHECK(jit->lookup_symbol<int(*)()>("test_same")() == 13);
+}
+
+TEST_CASE("Switch type cases: castless types never match, default placement and single evaluation", "[gen][switch][switch-type]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_type_05;
+
+        calls : int = 0;
+
+        class A { public A() {} public f() : int { return 0; } }
+        class B { public B() {} }
+        class Child : public A { public Child() : A() {} }
+
+        pick() : A* { ++calls; return null; }
+
+        // Unrelated classes and different primitive types are plain non-matches.
+        unrelated(p : A*) : int {
+            switch(p) {
+                case B*: return 1;
+                case B: return 2;
+                default: return 3;
+            }
+        }
+        // No numeric conversion is applied by a type test; the integral value labels still apply.
+        primitives(x : int) : int {
+            switch(x) {
+                case long: return 1;
+                case float: return 2;
+                case A: return 3;
+                case 5: return 5;
+                case int: return 4;
+            }
+            return 0;
+        }
+        // A default placed first only applies when nothing else matches.
+        default_first(p : A*) : int {
+            switch(p) {
+                default: return 9;
+                case B*: return 1;
+                case Child*: return 2;
+            }
+            return 0;
+        }
+        // The selector expression is evaluated exactly once whatever the number of labels.
+        once() : int {
+            switch(pick()) {
+                case B*: return 1;
+                case Child*: return 2;
+                case A+: return 3;
+                case null: return 4;
+            }
+            return 0;
+        }
+        test_unrelated() : int { a : A(); p : A* = &a; return unrelated(p); }
+        test_primitives() : int { return primitives(5) * 10 + primitives(6); }
+        test_default() : int { a : A(); c : Child(); pa : A* = &a; pc : A* = &c; return default_first(pa) * 100 + default_first(pc) * 10 + default_first(null); }
+        test_once() : int { calls = 0; r : int = once(); return r * 10 + calls; }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)()>("test_unrelated")() == 3);
+    CHECK(jit->lookup_symbol<int(*)()>("test_primitives")() == 54);
+    CHECK(jit->lookup_symbol<int(*)()>("test_default")() == 900 + 20 + 2);
+    CHECK(jit->lookup_symbol<int(*)()>("test_once")() == 2 * 10 + 1);
+}
+
+TEST_CASE("Switch type cases: a null selector only matches nullable labels it can be cast to", "[gen][switch][switch-type]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_type_06;
+
+        class A { public A() {} public f() : int { return 0; } }
+        class B { public B() {} }
+        class Child : public A { public Child() : A() {} }
+
+        // Unrelated label first: the null selector skips it and reaches the compatible one.
+        unrelated_first(p : A*) : int {
+            switch(p) {
+                case B*: return 1;
+                case B?: return 2;
+                case Child*: return 3;
+                default: return 4;
+            }
+        }
+        unrelated_only(p : A*) : int {
+            switch(p) {
+                case B*: return 1;
+                case B?: return 2;
+                default: return 4;
+            }
+        }
+        // A const selector is never cast to a non-const label, null or not.
+        const_null(p : const A*) : int {
+            switch(p) {
+                case A*: return 1;
+                case Child*: return 2;
+                case const Child*: return 3;
+                default: return 4;
+            }
+        }
+        const_null_ok(p : const A*) : int {
+            switch(p) {
+                case const A*: return 1;
+                default: return 4;
+            }
+        }
+        // A non-const null selector can be cast to a const label.
+        nonconst_null(p : A*) : int {
+            switch(p) {
+                case const A*: return 1;
+                default: return 4;
+            }
+        }
+        test_first() : int { return unrelated_first(null); }
+        test_only() : int { return unrelated_only(null); }
+        test_const() : int { return const_null(null) * 100 + const_null_ok(null) * 10 + nonconst_null(null); }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)()>("test_first")() == 3);
+    CHECK(jit->lookup_symbol<int(*)()>("test_only")() == 4);
+    CHECK(jit->lookup_symbol<int(*)()>("test_const")() == 300 + 10 + 1);
+}
+
+TEST_CASE("Switch type cases: unions, arrays, callables and owners are tested by identity", "[gen][switch][switch-type]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_type_07;
+
+        union Storage { empty : byte; value : int; }
+        union Other { empty : byte; value : long; }
+        alias F : (int):int;
+        class Res { public Res() {} public f() : int { return 0; } }
+
+        on_union(s : Storage&) : int {
+            switch(s) {
+                case Other: return 1;
+                case Res: return 2;
+                case Storage: return 3;
+            }
+            return 0;
+        }
+        on_array() : int {
+            a : int[3] {1, 2, 3};
+            switch(a) {
+                case int[4]: return 1;
+                case long[3]: return 2;
+                case int: return 3;
+                case int[3]: return 4;
+            }
+            return 0;
+        }
+        on_callable(f : F) : int {
+            switch(f) {
+                case int: return 1;
+                case Res: return 2;
+                case F: return 3;
+            }
+            return 0;
+        }
+        on_owner() : int {
+            o : Res! = new Res();
+            switch(o) {
+                case Res!: return 2;
+                default: return 3;
+            }
+        }
+        twice(x : int) : int { return x + 1; }
+        test_union() : int { s : Storage; return on_union(s); }
+        test_array() : int { return on_array(); }
+        test_callable() : int { return on_callable(twice); }
+        test_owner() : int { return on_owner(); }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)()>("test_union")() == 3);
+    CHECK(jit->lookup_symbol<int(*)()>("test_array")() == 4);
+    CHECK(jit->lookup_symbol<int(*)()>("test_callable")() == 3);
+    CHECK(jit->lookup_symbol<int(*)()>("test_owner")() == 2);
+}
+
+TEST_CASE("Switch type cases: owner selectors are observed without being moved", "[gen][switch][switch-type]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_type_08;
+
+        class Base {
+            public val : int;
+            public Base() : val(5) {}
+            public dummy() : int { return 0; }
+        }
+        class Derived : public Base { public Derived() : Base() {} }
+        class Other { public Other() {} }
+
+        // Static upcast through the owner slot.
+        upcast() : int {
+            o : Derived! = new Derived();
+            a : int = 0;
+            switch(o) {
+                case Other*: a = 1; break;
+                case Base*: a = 2; break;
+                default: a = 3;
+            }
+            return a * 10 + o->val;
+        }
+        // Dynamic downcast and exact owner identity, in source order.
+        downcast() : int {
+            o : Base! = new Derived();
+            switch(o) {
+                case Derived!: return 1;
+                case Other+: return 2;
+                case Derived+: return o->val + 10;
+                default: return 4;
+            }
+        }
+        // A different owner type would move the object: never a match.
+        other_owner() : int {
+            o : Derived! = new Derived();
+            switch(o) {
+                case Base!: return 1;
+                case Base+: return 2;
+                default: return 3;
+            }
+        }
+        // A null owner only matches nullable labels it can be cast to.
+        null_owner() : int {
+            o : Base!;
+            a : int = 0;
+            switch(o) {
+                case Base+: a = 1; break;
+                case Other?: a = 2; break;
+                case Base*: a = 3; break;
+                default: a = 4;
+            }
+            return a;
+        }
+        // The object stays alive after the tests: it is used then destroyed once at scope exit.
+        reuse() : int {
+            o : Derived! = new Derived();
+            r : int = 0;
+            switch(o) {
+                case Derived+: r = 1;
+                case Base+: r += 2; break;
+                default: r = 9;
+            }
+            return r * 10 + o->val;
+        }
+        const_owner() : int {
+            o : const Derived! = new Derived();
+            switch(o) {
+                case Base*: return 1;
+                case const Base*: return 2;
+                default: return 3;
+            }
+        }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)()>("upcast")() == 25);
+    CHECK(jit->lookup_symbol<int(*)()>("downcast")() == 15);
+    CHECK(jit->lookup_symbol<int(*)()>("other_owner")() == 2);
+    CHECK(jit->lookup_symbol<int(*)()>("null_owner")() == 3);
+    CHECK(jit->lookup_symbol<int(*)()>("reuse")() == 35);
+    CHECK(jit->lookup_symbol<int(*)()>("const_owner")() == 2);
+}
+
+TEST_CASE("Switch type cases: drain selectors match like references and as-is observers", "[gen][switch][switch-type]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_type_09;
+
+        struct Pt {
+            x : int = 0;
+            Pt(ax : int) { x = ax; }
+        }
+        struct Other { y : int = 0; Other() {} }
+        struct Base { a : int = 1; Base() {} }
+        struct Derived : public Base { b : int = 2; Derived() {} }
+
+        on_drain(p : Pt#) : int {
+            switch(p) {
+                case Other: return 1;
+                case Pt*: return 2;
+                case Pt#: return 3 + p.x;
+                default: return 9;
+            }
+        }
+        on_drain_link(p : Pt#) : int {
+            switch(p) {
+                case Pt+: return 4 + p.x;
+                default: return 9;
+            }
+        }
+        on_ref(r : Pt&) : int {
+            switch(r) {
+                case Pt#: return 1;
+                case Pt: return 2 + r.x;
+                default: return 9;
+            }
+        }
+        // A drain converts to a reference or a drain by struct upcast, but to a link or a view only as is.
+        up_ref(d : Derived#) : int {
+            switch(d) {
+                case Other: return 1;
+                case Base+: return 2;
+                case Base?: return 3;
+                case Derived?: return 4;
+                default: return 9;
+            }
+        }
+        up_ref2(d : Derived#) : int {
+            switch(d) {
+                case Base: return 5;
+                default: return 9;
+            }
+        }
+        up_drain(d : Derived#) : int {
+            switch(d) {
+                case Base#: return 6;
+                default: return 9;
+            }
+        }
+        test_up_ref() : int { d : Derived; return up_ref(#d); }
+        test_up_ref2() : int { d : Derived; return up_ref2(#d); }
+        test_up_drain() : int { d : Derived; return up_drain(#d); }
+        test_drain() : int { pt : Pt(10); return on_drain(#pt); }
+        test_drain_link() : int { pt : Pt(10); return on_drain_link(#pt); }
+        test_ref() : int { pt : Pt(10); return on_ref(pt); }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)()>("test_drain")() == 2);
+    CHECK(jit->lookup_symbol<int(*)()>("test_up_ref")() == 4);
+    CHECK(jit->lookup_symbol<int(*)()>("test_up_ref2")() == 5);
+    CHECK(jit->lookup_symbol<int(*)()>("test_up_drain")() == 6);
+    CHECK(jit->lookup_symbol<int(*)()>("test_drain_link")() == 14);
+    CHECK(jit->lookup_symbol<int(*)()>("test_ref")() == 12);
+}
+
+TEST_CASE("Switch type cases: callable labels follow the callable conversion rules", "[gen][switch][switch-type]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_type_10;
+
+        struct Base { a : int; }
+        struct Derived : public Base { b : int; }
+        struct Other { c : int; }
+
+        alias FromDerived : +(Derived+):int;
+        alias FromBase : +(Base+):int;
+        alias FromOther : +(Other+):int;
+        alias IntLong : +(int):long;
+        alias IntInt : +(int):int;
+        alias MaybeFn : *(int):int;
+
+        take_base(x : Base+) : int { return x->a; }
+        take_derived(x : Derived+) : int { return x->b; }
+        inc(x : int) : int { return x + 1; }
+
+        // A callable taking a Base also accepts a Derived: contravariance matches.
+        contra(g : FromBase) : int {
+            switch(g) {
+                case FromOther: return 1;
+                case IntInt: return 2;
+                case FromDerived: return 3;
+                default: return 4;
+            }
+        }
+        // The other direction is not a conversion: no match.
+        wrong_way(g : FromDerived) : int {
+            switch(g) {
+                case FromBase: return 1;
+                default: return 2;
+            }
+        }
+        // No primitive widening.
+        widening(g : IntInt) : int {
+            switch(g) {
+                case IntLong: return 1;
+                case IntInt: return 2;
+                default: return 3;
+            }
+        }
+        // A nullable callable only matches a non-null label when it is bound.
+        maybe(f : MaybeFn) : int {
+            switch(f) {
+                case IntInt: return 1;
+                default: return 2;
+            }
+        }
+        maybe_same(f : MaybeFn) : int {
+            switch(f) {
+                case MaybeFn: return 1;
+                default: return 2;
+            }
+        }
+        test_contra() : int { return contra(take_base); }
+        test_wrong_way() : int { return wrong_way(take_derived); }
+        test_widening() : int { return widening(inc); }
+        test_maybe_bound() : int { return maybe(inc); }
+        test_maybe_null() : int { f : MaybeFn; return maybe(f); }
+        test_maybe_same_null() : int { f : MaybeFn; return maybe_same(f); }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)()>("test_contra")() == 3);
+    CHECK(jit->lookup_symbol<int(*)()>("test_wrong_way")() == 2);
+    CHECK(jit->lookup_symbol<int(*)()>("test_widening")() == 2);
+    CHECK(jit->lookup_symbol<int(*)()>("test_maybe_bound")() == 1);
+    CHECK(jit->lookup_symbol<int(*)()>("test_maybe_null")() == 2);
+    CHECK(jit->lookup_symbol<int(*)()>("test_maybe_same_null")() == 1);
+}
+
+TEST_CASE("Switch type cases: a temporary owner selector is held until the switch ends", "[gen][switch][switch-type]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_type_11;
+        g_ctors : int = 0;
+        g_dtors : int = 0;
+        g_calls : int = 0;
+
+        class Boom : public Exception {
+        public:
+            Boom() : Exception(7) {}
+        }
+        class Base {
+            public Base() { ++g_ctors; }
+            ~Base() { ++g_dtors; }
+            f() : int { return 1; }
+        }
+        class Derived : public Base {
+            public Derived() : Base() {}
+            override f() : int { return 2; }
+        }
+        class Other {
+            public Other() { ++g_ctors; }
+            ~Other() { ++g_dtors; }
+        }
+
+        reset() : int { g_ctors = 0; g_dtors = 0; g_calls = 0; return 0; }
+        ctors() : int { return g_ctors; }
+        dtors() : int { return g_dtors; }
+        calls() : int { return g_calls; }
+
+        make(kind : int) : Base! {
+            ++g_calls;
+            if(kind == 0) { return new Base(); }
+            return new Derived();
+        }
+        make_null() : Base! { ++g_calls; r : Base!; return r; }
+
+        // First match in source order, destroyed once.
+        pick(kind : int) : int {
+            switch(make(kind)) {
+                case Other*: return 10;
+                case Derived*: return 20;
+                case Base*: return 30;
+                default: return 40;
+            }
+        }
+        // No label matches: the default branch and the end of the switch.
+        no_match() : int {
+            r : int = 0;
+            switch(make(1)) {
+                case Other*: r = 1; break;
+                default: r = 2;
+            }
+            return r;
+        }
+        no_label() : int {
+            switch(make(0)) {
+                case Other*: return 1;
+            }
+            return 0;
+        }
+        // Fallthrough and break inside the body.
+        fall(kind : int) : int {
+            r : int = 0;
+            switch(make(kind)) {
+                case Derived*: r += 1;
+                case Base*: r += 10; break;
+                default: r += 100;
+            }
+            return r + 1000;
+        }
+        // continue in an enclosing loop destroys one object per iteration.
+        loop() : int {
+            r : int = 0;
+            for(i : int = 0; i < 3; ++i) {
+                switch(make(i % 2)) {
+                    case Derived*: r += 1; continue;
+                    default: r += 10;
+                }
+                r += 100;
+            }
+            return r;
+        }
+        // A null owner matches only a nullable label type compatible with the owned type.
+        null_owner() : int {
+            switch(make_null()) {
+                case Other*: return 1;
+                case Base: return 2;
+                case Base*: return 3;
+                default: return 4;
+            }
+        }
+        thrown(kind : int) : int {
+            try {
+                switch(make(kind)) {
+                    case Derived*: throw Boom();
+                    default: throw Boom();
+                }
+            } catch(e : Boom&) {
+                return 1;
+            }
+            return 0;
+        }
+        explode() : Base! { throw Boom(); }
+        // An exception raised by the selector expression itself creates nothing to destroy.
+        thrown_selector() : int {
+            try {
+                switch(explode()) {
+                    case Base*: return 2;
+                }
+            } catch(e : Boom&) {
+                return 1;
+            }
+            return 0;
+        }
+        // The destructor runs before the code following the switch.
+        before_end() : int {
+            switch(make(1)) {
+                case Derived*: break;
+            }
+            return g_dtors;
+        }
+        )SRC");
+    REQUIRE(jit);
+    auto call0 = [&](const char* name) {
+        auto fn = jit->lookup_symbol<int(*)()>(name);
+        REQUIRE(fn != nullptr);
+        return fn();
+    };
+    auto call1 = [&](const char* name, int arg) {
+        auto fn = jit->lookup_symbol<int(*)(int)>(name);
+        REQUIRE(fn != nullptr);
+        return fn(arg);
+    };
+    auto balanced = [&](int created) {
+        CHECK(call0("calls") == created);
+        CHECK(call0("ctors") == created);
+        CHECK(call0("dtors") == created);
+        call0("reset");
+    };
+
+    call0("reset");
+    CHECK(call1("pick", 0) == 30);
+    balanced(1);
+    CHECK(call1("pick", 1) == 20);
+    balanced(1);
+    CHECK(call0("no_match") == 2);
+    balanced(1);
+    CHECK(call0("no_label") == 0);
+    balanced(1);
+    CHECK(call1("fall", 1) == 1011);
+    balanced(1);
+    CHECK(call1("fall", 0) == 1010);
+    balanced(1);
+    CHECK(call0("loop") == 221);
+    balanced(3);
+    CHECK(call0("null_owner") == 3);
+    CHECK(call0("calls") == 1);
+    CHECK(call0("dtors") == 0);
+    call0("reset");
+    CHECK(call1("thrown", 1) == 1);
+    balanced(1);
+    CHECK(call1("thrown", 0) == 1);
+    balanced(1);
+    CHECK(call0("thrown_selector") == 1);
+    CHECK(call0("ctors") == 0);
+    CHECK(call0("dtors") == 0);
+    call0("reset");
+    CHECK(call0("before_end") == 1);
+    balanced(1);
+}

@@ -644,9 +644,32 @@ std::shared_ptr<ast::case_statement> parser::parse_case_statement() {
         return {};
     }
 
-    auto value = parse_conditional_expr();
-    if(!value) {
-        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_CASE_EXPECT_VALUE), _lexer.pick_current(), "Case label expect a constant expression after the 'case' keyword");
+    // A label made of a type specifier directly followed by ':' is a type label.
+    std::shared_ptr<ast::type_specifier> type_spec;
+    {
+        lex::lex_holder label_holder(_lexer);
+        auto spec = parse_type_spec();
+        if(spec && _lexer.get() == lex::operator_::COLON) {
+            type_spec = spec;
+        }
+        label_holder.rollback();
+    }
+
+    ast::expr_ptr value;
+    if(type_spec) {
+        // A bare name (possibly qualified, without template arguments) can also be a constant:
+        // keep both readings, the semantic resolution selects the right one.
+        auto ident = std::dynamic_pointer_cast<ast::identified_type_specifier>(type_spec);
+        if(ident && !ident->has_explicit_template_args && ident->template_args.empty()) {
+            value = parse_conditional_expr();
+        } else {
+            parse_type_spec();
+        }
+    } else {
+        value = parse_conditional_expr();
+    }
+    if(!value && !type_spec) {
+        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_CASE_EXPECT_VALUE), _lexer.pick_current(), "Case label expect a constant expression or a type after the 'case' keyword");
     }
 
     auto lcolon = _lexer.get();
@@ -661,6 +684,7 @@ std::shared_ptr<ast::case_statement> parser::parse_case_statement() {
 
     auto res = std::make_shared<ast::case_statement>(lex::as<lex::keyword>(lcase), value, nested_stmt);
     res->set_colon(lex::as<lex::operator_>(lcolon));
+    res->set_type_spec(type_spec);
     return res;
 }
 

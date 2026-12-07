@@ -848,8 +848,17 @@ SwitchStatement
     = 'switch' , '(' , Expression , ')' , Statement
     ;
 
+(* A case label is either a constant expression or a type.  A type label may carry
+   an explicit addresser suffix (T&, T*, T?, T+); a bare T is equivalent to T&.
+   Names that could denote both a type and a value share the ConditionalExpr/TypeSpec
+   syntax; the disambiguation rule is given in statements/switch.md.                          *)
 CaseStatement
-    = 'case' , ConditionalExpr , ':' , Statement
+    = 'case' , CaseLabel , ':' , Statement
+    ;
+
+CaseLabel
+    = TypeSpec
+    | ConditionalExpr
     ;
 
 DefaultStatement

@@ -1210,7 +1210,7 @@ std::shared_ptr<statement> template_instantiator::clone_statement(
         new_sws->_documentation = sws->get_documentation();
         if (sws->get_selector_expr()) {
             new_sws->set_selector_expr(clone_and_substitute_expr(
-                std::const_pointer_cast<expression>(sws->get_selector_expr()), subst, val_subst));
+                std::const_pointer_cast<expression>(sws->get_source_selector_expr()), subst, val_subst));
         }
         if (sws->get_body_stmt()) {
             new_sws->set_body_stmt(clone_statement(*sws->get_body_stmt(), new_sws, subst, val_subst));
@@ -1225,6 +1225,9 @@ std::shared_ptr<statement> template_instantiator::clone_statement(
         if (cs->get_value_expr()) {
             new_cs->set_value_expr(clone_and_substitute_expr(
                 std::const_pointer_cast<expression>(cs->get_value_expr()), subst, val_subst));
+        }
+        if (cs->get_label_type()) {
+            new_cs->set_label_type(substitute_type(cs->get_label_type(), subst));
         }
         if (cs->get_nested_stmt()) {
             new_cs->set_nested_stmt(clone_statement(*cs->get_nested_stmt(), new_cs, subst, val_subst));

@@ -125,6 +125,8 @@ enum class statement_diag : unsigned int {
     ERR_SWITCH_DUPLICATE_DEFAULT                  = 0x0E11,
     ERR_SWITCH_JUMP_BYPASSES_INIT                 = 0x0E12,
     ERR_SWITCH_JUMP_INTO_TRY                      = 0x0E13,
+    // Type case labels
+    ERR_CASE_TYPE_UNRESOLVED                      = 0x0E14,
 };
 
 // ────────────────────────────────────────────────────────────────────────────

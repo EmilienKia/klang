@@ -298,10 +298,19 @@ class default_statement;
  * body statement. They are registered by the type-reference resolver, which owns the
  * validation of the label set.
  */
-class switch_statement : public statement
+class switch_statement : public statement, public variable_holder
 {
 protected:
     std::shared_ptr<expression> _selector_expr;
+    /**
+     * Hidden owner variable holding a temporary owner selector, synthesized by the type-reference
+     * resolver: it keeps the owned object alive during the label tests and the body, and is destroyed
+     * once when the switch ends (normally, by break, return, continue or exception).
+     */
+    std::shared_ptr<variable_statement> _owner_var;
+
+    std::shared_ptr<variable_definition> do_create_variable(const std::string &name, bool is_static, bool is_thread_local = false) override;
+    void on_variable_defined(std::shared_ptr<variable_definition>) override;
     std::shared_ptr<statement> _body_stmt;
     std::vector<std::weak_ptr<case_statement>> _case_labels;
     std::weak_ptr<default_statement> _default_label;
@@ -338,6 +347,14 @@ public:
         return _body_stmt;
     }
 
+    const std::shared_ptr<variable_statement> &get_owner_var() const { return _owner_var; }
+
+    /** The selector as written: the initializer of the hidden owner variable when there is one. */
+    std::shared_ptr<expression> get_source_selector_expr() const;
+
+    std::shared_ptr<variable_holder> get_variable_holder() override;
+    std::shared_ptr<const variable_holder> get_variable_holder() const override;
+
     /** Forget the labels registered by a previous resolution pass. */
     void clear_labels() {
         _case_labels.clear();
@@ -353,12 +370,47 @@ public:
 };
 
 /**
- * Case label: `case <constant-expression> : <statement>`.
+ * Case label: `case <constant-expression> : <statement>` or `case <type> : <statement>`.
+ *
+ * A bare name can denote both a constant and a type: the model builder keeps both readings
+ * and the type-reference resolver keeps the one the name resolves to.
  */
 class case_statement : public statement
 {
+public:
+    /** How a type label is tested against the selector at run time. */
+    enum class type_match_kind {
+        /** The cast is statically valid: only the selector nullability matters. */
+        always,
+        /** The cast needs the RTTI of the dynamic object. */
+        dynamic,
+        /** The label can never match (the cast would drop const, or the selector is a value of a base type). */
+        never
+    };
+
+    /** Result of the type label resolution. */
+    struct type_match {
+        type_match_kind kind = type_match_kind::always;
+        /** True when a null selector matches (the label type is nullable). */
+        bool target_nullable = false;
+        /** True when the selector may be null (pointer or view). */
+        bool source_nullable = false;
+        /** Static class/interface of the selector and of the label, for dynamic tests. */
+        std::shared_ptr<struct_type> source_struct;
+        std::shared_ptr<struct_type> target_struct;
+        /** True when the selector value is the slot of an owner: its pointer is read without moving it. */
+        bool load_owner = false;
+        /** True when the selector is a nullable callable tested against a non-null callable label. */
+        bool callable_null_test = false;
+    };
+
 protected:
     std::shared_ptr<expression> _value_expr;
+    /** Declared type of a type label (unresolved until the type-reference pass). */
+    std::shared_ptr<type> _label_type;
+    std::optional<type_match> _type_match;
+    /** True for the value label 'case null', tested against nullable indirection selectors. */
+    bool _null_label = false;
     std::shared_ptr<statement> _nested_stmt;
     /** Case value converted to the selector type, as two's complement bits of the selector width. */
     std::optional<llvm::APInt> _value_bits;
@@ -385,6 +437,20 @@ public:
     const std::shared_ptr<expression> &get_value_expr() const {
         return _value_expr;
     }
+
+    /** Drop the value reading of a label that resolved to a type. */
+    void clear_value_expr() { _value_expr.reset(); }
+
+    void set_label_type(const std::shared_ptr<type>& label_type) { _label_type = label_type; }
+    const std::shared_ptr<type>& get_label_type() const { return _label_type; }
+    /** True when the label denotes a type (once resolved, the value reading has been dropped). */
+    bool is_type_label() const { return _label_type && !_value_expr; }
+
+    void set_null_label(bool null_label) { _null_label = null_label; }
+    bool is_null_label() const { return _null_label; }
+
+    void set_type_match(std::optional<type_match> match) { _type_match = std::move(match); }
+    const std::optional<type_match>& get_type_match() const { return _type_match; }
 
     void set_nested_stmt(const std::shared_ptr<statement> &nested_stmt) {
         _nested_stmt = nested_stmt;
@@ -690,6 +756,7 @@ protected:
     friend class block;
     friend class for_statement;
     friend class foreach_statement;
+    friend class switch_statement;
     friend class if_else_statement;
     friend class catch_clause;
     friend class gen::implementation_generator;

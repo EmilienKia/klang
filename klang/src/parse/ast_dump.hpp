@@ -575,7 +575,11 @@ class ast_dump_visitor : public k::parse::ast_visitor {
 
         virtual void visit_case_statement(ast::case_statement& stmt) override {
             prefix() << "case ";
-            stmt.value_expr->visit(*this);
+            if(stmt.value_expr) {
+                stmt.value_expr->visit(*this);
+            } else if(stmt.type_spec) {
+                stmt.type_spec->visit(*this);
+            }
             _stm << " :" << std::endl;
             auto pf = prefix_inc();
             stmt.nested_stmt->visit(*this);

@@ -346,7 +346,10 @@ See [Types — §9.7](basic/types.md#97-arrays-of-indirection-types).*
 <a id="switchstatement"></a>**SwitchStatement:**
     `'switch'` `'('` [Expression](#expression) `')'` [Statement](#statement)
 <a id="casestatement"></a>**CaseStatement:**
-    `'case'` [ConditionalExpr](#conditionalexpr) `':'` [Statement](#statement)
+    `'case'` [CaseLabel](#caselabel) `':'` [Statement](#statement)
+<a id="caselabel"></a>**CaseLabel:**
+    [TypeSpec](#typespec)
+    | [ConditionalExpr](#conditionalexpr)
 <a id="defaultstatement"></a>**DefaultStatement:**
     `'default'` `':'` [Statement](#statement)
 <a id="expressionstatement"></a>**ExpressionStatement:**

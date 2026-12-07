@@ -1438,11 +1438,14 @@ namespace k::parse {
 
         /**
          * Case label: labeled statement attached to the nearest enclosing switch.
-         * Syntax: 'case' ConstantExpr ':' Statement
+         * Syntax: 'case' ( ConstantExpr | TypeSpec ) ':' Statement
+         * A bare (possibly qualified) name keeps both readings: value_expr and type_spec are
+         * both set and the semantic resolution decides. Any other type syntax sets type_spec only.
          */
         struct case_statement : statement {
             lex::keyword case_kw;
             std::shared_ptr<expression> value_expr;
+            std::shared_ptr<type_specifier> type_spec;
             std::shared_ptr<statement> nested_stmt;
             std::optional<lex::operator_> colon;
 
@@ -1452,6 +1455,7 @@ namespace k::parse {
                     : case_kw(case_kw), value_expr(value_expr), nested_stmt(nested_stmt) {}
 
             void set_colon(const lex::operator_& c) { colon = c; }
+            void set_type_spec(const std::shared_ptr<type_specifier>& spec) { type_spec = spec; }
 
             void visit(ast_visitor &visitor) override;
             lex::opt_any_lexeme get_first_lexeme() const override;

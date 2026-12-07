@@ -15,9 +15,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <algorithm>
 #include "resolvers.hpp"
 #include "generators.hpp"
 #include "gen_helpers.hpp"
+#include "gen_callable_helpers.hpp"
 #include "resolvers_scope_lookup.hpp"
 
 #include "../model/imported.hpp"
@@ -3502,7 +3504,18 @@ void symbol_resolver::visit_switch_statement(switch_statement& stmt)
 
 void symbol_resolver::visit_case_statement(case_statement& stmt)
 {
-    stmt.get_value_expr()->accept(*this);
+    if (stmt.get_value_expr()) {
+        // A bare name may be a type: leave it unresolved and let the type resolution decide.
+        const bool saved = _defer_unresolved_symbols;
+        _defer_unresolved_symbols = stmt.get_label_type() != nullptr;
+        try {
+            stmt.get_value_expr()->accept(*this);
+        } catch (...) {
+            _defer_unresolved_symbols = saved;
+            throw;
+        }
+        _defer_unresolved_symbols = saved;
+    }
     stmt.get_nested_stmt()->accept(*this);
 }
 
@@ -3584,6 +3597,185 @@ bool jump_target_check(const std::shared_ptr<statement>& label, const std::share
 
 } // namespace
 
+void type_reference_resolver::resolve_case_label_type(case_statement& label, bool bare_name)
+{
+    auto label_lexeme = lex::any_lexeme(label.get_ast_case_stmt()->case_kw);
+    auto label_type = label.get_label_type();
+    if(label_type && !type::is_resolved(label_type)) {
+        const element* scope_elem = !_function_stack.empty()
+            ? static_cast<const element*>(_function_stack.back().get())
+            : static_cast<const element*>(_unit.get_root_namespace().get());
+        std::shared_ptr<type> resolved;
+        if(scope_elem) {
+            resolved = resolve_type_chain(label_type, scope_elem);
+        }
+        if(!resolved || type::contains_unresolved(resolved)) {
+            resolved = _context->resolve_type(label_type);
+        }
+        if(!resolved || !type::is_resolved(resolved) || type::contains_unresolved(resolved)) {
+            if(bare_name) {
+                // Keeps the historical diagnostic of an unknown name in a case label.
+                throw_error(static_cast<unsigned int>(k::diag::symbol_diag::ERR_UNRESOLVED_IDENTIFIER),
+                    label_lexeme, "Undefined symbol '{}': no variable, parameter, function or type with this name is visible in the current scope",
+                    {label_type->to_string()});
+            }
+            throw_error(static_cast<unsigned int>(k::diag::statement_diag::ERR_CASE_TYPE_UNRESOLVED),
+                label_lexeme, "Cannot resolve the type of case label: '{}' is not a known type",
+                {label_type->to_string()});
+        }
+        label_type = resolved;
+        label.set_label_type(label_type);
+    }
+}
+
+void type_reference_resolver::classify_switch_type_labels(switch_statement& sw,
+        const std::shared_ptr<type>& selector_type, const lex::any_lexeme& selector_lexeme)
+{
+    // Split an indirection into its pointee and whether it may be null; false for a plain type.
+    auto decompose = [](const std::shared_ptr<type>& t, std::shared_ptr<type>& pointee, bool& nullable) -> bool {
+        if(auto ref = std::dynamic_pointer_cast<reference_type>(t)) {
+            pointee = ref->get_referenced_type(); nullable = false; return true;
+        }
+        if(auto ptr = std::dynamic_pointer_cast<pointer_type>(t)) {
+            pointee = ptr->get_pointed_type(); nullable = true; return true;
+        }
+        if(auto lnk = std::dynamic_pointer_cast<link_type>(t)) {
+            pointee = lnk->get_linked_type(); nullable = false; return true;
+        }
+        if(auto view = std::dynamic_pointer_cast<view_type>(t)) {
+            pointee = view->get_viewed_type(); nullable = true; return true;
+        }
+        if(auto drn = std::dynamic_pointer_cast<drain_type>(t)) {
+            pointee = drn->get_drained_type(); nullable = false; return true;
+        }
+        return false;
+    };
+    auto plain = [](const std::shared_ptr<type>& t) { return type::remove_const(type::canonical(t)); };
+    auto is_const_pointee = [](const std::shared_ptr<type>& t) {
+        return type::is_const(t) || type::is_const(type::canonical(t));
+    };
+    // Owners and drains are never moved nor converted by a type test.
+    auto is_ownership = [](const std::shared_ptr<type>& t) { return type::is_owner(t) || type::is_drain(t); };
+
+    auto sel = plain(selector_type);
+    std::shared_ptr<type> sel_pointee;
+    bool sel_nullable = false;
+    const bool sel_indirect = decompose(sel, sel_pointee, sel_nullable);
+    if(!sel_indirect) {
+        sel_pointee = sel;
+    }
+    const bool sel_value_struct = !sel_indirect && std::dynamic_pointer_cast<struct_type>(sel);
+    const bool sel_is_drain = std::dynamic_pointer_cast<drain_type>(sel) != nullptr;
+    // A callable is converted as a value: through a reference or directly, never through a pointer.
+    const bool sel_callable_value = !sel_indirect || std::dynamic_pointer_cast<reference_type>(sel);
+    // The slot of an owner variable: its pointer can be observed without moving it.
+    const bool sel_owner_slot = std::dynamic_pointer_cast<reference_type>(sel) && type::is_owner(plain(sel_pointee));
+
+    for(auto& label : sw.get_case_labels()) {
+        if(!label->is_type_label()) continue;
+        auto label_lexeme = lex::any_lexeme(label->get_ast_case_stmt()->case_kw);
+        auto label_type = label->get_label_type();
+        auto tgt = plain(label_type);
+        std::shared_ptr<type> tgt_pointee;
+        bool tgt_nullable = false;
+        if(!decompose(tgt, tgt_pointee, tgt_nullable)) {
+            // A bare type is the reference to that type.
+            tgt_pointee = tgt;
+        }
+
+        const bool tgt_is_drain = std::dynamic_pointer_cast<drain_type>(tgt) != nullptr;
+        const bool tgt_reference_or_drain = tgt == tgt_pointee || tgt_is_drain
+            || std::dynamic_pointer_cast<reference_type>(tgt) != nullptr;
+        const bool tgt_callable_value = tgt == tgt_pointee || std::dynamic_pointer_cast<reference_type>(tgt);
+
+        auto src_core = plain(sel_pointee);
+        auto tgt_core = plain(tgt_pointee);
+        auto selector_pointee_for_const = sel_pointee;
+
+        case_statement::type_match match;
+        match.target_nullable = tgt_nullable;
+        match.source_nullable = sel_nullable;
+        // A type test never converts nor constructs: labels the selector cannot be cast to never match.
+        auto no_match = [&]() { match.kind = case_statement::type_match_kind::never; };
+        bool decided = false;
+        if(sel_owner_slot) {
+            const bool owner_identity = src_core == tgt_core || src_core->to_string() == tgt_core->to_string();
+            if(owner_identity) {
+                match.kind = case_statement::type_match_kind::always;
+                decided = true;
+            } else if(is_ownership(tgt_core)) {
+                // Transferring ownership would move the owned object: never done by a type test.
+                no_match();
+                decided = true;
+            } else {
+                // Observe the owned object through a non-moving read of the owner slot, as the cast to
+                // an observer does.
+                auto owned = std::dynamic_pointer_cast<owner_type>(src_core)->get_owned_type();
+                selector_pointee_for_const = owned;
+                src_core = plain(owned);
+                match.source_nullable = true;
+                match.load_owner = true;
+            }
+        }
+        const bool identical = src_core == tgt_core || src_core->to_string() == tgt_core->to_string();
+        auto src_st = std::dynamic_pointer_cast<struct_type>(src_core);
+        auto tgt_st = std::dynamic_pointer_cast<struct_type>(tgt_core);
+        auto src_ct = std::dynamic_pointer_cast<callable_type>(src_core);
+        auto tgt_ct = std::dynamic_pointer_cast<callable_type>(tgt_core);
+        if(decided) {
+            // Already classified as an owner identity or an ownership transfer.
+        } else if(tgt_is_drain && !sel_is_drain) {
+            no_match(); // Only a drain grants the permission to drain.
+        } else if(sel_is_drain && !identical
+                  && !(tgt_reference_or_drain && src_st && tgt_st && src_st->get_struct() && tgt_st->get_struct()
+                       && src_st->get_struct()->is_derived_from(tgt_st->get_struct()))) {
+            // A drain converts to a pointer, link or view of the same type only; only a reference or a drain
+            // can also be a struct upcast. A downcast of a drain is never tested.
+            no_match();
+        } else if(identical) {
+            match.kind = case_statement::type_match_kind::always;
+        } else if(src_st && tgt_st) {
+            auto src_agg = src_st->get_struct();
+            auto tgt_agg = tgt_st->get_struct();
+            if(!src_agg || !tgt_agg) {
+                no_match(); // A union only matches itself.
+            } else if(src_agg == tgt_agg || src_agg->is_derived_from(tgt_agg)) {
+                match.kind = case_statement::type_match_kind::always;
+            } else if((tgt_agg->is_derived_from(src_agg) && tgt_agg->has_rtti())
+                      || ((src_agg->is_interface() || tgt_agg->is_interface())
+                          && src_agg->has_rtti() && tgt_agg->has_rtti())) {
+                match.kind = case_statement::type_match_kind::dynamic;
+                match.source_struct = src_st;
+                match.target_struct = tgt_st;
+            } else {
+                no_match();
+            }
+        } else if(src_ct && tgt_ct && sel_callable_value && tgt_callable_value) {
+            // Callable conversions are variant: the same compatibility as a regular callable cast applies,
+            // and only a conversion without adjustment matches.
+            if(callable_conversion_compatible(*src_ct, *tgt_ct).ok()) {
+                match.kind = case_statement::type_match_kind::always;
+                match.callable_null_test = src_ct->is_nullable() && !tgt_ct->is_nullable();
+            } else {
+                no_match();
+            }
+        } else {
+            no_match();
+        }
+        if(match.kind == case_statement::type_match_kind::dynamic && sel_value_struct) {
+            // The dynamic type of a value is its static type: a derived label never matches.
+            match.kind = case_statement::type_match_kind::never;
+        }
+        if(is_const_pointee(sel_pointee) || is_const_pointee(selector_pointee_for_const)) {
+            if(!is_const_pointee(tgt_pointee)) {
+                // A type test never drops const: such a label never matches.
+                match.kind = case_statement::type_match_kind::never;
+            }
+        }
+        label->set_type_match(match);
+    }
+}
+
 void type_reference_resolver::visit_switch_statement(switch_statement& stmt)
 {
     auto ast = stmt.get_ast_switch_stmt();
@@ -3593,44 +3785,107 @@ void type_reference_resolver::visit_switch_statement(switch_statement& stmt)
     // Resolve the selector, evaluated once at runtime.
     auto selector = stmt.get_selector_expr();
     selector->accept(*this);
-    auto info = classify_switch_selector(selector->get_type());
-    if(!info) {
-        throw_error(static_cast<unsigned int>(k::diag::statement_diag::ERR_SWITCH_SELECTOR_NOT_INTEGRAL),
-            selector->get_interest_lexeme() ? *selector->get_interest_lexeme() : switch_lexeme,
-            "Switch selector must have an integral type (integer, char, bool or integral enum), got '{}'",
-            {selector->get_type() ? selector->get_type()->to_string() : "<unknown>"});
+    if(!stmt.get_owner_var() && selector->get_type()
+       && type::is_owner(type::canonical(type::remove_const(selector->get_type())))) {
+        // A temporary owner selector is held by a hidden owner variable, destroyed when the switch ends:
+        // the labels then observe the owned object without moving it.
+        auto owner_var = std::dynamic_pointer_cast<variable_statement>(stmt.append_variable("$switch_owner"));
+        owner_var->set_type(selector->get_type());
+        owner_var->set_const(false);
+        static_cast<variable_definition&>(*owner_var).set_init_expr(selector);
+        owner_var->accept(*this);
+        selector = symbol_expression::from_variable(owner_var);
+        selector->accept(*this);
+        stmt.set_selector_expr(selector);
     }
+    auto info = classify_switch_selector(selector->get_type());
+    const lex::any_lexeme selector_lexeme = selector->get_interest_lexeme() ? *selector->get_interest_lexeme() : switch_lexeme;
     if(type::is_reference(type::remove_const(selector->get_type()))) {
-        // Load the referenced value.
+        // Load the referenced value, except for a referenced class/struct (the address is the selector)
+        // and for non-integral values that are not indirections (rejected below).
         auto target = type::remove_const(selector->get_type());
-        auto cast = adapt_type(selector, std::dynamic_pointer_cast<reference_type>(target)->get_subtype());
-        if(cast && cast != selector) {
-            stmt.set_selector_expr(cast);
-            selector = cast;
+        auto ref = std::dynamic_pointer_cast<reference_type>(target);
+        auto inner = type::remove_const(type::canonical(ref->get_subtype()));
+        const bool loads_indirection = type::is_pointer(inner) || type::is_link(inner) || type::is_view(inner);
+        if(info || loads_indirection) {
+            auto cast = adapt_type(selector, ref->get_subtype());
+            if(cast && cast != selector) {
+                stmt.set_selector_expr(cast);
+                selector = cast;
+            }
         }
     }
+    const auto selector_type = selector->get_type();
 
     // Integral promotion: types narrower than int are promoted to int, case values
     // are converted to (and checked against) the promoted type.
-    auto promoted = info->prim;
-    auto int_prim = std::dynamic_pointer_cast<primitive_type>(_context->from_type(primitive_type::INT));
-    const bool needs_promotion = int_prim && (promoted->is_boolean() || promoted->type_size() < int_prim->type_size());
-    if(needs_promotion) {
-        promoted = int_prim;
-        auto cast = adapt_type(selector, int_prim);
-        if(cast && cast != selector) {
-            stmt.set_selector_expr(cast);
+    std::shared_ptr<primitive_type> promoted;
+    if(info) {
+        promoted = info->prim;
+        auto int_prim = std::dynamic_pointer_cast<primitive_type>(_context->from_type(primitive_type::INT));
+        const bool needs_promotion = int_prim && (promoted->is_boolean() || promoted->type_size() < int_prim->type_size());
+        if(needs_promotion) {
+            promoted = int_prim;
+            auto cast = adapt_type(selector, int_prim);
+            if(cast && cast != selector) {
+                stmt.set_selector_expr(cast);
+            }
         }
     }
 
     // Resolve the body; labels register themselves on this switch.
     stmt.get_body_stmt()->accept(*this);
 
-    // Validate labels: constants, conversions, duplicates and jump targets.
-    const auto& prim = promoted;
-    const size_t bits = prim->is_boolean() ? 1 : prim->type_size();
-    std::map<std::string, std::shared_ptr<case_statement>> seen;
+    // 'case null' is a value label tested against pointer and view selectors.
+    const auto plain_selector = type::remove_const(type::canonical(selector_type));
+    const bool nullable_selector = type::is_pointer(plain_selector) || type::is_view(plain_selector);
+    bool any_value_label = false;
+    bool any_type_label = false;
+    bool any_null_label = false;
     for(auto& label : stmt.get_case_labels()) {
+        label->set_null_label(false);
+        if(label->is_type_label()) {
+            any_type_label = true;
+            continue;
+        }
+        auto value_expr = label->get_value_expr();
+        const bool is_null_value = (value_expr->is_constant() && value_expr->get_constant_value().is_null())
+            || (value_expr->get_type() && type::is_null(value_expr->get_type()));
+        if(is_null_value && nullable_selector) {
+            label->set_null_label(true);
+            any_null_label = true;
+        } else {
+            any_value_label = true;
+        }
+    }
+    if(!info && (any_value_label || !(any_type_label || any_null_label))) {
+        throw_error(static_cast<unsigned int>(k::diag::statement_diag::ERR_SWITCH_SELECTOR_NOT_INTEGRAL),
+            selector_lexeme,
+            "Switch selector must have an integral type (integer, char, bool or integral enum) to use value cases, "
+            "or a class/interface value, reference or indirection to use type cases ('case null' needs a pointer or view), got '{}'",
+            {selector_type ? selector_type->to_string() : "<unknown>"});
+    }
+
+    // Classify type labels against the selector.
+    if(any_type_label) {
+        classify_switch_type_labels(stmt, selector_type, selector_lexeme);
+    }
+
+    // Validate labels: constants, conversions, duplicates and jump targets.
+    const auto prim = promoted;
+    const size_t bits = !prim ? 0 : (prim->is_boolean() ? 1 : prim->type_size());
+    std::map<std::string, std::shared_ptr<case_statement>> seen;
+    bool seen_null = false;
+    for(auto& label : stmt.get_case_labels()) {
+        if(label->is_type_label()) continue;
+        if(label->is_null_label()) {
+            if(seen_null) {
+                throw_error(static_cast<unsigned int>(k::diag::statement_diag::ERR_CASE_DUPLICATE_VALUE),
+                    lex::any_lexeme(label->get_ast_case_stmt()->case_kw), "Duplicate case value null in switch statement");
+            }
+            seen_null = true;
+            continue;
+        }
         auto value_expr = label->get_value_expr();
         auto label_lexeme = lex::any_lexeme(label->get_ast_case_stmt()->case_kw);
         auto value_lexeme = value_expr->get_interest_lexeme() ? *value_expr->get_interest_lexeme() : label_lexeme;
@@ -3643,7 +3898,7 @@ void type_reference_resolver::visit_switch_statement(switch_statement& stmt)
 
         if(cv.is_enum()) {
             const auto& ev = cv.get_enum();
-            if(info->enum_def && ev.enum_def != info->enum_def) {
+            if(info && info->enum_def && ev.enum_def != info->enum_def) {
                 throw_error(static_cast<unsigned int>(k::diag::statement_diag::ERR_CASE_VALUE_ENUM_MISMATCH),
                     value_lexeme, "Case value belongs to enum '{}' but the switch selector is of enum '{}'",
                     {ev.enum_def ? ev.enum_def->get_short_name() : "<unknown>", info->enum_def->get_short_name()});
@@ -3703,7 +3958,22 @@ void type_reference_resolver::visit_case_statement(case_statement& stmt)
         throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_CASE_LABEL_NOT_IN_SWITCH),
             lex::any_lexeme(stmt.get_ast_case_stmt()->case_kw), "'case' label is not inside a switch statement of the same function");
     }
-    stmt.get_value_expr()->accept(*this);
+    bool bare_name = false;
+    if(stmt.get_value_expr() && stmt.get_label_type()) {
+        bare_name = true;
+        // A bare name read both ways: a name resolved to a variable or an enum entry is a value, otherwise a type.
+        auto sym = std::dynamic_pointer_cast<symbol_expression>(stmt.get_value_expr());
+        if(!sym || sym->is_resolved()) {
+            stmt.set_label_type(nullptr);
+        } else {
+            stmt.clear_value_expr();
+        }
+    }
+    if(stmt.get_value_expr()) {
+        stmt.get_value_expr()->accept(*this);
+    } else {
+        resolve_case_label_type(stmt, bare_name);
+    }
     sw->add_case_label(stmt.shared_as<case_statement>());
     stmt.get_nested_stmt()->accept(*this);
 }
@@ -3752,14 +4022,56 @@ void implementation_generator::visit_switch_statement(switch_statement& stmt) {
 
     llvm::Function* func = _builder->GetInsertBlock()->getParent();
 
+    // A temporary owner selector lives in a hidden owner variable: protect it during the whole switch.
+    // The slot is neutralized at function entry and armed once the selector has been evaluated.
+    auto owner_var = stmt.get_owner_var();
+    if(owner_var) {
+        if(!func->hasPersonalityFn()) {
+            auto personality = _context->module().getOrInsertFunction(
+                "__gxx_personality_v0", llvm::FunctionType::get(_builder->getInt32Ty(), true));
+            func->setPersonalityFn(llvm::cast<llvm::Constant>(personality.getCallee()));
+        }
+        if(!_exc_ptr_slot) {
+            llvm::IRBuilder<> entry(&func->getEntryBlock(), func->getEntryBlock().begin());
+            _exc_ptr_slot = entry.CreateAlloca(llvm::PointerType::get(entry.getContext(), 0),
+                                               nullptr, "exc_ptr_cleanup_slot");
+            _exc_sel_slot = entry.CreateAlloca(entry.getInt32Ty(), nullptr, "exc_sel_cleanup_slot");
+        }
+        cleanup_lpad_context ctx{};
+        ctx.lpad_bb = llvm::BasicBlock::Create(**_context, "switch_owner_cleanup_lpad");
+        ctx.cleanup_code_bb = llvm::BasicBlock::Create(**_context, "switch_owner_cleanup_unwind");
+        const unsigned cleanup_depth = _cleanup_lpad_stack.empty() ? 0 : _cleanup_lpad_stack.top().depth;
+        const unsigned catch_depth = _landing_pad_stack.empty() ? 0 : _landing_pad_stack.top().depth;
+        if(cleanup_depth > catch_depth) {
+            ctx.continuation = cleanup_lpad_context::CHAIN_TO_OUTER_CLEANUP;
+            ctx.chain_target_bb = _cleanup_lpad_stack.top().cleanup_code_bb;
+        } else if(catch_depth > 0) {
+            ctx.continuation = cleanup_lpad_context::CHAIN_TO_CATCH_DISPATCH;
+            ctx.chain_target_bb = _landing_pad_stack.top().dispatch_bb;
+            ctx.catch_exc_alloca = _landing_pad_stack.top().exc_ptr_alloca;
+            ctx.catch_exc_sel_alloca = _landing_pad_stack.top().exc_sel_alloca;
+        } else {
+            ctx.continuation = cleanup_lpad_context::RESUME;
+        }
+        ctx.depth = ++_lpad_depth_counter;
+        _cleanup_lpad_stack.push(ctx);
+
+        owner_var->accept(*this);
+        // Registered before _loop_cleanup_depth is captured: 'break' leaves the owner to the end of the
+        // switch, while return and continue of an enclosing loop destroy it through the depth stacks.
+        _cleanup_vars_stack.push({owner_var});
+        _cleanup_scope_depth_stack.push(_lpad_depth_counter);
+    }
+
     _value = nullptr;
     stmt.get_selector_expr()->accept(*this);
     llvm::Value* selector_value = _value;
     _value = nullptr;
     emit_expression_temporaries_cleanup(switch_lexeme);
 
-    auto* int_type = llvm::cast<llvm::IntegerType>(selector_value->getType());
     auto case_labels = stmt.get_case_labels();
+    const bool has_type_labels = std::any_of(case_labels.begin(), case_labels.end(),
+        [](const std::shared_ptr<case_statement>& label) { return label->is_type_label() || label->is_null_label(); });
     auto default_label = stmt.get_default_label();
 
     llvm::BasicBlock* end_block = llvm::BasicBlock::Create(**_context, "switch-end");
@@ -3769,11 +4081,42 @@ void implementation_generator::visit_switch_statement(switch_statement& stmt) {
     if(default_label) label_blocks[default_label.get()] = default_block;
 
     set_debug_location(switch_lexeme);
-    auto* switch_inst = _builder->CreateSwitch(selector_value, default_block, case_labels.size());
-    for(auto& label : case_labels) {
-        auto* block = llvm::BasicBlock::Create(**_context, "switch-case");
-        label_blocks[label.get()] = block;
-        switch_inst->addCase(llvm::ConstantInt::get(**_context, *label->get_value_bits()), block);
+    if(!has_type_labels) {
+        auto* switch_inst = _builder->CreateSwitch(selector_value, default_block, case_labels.size());
+        for(auto& label : case_labels) {
+            auto* block = llvm::BasicBlock::Create(**_context, "switch-case");
+            label_blocks[label.get()] = block;
+            switch_inst->addCase(llvm::ConstantInt::get(**_context, *label->get_value_bits()), block);
+        }
+    } else {
+        // Labels are tested one after the other, in source order: the first match wins.
+        for(auto& label : case_labels) {
+            label_blocks[label.get()] = llvm::BasicBlock::Create(**_context, "switch-case");
+        }
+        if(case_labels.empty()) {
+            _builder->CreateBr(default_block);
+        }
+        for(size_t i = 0; i < case_labels.size(); ++i) {
+            auto& label = case_labels[i];
+            const bool last = i + 1 == case_labels.size();
+            llvm::Value* matched = nullptr;
+            if(label->is_null_label()) {
+                matched = _builder->CreateICmpEQ(selector_value,
+                    llvm::ConstantPointerNull::get(llvm::PointerType::get(**_context, 0)), "switch-null-test");
+            } else if(label->is_type_label()) {
+                matched = emit_case_type_test(*label->get_type_match(), selector_value, switch_lexeme);
+            } else {
+                matched = _builder->CreateICmpEQ(selector_value,
+                    llvm::ConstantInt::get(**_context, *label->get_value_bits()), "switch-value-test");
+            }
+            llvm::BasicBlock* next_block = last ? default_block
+                : llvm::BasicBlock::Create(**_context, "switch-test");
+            _builder->CreateCondBr(matched, label_blocks[label.get()], next_block);
+            if(!last) {
+                func->insert(func->end(), next_block);
+                _builder->SetInsertPoint(next_block);
+            }
+        }
     }
 
     // Code located before the first label is unreachable.
@@ -3811,6 +4154,111 @@ void implementation_generator::visit_switch_statement(switch_statement& stmt) {
     }
     func->insert(func->end(), end_block);
     _builder->SetInsertPoint(end_block);
+
+    if(owner_var) {
+        // End of the switch: convergence of the normal exit, the fallthrough and 'break'.
+        emit_scope_variable_cleanup(_cleanup_vars_stack.top(), "switch_owner_cleanup", true);
+        _cleanup_vars_stack.pop();
+        _cleanup_scope_depth_stack.pop();
+
+        auto ctx = _cleanup_lpad_stack.top();
+        _cleanup_lpad_stack.pop();
+        auto* after_block = llvm::BasicBlock::Create(**_context, "switch-owner-released", func);
+        _builder->CreateBr(after_block);
+
+        auto& llvm_ctx = _context->llvm_context();
+        auto* ptr_ty = llvm::PointerType::get(llvm_ctx, 0);
+        auto* i32_ty = _builder->getInt32Ty();
+        auto* lpad_type = llvm::StructType::get(llvm_ctx, {ptr_ty, i32_ty});
+
+        func->insert(func->end(), ctx.lpad_bb);
+        _builder->SetInsertPoint(ctx.lpad_bb);
+        const bool has_local_handler = !_landing_pad_stack.empty() && _landing_pad_stack.top().has_handler;
+        auto* lpad = _builder->CreateLandingPad(lpad_type, has_local_handler ? 1 : 0, "switch_owner_exception");
+        lpad->setCleanup(true);
+        if(has_local_handler) lpad->addClause(llvm::ConstantPointerNull::get(ptr_ty));
+        _builder->CreateStore(_builder->CreateExtractValue(lpad, 0), _exc_ptr_slot);
+        _builder->CreateStore(_builder->CreateExtractValue(lpad, 1), _exc_sel_slot);
+        _builder->CreateBr(ctx.cleanup_code_bb);
+
+        func->insert(func->end(), ctx.cleanup_code_bb);
+        _builder->SetInsertPoint(ctx.cleanup_code_bb);
+        auto pending_metadata = save_pending_exception_metadata();
+        emit_scope_variable_cleanup({owner_var}, "switch_owner_unwind", true);
+        restore_pending_exception_metadata(pending_metadata);
+        if(ctx.continuation == cleanup_lpad_context::CHAIN_TO_OUTER_CLEANUP) {
+            _builder->CreateBr(ctx.chain_target_bb);
+        } else {
+            auto* exc = _builder->CreateLoad(ptr_ty, _exc_ptr_slot);
+            auto* sel = _builder->CreateLoad(i32_ty, _exc_sel_slot);
+            if(ctx.continuation == cleanup_lpad_context::CHAIN_TO_CATCH_DISPATCH) {
+                if(ctx.catch_exc_alloca) _builder->CreateStore(exc, ctx.catch_exc_alloca);
+                if(ctx.catch_exc_sel_alloca) _builder->CreateStore(sel, ctx.catch_exc_sel_alloca);
+                _builder->CreateBr(ctx.chain_target_bb);
+            } else {
+                auto* resume = _builder->CreateInsertValue(llvm::UndefValue::get(lpad_type), exc, 0);
+                resume = _builder->CreateInsertValue(resume, sel, 1);
+                _builder->CreateResume(resume);
+            }
+        }
+        _builder->SetInsertPoint(after_block);
+    }
+}
+
+/** Emit the run-time test of a type label; the result is an i1 telling whether the selector matches. */
+llvm::Value* implementation_generator::emit_case_type_test(const case_statement::type_match& match,
+                                                           llvm::Value* selector_value,
+                                                           const lex::opt_any_lexeme& lexeme)
+{
+    auto& llvm_ctx = _builder->getContext();
+    auto* ptr_ty = llvm::PointerType::get(llvm_ctx, 0);
+    auto* null_ptr = llvm::ConstantPointerNull::get(ptr_ty);
+
+    if(match.kind == case_statement::type_match_kind::never) {
+        return llvm::ConstantInt::getFalse(llvm_ctx);
+    }
+    if(match.kind == case_statement::type_match_kind::always) {
+        // The cast is statically valid: only a null selector can fail it.
+        if(match.callable_null_test) {
+            auto* fn_ptr = extract_fn(*_builder, selector_value);
+            return _builder->CreateICmpNE(fn_ptr, null_ptr, "switch-callable-nonnull");
+        }
+        if(!match.source_nullable || match.target_nullable) {
+            return llvm::ConstantInt::getTrue(llvm_ctx);
+        }
+        if(match.load_owner) {
+            selector_value = _builder->CreateLoad(ptr_ty, selector_value, "switch-owner-ptr");
+        }
+        return _builder->CreateICmpNE(selector_value, null_ptr, "switch-type-nonnull");
+    }
+    if(match.load_owner) {
+        selector_value = _builder->CreateLoad(ptr_ty, selector_value, "switch-owner-ptr");
+    }
+
+    if(!match.source_nullable) {
+        auto* adjusted = emit_rtti_adjust_call(match.source_struct, match.target_struct, selector_value, lexeme);
+        return _builder->CreateICmpNE(adjusted, null_ptr, "switch-type-match");
+    }
+
+    // A null selector matches only a nullable label type: the runtime helper is not called.
+    auto* func = _builder->GetInsertBlock()->getParent();
+    auto* entry_block = _builder->GetInsertBlock();
+    auto* call_block = llvm::BasicBlock::Create(llvm_ctx, "switch-type-call", func);
+    auto* done_block = llvm::BasicBlock::Create(llvm_ctx, "switch-type-done", func);
+    auto* is_null = _builder->CreateICmpEQ(selector_value, null_ptr, "switch-type-null");
+    _builder->CreateCondBr(is_null, done_block, call_block);
+
+    _builder->SetInsertPoint(call_block);
+    auto* adjusted = emit_rtti_adjust_call(match.source_struct, match.target_struct, selector_value, lexeme);
+    auto* matched = _builder->CreateICmpNE(adjusted, null_ptr, "switch-type-match");
+    auto* call_end = _builder->GetInsertBlock();
+    _builder->CreateBr(done_block);
+
+    _builder->SetInsertPoint(done_block);
+    auto* result = _builder->CreatePHI(llvm::Type::getInt1Ty(llvm_ctx), 2, "switch-type-result");
+    result->addIncoming(llvm::ConstantInt::getBool(llvm_ctx, match.target_nullable), entry_block);
+    result->addIncoming(matched, call_end);
+    return result;
 }
 
 static void enter_switch_label(llvm::IRBuilder<>& builder, llvm::LLVMContext&,

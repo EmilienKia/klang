@@ -813,6 +813,7 @@ lex::opt_any_lexeme case_statement::get_last_lexeme() const {
     if (nested_stmt) return nested_stmt->get_last_lexeme();
     if (colon) return lex::opt_any_lexeme{*colon};
     if (value_expr) return value_expr->get_last_lexeme();
+    if (type_spec) return type_spec->get_last_lexeme();
     return lex::opt_any_lexeme{case_kw};
 }
 

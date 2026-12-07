@@ -849,7 +849,7 @@ void k_source_emitter::emit_statement(const std::shared_ptr<statement>& stmt, in
     if (auto sws = std::dynamic_pointer_cast<switch_statement>(stmt)) {
         indent(ind);
         _os << "switch (";
-        emit_expression(sws->get_selector_expr());
+        emit_expression(sws->get_source_selector_expr());
         _os << ") ";
         if (auto nested_blk = std::dynamic_pointer_cast<block>(sws->get_body_stmt())) {
             emit_block(*nested_blk, ind);
@@ -863,7 +863,12 @@ void k_source_emitter::emit_statement(const std::shared_ptr<statement>& stmt, in
     if (auto cs = std::dynamic_pointer_cast<case_statement>(stmt)) {
         indent(ind);
         _os << "case ";
-        emit_expression(cs->get_value_expr());
+        // A bare name keeps its value reading: it is re-resolved when the source is parsed again.
+        if (cs->get_value_expr()) {
+            emit_expression(cs->get_value_expr());
+        } else {
+            emit_type(cs->get_label_type());
+        }
         _os << ":\n";
         emit_statement(cs->get_nested_stmt(), ind + 1);
         return;
