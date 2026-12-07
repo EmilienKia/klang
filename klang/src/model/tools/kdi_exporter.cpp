@@ -199,6 +199,7 @@ public:
         walk(stmt.get_test_expr()); walk(stmt.get_nested_stmt());
     }
     void visit_switch_statement(switch_statement& stmt) override {
+        for (const auto& var : stmt.get_cond_vars()) walk(var);
         walk(stmt.get_selector_expr()); walk(stmt.get_body_stmt());
     }
     void visit_case_statement(case_statement& stmt) override {

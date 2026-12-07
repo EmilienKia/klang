@@ -846,7 +846,14 @@ ContinueStatement
 
 SwitchStatement
     = 'switch' , '(' , Expression , ')' , Statement
+    | 'switch' , '(' , IfCondVarDeclList , ';' , Expression , ')' , Statement
+    | 'switch' , '(' , IfCondVarDeclList , ')' , Statement
     ;
+
+(* Switch condition variables reuse IfCondVarDeclList.  Items are separated by ';' with
+   no trailing empty item.  Without a selector, the switch dispatches on the final
+   declared variable.  Unlike 'if', declarations use standard local-initialiser
+   semantics (see statements/switch.md).                                                  *)
 
 (* A case label is either a constant expression or a type.  A type label may carry
    an explicit addresser suffix (T&, T*, T?, T+); a bare T is equivalent to T&.

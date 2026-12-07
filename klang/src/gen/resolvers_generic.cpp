@@ -477,8 +477,22 @@ void generic_constraint_validator::validate_statement_tree(
     }
 
     if (auto switch_stmt = std::dynamic_pointer_cast<switch_statement>(stmt)) {
-        validate_expression_tree(switch_stmt->get_selector_expr(), pnames, pdescs);
+        // Header variables are scoped to the switch only.
+        push_scope();
+        for (auto& cond_var : switch_stmt->get_cond_vars()) {
+            if (cond_var == nullptr) continue;
+            const std::string ctx = "condition variable '" + cond_var->get_short_name() + "'";
+            lex::opt_any_lexeme var_lexeme;
+            if (auto ast_vd = cond_var->get_ast_variable_decl()) var_lexeme = lex::any_lexeme{ast_vd->name};
+            validate_type_usage(cond_var->get_type(), ctx, pnames, pdescs, var_lexeme);
+            validate_expression_tree(cond_var->get_init_expr(), pnames, pdescs);
+            declare_local(cond_var->get_short_name(), cond_var->get_type(), pnames);
+        }
+        if (!switch_stmt->is_selector_omitted()) {
+            validate_expression_tree(switch_stmt->get_selector_expr(), pnames, pdescs);
+        }
         validate_statement_tree(switch_stmt->get_body_stmt(), pnames, pdescs);
+        pop_scope();
         return;
     }
 

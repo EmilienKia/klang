@@ -308,6 +308,14 @@ protected:
      * once when the switch ends (normally, by break, return, continue or exception).
      */
     std::shared_ptr<variable_statement> _owner_var;
+    /** User header variables, in declaration order (initialized before the selector). */
+    std::vector<std::shared_ptr<variable_statement>> _cond_vars;
+    /** True when the header has no selector expression: the final header variable is the selector. */
+    bool _selector_omitted = false;
+    /** Set while the hidden owner variable is being appended, to tell it from user header variables. */
+    bool _defining_owner_var = false;
+    /** Set while the header declarations are built: only then an appended variable is a header variable. */
+    bool _defining_header = false;
 
     std::shared_ptr<variable_definition> do_create_variable(const std::string &name, bool is_static, bool is_thread_local = false) override;
     void on_variable_defined(std::shared_ptr<variable_definition>) override;
@@ -348,6 +356,23 @@ public:
     }
 
     const std::shared_ptr<variable_statement> &get_owner_var() const { return _owner_var; }
+
+    /** Create the hidden owner variable holding a temporary owner selector. */
+    std::shared_ptr<variable_statement> append_owner_var(const std::string& name);
+
+    /** User header variables in declaration order, without the hidden owner variable. */
+    const std::vector<std::shared_ptr<variable_statement>> &get_cond_vars() const { return _cond_vars; }
+    bool has_cond_var() const { return !_cond_vars.empty(); }
+
+    /** Register an already built (cloned) header variable. */
+    void add_cond_var(const std::shared_ptr<variable_statement>& var);
+
+    /** Bracket the construction of the header declarations. */
+    void set_defining_header(bool defining) { _defining_header = defining; }
+
+    /** True when the source header has no selector expression. */
+    bool is_selector_omitted() const { return _selector_omitted; }
+    void set_selector_omitted(bool omitted) { _selector_omitted = omitted; }
 
     /** The selector as written: the initializer of the hidden owner variable when there is one. */
     std::shared_ptr<expression> get_source_selector_expr() const;

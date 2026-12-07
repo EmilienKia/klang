@@ -1208,7 +1208,16 @@ std::shared_ptr<statement> template_instantiator::clone_statement(
         auto new_sws = std::make_shared<switch_statement>(parent_stmt);
         new_sws->_ast_node = sws->get_ast_node();
         new_sws->_documentation = sws->get_documentation();
-        if (sws->get_selector_expr()) {
+        for (auto& cond_var : sws->get_cond_vars()) {
+            auto cloned_var = std::dynamic_pointer_cast<variable_statement>(
+                clone_statement(*cond_var, new_sws, subst, val_subst));
+            if (cloned_var) {
+                new_sws->add_cond_var(cloned_var);
+            }
+        }
+        // An omitted selector is bound to the cloned final variable when the clone is resolved.
+        new_sws->set_selector_omitted(sws->is_selector_omitted());
+        if (!sws->is_selector_omitted() && sws->get_selector_expr()) {
             new_sws->set_selector_expr(clone_and_substitute_expr(
                 std::const_pointer_cast<expression>(sws->get_source_selector_expr()), subst, val_subst));
         }
@@ -1615,7 +1624,10 @@ void expand_pack_in_statement(
     } else if (auto ws = std::dynamic_pointer_cast<while_statement>(stmt)) {
         expand_pack_in_statement(std::const_pointer_cast<statement>(ws->get_nested_stmt()), pack_expansion_names);
     } else if (auto sws = std::dynamic_pointer_cast<switch_statement>(stmt)) {
-        if (sws->get_selector_expr()) {
+        for (auto& cond_var : sws->get_cond_vars()) {
+            expand_pack_in_statement(cond_var, pack_expansion_names);
+        }
+        if (sws->get_selector_expr() && !sws->is_selector_omitted()) {
             auto expr = sws->get_selector_expr();
             expand_pack_in_expr(expr, pack_expansion_names);
             if (expr) sws->set_selector_expr(expr);
@@ -3049,7 +3061,10 @@ static void resolve_symbols_in_stmt(const std::shared_ptr<statement>& stmt) {
                 std::const_pointer_cast<expression>(ws->get_test_expr()));
         resolve_symbols_in_stmt(ws->get_nested_stmt());
     } else if (auto sws = std::dynamic_pointer_cast<switch_statement>(stmt)) {
-        if (sws->get_selector_expr())
+        for (auto& cond_var : sws->get_cond_vars()) {
+            resolve_symbols_in_stmt(cond_var);
+        }
+        if (sws->get_selector_expr() && !sws->is_selector_omitted())
             resolve_symbols_in_expr(
                 std::const_pointer_cast<expression>(sws->get_selector_expr()));
         resolve_symbols_in_stmt(sws->get_body_stmt());

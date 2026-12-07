@@ -1412,7 +1412,9 @@ namespace k::parse {
 
         /**
          * Switch statement: multi-way branch on an integral or enum selector.
-         * Syntax: 'switch' '(' Expr ')' Statement
+         * Syntax: 'switch' '(' [ CondVarDecl { ';' CondVarDecl } ';' ] Expr ')' Statement
+ *         | 'switch' '(' CondVarDecl { ';' CondVarDecl } ')' Statement
+ * A header without expression dispatches on the final declared variable (selector_expr is null).
          * Semantics: the selector is evaluated once; control jumps to the matching 'case' label
          * (or to 'default') found in the nested statement, at any depth, and then falls through.
          */
@@ -1421,11 +1423,23 @@ namespace k::parse {
             std::shared_ptr<expression> selector_expr;
             std::shared_ptr<statement> body_stmt;
             std::optional<lex::punctuator> open_paren, close_paren;
+            /** Header variable declarations, initialized once in order before the selector. */
+            std::vector<std::shared_ptr<variable_decl>> cond_var_decls;
 
             switch_statement(const lex::keyword &switch_kw,
                              const std::shared_ptr<expression>& selector_expr,
                              const std::shared_ptr<statement> &body_stmt)
                     : switch_kw(switch_kw), selector_expr(selector_expr), body_stmt(body_stmt) {}
+
+            /** Header with variable declarations; selector_expr is null when the last variable is the selector. */
+            switch_statement(const lex::keyword &switch_kw,
+                             const std::vector<std::shared_ptr<variable_decl>>& cond_var_decls,
+                             const std::shared_ptr<expression>& selector_expr,
+                             const std::shared_ptr<statement> &body_stmt)
+                    : switch_kw(switch_kw), selector_expr(selector_expr), body_stmt(body_stmt),
+                      cond_var_decls(cond_var_decls) {}
+
+            bool has_cond_var() const { return !cond_var_decls.empty(); }
 
             void set_open_paren(const lex::punctuator& p) { open_paren = p; }
             void set_close_paren(const lex::punctuator& p) { close_paren = p; }

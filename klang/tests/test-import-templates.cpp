@@ -7691,3 +7691,60 @@ TEST_CASE("import template — imported hierarchies are walked only when the KDI
 // ═════════════════════════════════════════════════════════════════════════════
 // Exported aliasing across a module boundary — 'alias' and 'typedef'
 // ═════════════════════════════════════════════════════════════════════════════
+
+TEST_CASE("Imported function template keeps switch header variables",
+          "[import][template][switch][cond-var]") {
+    auto lib = compile_model(R"K(
+        module imported_switch_cond_var;
+
+        template<typename T>
+        omitted(x : T) : int {
+            switch(a : T = x) {
+                case 1: return 10;
+                default: return 20;
+            }
+        }
+
+        template<typename T>
+        explicit_selector(x : T) : int {
+            switch(a : T = x; b : T = a + 1; b) {
+                case 2: return 1;
+                default: return 2;
+            }
+        }
+    )K");
+    REQUIRE(lib);
+    k::model::kdi_builder builder(*lib->get_context_for_test());
+    lib->get_unit()->accept(builder);
+    auto file = builder.take();
+    auto path = fs::current_path() / "imported_switch_cond_var.kdi";
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove(path, ec); }
+    } cleanup{path};
+    REQUIRE(kdi::kdi_write_cbor_file(file, path.string()));
+
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_explicit_path("imported_switch_cond_var", path);
+    auto comp = k::compiler::create();
+    comp->set_file_resolver(resolver);
+    comp->parse_source("imported_switch_cond_var_consumer.k", R"K(
+        module imported_switch_cond_var_consumer;
+        import imported_switch_cond_var;
+
+        test() : int {
+            return omitted<int>(1) * 1000 + omitted<int>(5) * 10
+                 + explicit_selector<int>(1) * 100 + explicit_selector<int>(7);
+        }
+    )K", false, false);
+    REQUIRE_FALSE(comp->has_compilation_error());
+    std::string load_error;
+    REQUIRE_FALSE(llvm::sys::DynamicLibrary::LoadLibraryPermanently(
+        (std::string(KLANG_STDLIB_LIB_DIR) + "/libk.so").c_str(), &load_error));
+    INFO(load_error);
+    auto jit = comp->to_jit();
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test);
+    CHECK(test() == 10 * 1000 + 20 * 10 + 1 * 100 + 2);
+}

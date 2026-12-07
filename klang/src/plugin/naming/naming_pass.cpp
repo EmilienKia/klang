@@ -199,6 +199,9 @@ void naming_pass::visit_while_statement(model::while_statement& stmt) {
 }
 
 void naming_pass::visit_switch_statement(model::switch_statement& stmt) {
+    for (auto& var : stmt.get_cond_vars()) {
+        if (var) var->accept(*this);
+    }
     if (stmt.get_selector_expr()) stmt.get_selector_expr()->accept(*this);
     if (stmt.get_body_stmt()) stmt.get_body_stmt()->accept(*this);
 }

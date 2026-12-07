@@ -647,6 +647,8 @@ Init variable scoped to the loop. Omitted condition = infinite loop.
 
 ```
 'switch' '(' Expression ')' Statement
+'switch' '(' CondVarDecl { ';' CondVarDecl } ';' Expression ')' Statement
+'switch' '(' CondVarDecl { ';' CondVarDecl } ')' Statement
 'case' ( TypeSpec | ConstantExpression ) ':' Statement
 'default' ':' Statement
 ```
@@ -656,6 +658,16 @@ The selector is evaluated once. Its value selects a matching integral constant
 labels unless interrupted. If no label matches and there is no default, execution
 continues after the switch. Labels do not introduce scopes. A switch may have
 at most one default, and case values must be distinct after conversion.
+
+A switch header may start with condition variables, declared like `if`
+condition variables and separated by `;` (no trailing empty item):
+`switch (a : int = f(); b : int = a + 1; b % 3)`. They are initialised once,
+left to right, with ordinary local initialiser semantics (no `if`-style
+soft-fail); later initialisers and the selector may use earlier variables.
+When the last item is a declaration, the switch dispatches on that variable
+by reference. The variables are visible in the whole switch body, including
+all labels, and not after the switch; they are destroyed in reverse order on
+every exit path. See [switch.md](statements/switch.md).
 
 A `case null:` label matches a null nullable pointer or view selector in source
 order; duplicate `null` labels are an error, and no other non-integral value

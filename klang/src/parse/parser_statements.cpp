@@ -600,6 +600,65 @@ std::shared_ptr<ast::while_statement> parser::parse_while_statement() {
     return res;
 }
 
+std::shared_ptr<ast::variable_decl> parser::parse_header_var_decl() {
+    lex::lex_holder holder(_lexer);
+
+    std::vector<lex::keyword> specifiers = parse_specifiers();
+
+    auto lname = _lexer.get();
+    if(!lex::is<lex::identifier>(lname)) {
+        holder.rollback();
+        return {};
+    }
+    auto lcolon = _lexer.get();
+    if(lcolon != lex::operator_::COLON) {
+        holder.rollback();
+        return {};
+    }
+    auto type = parse_type_spec();
+    if(!type) {
+        holder.rollback();
+        return {};
+    }
+
+    bool is_constructor = false;
+    bool is_brace_init = false;
+    ast::expr_ptr init_expr;
+    auto lequal_or_openp = _lexer.get();
+    if(lequal_or_openp == lex::operator_::EQUAL) {
+        init_expr = parse_conditional_expr();
+    } else if(lequal_or_openp == lex::punctuator::PARENTHESIS_OPEN) {
+        std::vector<ast::expr_ptr> paren_args;
+        auto lclose_or_first = _lexer.get();
+        if(lclose_or_first != lex::punctuator::PARENTHESIS_CLOSE) {
+            _lexer.unget();
+            while(true) {
+                auto arg = parse_conditional_expr();
+                paren_args.push_back(arg);
+                auto sep = _lexer.get();
+                if(sep == lex::punctuator::PARENTHESIS_CLOSE) break;
+                if(sep != lex::punctuator::COMMA) break;
+            }
+        }
+        if(paren_args.size() == 1) {
+            init_expr = paren_args[0];
+        } else if(paren_args.size() > 1) {
+            init_expr = std::make_shared<ast::expr_list_expr>(paren_args);
+        }
+        is_constructor = true;
+    } else if(lequal_or_openp == lex::punctuator::BRACE_OPEN) {
+        auto open_brace = lex::as<lex::punctuator>(lequal_or_openp);
+        init_expr = parse_brace_init_list(open_brace);
+        is_brace_init = true;
+    } else {
+        _lexer.unget();
+    }
+
+    return std::make_shared<ast::variable_decl>(
+        specifiers, lex::as<lex::identifier>(lname), type,
+        init_expr, is_constructor, is_brace_init);
+}
+
 std::shared_ptr<ast::switch_statement> parser::parse_switch_statement() {
     lex::lex_holder holder(_lexer);
 
@@ -614,22 +673,54 @@ std::shared_ptr<ast::switch_statement> parser::parse_switch_statement() {
         throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_SWITCH_EXPECT_OPEN_PAREN), lpopen, "Switch statement expect an open parenthesis '(' after the 'switch' keyword for the selector expression");
     }
 
-    auto selector = parse_expression();
-    if(!selector) {
-        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_SWITCH_EXPECT_SELECTOR), _lexer.pick_current(), "Switch statement expect a selector expression after the open parenthesis '('");
+    std::vector<std::shared_ptr<ast::variable_decl>> cond_vars;
+    ast::expr_ptr selector;
+    lex::opt_ref_any_lexeme lpclose;
+    bool closed = false;
+    while(true) {
+        lex::lex_holder item_holder(_lexer);
+        auto decl = parse_header_var_decl();
+        if(!decl) {
+            item_holder.rollback();
+            break;
+        }
+        auto lnext = _lexer.get();
+        if(lnext == lex::punctuator::SEMICOLON) {
+            cond_vars.push_back(decl);
+        } else if(lnext == lex::punctuator::PARENTHESIS_CLOSE) {
+            cond_vars.push_back(decl);
+            lpclose = lnext;
+            closed = true;
+            break;
+        } else if(cond_vars.empty()) {
+            // Not a declaration header: read it again as the selector expression.
+            item_holder.rollback();
+            break;
+        } else {
+            throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_SWITCH_EXPECT_CLOSE_PAREN), lnext, "Switch statement expect ';' or ')' after a condition variable declaration");
+        }
     }
 
-    auto lpclose = _lexer.get();
-    if(lpclose != lex::punctuator::PARENTHESIS_CLOSE) {
-        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_SWITCH_EXPECT_CLOSE_PAREN), lpclose, "Switch statement expect a close parenthesis ')' after the selector expression");
+    if(!closed) {
+        selector = parse_expression();
+        if(!selector) {
+            throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_SWITCH_EXPECT_SELECTOR), _lexer.pick_current(), cond_vars.empty()
+                ? "Switch statement expect a selector expression after the open parenthesis '('"
+                : "Switch statement expect a selector expression after the ';' of a condition variable declaration");
+        }
+        lpclose = _lexer.get();
+        if(lpclose != lex::punctuator::PARENTHESIS_CLOSE) {
+            throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_SWITCH_EXPECT_CLOSE_PAREN), lpclose, "Switch statement expect a close parenthesis ')' after the selector expression");
+        }
     }
-
     auto body = parse_statement();
     if(!body) {
         throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_SWITCH_EXPECT_BODY), lpclose, "Switch statement expect a statement after the close parenthesis ')'");
     }
 
-    auto res = std::make_shared<ast::switch_statement>(lex::as<lex::keyword>(lswitch), selector, body);
+    auto res = cond_vars.empty()
+        ? std::make_shared<ast::switch_statement>(lex::as<lex::keyword>(lswitch), selector, body)
+        : std::make_shared<ast::switch_statement>(lex::as<lex::keyword>(lswitch), cond_vars, selector, body);
     res->set_open_paren(lex::as<lex::punctuator>(lpopen));
     res->set_close_paren(lex::as<lex::punctuator>(lpclose));
     return res;

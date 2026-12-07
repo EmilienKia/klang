@@ -7,6 +7,8 @@
 ```text
 SwitchStatement:
     'switch' '(' Expression ')' Statement
+    | 'switch' '(' CondVarDecl { ';' CondVarDecl } ';' Expression ')' Statement
+    | 'switch' '(' CondVarDecl { ';' CondVarDecl } ')' Statement
 CaseStatement:
     'case' CaseLabel ':' Statement
 CaseLabel:
@@ -29,6 +31,46 @@ If neither exists, execution continues after the switch. Statements following
 the selected label execute normally, including through later labels, until a
 control transfer occurs or the switch body ends. A `break` exits the innermost
 enclosing loop or switch; `continue` targets the innermost enclosing loop.
+
+### Condition variables
+
+The header may begin with one or more variable declarations, written exactly
+like `if` condition variables (`name : Type = expr`, `name : Type(args)`,
+`name : Type{...}`; see [If](if.md)). Items are separated by `;`; a trailing
+empty item (`switch (a : int = 1; )`) is an error. A header without declarations
+is unchanged and keeps all rules in this page.
+
+- Declarations are initialised once, left to right, before the selector is
+  evaluated. Later initialisers and the selector may refer to earlier variables.
+- The last item is either an expression selector, or a declaration. With no
+  selector, the switch dispatches on the final variable, by reference (an owner
+  is observed and never moved or copied).
+- Initialisation follows standard local-variable rules, not `if` condition
+  variable soft-failure: a failing initialiser is not a "no match". A null
+  value is dispatched normally and can be matched by `case null:`.
+- Scope: the variables are visible in the rest of the header and in the whole
+  switch body, including every `case` and `default`, and are not visible after
+  the switch. Labels remain scope-free, and their normal matching rules apply.
+- Destruction: variables are destroyed in reverse declaration order on normal
+  completion, `break`, `continue`, `return` and exceptions. If an initialiser
+  throws, only the already completed variables are destroyed. A temporary owner
+  created for the selector expression is destroyed first, before the
+  condition variables.
+
+```k
+switch (a : int = f(); b : int = a + 1; b % 3) {
+    case 0: return a;
+    case 1: return b;
+    default: return 0;
+}
+
+switch (p : Base* = find()) {   // dispatches on p
+    case null:     return 0;
+    case Derived*: return 1;
+    default:       return 2;
+}
+// 'a', 'b' and 'p' are not visible here
+```
 
 ### Null label
 

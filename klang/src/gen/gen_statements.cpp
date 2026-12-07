@@ -3498,7 +3498,13 @@ void implementation_generator::visit_if_else_statement(if_else_statement& stmt) 
 
 void symbol_resolver::visit_switch_statement(switch_statement& stmt)
 {
-    stmt.get_selector_expr()->accept(*this);
+    for(auto& var : stmt.get_cond_vars()) {
+        var->accept(*this);
+    }
+    // An omitted selector is bound to the final header variable by the type-reference resolver.
+    if(!stmt.is_selector_omitted()) {
+        stmt.get_selector_expr()->accept(*this);
+    }
     stmt.get_body_stmt()->accept(*this);
 }
 
@@ -3782,14 +3788,27 @@ void type_reference_resolver::visit_switch_statement(switch_statement& stmt)
     auto switch_lexeme = lex::any_lexeme(ast->switch_kw);
     stmt.clear_labels();
 
+    // Header variables are initialized once, in order, before the selector: each one sees the previous ones.
+    for(auto& var : stmt.get_cond_vars()) {
+        var->accept(*this);
+    }
+
     // Resolve the selector, evaluated once at runtime.
+    if(stmt.is_selector_omitted()) {
+        // The selector is a reference to the final header variable: it is never copied nor moved.
+        if(stmt.get_cond_vars().empty()) {
+            throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_SWITCH_STMT_NEEDS_SELECTOR), switch_lexeme,
+                "'switch' statement requires a selector expression between the parentheses: 'switch (value) ...'");
+        }
+        stmt.set_selector_expr(symbol_expression::from_variable(stmt.get_cond_vars().back()));
+    }
     auto selector = stmt.get_selector_expr();
     selector->accept(*this);
     if(!stmt.get_owner_var() && selector->get_type()
        && type::is_owner(type::canonical(type::remove_const(selector->get_type())))) {
         // A temporary owner selector is held by a hidden owner variable, destroyed when the switch ends:
         // the labels then observe the owned object without moving it.
-        auto owner_var = std::dynamic_pointer_cast<variable_statement>(stmt.append_variable("$switch_owner"));
+        auto owner_var = stmt.append_owner_var("$switch_owner");
         owner_var->set_type(selector->get_type());
         owner_var->set_const(false);
         static_cast<variable_definition&>(*owner_var).set_init_expr(selector);
@@ -3994,6 +4013,9 @@ void type_reference_resolver::visit_default_statement(default_statement& stmt)
 }
 
 void declaration_generator::visit_switch_statement(switch_statement& stmt) {
+    for(auto& var : stmt.get_cond_vars()) {
+        var->accept(*this);
+    }
     stmt.get_body_stmt()->accept(*this);
 }
 
@@ -4022,10 +4044,27 @@ void implementation_generator::visit_switch_statement(switch_statement& stmt) {
 
     llvm::Function* func = _builder->GetInsertBlock()->getParent();
 
-    // A temporary owner selector lives in a hidden owner variable: protect it during the whole switch.
-    // The slot is neutralized at function entry and armed once the selector has been evaluated.
+    // Header variables and a temporary owner selector (held by a hidden owner variable) are protected during
+    // the whole switch, the owner being the last initialized and so the first destroyed.
+    // The slots and flags are neutralized at function entry and armed as each initialization succeeds.
     auto owner_var = stmt.get_owner_var();
-    if(owner_var) {
+    std::vector<std::shared_ptr<variable_statement>> header_cleanup_vars;
+    for(const auto& var : stmt.get_cond_vars()) {
+        auto vt = type::canonical(type::remove_const(type::canonical(var->get_type())));
+        if(auto st = std::dynamic_pointer_cast<struct_type>(vt)) {
+            auto agg = st->get_struct();
+            auto un = agg ? nullptr : find_union_for_struct_type(_unit, st);
+            if((agg && agg->get_destructor()) || (un && un->has_nontrivial_destructor_alternative()))
+                header_cleanup_vars.push_back(var);
+        } else if(type::is_owner(vt) || type::is_sized_array(vt)) {
+            header_cleanup_vars.push_back(var);
+        } else if(auto callable = std::dynamic_pointer_cast<callable_type>(vt)) {
+            if(callable->is_owner()) header_cleanup_vars.push_back(var);
+        }
+    }
+    if(owner_var) header_cleanup_vars.push_back(owner_var);
+
+    if(!header_cleanup_vars.empty()) {
         if(!func->hasPersonalityFn()) {
             auto personality = _context->module().getOrInsertFunction(
                 "__gxx_personality_v0", llvm::FunctionType::get(_builder->getInt32Ty(), true));
@@ -4056,11 +4095,18 @@ void implementation_generator::visit_switch_statement(switch_statement& stmt) {
         ctx.depth = ++_lpad_depth_counter;
         _cleanup_lpad_stack.push(ctx);
 
-        owner_var->accept(*this);
-        // Registered before _loop_cleanup_depth is captured: 'break' leaves the owner to the end of the
-        // switch, while return and continue of an enclosing loop destroy it through the depth stacks.
-        _cleanup_vars_stack.push({owner_var});
+        for(const auto& var : stmt.get_cond_vars()) {
+            var->accept(*this);
+        }
+        if(owner_var) owner_var->accept(*this);
+        // Registered before _loop_cleanup_depth is captured: 'break' leaves the variables to the end of the
+        // switch, while return and continue of an enclosing loop destroy them through the depth stacks.
+        _cleanup_vars_stack.push(header_cleanup_vars);
         _cleanup_scope_depth_stack.push(_lpad_depth_counter);
+    } else {
+        for(const auto& var : stmt.get_cond_vars()) {
+            var->accept(*this);
+        }
     }
 
     _value = nullptr;
@@ -4155,7 +4201,7 @@ void implementation_generator::visit_switch_statement(switch_statement& stmt) {
     func->insert(func->end(), end_block);
     _builder->SetInsertPoint(end_block);
 
-    if(owner_var) {
+    if(!header_cleanup_vars.empty()) {
         // End of the switch: convergence of the normal exit, the fallthrough and 'break'.
         emit_scope_variable_cleanup(_cleanup_vars_stack.top(), "switch_owner_cleanup", true);
         _cleanup_vars_stack.pop();
@@ -4184,7 +4230,7 @@ void implementation_generator::visit_switch_statement(switch_statement& stmt) {
         func->insert(func->end(), ctx.cleanup_code_bb);
         _builder->SetInsertPoint(ctx.cleanup_code_bb);
         auto pending_metadata = save_pending_exception_metadata();
-        emit_scope_variable_cleanup({owner_var}, "switch_owner_unwind", true);
+        emit_scope_variable_cleanup(header_cleanup_vars, "switch_owner_unwind", true);
         restore_pending_exception_metadata(pending_metadata);
         if(ctx.continuation == cleanup_lpad_context::CHAIN_TO_OUTER_CLEANUP) {
             _builder->CreateBr(ctx.chain_target_bb);

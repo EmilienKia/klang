@@ -567,7 +567,15 @@ class ast_dump_visitor : public k::parse::ast_visitor {
 
         virtual void visit_switch_statement(ast::switch_statement& stmt) override {
             prefix() << "switch ( ";
-            stmt.selector_expr->visit(*this);
+            for(size_t i = 0; i < stmt.cond_var_decls.size(); ++i) {
+                if(i > 0) _stm << " ; ";
+                _stm << "var ";
+                stmt.cond_var_decls[i]->visit(*this);
+            }
+            if(stmt.selector_expr) {
+                if(stmt.has_cond_var()) _stm << " ; ";
+                stmt.selector_expr->visit(*this);
+            }
             _stm << " ) " << std::endl;
             auto pf = prefix_inc();
             stmt.body_stmt->visit(*this);

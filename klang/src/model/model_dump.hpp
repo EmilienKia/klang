@@ -435,7 +435,14 @@ public:
 
     void visit_switch_statement(switch_statement& stmt) override {
         prefix() << "switch ( ";
+        auto& vars = stmt.get_cond_vars();
+        for(size_t i = 0; i < vars.size(); ++i) {
+            if(i > 0) _stm << " ; ";
+            _stm << "var ";
+            vars[i]->accept(*this);
+        }
         if(auto sel = stmt.get_source_selector_expr()) {
+            if(!vars.empty()) _stm << " ; ";
             sel->accept(*this);
         }
         _stm << " ) " << std::endl;

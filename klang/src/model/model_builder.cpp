@@ -2376,15 +2376,29 @@ namespace k::model {
 
         stack<switch_context> push(_contexts, switch_stmt);
 
-        _expr.reset();
-        if(stmt.selector_expr) {
-            stmt.selector_expr->visit(*this);
+        // Header variables are registered through the variable_holder mechanism, in order.
+        switch_stmt->set_defining_header(true);
+        for(auto& var_decl : stmt.cond_var_decls) {
+            _stmt.reset();
+            var_decl->visit(*this);
+            _stmt.reset();
         }
-        if(_expr) {
-            switch_stmt->set_selector_expr(_expr);
-            _expr.reset();
+        switch_stmt->set_defining_header(false);
+
+        if(stmt.has_cond_var() && !stmt.selector_expr) {
+            // The final header variable is the selector: it is bound by the type-reference resolver.
+            switch_stmt->set_selector_omitted(true);
         } else {
-            throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_SWITCH_STMT_NEEDS_SELECTOR), stmt.switch_kw, "'switch' statement requires a selector expression between the parentheses: 'switch (value) ...'");
+            _expr.reset();
+            if(stmt.selector_expr) {
+                stmt.selector_expr->visit(*this);
+            }
+            if(_expr) {
+                switch_stmt->set_selector_expr(_expr);
+                _expr.reset();
+            } else {
+                throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_SWITCH_STMT_NEEDS_SELECTOR), stmt.switch_kw, "'switch' statement requires a selector expression between the parentheses: 'switch (value) ...'");
+            }
         }
 
         _stmt.reset();

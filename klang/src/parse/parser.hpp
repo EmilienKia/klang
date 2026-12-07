@@ -387,6 +387,9 @@ public:
      */
     std::shared_ptr<ast::while_statement> parse_while_statement();
     std::shared_ptr<ast::switch_statement> parse_switch_statement();
+
+    /** Condition variable declaration 'name : Type [= init | (args) | {init}]' used by switch headers; rolls back and returns null if absent. */
+    std::shared_ptr<ast::variable_decl> parse_header_var_decl();
     std::shared_ptr<ast::case_statement> parse_case_statement();
     std::shared_ptr<ast::default_statement> parse_default_statement();
 

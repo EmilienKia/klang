@@ -303,7 +303,25 @@ void for_statement::on_variable_defined(std::shared_ptr<variable_definition> var
 // Foreach statement
 //
 std::shared_ptr<expression> switch_statement::get_source_selector_expr() const {
+    if (_selector_omitted) return nullptr;
     return _owner_var && _owner_var->get_init_expr() ? _owner_var->get_init_expr() : _selector_expr;
+}
+
+std::shared_ptr<variable_statement> switch_statement::append_owner_var(const std::string& name) {
+    _defining_owner_var = true;
+    auto var = std::dynamic_pointer_cast<variable_statement>(append_variable(name));
+    _defining_owner_var = false;
+    return var;
+}
+
+void switch_statement::add_cond_var(const std::shared_ptr<variable_statement>& var) {
+    if (var) {
+        _cond_vars.push_back(var);
+        set_this_as_parent_to(var);
+        if (!var->get_short_name().empty()) {
+            _vars[var->get_short_name()] = var;
+        }
+    }
 }
 
 std::shared_ptr<variable_holder> switch_statement::get_variable_holder() {
@@ -322,7 +340,12 @@ std::shared_ptr<variable_definition> switch_statement::do_create_variable(const 
 }
 
 void switch_statement::on_variable_defined(std::shared_ptr<variable_definition> var) {
-    _owner_var = std::dynamic_pointer_cast<variable_statement>(var);
+    auto stmt = std::dynamic_pointer_cast<variable_statement>(var);
+    if (_defining_owner_var) {
+        _owner_var = stmt;
+    } else if (_defining_header) {
+        _cond_vars.push_back(stmt);
+    }
 }
 
 void foreach_statement::accept(model_visitor &visitor) {

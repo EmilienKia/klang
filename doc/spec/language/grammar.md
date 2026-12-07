@@ -345,6 +345,8 @@ See [Types — §9.7](basic/types.md#97-arrays-of-indirection-types).*
     {{ [Specifier](#specifier) }} [Identifier](#identifier) `':'` [TypeSpec](#typespec) `[` [Initialiser](#initialiser) `]`
 <a id="switchstatement"></a>**SwitchStatement:**
     `'switch'` `'('` [Expression](#expression) `')'` [Statement](#statement)
+    | `'switch'` `'('` [IfCondVarDeclList](#ifcondvardecllist) `';'` [Expression](#expression) `')'` [Statement](#statement)
+    | `'switch'` `'('` [IfCondVarDeclList](#ifcondvardecllist) `')'` [Statement](#statement)
 <a id="casestatement"></a>**CaseStatement:**
     `'case'` [CaseLabel](#caselabel) `':'` [Statement](#statement)
 <a id="caselabel"></a>**CaseLabel:**

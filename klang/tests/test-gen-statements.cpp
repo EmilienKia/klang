@@ -2699,3 +2699,470 @@ TEST_CASE("Switch type cases: a temporary owner selector is held until the switc
     CHECK(call0("before_end") == 1);
     balanced(1);
 }
+
+//
+// Switch condition variables
+//
+
+TEST_CASE("Switch: header variables with and without explicit selector", "[gen][switch][cond-var]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_cv_01;
+        g_order : int = 0;
+        step(v : int) : int { g_order = g_order * 10 + v; return v; }
+
+        omitted(x : int) : int {
+            switch(a : int = x) {
+                case 1: return 10 + a;
+                case 2: return 20 + a;
+                default: return -a;
+            }
+            return 0;
+        }
+
+        selector(x : int) : int {
+            switch(a : int = x; b : int = a + 1; b * 2) {
+                case 4: return a;
+                default: return a + b;
+            }
+            return 0;
+        }
+
+        scoped(x : int) : int {
+            r : int = 0;
+            switch(a : int = x; b : int = a * 3) {
+                case 3: r = a + b;
+                case 6: r += a;
+                    break;
+                default: r = b;
+            }
+            return r;
+        }
+
+        order() : int {
+            g_order = 0;
+            switch(a : int = step(1); b : int = step(2) + a; step(3)) {
+                case 3: break;
+                default: break;
+            }
+            return g_order;
+        }
+
+        plain(x : int) : int {
+            switch(x) { case 5: return 1; default: return 0; }
+            return 2;
+        }
+        )SRC");
+    REQUIRE(jit);
+    auto f1 = [&](const char* n) { auto f = jit->lookup_symbol<int(*)(int)>(n); REQUIRE(f != nullptr); return f; };
+    CHECK(f1("omitted")(1) == 11);
+    CHECK(f1("omitted")(2) == 22);
+    CHECK(f1("omitted")(7) == -7);
+    CHECK(f1("selector")(1) == 1);
+    CHECK(f1("selector")(5) == 11);
+    CHECK(f1("scoped")(1) == 5);
+    CHECK(f1("scoped")(2) == 2);
+    CHECK(f1("scoped")(5) == 15);
+    CHECK(f1("plain")(5) == 1);
+    auto order = jit->lookup_symbol<int(*)()>("order");
+    REQUIRE(order != nullptr);
+    CHECK(order() == 123);
+}
+
+TEST_CASE("Switch: header variables scope and syntax errors", "[gen][switch][cond-var][error]") {
+    using k::diag::parser_diag;
+
+    SECTION("trailing semicolon without selector") {
+        expect_switch_diag(R"SRC(
+            module gen_switch_cv_err_01;
+            f(x : int) : int { switch(a : int = x;) { default: return a; } return 0; }
+        )SRC", parser_diag::ERR_SWITCH_EXPECT_SELECTOR);
+    }
+    SECTION("missing close parenthesis after declaration") {
+        expect_switch_diag(R"SRC(
+            module gen_switch_cv_err_02;
+            f(x : int) : int { switch(a : int = x { default: return a; } return 0; }
+        )SRC", parser_diag::ERR_SWITCH_EXPECT_CLOSE_PAREN);
+    }
+    SECTION("variable is not visible after the switch") {
+        REQUIRE_THROWS_AS(gen_jit_throws(R"SRC(
+            module gen_switch_cv_err_03;
+            f(x : int) : int { switch(a : int = x) { default: break; } return a; }
+        )SRC"), k::log::compiler_error);
+    }
+}
+
+TEST_CASE("Switch: header variables with type switch and null", "[gen][switch][cond-var]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_cv_02;
+        class Base { public Base() {} public dummy() : int { return 0; } }
+        class Derived : public Base { public Derived() : Base() {} }
+        class Sibling : public Base { public Sibling() : Base() {} }
+
+        make(k : int) : Base! {
+            if(k == 1) { return new Derived(); }
+            if(k == 2) { return new Sibling(); }
+            if(k == 3) { return new Base(); }
+            r : Base!;
+            return r;
+        }
+
+        kind(k : int) : int {
+            switch(o : Base! = make(k); q : Base* = o) {
+                case null: return 0;
+                case Derived*: return 1;
+                case Sibling*: return 2;
+                default: return 3;
+            }
+            return -1;
+        }
+
+        kind_ptr(p : Base*) : int {
+            switch(q : Base* = p) {
+                case null: return 0;
+                case Derived*: return 1;
+                default: return 3;
+            }
+            return -1;
+        }
+        )SRC");
+    REQUIRE(jit);
+    auto kind = jit->lookup_symbol<int(*)(int)>("kind");
+    auto kind_ptr = jit->lookup_symbol<int(*)(void*)>("kind_ptr");
+    REQUIRE(kind != nullptr);
+    REQUIRE(kind_ptr != nullptr);
+    CHECK(kind(0) == 0);
+    CHECK(kind(1) == 1);
+    CHECK(kind(2) == 2);
+    CHECK(kind(3) == 3);
+    CHECK(kind_ptr(nullptr) == 0);
+}
+
+TEST_CASE("Switch: header variables are destroyed in reverse order on every exit", "[gen][switch][cond-var][lifecycle]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_cv_03;
+        g_log : int = 0;
+        g_live : int = 0;
+        note(v : int) { g_log = g_log * 10 + v; }
+
+        class Boom : public Exception {
+        public:
+            Boom() : Exception(7) {}
+        }
+        class Node {
+        public:
+            id : int;
+            Node(i : int) { id = i; ++g_live; }
+            ~Node() { note(id); --g_live; }
+        }
+        make_node(i : int) : Node! { return new Node(i); }
+        struct Guard {
+            id : int;
+            Guard(i : int) { id = i; ++g_live; }
+            ~Guard() { note(id); --g_live; }
+        }
+        mk(i : int, fail : int) : int { if(i == fail) throw Boom(); return i; }
+
+        reset() { g_log = 0; g_live = 0; }
+        log()  : int { return g_log; }
+        live() : int { return g_live; }
+
+        normal() : int {
+            switch(a : Guard = Guard(1); b : Guard = Guard(2); a.id + b.id) {
+                case 3: note(9);
+                default: break;
+            }
+            return 0;
+        }
+
+        by_break(x : int) : int {
+            switch(a : Guard = Guard(1); b : Guard = Guard(2); c : int = 2) {
+                case 2: note(8); break;
+                default: break;
+            }
+            return 0;
+        }
+
+        by_return() : int {
+            switch(a : Guard = Guard(1); b : Guard = Guard(2); 5) {
+                default: return 7;
+            }
+            return 0;
+        }
+
+        by_continue() : int {
+            for(i : int = 0; i < 2; ++i) {
+                switch(a : Guard = Guard(1); b : Guard = Guard(2); i) {
+                    default: continue;
+                }
+            }
+            return 0;
+        }
+
+        by_body_throw() : int {
+            try {
+                switch(a : Guard = Guard(1); b : Guard = Guard(2); 0) {
+                    default: throw Boom();
+                }
+            } catch (e : Boom&) {
+                return 1;
+            }
+            return 0;
+        }
+
+        partial(fail : int) : int {
+            try {
+                switch(a : Guard = Guard(mk(1, fail)); b : Guard = Guard(mk(2, fail)); 0) {
+                    default: break;
+                }
+            } catch (e : Boom&) {
+                return 1;
+            }
+            return 0;
+        }
+
+        selector_throws() : int {
+            try {
+                switch(a : Guard = Guard(1); b : Guard = Guard(2); mk(3, 3)) {
+                    default: break;
+                }
+            } catch (e : Boom&) {
+                return 1;
+            }
+            return 0;
+        }
+
+        temp_owner() : int {
+            switch(a : Guard = Guard(1); make_node(2)) {
+                case Node*: break;
+                default: break;
+            }
+            return 0;
+        }
+        )SRC");
+    REQUIRE(jit);
+    auto fn = [&](const char* n) { auto f = jit->lookup_symbol<int(*)()>(n); REQUIRE(f != nullptr); return f; };
+    auto fn1 = [&](const char* n) { auto f = jit->lookup_symbol<int(*)(int)>(n); REQUIRE(f != nullptr); return f; };
+    auto reset = fn("reset");
+    auto log = fn("log");
+    auto live = fn("live");
+
+    reset(); fn("normal")();
+    CHECK(log() == 921); CHECK(live() == 0);
+    reset(); fn1("by_break")(0);
+    CHECK(log() == 821); CHECK(live() == 0);
+    reset(); CHECK(fn("by_return")() == 7);
+    CHECK(log() == 21); CHECK(live() == 0);
+    reset(); fn("by_continue")();
+    CHECK(log() == 2121); CHECK(live() == 0);
+    reset(); CHECK(fn("by_body_throw")() == 1);
+    CHECK(log() == 21); CHECK(live() == 0);
+    reset(); CHECK(fn1("partial")(2) == 1);
+    CHECK(log() == 1); CHECK(live() == 0);
+    reset(); CHECK(fn1("partial")(1) == 1);
+    CHECK(log() == 0); CHECK(live() == 0);
+    reset(); CHECK(fn("selector_throws")() == 1);
+    CHECK(log() == 21); CHECK(live() == 0);
+    // The temporary owner selector is destroyed before the header variable.
+    reset(); fn("temp_owner")();
+    CHECK(log() == 21); CHECK(live() == 0);
+}
+
+TEST_CASE("Switch: header variables in a template function", "[gen][switch][cond-var][template]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_cv_04;
+        template<typename T>
+        pick(x : T) : int {
+            switch(a : T = x; b : T = a) {
+                case 1: return 10;
+                default: return 20;
+            }
+            return 0;
+        }
+        use1(x : int) : int { return pick<int>(x); }
+        )SRC");
+    REQUIRE(jit);
+    auto f = jit->lookup_symbol<int(*)(int)>("use1");
+    REQUIRE(f != nullptr);
+    CHECK(f(1) == 10);
+    CHECK(f(2) == 20);
+}
+
+TEST_CASE("Switch: header owner, temporary owner, loop and nested cleanup", "[gen][switch][cond-var][lifecycle]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_cv_05;
+        g_log : int = 0;
+        g_live : int = 0;
+        note(v : int) { g_log = g_log * 10 + v; }
+
+        class Boom : public Exception {
+        public:
+            Boom() : Exception(7) {}
+        }
+        class Node {
+        public:
+            id : int;
+            Node(i : int) { id = i; ++g_live; }
+            ~Node() { note(id); --g_live; }
+        }
+        struct Guard {
+            id : int;
+            Guard(i : int) { id = i; ++g_live; }
+            ~Guard() { note(id); --g_live; }
+        }
+        make_node(i : int) : Node! { return new Node(i); }
+        make_node_throw(i : int) : Node! {
+            if(i >= 0) { throw Boom(); }
+            return new Node(i);
+        }
+        mk(i : int, fail : int) : int { if(i == fail) throw Boom(); return i; }
+
+        reset() { g_log = 0; g_live = 0; }
+        log()  : int { return g_log; }
+        live() : int { return g_live; }
+
+        owner_break() : int {
+            switch(o : Node! = new Node(1); c : int = 0) { default: break; }
+            return 0;
+        }
+        owner_return() : int {
+            switch(o : Node! = new Node(1); c : int = 0) { default: return 7; }
+            return 0;
+        }
+        owner_throw() : int {
+            try {
+                switch(o : Node! = new Node(1); c : int = 0) { default: throw Boom(); }
+            } catch (e : Boom&) { return 1; }
+            return 0;
+        }
+
+        owner_and_temp() : int {
+            switch(o : Node! = new Node(1); make_node(2)) {
+                case Node*: break;
+                default: break;
+            }
+            return 0;
+        }
+        owner_and_temp_body_throw() : int {
+            try {
+                switch(o : Node! = new Node(1); make_node(2)) {
+                    case Node*: throw Boom();
+                    default: break;
+                }
+            } catch (e : Boom&) { return 1; }
+            return 0;
+        }
+        owner_and_temp_selector_throw() : int {
+            try {
+                switch(o : Node! = new Node(1); make_node_throw(2)) {
+                    case Node*: break;
+                    default: break;
+                }
+            } catch (e : Boom&) { return 1; }
+            return 0;
+        }
+
+        loop_partial() : int {
+            caught : int = 0;
+            for(i : int = 0; i < 3; ++i) {
+                try {
+                    switch(a : Guard = Guard(mk(i + 1, 2)); 0) { default: break; }
+                } catch (e : Boom&) { ++caught; }
+            }
+            return caught;
+        }
+
+        nested_return() : int {
+            switch(a : Guard = Guard(1); 0) {
+                default:
+                    switch(b : Guard = Guard(2); 0) { default: return 5; }
+            }
+            return 0;
+        }
+        nested_throw() : int {
+            try {
+                switch(a : Guard = Guard(1); 0) {
+                    default:
+                        switch(b : Guard = Guard(2); 0) { default: throw Boom(); }
+                }
+            } catch (e : Boom&) { return 1; }
+            return 0;
+        }
+        )SRC");
+    REQUIRE(jit);
+    auto fn = [&](const char* n) { auto f = jit->lookup_symbol<int(*)()>(n); REQUIRE(f != nullptr); return f; };
+    auto reset = fn("reset");
+    auto log = fn("log");
+    auto live = fn("live");
+
+    reset(); fn("owner_break")();
+    CHECK(log() == 1); CHECK(live() == 0);
+    reset(); CHECK(fn("owner_return")() == 7);
+    CHECK(log() == 1); CHECK(live() == 0);
+    reset(); CHECK(fn("owner_throw")() == 1);
+    CHECK(log() == 1); CHECK(live() == 0);
+
+    // The temporary owner selector is destroyed before the header owner.
+    reset(); fn("owner_and_temp")();
+    CHECK(log() == 21); CHECK(live() == 0);
+    reset(); CHECK(fn("owner_and_temp_body_throw")() == 1);
+    CHECK(log() == 21); CHECK(live() == 0);
+    reset(); CHECK(fn("owner_and_temp_selector_throw")() == 1);
+    CHECK(log() == 1); CHECK(live() == 0);
+
+    // Iteration 2 fails before its variable exists: only iterations 1 and 3 destroy theirs.
+    reset(); CHECK(fn("loop_partial")() == 1);
+    CHECK(log() == 13); CHECK(live() == 0);
+
+    reset(); CHECK(fn("nested_return")() == 5);
+    CHECK(log() == 21); CHECK(live() == 0);
+    reset(); CHECK(fn("nested_throw")() == 1);
+    CHECK(log() == 21); CHECK(live() == 0);
+}
+
+TEST_CASE("Switch: sized array header variable is destroyed element by element", "[gen][switch][cond-var][lifecycle]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_cv_06;
+        g_log : int = 0;
+        g_live : int = 0;
+        note(v : int) { g_log = g_log * 10 + v; }
+
+        class Boom : public Exception {
+        public:
+            Boom() : Exception(7) {}
+        }
+        struct Elem {
+            Elem() { ++g_live; }
+            ~Elem() { note(4); --g_live; }
+        }
+        struct Guard {
+            Guard() { ++g_live; }
+            ~Guard() { note(1); --g_live; }
+        }
+
+        reset() { g_log = 0; g_live = 0; }
+        log()  : int { return g_log; }
+        live() : int { return g_live; }
+
+        normal() : int {
+            switch(g : Guard; arr : Elem[2]; n : int = 1) { default: break; }
+            return 0;
+        }
+        thrown() : int {
+            try {
+                switch(g : Guard; arr : Elem[2]; n : int = 1) { default: throw Boom(); }
+            } catch (e : Boom&) { return 1; }
+            return 0;
+        }
+        )SRC");
+    REQUIRE(jit);
+    auto fn = [&](const char* n) { auto f = jit->lookup_symbol<int(*)()>(n); REQUIRE(f != nullptr); return f; };
+    auto reset = fn("reset");
+    auto log = fn("log");
+    auto live = fn("live");
+
+    // Array elements are destroyed before the earlier header variable.
+    reset(); fn("normal")();
+    CHECK(log() == 441); CHECK(live() == 0);
+    reset(); CHECK(fn("thrown")() == 1);
+    CHECK(log() == 441); CHECK(live() == 0);
+}
