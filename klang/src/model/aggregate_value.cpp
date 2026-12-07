@@ -110,7 +110,7 @@ std::string aggregate_value::dump() const {
                         result += "<?null>";
                     }
                 } else {
-                    result += std::to_string(v);
+                    result += k::numeric_to_string(v);
                 }
             },
             value

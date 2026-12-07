@@ -122,6 +122,67 @@ TEST_CASE("Long long literals and signatures", "[gen][longlong]") {
 }
 #endif
 
+TEST_CASE("Unsigned-first integer literal suffixes", "[gen][literal][suffix]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_suffix_01;
+
+        ul_lower() : unsigned long { return 5ul; }
+        ul_upper() : unsigned long { return 6UL; }
+        ul_mixed() : unsigned long { return 7uL; }
+
+        // 'lu' and 'llu' are legitimate identifiers when separated from the number.
+        separate_tokens() : long {
+            lu : long = 3l;
+            llu : long = 4l;
+            return 1l + lu + llu;
+        }
+    )SRC");
+    REQUIRE(jit);
+
+    auto ul_lower = jit->lookup_symbol<unsigned long(*)()>("ul_lower");
+    REQUIRE(ul_lower != nullptr);
+    REQUIRE(ul_lower() == 5);
+    auto ul_upper = jit->lookup_symbol<unsigned long(*)()>("ul_upper");
+    REQUIRE(ul_upper != nullptr);
+    REQUIRE(ul_upper() == 6);
+    auto ul_mixed = jit->lookup_symbol<unsigned long(*)()>("ul_mixed");
+    REQUIRE(ul_mixed != nullptr);
+    REQUIRE(ul_mixed() == 7);
+    auto separate_tokens = jit->lookup_symbol<long(*)()>("separate_tokens");
+    REQUIRE(separate_tokens != nullptr);
+    REQUIRE(separate_tokens() == 8);
+}
+
+TEST_CASE("Reversed unsigned integer literal suffixes are rejected", "[gen][literal][suffix]") {
+    SECTION("lu") {
+        REQUIRE_THROWS_AS(gen_jit_throws(R"SRC(
+            module gen_suffix_02;
+            f() : unsigned long { return 1lu; }
+        )SRC"), k::log::compiler_error);
+    }
+
+    SECTION("LU") {
+        REQUIRE_THROWS_AS(gen_jit_throws(R"SRC(
+            module gen_suffix_03;
+            f() : unsigned long { return 1LU; }
+        )SRC"), k::log::compiler_error);
+    }
+
+    SECTION("llu") {
+        REQUIRE_THROWS_AS(gen_jit_throws(R"SRC(
+            module gen_suffix_04;
+            f() : unsigned long long { return 1llu; }
+        )SRC"), k::log::compiler_error);
+    }
+
+    SECTION("hexadecimal lu") {
+        REQUIRE_THROWS_AS(gen_jit_throws(R"SRC(
+            module gen_suffix_05;
+            f() : unsigned long { return 0x1flu; }
+        )SRC"), k::log::compiler_error);
+    }
+}
+
 //
 // Pointer, addresses and value-of
 //

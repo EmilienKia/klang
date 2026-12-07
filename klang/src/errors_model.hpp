@@ -100,6 +100,19 @@ enum class model_diag : unsigned int {
     // Thread-local variable diagnostics
     ERR_THREADLOCAL_AND_STATIC                    = 0x0446,
     ERR_THREADLOCAL_BAD_SCOPE                     = 0x0447,
+    // Switch statement and label model-building errors
+    ERR_SWITCH_STMT_BAD_SCOPE                     = 0x0448,
+    ERR_SWITCH_STMT_NEEDS_SELECTOR                = 0x0449,
+    ERR_SWITCH_STMT_NEEDS_BODY                    = 0x044A,
+    ERR_CASE_LABEL_NOT_IN_SWITCH                  = 0x044B,
+    ERR_CASE_LABEL_NEEDS_VALUE                    = 0x044C,
+    ERR_CASE_LABEL_NEEDS_BODY                     = 0x044D,
+    ERR_DEFAULT_LABEL_NOT_IN_SWITCH               = 0x044E,
+    ERR_DEFAULT_LABEL_NEEDS_BODY                  = 0x044F,
+    // Integer literal validation errors
+    ERR_INTEGER_LITERAL_OUT_OF_RANGE              = 0x0450,
+    ERR_INTEGER_LITERAL_MALFORMED                 = 0x0451,
+    ERR_INTEGER_LITERAL_UNSUPPORTED               = 0x0452,
 };
 
 // ────────────────────────────────────────────────────────────────────────────

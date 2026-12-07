@@ -49,6 +49,9 @@ public:
     void visit_return_statement(model::return_statement& stmt) override;
     void visit_if_else_statement(model::if_else_statement& stmt) override;
     void visit_while_statement(model::while_statement& stmt) override;
+    void visit_switch_statement(model::switch_statement& stmt) override;
+    void visit_case_statement(model::case_statement& stmt) override;
+    void visit_default_statement(model::default_statement& stmt) override;
     void visit_for_statement(model::for_statement& stmt) override;
     void visit_binary_expression(model::binary_expression& expr) override;
     void visit_unary_expression(model::unary_expression& expr) override;

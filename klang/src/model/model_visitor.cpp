@@ -155,6 +155,18 @@ void default_model_visitor::visit_while_statement(while_statement& stmt) {
     visit_statement(stmt);
 }
 
+void default_model_visitor::visit_switch_statement(switch_statement& stmt) {
+    visit_statement(stmt);
+}
+
+void default_model_visitor::visit_case_statement(case_statement& stmt) {
+    visit_statement(stmt);
+}
+
+void default_model_visitor::visit_default_statement(default_statement& stmt) {
+    visit_statement(stmt);
+}
+
 void default_model_visitor::visit_for_statement(for_statement& stmt) {
     visit_statement(stmt);
 }

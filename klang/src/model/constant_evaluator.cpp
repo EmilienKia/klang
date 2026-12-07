@@ -64,16 +64,32 @@ std::optional<constant_value> constant_evaluator::cast_to_type(
         bool is_float = false;
         int64_t ival = 0;
         double fval = 0.0;
-        if (!val.as_numeric(is_float, ival, fval)) {
+        // Exact integer source value (128 bits): the low 64 bits drive the <= 64-bit
+        // targets, the full value drives the 128-bit 'long long' targets.
+        const auto exact = val.integer_bits();
+        if (val.is_float()) {
+            is_float = true;
+            fval = val.get_double();
+            ival = static_cast<int64_t>(fval);
+        } else if (exact) {
+            ival = static_cast<int64_t>(static_cast<uint64_t>(exact->bits));
+        } else {
             return std::nullopt;
         }
+        const double int_as_double = !exact ? 0.0
+            : (exact->is_signed ? static_cast<double>(static_cast<int128_t>(exact->bits))
+                                : static_cast<double>(exact->bits));
+        // 2^127 and 2^128 as doubles, for exact range checks of float -> 128-bit casts.
+        constexpr double two_127 = 170141183460469231731687303715884105728.0;
+        constexpr double two_128 = 340282366920938463463374607431768211456.0;
 
         switch (prim->get_type()) {
             case primitive_type::BOOL:
-                return constant_value(is_float ? (fval != 0.0) : (ival != 0));
+                return constant_value(is_float ? (fval != 0.0) : (exact->bits != 0));
             case primitive_type::CHAR:
                 return constant_value(static_cast<unsigned int>(is_float ? static_cast<uint64_t>(fval) : static_cast<uint64_t>(ival)));
             case primitive_type::BYTE:
+                return constant_value(static_cast<char>(is_float ? static_cast<int64_t>(fval) : ival));
             case primitive_type::UNSIGNED_BYTE:
                 return constant_value(static_cast<unsigned char>(is_float ? static_cast<int64_t>(fval) : ival));
             case primitive_type::SHORT:
@@ -89,13 +105,18 @@ std::optional<constant_value> constant_evaluator::cast_to_type(
             case primitive_type::UNSIGNED_LONG:
                 return constant_value(static_cast<unsigned long>(is_float ? static_cast<uint64_t>(fval) : static_cast<uint64_t>(ival)));
             case primitive_type::LONG_LONG:
-                return constant_value(static_cast<long long>(is_float ? static_cast<int64_t>(fval) : ival));
+                if (!is_float) return constant_value(static_cast<int128_t>(exact->bits));
+                if (!(fval >= -two_127 && fval < two_127)) return std::nullopt;
+                return constant_value(static_cast<int128_t>(fval));
             case primitive_type::UNSIGNED_LONG_LONG:
-                return constant_value(static_cast<unsigned long long>(is_float ? static_cast<uint64_t>(fval) : static_cast<uint64_t>(ival)));
+                if (!is_float) return constant_value(exact->bits);
+                if (fval >= 0.0 && fval < two_128) return constant_value(static_cast<uint128_t>(fval));
+                if (fval >= -two_127 && fval < 0.0) return constant_value(static_cast<uint128_t>(static_cast<int128_t>(fval)));
+                return std::nullopt;
             case primitive_type::FLOAT:
-                return constant_value(static_cast<float>(is_float ? fval : static_cast<double>(ival)));
+                return constant_value(static_cast<float>(is_float ? fval : (val.is_int128() ? int_as_double : static_cast<double>(ival))));
             case primitive_type::DOUBLE:
-                return constant_value(is_float ? fval : static_cast<double>(ival));
+                return constant_value(is_float ? fval : (val.is_int128() ? int_as_double : static_cast<double>(ival)));
             default:
                 return std::nullopt;
         }
@@ -241,12 +262,98 @@ std::optional<constant_value> constant_evaluator::default_value_for_type(
     return std::nullopt;
 }
 
+namespace {
+
+bool is_wide_result_type(const std::shared_ptr<type>& t) {
+    if (!t) return false;
+    auto prim = std::dynamic_pointer_cast<primitive_type>(type::remove_const(t));
+    return prim && (prim->get_type() == primitive_type::LONG_LONG ||
+                    prim->get_type() == primitive_type::UNSIGNED_LONG_LONG);
+}
+
+// Exact 128-bit integer arithmetic. Unsigned if either operand is uint128 (modular),
+// signed otherwise; computed on unsigned bits so overflow wraps without UB.
+std::optional<constant_value> eval_wide_arithmetic(
+    binary_arith_op op,
+    const constant_value& left,
+    const constant_value& right,
+    const std::shared_ptr<type>& result_type
+) {
+    const auto lb = left.integer_bits();
+    const auto rb = right.integer_bits();
+    if (!lb || !rb) return std::nullopt;
+
+    const bool is_shift = op == binary_arith_op::SHIFT_LEFT || op == binary_arith_op::SHIFT_RIGHT;
+    const bool unsigned_result = is_shift
+        ? (left.is_int128() ? !lb->is_signed : false)
+        : ((left.is_int128() && !lb->is_signed) || (right.is_int128() && !rb->is_signed));
+    const uint128_t l = lb->bits;
+    const uint128_t r = rb->bits;
+    uint128_t res = 0;
+
+    switch (op) {
+        case binary_arith_op::ADD: res = l + r; break;
+        case binary_arith_op::SUB: res = l - r; break;
+        case binary_arith_op::MUL: res = l * r; break;
+        case binary_arith_op::DIV:
+        case binary_arith_op::MOD:
+            if (r == 0) return std::nullopt;
+            if (unsigned_result) {
+                res = op == binary_arith_op::DIV ? l / r : l % r;
+            } else {
+                const auto sl = static_cast<int128_t>(l);
+                const auto sr = static_cast<int128_t>(r);
+                if (sr == -1) {
+                    if (sl == int128_min) return std::nullopt;
+                    res = op == binary_arith_op::DIV ? static_cast<uint128_t>(-sl) : 0;
+                } else {
+                    res = static_cast<uint128_t>(op == binary_arith_op::DIV ? sl / sr : sl % sr);
+                }
+            }
+            break;
+        case binary_arith_op::BITWISE_AND: res = l & r; break;
+        case binary_arith_op::BITWISE_OR:  res = l | r; break;
+        case binary_arith_op::BITWISE_XOR: res = l ^ r; break;
+        case binary_arith_op::SHIFT_LEFT:
+        case binary_arith_op::SHIFT_RIGHT: {
+            if (rb->is_signed && static_cast<int128_t>(r) < 0) return std::nullopt;
+            if (r >= 128) return std::nullopt;
+            const auto count = static_cast<unsigned>(r);
+            if (op == binary_arith_op::SHIFT_LEFT) {
+                res = l << count;
+            } else if (unsigned_result || !lb->is_signed) {
+                res = l >> count;
+            } else {
+                res = static_cast<uint128_t>(static_cast<int128_t>(l) >> count);
+            }
+            break;
+        }
+        default:
+            return std::nullopt;
+    }
+
+    constant_value out = unsigned_result ? constant_value(res) : constant_value(static_cast<int128_t>(res));
+    if (result_type) return constant_evaluator::cast_to_type(out, result_type);
+    return out;
+}
+
+} // namespace
+
 std::optional<constant_value> constant_evaluator::eval_binary_arithmetic(
     binary_arith_op op,
     const constant_value& left,
     const constant_value& right,
     const std::shared_ptr<type>& result_type
 ) {
+    {
+        const bool shift = op == binary_arith_op::SHIFT_LEFT || op == binary_arith_op::SHIFT_RIGHT;
+        const bool any_wide = shift ? left.is_int128() : (left.is_int128() || right.is_int128());
+        if (!left.is_float() && !right.is_float() &&
+            (any_wide || (is_wide_result_type(result_type) && !(result_type && type::is_prim_float(result_type))))) {
+            return eval_wide_arithmetic(op, left, right, result_type);
+        }
+    }
+
     bool is_float_l = false, is_float_r = false;
     int64_t ival_l = 0, ival_r = 0;
     double fval_l = 0.0, fval_r = 0.0;
@@ -383,6 +490,31 @@ std::optional<constant_value> constant_evaluator::eval_comparison(
         }
     }
 
+    if ((left.is_int128() || right.is_int128()) && !left.is_float() && !right.is_float()) {
+        const auto lb = left.integer_bits();
+        const auto rb = right.integer_bits();
+        if (!lb || !rb) return std::nullopt;
+        const bool uns = (left.is_int128() && !lb->is_signed) || (right.is_int128() && !rb->is_signed);
+        int cmp = 0;
+        if (uns) {
+            cmp = lb->bits < rb->bits ? -1 : (lb->bits == rb->bits ? 0 : 1);
+        } else {
+            const auto sl = static_cast<int128_t>(lb->bits);
+            const auto sr = static_cast<int128_t>(rb->bits);
+            cmp = sl < sr ? -1 : (sl == sr ? 0 : 1);
+        }
+        switch (op) {
+            case comparison_op::EQUAL: return constant_value(cmp == 0);
+            case comparison_op::NOT_EQUAL: return constant_value(cmp != 0);
+            case comparison_op::LESS: return constant_value(cmp < 0);
+            case comparison_op::LESS_EQUAL: return constant_value(cmp <= 0);
+            case comparison_op::GREATER: return constant_value(cmp > 0);
+            case comparison_op::GREATER_EQUAL: return constant_value(cmp >= 0);
+            case comparison_op::SPACESHIP: return constant_value(cmp);
+        }
+        return std::nullopt;
+    }
+
     bool is_float_l = false, is_float_r = false;
     int64_t ival_l = 0, ival_r = 0;
     double fval_l = 0.0, fval_r = 0.0;
@@ -454,6 +586,16 @@ std::optional<constant_value> constant_evaluator::eval_unary(
         return constant_value(!operand.get_bool());
     }
 
+    if (operand.is_int128() && (op == unary_op::PLUS || op == unary_op::MINUS || op == unary_op::BITWISE_NOT)) {
+        const auto bits = operand.integer_bits();
+        if (!bits) return std::nullopt;
+        const uint128_t out = op == unary_op::MINUS ? static_cast<uint128_t>(0) - bits->bits
+                            : op == unary_op::BITWISE_NOT ? ~bits->bits : bits->bits;
+        auto res = operand.same_integer_type_from_bits(out);
+        if (!res) return std::nullopt;
+        return result_type ? cast_to_type(*res, result_type) : res;
+    }
+
     bool is_float = false;
     int64_t ival = 0;
     double fval = 0.0;
@@ -469,12 +611,19 @@ std::optional<constant_value> constant_evaluator::eval_unary(
                 constant_value res(-fval);
                 return result_type ? cast_to_type(res, result_type) : res;
             } else {
-                constant_value res(-ival);
+                const uint64_t negated = 0 - static_cast<uint64_t>(ival);
+                if (!result_type) {
+                    if (auto typed = operand.same_integer_type_from_bits(negated)) return typed;
+                }
+                constant_value res(static_cast<int64_t>(negated));
                 return result_type ? cast_to_type(res, result_type) : res;
             }
         case unary_op::BITWISE_NOT:
             if (is_float) return std::nullopt;
             {
+                if (!result_type) {
+                    if (auto typed = operand.same_integer_type_from_bits(~static_cast<uint64_t>(ival))) return typed;
+                }
                 constant_value res(~ival);
                 return result_type ? cast_to_type(res, result_type) : res;
             }
@@ -522,9 +671,11 @@ std::optional<constant_value> constant_evaluator::eval_array_subscript(
     if (base.is_array() && index.is_integer()) {
         auto av = base.get_array();
         if (!av) return std::nullopt;
-        int64_t idx = index.get_int64();
-        if (idx >= 0 && static_cast<size_t>(idx) < av->size()) {
-            return av->get_element(static_cast<size_t>(idx));
+        const auto idx = index.integer_bits();
+        if (!idx) return std::nullopt;
+        const bool negative = idx->is_signed && static_cast<int128_t>(idx->bits) < 0;
+        if (!negative && idx->bits < av->size()) {
+            return av->get_element(static_cast<size_t>(idx->bits));
         }
     }
     return std::nullopt;

@@ -17,6 +17,7 @@
  */
 
 #include "context.hpp"
+#include "integer_literals.hpp"
 #include <sstream>
 #include <stdexcept>
 
@@ -520,7 +521,7 @@ std::shared_ptr<type> context::from_type_specifier(const k::parse::ast::type_spe
         auto subtype = from_type_specifier(*arr->subtype);
         reject_callable_addresser(subtype, "[]");
         if(arr->lex_int) {
-            return subtype->get_array(arr->lex_int->to_unsigned_int());
+            return subtype->get_array(integer_literal_array_size(*arr->lex_int));
         } else {
             // int[] is a reference to an unsized array — identical to int[]&
             // Canonicalise immediately so that int[] and int[]& share the same type object.
@@ -676,8 +677,9 @@ llvm::Type* context::get_llvm_type(const std::shared_ptr<type>& type) {
 llvm::Constant* context::get_llvm_constant_from_literal(const k::lex::any_literal &literal) {
     if (std::holds_alternative<lex::integer>(literal)) {
         const auto &i = literal.get<lex::integer>();
-        auto val = llvm::APInt((unsigned) i.size, i.int_content(), (uint8_t) i.base);
-        return llvm::ConstantInt::get(**this, val);
+        const auto conv = checked_integer_literal(i);
+        const uint64_t words[2] = {static_cast<uint64_t>(conv.bits), static_cast<uint64_t>(conv.bits >> 64)};
+        return llvm::ConstantInt::get(**this, llvm::APInt((unsigned) i.size, words));
     } else if (std::holds_alternative<lex::float_num>(literal)) {
         const auto &f = literal.get<lex::float_num>();
         llvm::Type* type = f.size==lex::DOUBLE ?  llvm::Type::getDoubleTy(*_context) : llvm::Type::getFloatTy(*_context) ;
@@ -727,10 +729,14 @@ llvm::Constant* context::get_llvm_constant_from_value(const k::value_type &value
         return llvm::ConstantInt::get(**this, llvm::APInt(64, std::get<long>(value), true));
     } else if (std::holds_alternative<unsigned long>(value)) {
         return llvm::ConstantInt::get(**this, llvm::APInt(64, std::get<unsigned long>(value), false));
-    } else if (std::holds_alternative<long long>(value)) {
-        return llvm::ConstantInt::get(**this, llvm::APInt(128, std::get<long long>(value), true));
-    } else if (std::holds_alternative<unsigned long long>(value)) {
-        return llvm::ConstantInt::get(**this, llvm::APInt(128, std::get<unsigned long long>(value), false));
+    } else if (std::holds_alternative<k::int128_t>(value)) {
+        const auto bits = static_cast<k::uint128_t>(std::get<k::int128_t>(value));
+        const uint64_t words[2] = {static_cast<uint64_t>(bits), static_cast<uint64_t>(bits >> 64)};
+        return llvm::ConstantInt::get(**this, llvm::APInt(128, words));
+    } else if (std::holds_alternative<k::uint128_t>(value)) {
+        const auto bits = std::get<k::uint128_t>(value);
+        const uint64_t words[2] = {static_cast<uint64_t>(bits), static_cast<uint64_t>(bits >> 64)};
+        return llvm::ConstantInt::get(**this, llvm::APInt(128, words));
     } else if (std::holds_alternative<float>(value)) {
         return llvm::ConstantFP::get(llvm::Type::getFloatTy(**this), std::get<float>(value));
     } else if (std::holds_alternative<double>(value)) {
@@ -1015,12 +1021,17 @@ llvm::Constant* context::get_llvm_constant_from_constant_value(const constant_va
     }
 
     if (value.is_integer()) {
-        int64_t ival = value.get_int64();
+        const auto exact = value.integer_bits();
+        if (!exact) return nullptr;
         llvm::Type* target = expected_nc ? expected_nc->get_llvm_type() : llvm::Type::getInt32Ty(*_context);
         if (!target || !target->isIntegerTy()) {
             target = llvm::Type::getInt32Ty(*_context);
         }
-        return llvm::ConstantInt::get(target, ival, value.is_signed_integer());
+        const uint64_t words[2] = {static_cast<uint64_t>(exact->bits), static_cast<uint64_t>(exact->bits >> 64)};
+        llvm::APInt wide(128, words);
+        const unsigned width = target->getIntegerBitWidth();
+        wide = exact->is_signed ? wide.sextOrTrunc(width) : wide.zextOrTrunc(width);
+        return llvm::ConstantInt::get(target, wide);
     }
 
     return nullptr;

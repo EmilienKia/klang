@@ -27,6 +27,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -136,6 +137,8 @@ struct keyword : public lexeme {
         FOR,
         BREAK,
         CONTINUE,
+        SWITCH,
+        CASE,
         STRUCT,
         CLASS,
         INTERFACE,
@@ -203,6 +206,44 @@ struct literal : public lexeme {
     virtual k::value_type value()const = 0;
 };
 
+/** Exact magnitude of an integer literal (the widest literal type is 128 bits). */
+__extension__ typedef unsigned __int128 integer_magnitude;
+
+enum class integer_error {
+    none,
+    /** Missing digits or a character that is not a digit of the literal base. */
+    malformed,
+    /** The value does not fit in the literal type (size and signedness). */
+    out_of_range,
+    /** The literal size has no supported integer representation. */
+    unsupported_size
+};
+
+/** Result of the checked conversion of an integer literal. */
+struct integer_conversion {
+    integer_error error = integer_error::none;
+
+    /**
+     * Two's complement representation truncated to the literal width. Only meaningful
+     * when error == none.
+     */
+    integer_magnitude bits = 0;
+
+    /** True when the converted value is negative (explicit sign or wrapped signed minimum). */
+    bool negative = false;
+
+    explicit operator bool() const { return error == integer_error::none; }
+};
+
+/** Thrown by the throwing integer accessors when a literal cannot be converted exactly. */
+class integer_literal_error : public std::runtime_error {
+    integer_error _error;
+public:
+    integer_literal_error(integer_error error, const std::string& message)
+        : std::runtime_error(message), _error(error) {}
+    integer_error error() const { return _error; }
+};
+
 struct integer : public literal {
     using literal::literal;
 
@@ -224,8 +265,23 @@ struct integer : public literal {
         return {content.begin()+num_prefix_size, content.begin()+num_prefix_size+num_content_size};
     }
 
+    /**
+     * True when the literal is the direct operand of a unary minus. The signed range
+     * then also accepts the magnitude of the minimum value (e.g. -2147483648).
+     */
+    bool negated = false;
+
+    /**
+     * Checked conversion: validates the digits against the base and the exact magnitude
+     * against the literal type. A leading '-' in the content (synthetic literals) negates
+     * the value. Never returns a fallback value on failure.
+     */
+    integer_conversion convert() const;
+
+    /** Exact value typed after the literal. Throws integer_literal_error on failure. */
     k::value_type value()const override;
 
+    /** Throws integer_literal_error when the literal is invalid, negative or above 2^32-1. */
     unsigned int to_unsigned_int() const;
 };
 

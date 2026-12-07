@@ -65,7 +65,7 @@ struct   class    interface   annotation   namespace   module   import   using  
 static   const    abstract   final   override   threadlocal
 public   protected   private
 this     return
-if       else     while    for      break    continue
+if       else     while    for      switch   case     break    continue
 new      delete   default  enum     union
 operator
 template typename generic
@@ -432,7 +432,8 @@ Four forms:
 
 #### Integers
 Decimal, hexadecimal (`0x`), octal (`0…`), binary (`0b`).
-Suffixes: (none)=`int`, `u`=`unsigned int`, `s`=`short`, `l`=`long`, `ul`/`lu`=`unsigned long`, `b`=`byte`, `ub`=`unsigned byte`.
+Suffixes: (none)/`i`=`int`, `u`/`ui`=`unsigned int`, `s`=`short`, `us`=`unsigned short`, `l`/`l64`=`long`, `ul`/`ul64`=`unsigned long`, `ll`/`l128`=`long long`, `ull`/`ul128`=`unsigned long long`, `b`=`byte`, `ub`=`unsigned byte`. Suffixes are case-insensitive and unsigned-first: reversed `lu`/`llu` are not suffixes. `bi`/`ubi` are not supported primitive suffixes (no type yet).
+Literals are never widened: the exact value must fit the literal's type or compilation fails (`2147483648` is an error, `2147483648L` is valid). The signed minimum is valid only directly negated (`-2147483648`). `long long` (128-bit) constants are exact on all 128 bits (`1LL << 100`).
 
 #### Floating-Point
 Format: `digits.digits[exponent][suffix]`. Suffix: (none)=`float`, `d`=`double`.
@@ -640,7 +641,79 @@ test expressions are skipped, and control goes to `else` (or continues after the
 
 Init variable scoped to the loop. Omitted condition = infinite loop.
 
-### 9.7 Return
+### 9.7 Switch
+
+> Details: [switch.md](statements/switch.md)
+
+```
+'switch' '(' Expression ')' Statement
+'switch' '(' CondVarDecl { ';' CondVarDecl } ';' Expression ')' Statement
+'switch' '(' CondVarDecl { ';' CondVarDecl } ')' Statement
+'case' ( TypeSpec | ConstantExpression ) ':' Statement
+'case' Identifier ':' TypeSpec ':' Statement
+'default' ':' Statement
+```
+
+The selector is evaluated once. Its value selects a matching integral constant
+`case`, or `default` when no case matches. Execution falls through subsequent
+labels unless interrupted. If no label matches and there is no default, execution
+continues after the switch. Labels do not introduce scopes. A switch may have
+at most one default, and case values must be distinct after conversion.
+
+A switch header may start with condition variables, declared like `if`
+condition variables and separated by `;` (no trailing empty item):
+`switch (a : int = f(); b : int = a + 1; b % 3)`. They are initialised once,
+left to right, with ordinary local initialiser semantics (no `if`-style
+soft-fail); later initialisers and the selector may use earlier variables.
+When the last item is a declaration, the switch dispatches on that variable
+by reference. The variables are visible in the whole switch body, including
+all labels, and not after the switch; they are destroyed in reverse order on
+every exit path. See [switch.md](statements/switch.md).
+
+A `case null:` label matches a null nullable pointer or view selector in source
+order; duplicate `null` labels are an error, and no other non-integral value
+labels are permitted.
+
+A `case` label may also be a type: `case T:` is equivalent to `case T&:`, and
+`case T*:`, `case T?:`, `case T+:` must be explicit. Type labels follow normal
+cast compatibility (no object is constructed), respect nullability and
+`const`/mutability (a nullable selector can match a non-null label when its
+runtime value is non-null and cast-compatible; a null value matches only a
+nullable label or `null`, and a label that would drop `const` never matches),
+and bind no variable. Unions, arrays, primitives and owners match by identical
+type only, owners are never moved, and a temporary owner selector lives until
+the switch ends. Type and value labels may be mixed;
+the first matching label in source order wins and `default` applies only when
+none matches. A name that resolves to a value
+(including an enum entry) is a value label; otherwise, if it resolves to a type,
+it is a type label; if it resolves to neither, it is an error. See
+[switch.md](statements/switch.md).
+
+A type label may bind a name: `case b : T : statement` (bare `T` means `T&`).
+`b` is a non-owning binding of the once-evaluated selector as `T`: it aliases
+the existing selected object without moving or copying it (an rvalue selector
+is materialised in a hidden temporary kept until the switch ends; an
+RTTI-adjusted pointer is reused for downcasts and interface labels). Pointers
+use `b->member`, references `b.member`. It is visible in its case and in the
+following sibling statements up to the next switch label, lives until the next
+label or any exit, and never transfers ownership (owner and drain bindings, and
+indirections to them, are rejected; references and observers are allowed when
+compatible). When `b` resolves to a compile-time constant or a type, the legacy
+label reading is kept; otherwise the binding shadows other visible variables. A binding label may be nested in blocks, `if`, loops and `try` statements of
+the switch body, but its own statement may contain another switch label only when the binding
+is statically guaranteed; for a dynamically tested binding this is an error.
+A binding whose conversion from the selector is static accepts any entry path.
+Falling through into any other (dynamic or nullability-narrowing) binding is
+accepted only when the compiler proves the conversion cannot fail from the
+immediately preceding label (identical
+type or static upcast, `const` kept, nullability compatible; `case null:`
+proves only nullable targets). The check is conservative: runtime-checked
+conversions in such bindings, fallthrough from `default`, and flows it cannot prove (for example
+into loop or `try` bodies from outside, or after a nested label) are rejected
+even when safe in practice.
+See [switch.md](statements/switch.md).
+
+### 9.8 Return
 
 > Details: [return.md](statements/return.md)
 
@@ -653,7 +726,7 @@ Init variable scoped to the loop. Omitted condition = infinite loop.
 - The return expression is evaluated **before** local variable destruction.
 - With a [named return variable](#104-named-return-variables): `return;` returns the named variable; reaching `}` also does.
 
-### 9.8 Break
+### 9.9 Break
 
 > Details: [break.md](statements/break.md)
 
@@ -661,9 +734,9 @@ Init variable scoped to the loop. Omitted condition = infinite loop.
 'break' ';'
 ```
 
-- Exits the **innermost** enclosing `while` or `for` loop.
-- Local variables scoped inside the loop are destroyed in reverse declaration order before the loop exits.
-- Using `break` outside a loop is a compile-time error.
+- Exits the **innermost** enclosing `while`, `for`, or `switch`.
+- Local variables in exited scopes are destroyed in reverse declaration order.
+- Using `break` outside a loop or switch is a compile-time error.
 
 ---
 
@@ -1118,7 +1191,7 @@ static StructName() { /* called at program startup */ }
 
 - **Local variables**: on block exit, reverse declaration order.
 - **`return`**: expression evaluated first, then destructors in reverse order.
-- **`break`**: loop-scoped destructors in reverse order, then loop exits.
+- **`break`**: destructors in exited scopes run in reverse order, then the loop or switch exits.
 - **Global variables**: after `main`, reverse initialization order.
 - **Owner variables (`T!`)**: on explicit `delete` or on scope exit.
 - **Dynamic arrays**: destructors in reverse order (last → first), then `free`.
@@ -2143,8 +2216,8 @@ Rules:
     before the control flow exit takes effect.
   - If exiting from a catch body, `__cxa_end_catch()` is called before the
     finally block executes.
-  - For `break`/`continue`, only finally blocks between the statement and the
-    enclosing loop boundary are emitted.
+  - For `break`/`continue`, only finally blocks between the statement and its
+    target loop or switch boundary are emitted.
   - For nested try-finally, all finally blocks are emitted in order (innermost
     first).
 

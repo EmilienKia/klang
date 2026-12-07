@@ -603,3 +603,62 @@ TEST_CASE("Mangling: no two emitted entities share a mangled name",
     )SRC");
     REQUIRE(comp != nullptr);
 }
+
+TEST_CASE("[J] Mangling: 128-bit and 64-bit integer value template args keep exact digits",
+          "[mangling][template][value-param][int128]") {
+    auto comp = compile_model(R"SRC(
+        module gen_template_mangling_09;
+
+        template<long long N>
+        struct WideBox {
+            val : int;
+        }
+
+        template<unsigned long long N>
+        struct UWideBox {
+            val : int;
+        }
+
+        template<long N>
+        struct LongBox {
+            val : int;
+        }
+
+        struct User {
+            public pos : WideBox<1ll << 100>;
+            public neg : WideBox<-(1ll << 100)>;
+            public min : WideBox<-170141183460469231731687303715884105728ll>;
+            public umax : UWideBox<340282366920938463463374607431768211455ull>;
+            public small_neg : LongBox<-5l>;
+            public small_pos : LongBox<5l>;
+        }
+    )SRC");
+    REQUIRE(comp != nullptr);
+
+    auto user = comp->get_unit()->get_root_namespace()->get_aggregate("User");
+    REQUIRE(user != nullptr);
+
+    auto mangled_of = [&](const char* name) {
+        auto var = user->get_variable(name);
+        REQUIRE(var != nullptr);
+        auto st = std::dynamic_pointer_cast<k::model::struct_type>(var->get_type());
+        REQUIRE(st != nullptr);
+        REQUIRE(st->get_struct() != nullptr);
+        return st->get_struct()->get_mangled_name();
+    };
+    const auto pos = mangled_of("pos");
+    const auto neg = mangled_of("neg");
+    const auto min = mangled_of("min");
+    const auto umax = mangled_of("umax");
+    const auto small_neg = mangled_of("small_neg");
+    const auto small_pos = mangled_of("small_pos");
+    CAPTURE(pos, neg, min, umax, small_neg, small_pos);
+
+    CHECK(pos.find("Lx1267650600228229401496703205376E") != std::string::npos);
+    CHECK(neg.find("Lxn1267650600228229401496703205376E") != std::string::npos);
+    CHECK(min.find("Lxn170141183460469231731687303715884105728E") != std::string::npos);
+    CHECK(umax.find("Ly340282366920938463463374607431768211455E") != std::string::npos);
+    CHECK(small_neg.find("Lln5E") != std::string::npos);
+    CHECK(small_pos.find("Ll5E") != std::string::npos);
+    CHECK(pos != neg);
+}

@@ -73,11 +73,20 @@ protected:
 
     k::parse::ast::unit _unit;
 
+    /** Non-zero while a reading is only tried: its parse errors are thrown but not reported. */
+    unsigned _speculation_depth = 0;
+
+    struct speculation_guard {
+        parser& _parser;
+        explicit speculation_guard(parser& p) : _parser(p) { ++_parser._speculation_depth; }
+        ~speculation_guard() { --_parser._speculation_depth; }
+    };
+
     [[noreturn]] void throw_error(unsigned int code, const lex::opt_ref_any_lexeme& lexeme, const std::string& message, const std::vector<std::string>& args = {}) {
         k::lex::opt_any_lexeme opt = lexeme ? k::lex::opt_any_lexeme{lexeme->get()} : std::nullopt;
         auto diag = k::log::diagnostic::make_error(code, message, args);
         if (opt) diag.at(*opt);
-        logger_relay::report(diag);
+        if (_speculation_depth == 0) logger_relay::report(diag);
         throw parsing_error(std::move(diag));
     }
 
@@ -386,6 +395,12 @@ public:
      * WhileStatement = 'while' , '(' , Expression , ')' , Statement ;
      */
     std::shared_ptr<ast::while_statement> parse_while_statement();
+    std::shared_ptr<ast::switch_statement> parse_switch_statement();
+
+    /** Condition variable declaration 'name : Type [= init | (args) | {init}]' used by switch headers; rolls back and returns null if absent. */
+    std::shared_ptr<ast::variable_decl> parse_header_var_decl();
+    std::shared_ptr<ast::case_statement> parse_case_statement();
+    std::shared_ptr<ast::default_statement> parse_default_statement();
 
     /**
      * ForStatement = 'for' , '(' , ( VariableDecl | ';' ) ,

@@ -22,6 +22,7 @@
 #include "../model.hpp"
 #include "../imported.hpp"
 #include "../type.hpp"
+#include "../integer_literals.hpp"
 #include "../aggregate_value.hpp"
 
 #include <unordered_map>
@@ -56,16 +57,6 @@ namespace k::model {
 // ─────────────────────────────────────────────────────────────────────────────
 
 namespace {
-
-static int64_t integer_literal_to_i64(const lex::integer& lit) {
-    return std::visit([](const auto& v) -> int64_t {
-        using T = std::decay_t<decltype(v)>;
-        if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
-            return static_cast<int64_t>(v);
-        }
-        return 0;
-    }, lit.value());
-}
 
 class dependency_diagnostics : public log::logger {
     std::string _template_name;
@@ -206,6 +197,16 @@ public:
     }
     void visit_while_statement(while_statement& stmt) override {
         walk(stmt.get_test_expr()); walk(stmt.get_nested_stmt());
+    }
+    void visit_switch_statement(switch_statement& stmt) override {
+        for (const auto& var : stmt.get_cond_vars()) walk(var);
+        walk(stmt.get_selector_expr()); walk(stmt.get_body_stmt());
+    }
+    void visit_case_statement(case_statement& stmt) override {
+        walk(stmt.get_value_expr()); walk(stmt.get_nested_stmt());
+    }
+    void visit_default_statement(default_statement& stmt) override {
+        walk(stmt.get_nested_stmt());
     }
     void visit_for_statement(for_statement& stmt) override {
         walk(stmt.get_decl_stmt()); walk(stmt.get_test_expr());
@@ -2203,7 +2204,7 @@ kdi::kdi_template_origin kdi_builder::build_template_origin(
                     // Full implementation would need to export structured field values
                     return v ? v->dump() : "<?null>";
                 } else {
-                    return std::to_string(v);
+                    return k::numeric_to_string(v);
                 }
             }, *arg.value_arg);
             // Also export the type of the value argument so the importer can
@@ -2228,9 +2229,9 @@ kdi::kdi_template_origin kdi_builder::build_template_origin(
                     return kdi::kdi_type::make_int(64, true);
                 else if constexpr (std::is_same_v<T, unsigned long>)
                     return kdi::kdi_type::make_int(64, false);
-                else if constexpr (std::is_same_v<T, long long>)
+                else if constexpr (std::is_same_v<T, k::int128_t>)
                     return kdi::kdi_type::make_int(128, true);
-                else if constexpr (std::is_same_v<T, unsigned long long>)
+                else if constexpr (std::is_same_v<T, k::uint128_t>)
                     return kdi::kdi_type::make_int(128, false);
                 else if constexpr (std::is_same_v<T, float>)
                     return kdi::kdi_type::make_float(32);
@@ -2781,7 +2782,7 @@ kdi::kdi_template_def kdi_builder::build_template_def(
                     } else if constexpr (std::is_same_v<T, std::shared_ptr<k::model::aggregate_value>>) {
                         return v ? v->dump() : "<?null>";
                     } else {
-                        return std::to_string(v);
+                        return k::numeric_to_string(v);
                     }
                 }, *param.default_value);
             }

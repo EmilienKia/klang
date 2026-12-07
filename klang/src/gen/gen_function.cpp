@@ -1591,6 +1591,12 @@ void implementation_generator::visit_function(function &function) {
                     scan_returns(if_stmt->get_else_stmt());
                 } else if (auto while_stmt = std::dynamic_pointer_cast<while_statement>(stmt)) {
                     scan_returns(while_stmt->get_nested_stmt());
+                } else if (auto switch_stmt = std::dynamic_pointer_cast<switch_statement>(stmt)) {
+                    scan_returns(switch_stmt->get_body_stmt());
+                } else if (auto case_stmt = std::dynamic_pointer_cast<case_statement>(stmt)) {
+                    scan_returns(case_stmt->get_nested_stmt());
+                } else if (auto default_stmt = std::dynamic_pointer_cast<default_statement>(stmt)) {
+                    scan_returns(default_stmt->get_nested_stmt());
                 } else if (auto for_stmt = std::dynamic_pointer_cast<for_statement>(stmt)) {
                     scan_returns(for_stmt->get_nested_stmt());
                 } else if (auto foreach_stmt = std::dynamic_pointer_cast<foreach_statement>(stmt)) {

@@ -674,13 +674,18 @@ static k::value_type parse_value_arg_string(const std::string& val_str,
         }
         if (auto* it = std::get_if<kdi::kdi_int_type>(&vtype->value)) {
             try {
-                long long v = std::stoll(val_str);
-                if (it->bits <= 32 && it->is_signed)   return k::value_type{static_cast<int>(v)};
-                if (it->bits <= 32 && !it->is_signed)  return k::value_type{static_cast<unsigned int>(v)};
-                if (it->bits <= 64 && it->is_signed)   return k::value_type{static_cast<long>(v)};
-                if (it->bits <= 64 && !it->is_signed)  return k::value_type{static_cast<unsigned long>(static_cast<unsigned long long>(v))};
-                if (it->is_signed)                      return k::value_type{static_cast<long long>(v)};
-                return k::value_type{static_cast<unsigned long long>(static_cast<unsigned long long>(v))};
+                if (it->is_signed) {
+                    const auto v = k::parse_int128(val_str);
+                    if (!v) throw std::out_of_range("integer value argument out of range");
+                    if (it->bits <= 32) return k::value_type{static_cast<int>(*v)};
+                    if (it->bits <= 64) return k::value_type{static_cast<long>(*v)};
+                    return k::value_type{*v};
+                }
+                const auto v = k::parse_uint128(val_str);
+                if (!v) throw std::out_of_range("integer value argument out of range");
+                if (it->bits <= 32) return k::value_type{static_cast<unsigned int>(*v)};
+                if (it->bits <= 64) return k::value_type{static_cast<unsigned long>(*v)};
+                return k::value_type{*v};
             } catch (...) {}
         }
     }

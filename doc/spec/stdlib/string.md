@@ -378,7 +378,7 @@ populating `String` and `StringBuilder` objects.
 
 ### 4.1 Character literals
 
-A character literal (e.g. `'A'`) has type `char` (8-bit signed integer) and
+A character literal (e.g. `'A'`) has type `char` (32-bit unsigned Unicode character) and
 can be passed anywhere a `char` value is expected, including `appendChar`:
 
 ```k

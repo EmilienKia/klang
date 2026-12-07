@@ -170,7 +170,8 @@ Keyword
     | 'static' | 'const'   | 'abstract'  | 'final'  | 'override'
     | 'public' | 'protected' | 'private'
     | 'this'   | 'return'
-    | 'if'     | 'else'    | 'while'     | 'for'    | 'break'   | 'continue'
+    | 'if'     | 'else'    | 'while'     | 'for'    | 'switch'  | 'case'
+    | 'break'  | 'continue'
     | 'new'    | 'delete'  | 'default'   | 'enum'   | 'union'
     | 'operator'
     | 'template' | 'typename' | 'generic'
@@ -193,8 +194,11 @@ BinaryDigit
     = '0' | '1'
     ;
 
+(* Suffix letters are case-insensitive; the unsigned marker 'u' comes first.
+   In hexadecimal literals 'b' is a hex digit, so only the non-hex forms take 'b'. *)
 IntegerSuffix
-    = 'u' | 'l' | 'ul' | 'lu' | 's' | 'b'
+    = 'i' | 'u' | 'ui' | 'l' | 'l64' | 'ul' | 'ul64' | 'll' | 'l128' | 'ull' | 'ul128'
+    | 's' | 'us' | 'b' | 'ub'
     ;
 
 IntegerLiteral
@@ -813,6 +817,9 @@ Statement
     | IfElseStatement
     | WhileStatement
     | ForStatement
+    | SwitchStatement
+    | CaseStatement
+    | DefaultStatement
     | ThrowStatement
     | TryCatchStatement
     | UsingDecl
@@ -835,6 +842,41 @@ BreakStatement
 
 ContinueStatement
     = 'continue' , ';'
+    ;
+
+SwitchStatement
+    = 'switch' , '(' , Expression , ')' , Statement
+    | 'switch' , '(' , IfCondVarDeclList , ';' , Expression , ')' , Statement
+    | 'switch' , '(' , IfCondVarDeclList , ')' , Statement
+    ;
+
+(* Switch condition variables reuse IfCondVarDeclList.  Items are separated by ';' with
+   no trailing empty item.  Without a selector, the switch dispatches on the final
+   declared variable.  Unlike 'if', declarations use standard local-initialiser
+   semantics (see statements/switch.md).                                                  *)
+
+(* A case label is either a constant expression or a type.  A type label may carry
+   an explicit addresser suffix (T&, T*, T?, T+); a bare T is equivalent to T&.
+   Names that could denote both a type and a value share the ConditionalExpr/TypeSpec
+   syntax; the disambiguation rule is given in statements/switch.md.                          *)
+CaseStatement
+    = 'case' , CaseLabel , ':' , Statement
+    | 'case' , Identifier , ':' , TypeSpec , ':' , Statement
+    ;
+
+(* The second form is a type-case binding: 'case name : T : statement'.  It is a type
+   label (a bare T is equivalent to T&) that also declares 'name', bound to the
+   selector viewed as T.  The binding is scoped to its case statement only, and is
+   never an ownership transfer (see statements/switch.md).  The form is recognised by
+   the ':' following the complete TypeSpec (which may itself contain ':', e.g. callable types); 'case Name:' stays a plain label.          *)
+
+CaseLabel
+    = TypeSpec
+    | ConditionalExpr
+    ;
+
+DefaultStatement
+    = 'default' , ':' , Statement
     ;
 
 IfElseStatement

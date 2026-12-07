@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 #include <catch2/catch_all.hpp>
+#include <optional>
 
 #include <fmt/core.h>
 #include <fmt/format.h>
@@ -672,6 +673,61 @@ TEST_CASE( "Lex one integer", "[lexer][integer]" ) {
             REQUIRE(l.base == numeric_base::DECIMAL);
             REQUIRE(l.unsigned_num);
             REQUIRE(l.size == integer_size::LONGLONG);
+        }
+
+        SECTION("Lex case-insensitive unsigned-first long suffixes", "[unsigned][long][longlong]") {
+            struct expectation { const char* text; integer_size size; };
+            for (auto [text, size] : {expectation{"7UL", integer_size::LONG},
+                                      expectation{"7Ul", integer_size::LONG},
+                                      expectation{"7uL", integer_size::LONG},
+                                      expectation{"7ULL", integer_size::LONGLONG},
+                                      expectation{"7uLl", integer_size::LONGLONG},
+                                      expectation{"7UL128", integer_size::LONGLONG}}) {
+                CAPTURE(text);
+                lexer case_lex(log);
+                k::source src{text};
+                auto lexemes = case_lex.parse(src);
+                REQUIRE(lexemes.size() == 1);
+                REQUIRE(std::holds_alternative<integer>(lexemes[0]));
+                integer l = std::get<integer>(lexemes[0]);
+                REQUIRE(l.content == text);
+                REQUIRE(l.int_content() == "7");
+                REQUIRE(l.unsigned_num);
+                REQUIRE(l.size == size);
+            }
+        }
+
+        SECTION("Reversed lu is a signed long followed by identifier u", "[unsigned][long]") {
+            for (const char* text : {"123lu", "123LU", "123lU"}) {
+                CAPTURE(text);
+                lexer case_lex(log);
+                k::source src{text};
+                auto lexemes = case_lex.parse(src);
+                REQUIRE(lexemes.size() == 2);
+                REQUIRE(std::holds_alternative<integer>(lexemes[0]));
+                integer l = std::get<integer>(lexemes[0]);
+                REQUIRE(l.int_content() == "123");
+                REQUIRE(!l.unsigned_num);
+                REQUIRE(l.size == integer_size::LONG);
+                REQUIRE(std::holds_alternative<identifier>(lexemes[1]));
+                REQUIRE(std::get<identifier>(lexemes[1]).content.size() == 1);
+            }
+        }
+
+        SECTION("Reversed llu is a signed long long followed by identifier u", "[unsigned][longlong]") {
+            for (const char* text : {"123llu", "123LLU"}) {
+                CAPTURE(text);
+                lexer case_lex(log);
+                k::source src{text};
+                auto lexemes = case_lex.parse(src);
+                REQUIRE(lexemes.size() == 2);
+                REQUIRE(std::holds_alternative<integer>(lexemes[0]));
+                integer l = std::get<integer>(lexemes[0]);
+                REQUIRE(l.int_content() == "123");
+                REQUIRE(!l.unsigned_num);
+                REQUIRE(l.size == integer_size::LONGLONG);
+                REQUIRE(std::holds_alternative<identifier>(lexemes[1]));
+            }
         }
     }
 
@@ -2201,4 +2257,101 @@ TEST_CASE("collect_trailing_bwd_doc_comments returns BWD docs after position",
     REQUIRE(bwd.size() == 2);
     REQUIRE(bwd[0].type == doc_comment::doc_type::LINE_BWD);
     REQUIRE(bwd[1].type == doc_comment::doc_type::LINE_BWD);
+}
+
+TEST_CASE("Integer literal conversion is exact and checked", "[lexer][integer][regression]") {
+    auto make = [](std::string_view text, size_t prefix, numeric_base base,
+                   bool is_unsigned, integer_size size) {
+        return integer{text, prefix, text.size() - prefix, base, is_unsigned, size};
+    };
+
+    SECTION("Bounds of signed and unsigned widths") {
+        CHECK(make("2147483647", 0, DECIMAL, false, INT).convert());
+        CHECK(make("2147483648", 0, DECIMAL, false, INT).convert().error == integer_error::out_of_range);
+        CHECK(make("4294967295", 0, DECIMAL, true, INT).convert());
+        CHECK(make("4294967296", 0, DECIMAL, true, INT).convert().error == integer_error::out_of_range);
+        CHECK(make("127", 0, DECIMAL, false, BYTE).convert());
+        CHECK(make("128", 0, DECIMAL, false, BYTE).convert().error == integer_error::out_of_range);
+        CHECK(make("0xff", 2, HEXADECIMAL, true, BYTE).convert());
+    }
+    SECTION("Signed minimum is accepted only when negated") {
+        auto lit = make("2147483648", 0, DECIMAL, false, INT);
+        lit.negated = true;
+        auto conv = lit.convert();
+        REQUIRE(conv);
+        CHECK(conv.negative);
+        CHECK(std::get<int>(lit.value()) == INT32_MIN);
+        lit.content = "2147483649";
+        lit.num_content_size = lit.content.size();
+        CHECK(lit.convert().error == integer_error::out_of_range);
+    }
+    SECTION("Never returns a zero fallback") {
+        CHECK_THROWS_AS(make("2147483648", 0, DECIMAL, false, INT).value(), integer_literal_error);
+        CHECK_THROWS_AS(make("99999999999999999999999999999999999999999999", 0, DECIMAL, false, LONGLONG).value(),
+                        integer_literal_error);
+        CHECK_THROWS_AS(make("", 0, DECIMAL, false, INT).value(), integer_literal_error);
+        CHECK(make("0x12z", 2, HEXADECIMAL, false, INT).convert().error == integer_error::malformed);
+        CHECK(make("8", 0, OCTAL, false, INT).convert().error == integer_error::malformed);
+    }
+    SECTION("Values keep the literal type") {
+        CHECK(std::get<unsigned int>(make("0xffffffff", 2, HEXADECIMAL, true, INT).value()) == 0xFFFFFFFFu);
+        CHECK(std::get<long>(make("9223372036854775807", 0, DECIMAL, false, LONG).value()) == INT64_MAX);
+        CHECK(std::get<unsigned long>(make("18446744073709551615", 0, DECIMAL, true, LONG).value()) == UINT64_MAX);
+        CHECK(std::get<char>(make("-128", 0, DECIMAL, false, BYTE).value()) == INT8_MIN);
+    }
+    SECTION("128-bit literals keep every bit of their constant value") {
+        CHECK(std::get<k::int128_t>(make("18446744073709551616", 0, DECIMAL, false, LONGLONG).value())
+              == (static_cast<k::int128_t>(1) << 64));
+        CHECK(std::get<k::int128_t>(make("170141183460469231731687303715884105727", 0, DECIMAL, false, LONGLONG).value())
+              == k::int128_max);
+        CHECK(std::get<k::uint128_t>(make("340282366920938463463374607431768211455", 0, DECIMAL, true, LONGLONG).value())
+              == k::uint128_max);
+        CHECK(std::get<k::int128_t>(make("0x7fffffffffffffffffffffffffffffff", 2, HEXADECIMAL, false, LONGLONG).value())
+              == k::int128_max);
+        CHECK_THROWS_AS(make("340282366920938463463374607431768211456", 0, DECIMAL, true, LONGLONG).value(),
+                        integer_literal_error);
+        CHECK_THROWS_AS(make("170141183460469231731687303715884105728", 0, DECIMAL, false, LONGLONG).value(),
+                        integer_literal_error);
+    }
+}
+
+TEST_CASE("Integer byte suffix is lexed as a byte", "[lexer][integer][byte][regression]") {
+    test_logger log;
+
+    // Lexemes keep views into the source, and a lexer accumulates lexemes across
+    // parse() calls: each literal gets its own source and lexer, kept alive here.
+    struct lexed_one {
+        k::source src;
+        lexer lex;
+        std::optional<integer> value;
+        lexed_one(const char* text, k::log::logger& log) : src{text}, lex(log) {
+            auto lexemes = lex.parse(src);
+            REQUIRE(lexemes.size() == 1);
+            REQUIRE(std::holds_alternative<integer>(lexemes[0]));
+            value = std::get<integer>(lexemes[0]);
+        }
+    };
+    auto lex_one = [&](const char* text) {
+        return std::make_shared<lexed_one>(text, log);
+    };
+
+    SECTION("Signed and unsigned byte") {
+        auto s_holder = lex_one("128b");
+        const auto& s = *s_holder->value;
+        CHECK(s.size == integer_size::BYTE);
+        CHECK_FALSE(s.unsigned_num);
+        CHECK(s.int_content() == "128");
+        auto u_holder = lex_one("255ub");
+        const auto& u = *u_holder->value;
+        CHECK(u.size == integer_size::BYTE);
+        CHECK(u.unsigned_num);
+        CHECK(u.int_content() == "255");
+    }
+    SECTION("Big integer suffix is unchanged") {
+        CHECK(lex_one("5bi")->value->size == integer_size::BIGINT);
+    }
+    SECTION("Byte suffix raises no lexer warning") {
+        lex_one("127b");
+        CHECK_FALSE(log.has_warning());
+    }
 }

@@ -26,6 +26,7 @@
 #include "../model/operators.hpp"
 #include "../model/mangler.hpp"
 #include "../model/imported.hpp"
+#include "../model/integer_literals.hpp"
 #include "../model/template.hpp"
 #include "../model/template_instantiator.hpp"
 #include "../model/template_deduction.hpp"
@@ -3324,7 +3325,7 @@ void type_reference_resolver::visit_new_expression(new_expression& expr) {
             if (size_val && size_val->is_literal()
                 && std::holds_alternative<lex::integer>(size_val->any_literal())) {
                 auto& int_lit = size_val->any_literal().get<lex::integer>();
-                arr_size = int_lit.to_unsigned_int();
+                arr_size = integer_literal_array_size(int_lit);
             } else {
                 // Dynamic size
                 is_dynamic = true;
@@ -3478,7 +3479,7 @@ void type_reference_resolver::visit_new_expression(new_expression& expr) {
             if (size_val && size_val->is_literal()
                 && std::holds_alternative<lex::integer>(size_val->any_literal())) {
                 auto& int_lit = size_val->any_literal().get<lex::integer>();
-                arr_size = int_lit.to_unsigned_int();
+                arr_size = integer_literal_array_size(int_lit);
             } else {
                 // ── Dynamic size: runtime expression ──
                 is_dynamic = true;

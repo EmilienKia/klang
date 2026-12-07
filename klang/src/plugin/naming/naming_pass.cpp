@@ -198,6 +198,23 @@ void naming_pass::visit_while_statement(model::while_statement& stmt) {
     if (stmt.get_nested_stmt()) stmt.get_nested_stmt()->accept(*this);
 }
 
+void naming_pass::visit_switch_statement(model::switch_statement& stmt) {
+    for (auto& var : stmt.get_cond_vars()) {
+        if (var) var->accept(*this);
+    }
+    if (stmt.get_selector_expr()) stmt.get_selector_expr()->accept(*this);
+    if (stmt.get_body_stmt()) stmt.get_body_stmt()->accept(*this);
+}
+
+void naming_pass::visit_case_statement(model::case_statement& stmt) {
+    if (stmt.get_value_expr()) stmt.get_value_expr()->accept(*this);
+    if (stmt.get_nested_stmt()) stmt.get_nested_stmt()->accept(*this);
+}
+
+void naming_pass::visit_default_statement(model::default_statement& stmt) {
+    if (stmt.get_nested_stmt()) stmt.get_nested_stmt()->accept(*this);
+}
+
 void naming_pass::visit_for_statement(model::for_statement& stmt) {
     if (stmt.get_decl_stmt()) stmt.get_decl_stmt()->accept(*this);
     if (stmt.get_test_expr()) stmt.get_test_expr()->accept(*this);

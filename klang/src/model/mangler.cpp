@@ -227,12 +227,13 @@ std::string mangler::mangle_template_args(const std::vector<template_argument>& 
                     s << "E";
                 } else if constexpr (std::is_same_v<T, unsigned long>) {
                     s << "Lm" << v << "E";
-                } else if constexpr (std::is_same_v<T, long long>) {
+                } else if constexpr (std::is_same_v<T, k::int128_t>) {
                     s << "Lx";
-                    if (v < 0) s << "n" << (-v); else s << v;
+                    if (v < 0) s << "n" << k::int128_to_string(static_cast<k::uint128_t>(0) - static_cast<k::uint128_t>(v));
+                    else s << k::int128_to_string(v);
                     s << "E";
-                } else if constexpr (std::is_same_v<T, unsigned long long>) {
-                    s << "Ly" << v << "E";
+                } else if constexpr (std::is_same_v<T, k::uint128_t>) {
+                    s << "Ly" << k::int128_to_string(v) << "E";
                 } else if constexpr (std::is_same_v<T, float>) {
                     // Mangle float as hex bit pattern
                     uint32_t bits;

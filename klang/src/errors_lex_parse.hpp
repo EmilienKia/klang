@@ -268,6 +268,16 @@ enum class parser_diag : unsigned int {
     ERR_TEMPLATE_PARAM_EXPECT_CONSTRAINT_TYPE     = 0x0396,
     ERR_TEMPLATE_PARAM_EXPECT_DEFAULT_TYPE        = 0x0397,
     ERR_TEMPLATE_VALUE_PARAM_EXPECT_DEFAULT_EXPR  = 0x0398,
+    // Switch statement and label parser errors
+    ERR_SWITCH_EXPECT_OPEN_PAREN                  = 0x0399,
+    ERR_SWITCH_EXPECT_SELECTOR                    = 0x039A,
+    ERR_SWITCH_EXPECT_CLOSE_PAREN                 = 0x039B,
+    ERR_SWITCH_EXPECT_BODY                        = 0x039C,
+    ERR_CASE_EXPECT_VALUE                         = 0x039D,
+    ERR_CASE_EXPECT_COLON                         = 0x039E,
+    ERR_CASE_EXPECT_STATEMENT                     = 0x039F,
+    ERR_DEFAULT_LABEL_EXPECT_COLON                = 0x03A0,
+    ERR_DEFAULT_LABEL_EXPECT_STATEMENT            = 0x03A1,
 };
 
 } // namespace k::diag

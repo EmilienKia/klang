@@ -21,6 +21,7 @@
  */
 
 #include <catch2/catch_all.hpp>
+#include <map>
 
 #include "helpers.hpp"
 #include "../src/gen/resolvers_aggregate.hpp"
@@ -47,6 +48,7 @@
 #include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
+#include <fstream>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -208,6 +210,197 @@ TEST_CASE("Imported free array operator templates resolve for both operands",
     auto test = jit->lookup_symbol<int(*)()>("test");
     REQUIRE(test);
     CHECK(test() == -2);
+}
+
+TEST_CASE("Imported function template keeps switch labels with a labeled local variable",
+          "[import][template][switch][regression]") {
+    auto lib = compile_model(R"K(
+        module imported_switch_template;
+
+        template<typename T>
+        pick(x : T) : int {
+            r : int = 0;
+            switch(x) {
+                default: r = 7;
+                    break;
+                case 3: break;
+                case 1:
+                case 2: local : int = 20; r = local + 1;
+                    break;
+            }
+            return r;
+        }
+    )K");
+    REQUIRE(lib);
+    k::model::kdi_builder builder(*lib->get_context_for_test());
+    lib->get_unit()->accept(builder);
+    auto file = builder.take();
+    auto path = fs::current_path() / "imported_switch_template.kdi";
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove(path, ec); }
+    } cleanup{path};
+    REQUIRE(kdi::kdi_write_cbor_file(file, path.string()));
+
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_explicit_path("imported_switch_template", path);
+    auto comp = k::compiler::create();
+    comp->set_file_resolver(resolver);
+    comp->parse_source("imported_switch_template_consumer.k", R"K(
+        module imported_switch_template_consumer;
+        import imported_switch_template;
+
+        test() : int {
+            return pick<int>(1) * 10000 + pick<int>(2) * 100 + pick<int>(3) + pick<int>(9) * 1000000;
+        }
+    )K", false, false);
+    REQUIRE_FALSE(comp->has_compilation_error());
+    std::string load_error;
+    REQUIRE_FALSE(llvm::sys::DynamicLibrary::LoadLibraryPermanently(
+        (std::string(KLANG_STDLIB_LIB_DIR) + "/libk.so").c_str(), &load_error));
+    INFO(load_error);
+    auto jit = comp->to_jit();
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test);
+    CHECK(test() == 7 * 1000000 + 21 * 10000 + 21 * 100 + 0);
+}
+
+TEST_CASE("Imported function template keeps type case labels and case null",
+          "[import][template][switch][regression]") {
+    auto lib = compile_model(R"K(
+        module imported_switch_type_template;
+
+        template<typename B, typename T>
+        classify(p : B*) : int {
+            switch(p) {
+                case null: return 1;
+                case T*: return 2;
+                case B*: return 3;
+                default: return 4;
+            }
+        }
+    )K");
+    REQUIRE(lib);
+    k::model::kdi_builder builder(*lib->get_context_for_test());
+    lib->get_unit()->accept(builder);
+    auto file = builder.take();
+    auto path = fs::current_path() / "imported_switch_type_template.kdi";
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove(path, ec); }
+    } cleanup{path};
+    REQUIRE(kdi::kdi_write_cbor_file(file, path.string()));
+
+    // The template recipe is exported as source emitted by k_source_emitter.
+    {
+        std::ifstream in(path, std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(bytes.find("case null") != std::string::npos);
+        CHECK(bytes.find("case T*") != std::string::npos);
+    }
+
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_explicit_path("imported_switch_type_template", path);
+    auto comp = k::compiler::create();
+    comp->set_file_resolver(resolver);
+    comp->parse_source("imported_switch_type_template_consumer.k", R"K(
+        module imported_switch_type_template_consumer;
+        import imported_switch_type_template;
+
+        class Base { public Base() {} public dummy() : int { return 0; } }
+        class Derived : public Base { public Derived() : Base() {} }
+        class Other { public Other() {} public dummy() : int { return 0; } }
+
+        test() : int {
+            d : Derived! = new Derived();
+            b : Base! = new Base();
+            pd : Base* = d;
+            pb : Base* = b;
+            pn : Base*;
+            return classify<Base, Derived>(pn) * 1000 + classify<Base, Derived>(pd) * 100
+                 + classify<Base, Derived>(pb) * 10 + classify<Base, Other>(pd);
+        }
+    )K", false, false);
+    REQUIRE_FALSE(comp->has_compilation_error());
+    std::string load_error;
+    REQUIRE_FALSE(llvm::sys::DynamicLibrary::LoadLibraryPermanently(
+        (std::string(KLANG_STDLIB_LIB_DIR) + "/libk.so").c_str(), &load_error));
+    INFO(load_error);
+    auto jit = comp->to_jit();
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test);
+    // null, matching T, Base only after a failed downcast, unrelated T skipped.
+    CHECK(test() == 1000 + 200 + 30 + 3);
+}
+
+TEST_CASE("Imported function template keeps case bindings and ambiguous labels",
+          "[import][template][switch][regression]") {
+    auto lib = compile_model(R"K(
+        module imported_switch_binding_template;
+
+        template<typename B, typename T>
+        bound(p : B*) : int {
+            switch(p) {
+                case d : T*: return d->x + 100;
+                case b : B*: return b->x;
+                default: return 0;
+            }
+        }
+        template<typename B, int N>
+        label(v : int, p : B*) : int {
+            switch(v) {
+                default: return 0;
+                case N: y : B(); return y.x * 7;
+            }
+        }
+    )K");
+    REQUIRE(lib);
+    k::model::kdi_builder builder(*lib->get_context_for_test());
+    lib->get_unit()->accept(builder);
+    auto file = builder.take();
+    auto path = fs::current_path() / "imported_switch_binding_template.kdi";
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove(path, ec); }
+    } cleanup{path};
+    REQUIRE(kdi::kdi_write_cbor_file(file, path.string()));
+
+    {
+        std::ifstream in(path, std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(bytes.find("case d : T*") != std::string::npos);
+    }
+
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_explicit_path("imported_switch_binding_template", path);
+    auto comp = k::compiler::create();
+    comp->set_file_resolver(resolver);
+    comp->parse_source("imported_switch_binding_template_consumer.k", R"K(
+        module imported_switch_binding_template_consumer;
+        import imported_switch_binding_template;
+
+        class Base { public x : int; public Base() : x(3) {} public dummy() : int { return 0; } }
+        class Derived : public Base { public Derived() : Base() {} }
+
+        test() : int {
+            d : Derived();
+            b : Base();
+            return bound<Base, Derived>(&d) * 10000 + bound<Base, Derived>(&b) * 100
+                 + label<Base, 2>(2, &b) + label<Base, 2>(5, &b);
+        }
+    )K", false, false);
+    REQUIRE_FALSE(comp->has_compilation_error());
+    std::string load_error;
+    REQUIRE_FALSE(llvm::sys::DynamicLibrary::LoadLibraryPermanently(
+        (std::string(KLANG_STDLIB_LIB_DIR) + "/libk.so").c_str(), &load_error));
+    INFO(load_error);
+    auto jit = comp->to_jit();
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test);
+    CHECK(test() == 103 * 10000 + 3 * 100 + 21);
 }
 
 TEST_CASE("import template return prvalues adopt resources and clean intermediate getters",
@@ -4752,6 +4945,113 @@ TEST_CASE("import template — template_origin with value parameter metadata",
     REQUIRE(found_origin);
 }
 
+TEST_CASE("import template — 128-bit and 64-bit value args are exported exactly",
+          "[import][template][model][int128]") {
+    TmpKdi lib(R"K(
+        module tplwidemeta;
+
+        template<long long N>
+        struct WideHolder {
+            val : int;
+        }
+
+        template<unsigned long long N>
+        struct UWideHolder {
+            val : int;
+        }
+
+        template<long N>
+        struct LongHolder {
+            val : int;
+        }
+
+        use_it() : int {
+            a : WideHolder<1ll << 100>;
+            b : WideHolder<-(1ll << 100)>;
+            c : WideHolder<-170141183460469231731687303715884105728ll>;
+            d : UWideHolder<340282366920938463463374607431768211455ull>;
+            e : LongHolder<-5l>;
+            return a.val + b.val + c.val + d.val + e.val;
+        }
+    )K");
+
+    auto kdi = kdi::kdi_read_cbor_file(lib.kdi_path);
+
+    std::map<std::string, std::pair<int, bool>> seen; // value text -> (bits, signed)
+    std::function<void(const kdi::kdi_namespace&)> search_ns =
+        [&](const kdi::kdi_namespace& ns) {
+        for (const auto& agg : ns.aggregates) {
+            if (!agg.template_origin.has_value() || agg.template_origin->args.size() != 1) continue;
+            const auto& arg = agg.template_origin->args[0];
+            if (!arg.value_arg.has_value() || !arg.value_type.has_value()) continue;
+            auto* it = std::get_if<kdi::kdi_int_type>(&arg.value_type->value);
+            REQUIRE(it != nullptr);
+            seen[*arg.value_arg] = {static_cast<int>(it->bits), it->is_signed};
+        }
+        for (const auto& child : ns.namespaces) search_ns(child);
+    };
+    search_ns(kdi.unit.root_ns);
+
+    REQUIRE(seen.count("1267650600228229401496703205376") == 1);
+    CHECK(seen["1267650600228229401496703205376"] == std::make_pair(128, true));
+    REQUIRE(seen.count("-1267650600228229401496703205376") == 1);
+    CHECK(seen["-1267650600228229401496703205376"] == std::make_pair(128, true));
+    REQUIRE(seen.count("-170141183460469231731687303715884105728") == 1);
+    CHECK(seen["-170141183460469231731687303715884105728"] == std::make_pair(128, true));
+    REQUIRE(seen.count("340282366920938463463374607431768211455") == 1);
+    CHECK(seen["340282366920938463463374607431768211455"] == std::make_pair(128, false));
+    REQUIRE(seen.count("-5") == 1);
+    CHECK(seen["-5"] == std::make_pair(64, true));
+}
+
+TEST_CASE("cross-module template — 128-bit and 64-bit value args survive KDI import",
+          "[import][e2e][template][cross-tpl][int128]") {
+    auto result = build_exec_with_lib(
+        R"K(
+            module widearg_lib;
+
+            template<long long N>
+            pick() : int {
+                if (N == (1ll << 100)) { return 1; }
+                if (N == -(1ll << 100)) { return 2; }
+                if (N == -170141183460469231731687303715884105728ll) { return 4; }
+                return 0;
+            }
+
+            template<unsigned long long N>
+            pick_u() : int {
+                if (N == 340282366920938463463374607431768211455ull) { return 8; }
+                return 0;
+            }
+
+            template<long N>
+            pick_l() : int {
+                if (N == -5l) { return 16; }
+                return 0;
+            }
+
+            wide_pos() : int { return pick<1ll << 100>(); }
+            wide_neg() : int { return pick<-(1ll << 100)>(); }
+            wide_min() : int { return pick<-170141183460469231731687303715884105728ll>(); }
+            wide_umax() : int { return pick_u<340282366920938463463374607431768211455ull>(); }
+            long_neg() : int { return pick_l<-5l>(); }
+        )K",
+        R"K(
+            module widearg_exe;
+            import widearg_lib;
+
+            main() : int {
+                return widearg_lib::wide_pos() + widearg_lib::wide_neg()
+                     + widearg_lib::wide_min() + widearg_lib::wide_umax()
+                     + widearg_lib::long_neg();
+            }
+        )K");
+
+    if (!result.out.empty()) INFO("stdout: " << result.out);
+    if (!result.err.empty()) INFO("stderr: " << result.err);
+    REQUIRE( result.exit_code == 31 );
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // Cross-module template definition + instantiation tests (Phase 1)
 //
@@ -7459,3 +7759,60 @@ TEST_CASE("import template — imported hierarchies are walked only when the KDI
 // ═════════════════════════════════════════════════════════════════════════════
 // Exported aliasing across a module boundary — 'alias' and 'typedef'
 // ═════════════════════════════════════════════════════════════════════════════
+
+TEST_CASE("Imported function template keeps switch header variables",
+          "[import][template][switch][cond-var]") {
+    auto lib = compile_model(R"K(
+        module imported_switch_cond_var;
+
+        template<typename T>
+        omitted(x : T) : int {
+            switch(a : T = x) {
+                case 1: return 10;
+                default: return 20;
+            }
+        }
+
+        template<typename T>
+        explicit_selector(x : T) : int {
+            switch(a : T = x; b : T = a + 1; b) {
+                case 2: return 1;
+                default: return 2;
+            }
+        }
+    )K");
+    REQUIRE(lib);
+    k::model::kdi_builder builder(*lib->get_context_for_test());
+    lib->get_unit()->accept(builder);
+    auto file = builder.take();
+    auto path = fs::current_path() / "imported_switch_cond_var.kdi";
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove(path, ec); }
+    } cleanup{path};
+    REQUIRE(kdi::kdi_write_cbor_file(file, path.string()));
+
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_explicit_path("imported_switch_cond_var", path);
+    auto comp = k::compiler::create();
+    comp->set_file_resolver(resolver);
+    comp->parse_source("imported_switch_cond_var_consumer.k", R"K(
+        module imported_switch_cond_var_consumer;
+        import imported_switch_cond_var;
+
+        test() : int {
+            return omitted<int>(1) * 1000 + omitted<int>(5) * 10
+                 + explicit_selector<int>(1) * 100 + explicit_selector<int>(7);
+        }
+    )K", false, false);
+    REQUIRE_FALSE(comp->has_compilation_error());
+    std::string load_error;
+    REQUIRE_FALSE(llvm::sys::DynamicLibrary::LoadLibraryPermanently(
+        (std::string(KLANG_STDLIB_LIB_DIR) + "/libk.so").c_str(), &load_error));
+    INFO(load_error);
+    auto jit = comp->to_jit();
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test);
+    CHECK(test() == 10 * 1000 + 20 * 10 + 1 * 100 + 2);
+}
