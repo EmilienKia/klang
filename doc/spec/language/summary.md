@@ -650,6 +650,7 @@ Init variable scoped to the loop. Omitted condition = infinite loop.
 'switch' '(' CondVarDecl { ';' CondVarDecl } ';' Expression ')' Statement
 'switch' '(' CondVarDecl { ';' CondVarDecl } ')' Statement
 'case' ( TypeSpec | ConstantExpression ) ':' Statement
+'case' Identifier ':' TypeSpec ':' Statement
 'default' ':' Statement
 ```
 
@@ -687,6 +688,30 @@ none matches. A name that resolves to a value
 (including an enum entry) is a value label; otherwise, if it resolves to a type,
 it is a type label; if it resolves to neither, it is an error. See
 [switch.md](statements/switch.md).
+
+A type label may bind a name: `case b : T : statement` (bare `T` means `T&`).
+`b` is a non-owning binding of the once-evaluated selector as `T`: it aliases
+the existing selected object without moving or copying it (an rvalue selector
+is materialised in a hidden temporary kept until the switch ends; an
+RTTI-adjusted pointer is reused for downcasts and interface labels). Pointers
+use `b->member`, references `b.member`. It is visible in its case and in the
+following sibling statements up to the next switch label, lives until the next
+label or any exit, and never transfers ownership (owner and drain bindings, and
+indirections to them, are rejected; references and observers are allowed when
+compatible). When `b` resolves to a compile-time constant or a type, the legacy
+label reading is kept; otherwise the binding shadows other visible variables. A binding label may be nested in blocks, `if`, loops and `try` statements of
+the switch body, but its own statement may contain another switch label only when the binding
+is statically guaranteed; for a dynamically tested binding this is an error.
+A binding whose conversion from the selector is static accepts any entry path.
+Falling through into any other (dynamic or nullability-narrowing) binding is
+accepted only when the compiler proves the conversion cannot fail from the
+immediately preceding label (identical
+type or static upcast, `const` kept, nullability compatible; `case null:`
+proves only nullable targets). The check is conservative: runtime-checked
+conversions in such bindings, fallthrough from `default`, and flows it cannot prove (for example
+into loop or `try` bodies from outside, or after a nested label) are rejected
+even when safe in practice.
+See [switch.md](statements/switch.md).
 
 ### 9.8 Return
 

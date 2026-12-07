@@ -11,6 +11,7 @@ SwitchStatement:
     | 'switch' '(' CondVarDecl { ';' CondVarDecl } ')' Statement
 CaseStatement:
     'case' CaseLabel ':' Statement
+    | 'case' Identifier ':' TypeSpec ':' Statement
 CaseLabel:
     TypeSpec
     | ConstantExpression
@@ -163,6 +164,159 @@ kind(x : int) : int {
 }
 ```
 
+### Type-case bindings
+
+A type label may declare a binding: `case name : TypeSpec : statement`. As for
+a plain type label, a bare `T` is equivalent to `T&`, and the other addressers
+must be explicit. A plain `case Name:` keeps its meaning. In the binding form,
+the first `:` follows the name and the closing `:` is the one that follows the
+complete `TypeSpec`, however many `:` that type contains (for example an
+addressed callable type such as `*(int):int`, as in `case f : *(int):int : statement`). The
+form is recognised by that delimiter after the full type.
+
+- Matching is exactly that of the corresponding plain type label (identity,
+  static upcast, RTTI check, nullability and `const` rules). The binding is
+  introduced only when the label matches.
+- Initialisation: the selector is evaluated once (before dispatch) and the
+  binding is initialised from that value. A selector that designates an
+  existing object (a variable, a reference, an indirection target or an owned
+  object) is aliased: the binding refers to that object, which is not copied
+  or moved. A value selector that is not an lvalue (an rvalue) is first
+  materialised in a hidden temporary that lives until the switch ends, and the
+  binding aliases that temporary. For a non-indirect label type (a value type
+  such as `int` or a class), the binding is a reference to the object, so
+  assigning to it modifies the selected object. When the conversion needs an adjustment (downcast or interface
+  label), the pointer adjusted by the RTTI check is reused, not recomputed.
+- Ownership: a binding never takes ownership. A binding whose type would
+  transfer ownership (for example a `T!` binding of an owner selector) is
+  rejected at compile time; so is a drain binding, and a pointer, link, view
+  or reference to an owner or drain type. Reference and observer bindings (`T&`, `T*`, `T?`,
+  `T+`) are allowed when the label is compatible; an owner selector stays in
+  its slot, is never moved, and is observed through such a binding.
+- Scope: `name` is visible in the statement of its own case and in all the
+  sibling statements of the switch body that follow it, up to the next switch
+  label. It is not visible after that next label (including `default`), nor
+  after the switch.
+- Lifetime: the binding lives from its initialisation until the next label is
+  reached or the switch is exited by any path (`break`, `continue`, `return`,
+  exception, normal end).
+- Snapshot: the binding is initialised from the selector value evaluated once at
+  switch entry. It does not depend on the selector's later changes, nor on a
+  mutable user binding that the switch variable names (condition variable
+  assignments inside the body do not retarget it).
+- Placement: a binding label may be nested in blocks, `if`, loops and `try`
+  statements of the switch body, but not inside an expression. Its scope is
+  then the statements of the enclosing block that follow it, up to the next
+  statement that carries a label of the switch. The statement of a binding
+  label itself may contain another label of the switch only when the binding
+  is static (see below): the binding is then rebuilt from the selector when
+  that inner label is jumped to. For a dynamically tested binding (runtime
+  check, or nullable selector into a non-null label) this is an error, because
+  the binding would not be defined when the inner label is entered by dispatch.
+- Fallthrough: a binding label may be reached by control flow from the
+  preceding statements (not only by dispatch). A label whose conversion from
+  the selector is static (identical type or upcast, `const` kept, and not a
+  nullable selector into a non-nullable label) is rebuilt from the selector on
+  every entry path, so it accepts any predecessor, including `default`, code
+  without a preceding label, or a loop or `try` body entered from outside.
+  The restrictions below apply only to the other (dynamic or nullability-
+  narrowing) bindings: for these, fallthrough is accepted only when the
+  compiler proves that the conversion cannot fail at runtime on that path.
+  The check is deliberately conservative: it accepts only the following, and
+  a program that is safe in some other way is still rejected.
+  - The flow comes from the immediately preceding label of the same sequence
+    (including consecutive labels such as `case null: case b : T*:`), and that
+    label either was entered only by dispatch, has a static conversion, or
+    itself received a proven fallthrough.
+  - The conversion from the preceding label's type to this label's type is
+    static: identical type or upcast, `const` kept, and not a nullable type
+    into a non-nullable one. A preceding `case null:` proves only a nullable
+    target (`T*`, `T?`).
+  - A conversion that would need a runtime check (for example base to derived)
+    is never proven. For such a non-static binding, fallthrough from `default`, from code with no preceding
+    label of this sequence, into a loop or `try`/`catch`/`finally` body from
+    outside of it, or after a nested label container, is unprovable and
+    rejected, as is any case where incoming paths are ambiguous.
+  Entry by dispatch always satisfies the label's matching rules and is
+  unaffected. End the preceding statements with `break`, `return`, `throw` or
+  `continue` to avoid fallthrough.
+
+```k
+describe(p : Base*) : int {
+    switch (p) {
+        case null:               return 0;
+        case d : Derived*:       return d->value();  // 'd' only here
+        case b : Base:           return b.dummy();   // Base&
+        default:                 return -1;
+    }
+}
+```
+
+```k
+bad(p : Base*) : int {
+    switch (p) {
+        case null: { }                   // may fall through...
+        case b : Base: return b.dummy(); // error: reached by fallthrough from a
+                                         // path where the selector may be null,
+                                         // so the conversion to Base& is unproven
+    }
+    return 0;
+}
+```
+
+Accepted fallthrough: a null label proves a nullable target, and a derived
+label proves its base:
+
+```k
+ok(p : Base*) : int {
+    switch (p) {
+        case null:
+        case b : Base*: return b == null ? 0 : 1;   // null proves T*
+    }
+    return 0;
+}
+
+chain(p : Base*) : int {
+    r : int = 0;
+    switch (p) {
+        case d : Derived*: r += d->foo();           // falls into its base
+        case b : Base*:    r += b->foo(); break;
+    }
+    return r;
+}
+```
+
+The reverse is rejected (a base label does not prove a derived one):
+
+```k
+reverse(p : Base*) : int {
+    n : int = 0;
+    switch (p) {
+        case b : Base*:    n = 1;
+        case d : Derived*: return 1;   // error: unsafe fallthrough
+    }
+    return n;
+}
+```
+
+Separate, unrelated errors:
+
+```k
+scope(p : Base*) : int {
+    switch (p) {
+        case d : Derived*: return 1;
+        default: return d->value();      // error: 'd' is not visible here
+    }
+}
+
+owner(o : Base!) : int {
+    switch (o) {
+        case t : Base!: return 1;        // error: binding would transfer ownership
+        default: return 0;
+    }
+}
+```
+
 Name resolution: a name in a case label can syntactically be either a value
 or a type (for example `case Name:`). It is resolved as follows:
 
@@ -172,6 +326,14 @@ or a type (for example `case Name:`). It is resolved as follows:
 3. If it resolves to neither, the label is an error: an unresolved identifier
    for a bare name, or an unresolved type for a label with an addresser or
    other type syntax (for example `case Missing*:`).
+
+The form `case a : T : statement` is syntactically ambiguous with the label
+`case a:` followed by a statement that starts with a type (for
+example a declaration). The
+legacy label reading is preferred when `a` resolves to a compile-time constant
+(for example an enum entry or a `const` initialised with a constant expression)
+or to a type. Otherwise the form is a type-case binding named `a`, which
+shadows any visible non-constant variable, parameter or field of the same name.
 
 Labels belong to their nearest enclosing switch and do not create scopes.
 Entering a scope past a declaration whose initialization would be bypassed is
@@ -199,9 +361,9 @@ classify(value : int) : int {
 ```k
 bad(value : int, dynamicValue : int) {
     switch (value) {
-        case dynamicValue: ; // error: not a compile-time constant
-        case 1: ;
-        case 1 + 0: ;        // error: duplicate case value
+        case dynamicValue: { } // error: not a compile-time constant
+        case 1: { }
+        case 1 + 0: { }        // error: duplicate case value
     }
 }
 ```

@@ -265,6 +265,18 @@ protected:
     /** Per active switch: labels whose block has been inserted in the function. */
     std::vector<std::set<const statement*>> _switch_placed_labels;
 
+    /**
+     * Hidden slot of each type-case binding label: the adjusted pointer of the successful cast,
+     * stored by the label dispatch or by the fallthrough from the preceding binding label.
+     * The user-visible binding variable is only a copy of it.
+     */
+    std::map<const case_statement*, llvm::AllocaInst*> _case_binding_slots;
+    /** Static binding labels whose statement is being generated, with the depth of their switch. */
+    std::vector<std::pair<case_statement*, size_t>> _case_binding_regions;
+
+    /** Per active switch: the selected object a binding designates (the selector itself, or the hidden variable). */
+    std::vector<llvm::Value*> _switch_binding_objects;
+
     /** Stack: cleanup stack depth at each loop entry (for scoped cleanup on continue). */
     std::stack<size_t> _continue_cleanup_depth;
 
@@ -1058,7 +1070,22 @@ protected:
     /** Emit the run-time test of a switch type label (i1: the selector matches the label type). */
     llvm::Value* emit_case_type_test(const case_statement::type_match& match,
                                      llvm::Value* selector_value,
-                                     const lex::opt_any_lexeme& lexeme);
+                                     const lex::opt_any_lexeme& lexeme,
+                                     llvm::Value** adjusted = nullptr,
+                                     llvm::Value* object = nullptr);
+
+    /** Upcast a class pointer to a base subobject pointer, a null pointer staying null when it may be null. */
+    llvm::Value* emit_binding_upcast(llvm::Value* ptr, const std::shared_ptr<struct_type>& src,
+                                     const std::shared_ptr<struct_type>& tgt, bool nullable);
+
+    /** Copy the pointer of the preceding binding label into the hidden slot of a label entered by fallthrough. */
+    void emit_case_binding_fallthrough(case_statement& label);
+
+    /** Create the visible binding variable of a label from its hidden slot, at the label entry. */
+    void emit_case_static_slot(case_statement& label);
+    void emit_case_binding_refresh(case_statement& label);
+    void emit_case_dispatch_refresh(const statement& label);
+    void emit_case_binding_variable(case_statement& label);
 
     /** Emit RTTI-based dynamic cast IR for a cast_expression whose types require it. */
     void emit_dynamic_cast(cast_expression& expr,

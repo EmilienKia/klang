@@ -28,6 +28,7 @@
 namespace k::model {
 
 class template_instantiator;
+class case_binding_scope;
 
 
 /**
@@ -308,6 +309,7 @@ protected:
      * once when the switch ends (normally, by break, return, continue or exception).
      */
     std::shared_ptr<variable_statement> _owner_var;
+    std::shared_ptr<expression> _selector_object_expr;
     /** User header variables, in declaration order (initialized before the selector). */
     std::vector<std::shared_ptr<variable_statement>> _cond_vars;
     /** True when the header has no selector expression: the final header variable is the selector. */
@@ -357,6 +359,19 @@ public:
 
     const std::shared_ptr<variable_statement> &get_owner_var() const { return _owner_var; }
 
+    /**
+     * Expression designating the selected object itself (not a loaded copy), for the bindings of a switch
+     * whose selector is a value. Synthesized by the type-reference resolver beside the hidden selector variable.
+     */
+    const std::shared_ptr<expression> &get_selector_object_expr() const { return _selector_object_expr; }
+    void set_selector_object_expr(const std::shared_ptr<expression>& expr) {
+        _selector_object_expr = expr;
+        set_this_as_parent_to(_selector_object_expr);
+    }
+
+    /** True when a label of the body (directly or in a label chain) declares a type-case binding. */
+    bool has_binding_labels() const;
+
     /** Create the hidden owner variable holding a temporary owner selector. */
     std::shared_ptr<variable_statement> append_owner_var(const std::string& name);
 
@@ -392,6 +407,45 @@ public:
     /** Registered case labels in source order (expired entries skipped). */
     std::vector<std::shared_ptr<case_statement>> get_case_labels() const;
     std::shared_ptr<default_statement> get_default_label() const { return _default_label.lock(); }
+
+    /**
+     * Scan the labels of the switch body and (re)attach the statements covered by each type-case binding
+     * to the scope of that binding: the statements of the label, up to the next label.
+     * Also computes, for each binding label, how the label can be entered by falling through.
+     * Idempotent; to be called once the body is built or cloned and before names are resolved.
+     */
+    void rebuild_binding_scopes();
+
+    /** True when the body item is, or is a chain of labels ending with, a case whose reading is deferred. */
+    static bool starts_deferred_region(const std::shared_ptr<statement>& item);
+    /** True when the body item carries a label: it ends the statements owned by the previous label. */
+    static bool carries_label(const std::shared_ptr<statement>& item);
+    /** Statements of the block holding the case's label chain that follow it, up to the next label. */
+    std::vector<std::shared_ptr<statement>> label_region(case_statement& label) const;
+};
+
+/**
+ * Scope of a type-case binding: `case name : Type : ...`.
+ *
+ * The binding variable is only visible from the statements attached to this scope (their parent is
+ * the scope): the statements covered by the label, up to the next label of the switch.
+ */
+class case_binding_scope : public statement, public variable_holder
+{
+protected:
+    std::shared_ptr<variable_definition> do_create_variable(const std::string &name, bool is_static, bool is_thread_local = false) override;
+    void on_variable_defined(std::shared_ptr<variable_definition>) override {}
+
+public:
+    case_binding_scope() = delete;
+    case_binding_scope(const std::shared_ptr<element>& parent) : statement(parent) {}
+
+    std::shared_ptr<variable_holder> get_variable_holder() override { return shared_as<variable_holder>(); }
+    std::shared_ptr<const variable_holder> get_variable_holder() const override { return shared_as<const variable_holder>(); }
+
+    /** Make a statement of the covered region a child of this scope. */
+    void adopt(const std::shared_ptr<statement>& stmt) { if(stmt) set_this_as_parent_to(stmt); }
+    void set_scope_parent(const std::shared_ptr<element>& parent) { set_parent(parent); }
 };
 
 /**
@@ -429,6 +483,16 @@ public:
         bool callable_null_test = false;
     };
 
+    /** Where a binding label sits in the switch body and how it can be entered by falling through. */
+    struct binding_layout_info {
+        enum class placement { ok, not_in_body, label_in_body };
+        enum class entry { none, from_binding, unprovable };
+        placement place = placement::not_in_body;
+        entry fall_in = entry::none;
+        /** The binding label the control falls from (when fall_in is from_binding). */
+        std::weak_ptr<case_statement> source;
+    };
+
 protected:
     std::shared_ptr<expression> _value_expr;
     /** Declared type of a type label (unresolved until the type-reference pass). */
@@ -439,6 +503,17 @@ protected:
     std::shared_ptr<statement> _nested_stmt;
     /** Case value converted to the selector type, as two's complement bits of the selector width. */
     std::optional<llvm::APInt> _value_bits;
+    /** Name of the type-case binding of `case name : Type :` (empty without binding). */
+    std::string _binding_name;
+    std::shared_ptr<case_binding_scope> _binding_scope;
+    std::shared_ptr<variable_statement> _binding_var;
+    std::shared_ptr<binding_layout_info> _binding_layout;
+    bool _binding_static = false;
+    bool _object_slot = false;
+    bool _fall_store = false;
+    std::shared_ptr<case_statement> _alternative;
+    /** True when the label/binding reading is left to the type reference resolver (constant status unknown yet). */
+    bool _decision_deferred = false;
 
 public:
     case_statement() = delete;
@@ -491,6 +566,49 @@ public:
 
     /** Nearest enclosing switch statement, or nullptr when the label is not inside a switch. */
     std::shared_ptr<switch_statement> get_switch();
+
+    bool has_binding() const { return !_binding_name.empty(); }
+    const std::string& get_binding_name() const { return _binding_name; }
+    /** Declare the binding name; the scope and the variable are created by ensure_binding(). */
+    void set_binding_name(const std::string& name) { _binding_name = name; }
+    /** Create (once) the binding scope and its variable. */
+    void ensure_binding();
+    const std::shared_ptr<case_binding_scope>& get_binding_scope() const { return _binding_scope; }
+    /** The visible binding variable (null without binding). */
+    const std::shared_ptr<variable_statement>& get_binding_var() const { return _binding_var; }
+
+    void set_binding_layout(std::shared_ptr<binding_layout_info> layout) { _binding_layout = std::move(layout); }
+    const std::shared_ptr<binding_layout_info>& get_binding_layout() const { return _binding_layout; }
+
+    /**
+     * True when the cast of the selector to the label type is statically known to succeed (set by the type
+     * resolver): the binding can be rebuilt from the saved selector whatever the path entering the label.
+     */
+    void set_binding_static(bool value) { _binding_static = value; }
+    bool is_binding_static() const { return _binding_static; }
+
+    /** True when the label keeps the pointer to the selected object in a hidden slot (a binding, or a label a binding relies on). */
+    void set_object_slot(bool value) { _object_slot = value; }
+    bool has_object_slot() const { return _object_slot; }
+
+    /** True when the slot is fed, when the label is entered by falling through, from the proven preceding label. */
+    void set_fall_store(bool value) { _fall_store = value; }
+    bool has_fall_store() const { return _fall_store; }
+
+    /** The type of the object designated by the label (the binding type, or a bare type read as a reference). */
+    std::shared_ptr<type> get_object_type() const;
+
+    /**
+     * Binding reading of an ambiguous 'case a : T : stmt' label (this label being the reading 'a' label and
+     * the statement 'T : stmt'): the symbol resolution keeps one of the two.
+     */
+    void set_alternative(const std::shared_ptr<case_statement>& alt) { _alternative = alt; }
+    const std::shared_ptr<case_statement>& get_alternative() const { return _alternative; }
+    void drop_alternative() { _alternative.reset(); }
+    void defer_decision() { _decision_deferred = true; }
+    bool is_decision_deferred() const { return _decision_deferred; }
+    /** Replace this label by its binding reading, discarding the declaration of the label reading. */
+    void adopt_alternative();
 };
 
 /**
@@ -784,6 +902,7 @@ protected:
     friend class switch_statement;
     friend class if_else_statement;
     friend class catch_clause;
+    friend class case_binding_scope;
     friend class gen::implementation_generator;
     friend class template_instantiator;
 

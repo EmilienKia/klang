@@ -3166,3 +3166,698 @@ TEST_CASE("Switch: sized array header variable is destroyed element by element",
     reset(); CHECK(fn("thrown")() == 1);
     CHECK(log() == 441); CHECK(live() == 0);
 }
+
+//
+// Switch type case bindings
+//
+
+TEST_CASE("Switch case bindings: adjusted pointers, fallthrough, scope and evaluation", "[gen][switch][switch-binding]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_binding_01;
+        g_evals : int = 0;
+        g_dtors : int = 0;
+
+        class A { public a : int; public A() : a(1) {} public fa() : int { return a; } }
+        class B { public b : int; public B() : b(2) {} public fb() : int { return b; } }
+        class M : public A, public B { public M() : A(), B() {} }
+        class Guard { public Guard() {} ~Guard() { ++g_dtors; } public v() : int { return 5; } }
+        class Base { public x : int; public Base() : x(10) {} public foo() : int { return x; } }
+        class Derived : public Base { public Derived() : Base() { x = 20; } }
+
+        // Multiple inheritance: the binding is the adjusted subobject pointer.
+        second_base(p : A*) : int {
+            switch(p) {
+                case m : M*: return m->fb() * 10 + m->fa();
+                default: return -1;
+            }
+        }
+        test_mi() : int { m : M(); return second_base(&m); }
+
+        // A safe upcast through fallthrough keeps the binding of the derived label usable.
+        chain(p : Base*) : int {
+            r : int = 0;
+            switch(p) {
+                case d : Derived*: r += d->foo();
+                case b : Base*: r += b->foo(); break;
+                default: r = -1;
+            }
+            return r;
+        }
+        test_chain_derived() : int { d : Derived(); return chain(&d); }
+        test_chain_base() : int { b : Base(); return chain(&b); }
+
+        // Nullable binding receives null.
+        nullable(p : Base*) : int {
+            switch(p) {
+                case n : Base*: return n == null ? 7 : 8;
+                default: return 9;
+            }
+        }
+        test_null() : int { return nullable(null); }
+
+        // Bare type is the reference reading.
+        by_ref(b : Base&) : int {
+            switch(b) {
+                case d : Derived: return d.foo();
+                case x : Base: return x.foo() + 1;
+            }
+            return 0;
+        }
+        test_ref() : int { d : Derived(); b : Base(); return by_ref(d) * 100 + by_ref(b); }
+
+        // Consecutive labels and nested statements.
+        consecutive(p : Base*) : int {
+            switch(p) {
+                case d : Derived*:
+                case b : Base*: { if(p != null) { return b->foo(); } }
+                default: return 0;
+            }
+        }
+        test_consecutive() : int { d : Derived(); return consecutive(&d); }
+
+        sel() : Base* { ++g_evals; return null; }
+        once() : int {
+            g_evals = 0;
+            switch(sel()) {
+                case d : Derived*: break;
+                case b : Base*: break;
+                default: break;
+            }
+            return g_evals;
+        }
+
+        make() : Base! { return new Derived(); }
+        owner() : int {
+            r : int = 0;
+            switch(make()) {
+                case d : Derived*: r = d->foo();
+                default: break;
+            }
+            return r;
+        }
+
+        // A local of the case body is cleaned up at the end of the case.
+        cleanup() : int {
+            g_dtors = 0;
+            switch(p : Base* = null) {
+                case d : Derived*: { g : Guard(); return g.v(); }
+                default: break;
+            }
+            return -1;
+        }
+        dtors() : int { return g_dtors; }
+        )SRC");
+    REQUIRE(jit);
+    auto fn = [&](const char* n) { auto f = jit->lookup_symbol<int(*)()>(n); REQUIRE(f != nullptr); return f; };
+    CHECK(fn("test_mi")() == 21);
+    CHECK(fn("test_chain_derived")() == 40);
+    CHECK(fn("test_chain_base")() == 10);
+    CHECK(fn("test_null")() == 7);
+    CHECK(fn("test_ref")() == 2011);
+    CHECK(fn("test_consecutive")() == 20);
+    CHECK(fn("once")() == 1);
+    CHECK(fn("owner")() == 20);
+    CHECK(fn("cleanup")() == 5);
+    CHECK(fn("dtors")() == 1);
+}
+
+TEST_CASE("Switch case bindings: templates", "[gen][switch][switch-binding]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_binding_02;
+        class Base { public x : int; public Base() : x(3) {} }
+        class Derived : public Base { public Derived() : Base() {} }
+        template<typename T>
+        pick(p : Base*) : int {
+            switch(p) {
+                case t : T*: return t->x + 1;
+                default: return 0;
+            }
+        }
+        run_pick() : int { d : Derived(); b : Base(); return pick<Derived>(&d) * 10 + pick<Derived>(&b); }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)()>("run_pick")() == 40);
+}
+
+TEST_CASE("Switch case bindings: diagnostics", "[gen][switch][switch-binding]") {
+    SECTION("Fallthrough from a base label to a derived label is rejected") {
+        expect_switch_diag(R"SRC(
+            module gen_switch_binding_err_01;
+            class Base { public Base() {} }
+            class Derived : public Base { public Derived() : Base() {} }
+            t(p : Base*) : int {
+                n : int = 0;
+                switch(p) {
+                    case b : Base*: n = 1;
+                    case d : Derived*: return 1;
+                }
+                return n;
+            }
+            )SRC", k::diag::statement_diag::ERR_CASE_BINDING_UNSAFE_FALLTHROUGH);
+    }
+    SECTION("Fallthrough of a nullable binding into a reference binding is rejected") {
+        expect_switch_diag(R"SRC(
+            module gen_switch_binding_err_02;
+            class Base { public Base() {} }
+            t(p : Base*) : int {
+                n : int = 0;
+                switch(p) {
+                    case a : Base*: n = 1;
+                    case b : Base: return 1;
+                }
+                return n;
+            }
+            )SRC", k::diag::statement_diag::ERR_CASE_BINDING_UNSAFE_FALLTHROUGH);
+    }
+    SECTION("Fallthrough from a default label is rejected") {
+        expect_switch_diag(R"SRC(
+            module gen_switch_binding_err_03;
+            class Base { public Base() {} }
+            class Derived : public Base { public Derived() : Base() {} }
+            t(p : Base*) : int {
+                n : int = 0;
+                switch(p) {
+                    default: n = 1;
+                    case b : Derived*: return 1;
+                }
+                return n;
+            }
+            )SRC", k::diag::statement_diag::ERR_CASE_BINDING_UNSAFE_FALLTHROUGH);
+    }
+    SECTION("The binding is not visible in the next case") {
+        expect_switch_diag(R"SRC(
+            module gen_switch_binding_err_04;
+            class Base { public Base() {} }
+            t(p : Base*) : int {
+                switch(p) {
+                    case b : Base*: return 1;
+                    default: return b == null ? 1 : 2;
+                }
+            }
+            )SRC", k::diag::symbol_diag::ERR_UNRESOLVED_IDENTIFIER);
+    }
+    SECTION("An owner target is rejected") {
+        expect_switch_diag(R"SRC(
+            module gen_switch_binding_err_05;
+            class Base { public Base() {} }
+            t(p : Base*) : int {
+                switch(p) { case b : Base!: return 1; }
+                return 0;
+            }
+            )SRC", k::diag::statement_diag::ERR_CASE_BINDING_UNSUPPORTED_TARGET);
+    }
+    SECTION("A dynamic binding entered by fallthrough from default is rejected") {
+        expect_switch_diag(R"SRC(
+            module gen_switch_binding_err_06;
+            class Base { public Base() {} }
+            class Derived : public Base { public Derived() : Base() {} }
+            t(p : Base*) : int {
+                n : int = 0;
+                switch(p) { default: n = 1; case b : Derived*: n = 2; }
+                return n;
+            }
+            )SRC", k::diag::statement_diag::ERR_CASE_BINDING_UNSAFE_FALLTHROUGH);
+    }
+    SECTION("A binding label entered again by a loop back-edge without proof is rejected") {
+        expect_switch_diag(R"SRC(
+            module gen_switch_binding_err_07;
+            class Base { public Base() {} }
+            class Derived : public Base { public Derived() : Base() {} }
+            t(p : Base*) : int {
+                switch(p) { case null: return 1; while(true) { case d : Derived*: break; } }
+                return 0;
+            }
+            )SRC", k::diag::statement_diag::ERR_CASE_BINDING_UNSAFE_FALLTHROUGH);
+    }
+    SECTION("A binding label whose statement contains another label is rejected") {
+        expect_switch_diag(R"SRC(
+            module gen_switch_binding_err_07b;
+            class Base { public Base() {} }
+            class Derived : public Base { public Derived() : Base() {} }
+            t(p : Base*) : int {
+                switch(p) { case b : Derived*: { default: return 2; } }
+                return 0;
+            }
+            )SRC", k::diag::statement_diag::ERR_CASE_BINDING_PLACEMENT);
+    }
+    SECTION("A nested binding label entered by fallthrough from another label is rejected") {
+        expect_switch_diag(R"SRC(
+            module gen_switch_binding_err_07c;
+            class Base { public Base() {} }
+            class Derived : public Base { public Derived() : Base() {} }
+            t(p : Base*) : int {
+                n : int = 0;
+                switch(p) { case Base*: n = 1; { case d : Derived*: n = 2; } }
+                return n;
+            }
+            )SRC", k::diag::statement_diag::ERR_CASE_BINDING_UNSAFE_FALLTHROUGH);
+    }
+    SECTION("A null label cannot fall into a non-null binding") {
+        expect_switch_diag(R"SRC(
+            module gen_switch_binding_err_07d;
+            class Base { public Base() {} }
+            class Derived : public Base { public Derived() : Base() {} }
+            t(p : Base*) : int {
+                n : int = 0;
+                switch(p) { case null: n = 1; case d : Derived: n = 2; }
+                return n;
+            }
+            )SRC", k::diag::statement_diag::ERR_CASE_BINDING_UNSAFE_FALLTHROUGH);
+    }
+    SECTION("A chain through a static label does not prove a downcast") {
+        expect_switch_diag(R"SRC(
+            module gen_switch_binding_err_07e;
+            class Base { public Base() {} }
+            class Derived : public Base { public Derived() : Base() {} }
+            class Leaf : public Derived { public Leaf() : Derived() {} }
+            t(p : Base*) : int {
+                n : int = 0;
+                switch(p) { case Leaf*: n = 1; case b : Base*: n = 2; case d : Derived*: n = 3; }
+                return n;
+            }
+            )SRC", k::diag::statement_diag::ERR_CASE_BINDING_UNSAFE_FALLTHROUGH);
+    }
+}
+
+TEST_CASE("Switch case bindings: null, chained and nested labels", "[gen][switch][switch-binding]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_binding_12;
+        class A { public a : int; public A() : a(1) {} }
+        class B { public b : int; public B() : b(2) {} }
+        class M : public A, public B { public M() : A(), B() {} }
+        class Base { public x : int; public Base() : x(10) {} public foo() : int { return x; } }
+        class Derived : public Base { public Derived() : Base() { x = 20; } }
+        class Leaf : public Derived { public Leaf() : Derived() { x = 30; } }
+
+        // null falls into a nullable binding, which receives null.
+        null_fall(p : Base*) : int {
+            r : int = 0;
+            switch(p) {
+                case null: r = 1;
+                case d : Derived*:
+                    if(d == null) r += 10; else r += d->foo();
+                    break;
+                default: r = -1;
+            }
+            return r;
+        }
+        run_null_null() : int { return null_fall(null); }
+        run_null_derived() : int { d : Derived(); return null_fall(&d); }
+        run_null_base() : int { b : Base(); return null_fall(&b); }
+
+        // Bindings chained through a plain label.
+        relay(p : Base*) : int {
+            r : int = 0;
+            switch(p) {
+                case Leaf*: r += 1;
+                case Derived*: r += 2;
+                case d : Derived*: r += d->foo(); break;
+                default: r = -1;
+            }
+            return r;
+        }
+        run_relay_leaf() : int { l : Leaf(); return relay(&l); }
+        run_relay_derived() : int { d : Derived(); return relay(&d); }
+        run_relay_base() : int { b : Base(); return relay(&b); }
+
+        chain3(p : Base*) : int {
+            r : int = 0;
+            switch(p) {
+                case l : Leaf*: r += l->foo() * 100;
+                case d : Derived*: r += d->foo();
+                case b : Base*: r += b->foo(); break;
+                default: r = -1;
+            }
+            return r;
+        }
+        run_chain3_leaf() : int { l : Leaf(); return chain3(&l); }
+        run_chain3_base() : int { b : Base(); return chain3(&b); }
+
+        // Multiple inheritance and const through a chain: the second base subobject is adjusted.
+        cmi(p : const A*) : int {
+            r : int = 0;
+            switch(p) {
+                case null: return -1;
+                case m : const M*: r += m->a;
+                case bb : const B*: r += bb->b * 10; break;
+                default: r = -2;
+            }
+            return r;
+        }
+        run_cmi_m() : int { m : M(); pa : const A* = &m; return cmi(pa); }
+        run_cmi_a() : int { a : A(); pa : const A* = &a; return cmi(pa); }
+        run_cmi_null() : int { return cmi(null); }
+
+        // Labels nested in a block, an if statement and a loop.
+        nested_block(p : Base*) : int {
+            r : int = 0;
+            switch(p) {
+                default: return -1;
+                {
+                    case d : Derived*: r = d->foo(); break;
+                }
+            }
+            return r;
+        }
+        nested_if(p : Base*, k : int) : int {
+            r : int = 0;
+            switch(p) {
+                default: return -1;
+                if(k > 0) {
+                    case d : Derived*: r = d->foo() + k; break;
+                }
+            }
+            return r;
+        }
+        nested_loop(p : Base*) : int {
+            r : int = 0;
+            switch(p) {
+                case null: return -1;
+                while(true) {
+                    case b : Base*: r += b->foo(); break;
+                }
+            }
+            return r;
+        }
+        run_block_derived() : int { d : Derived(); return nested_block(&d); }
+        run_block_base() : int { b : Base(); return nested_block(&b); }
+        run_if_derived() : int { d : Derived(); return nested_if(&d, 3); }
+        run_loop_base() : int { b : Base(); return nested_loop(&b); }
+        run_loop_null() : int { return nested_loop(null); }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)()>("run_null_null")() == 11);
+    CHECK(jit->lookup_symbol<int(*)()>("run_null_derived")() == 20);
+    CHECK(jit->lookup_symbol<int(*)()>("run_null_base")() == -1);
+    CHECK(jit->lookup_symbol<int(*)()>("run_relay_leaf")() == 33);
+    CHECK(jit->lookup_symbol<int(*)()>("run_relay_derived")() == 22);
+    CHECK(jit->lookup_symbol<int(*)()>("run_relay_base")() == -1);
+    CHECK(jit->lookup_symbol<int(*)()>("run_chain3_leaf")() == 3060);
+    CHECK(jit->lookup_symbol<int(*)()>("run_chain3_base")() == 10);
+    CHECK(jit->lookup_symbol<int(*)()>("run_cmi_m")() == 21);
+    CHECK(jit->lookup_symbol<int(*)()>("run_cmi_a")() == -2);
+    CHECK(jit->lookup_symbol<int(*)()>("run_cmi_null")() == -1);
+    CHECK(jit->lookup_symbol<int(*)()>("run_block_derived")() == 20);
+    CHECK(jit->lookup_symbol<int(*)()>("run_block_base")() == -1);
+    CHECK(jit->lookup_symbol<int(*)()>("run_if_derived")() == 23);
+    CHECK(jit->lookup_symbol<int(*)()>("run_loop_base")() == 10);
+    CHECK(jit->lookup_symbol<int(*)()>("run_loop_null")() == -1);
+}
+
+TEST_CASE("Switch case bindings: legacy labels and ternary still parse", "[gen][switch][switch-binding]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_binding_03;
+        t(x : int) : int {
+            switch(x) {
+                case 3 > 2 ? 4 : 5: return 5;
+                case 3: return 6;
+                default: return 7;
+            }
+        }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)(int)>("t")(3) == 6);
+}
+
+TEST_CASE("Switch case bindings: statically guaranteed bindings", "[gen][switch][switch-binding]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_binding_04;
+        g_evals : int = 0;
+        class Base { public x : int; public Base() : x(1) {} }
+        class Derived : public Base { public Derived() : Base() {} }
+        next() : int { ++g_evals; return 4; }
+        alias_int() : int { v : int = 4; switch(v) { case x : int: x = 9; } return v; }
+        rvalue_int() : int { switch(next()) { case x : int: return x + 1; } return 0; }
+        evals() : int { return g_evals; }
+        from_value(v : int) : int {
+            r : int = 0;
+            switch(v) { case 1: r += 1; case x : int: r += x; }
+            return r;
+        }
+        from_default(v : int) : int {
+            r : int = 0;
+            switch(v) { default: r += 1; case x : int: r += x; }
+            return r;
+        }
+        plain_to_base(p : Base*) : int {
+            r : int = 0;
+            switch(p) { case Derived*: r += 1; case b : Base*: r += b->x; break; default: r = -1; }
+            return r;
+        }
+        run_pb() : int { d : Derived(); return plain_to_base(&d); }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)()>("alias_int")() == 9);
+    CHECK(jit->lookup_symbol<int(*)()>("rvalue_int")() == 5);
+    CHECK(jit->lookup_symbol<int(*)()>("evals")() == 1);
+    CHECK(jit->lookup_symbol<int(*)(int)>("from_value")(1) == 2);
+    CHECK(jit->lookup_symbol<int(*)(int)>("from_default")(7) == 7); // the always-matching label is selected directly, skipping default
+    CHECK(jit->lookup_symbol<int(*)()>("run_pb")() == 2);
+}
+
+TEST_CASE("Switch case bindings: legacy label followed by a declaration", "[gen][switch][switch-binding]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_binding_05;
+        const FOO : int = 1;
+        t(v : int) : int {
+            switch(v) {
+                default: return 0;
+                case FOO: x : int = 5; return x;
+            }
+        }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)(int)>("t")(1) == 5);
+    CHECK(jit->lookup_symbol<int(*)(int)>("t")(2) == 0);
+}
+
+TEST_CASE("Switch case bindings: bare and pointer bindings without braces", "[gen][switch][switch-binding]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_binding_06;
+        class Base { public x : int; public Base() : x(10) {} public foo() : int { return x; } }
+        class Derived : public Base { public Derived() : Base() { x = 20; } public another() : int { return x + 1; } }
+
+        // Both readings of the tokens parse: 'b' is not a known name, so it is a binding.
+        bare(p : Base&) : int {
+            n : int = 0;
+            switch(p) {
+                case b : Base: n = b.foo();
+            }
+            return n;
+        }
+        run_bare() : int { b : Base(); return bare(b); }
+
+        ptr(p : Base*) : int {
+            n : int = 0;
+            switch(p) {
+                case d : Derived*: n = d->another();
+                case b : Base*: n += b->foo(); break;
+            }
+            return n;
+        }
+        run_ptr_derived() : int { d : Derived(); return ptr(&d); }
+        run_ptr_base() : int { b : Base(); return ptr(&b); }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)()>("run_bare")() == 10);
+    CHECK(jit->lookup_symbol<int(*)()>("run_ptr_derived")() == 41);
+    CHECK(jit->lookup_symbol<int(*)()>("run_ptr_base")() == 10);
+}
+
+TEST_CASE("Switch case bindings: an existing constant keeps the label reading", "[gen][switch][switch-binding]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_binding_07;
+        class Base { public x : int; public Base() : x(9) {} }
+        const FOO : int = 1;
+        t(v : int) : int {
+            switch(v) {
+                default: return 0;
+                case FOO: y : Base(); return y.x;
+            }
+        }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)(int)>("t")(1) == 9);
+    CHECK(jit->lookup_symbol<int(*)(int)>("t")(2) == 0);
+}
+
+TEST_CASE("Switch case bindings: a template value parameter keeps the label reading", "[gen][switch][switch-binding]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_binding_10;
+        class Base { public x : int; public Base() : x(9) {} }
+        template<typename T, int N>
+        sel(v : int, p : T*) : int {
+            switch(v) {
+                default: return 0;
+                case N: y : Base(); return y.x;
+            }
+        }
+        run() : int { b : Base(); return sel<Base, 2>(2, &b) * 10 + sel<Base, 2>(3, &b); }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)()>("run")() == 90);
+}
+
+TEST_CASE("Switch case bindings: a visible variable is shadowed by the binding", "[gen][switch][switch-binding]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_binding_09;
+        class Base { public x : int; public Base() : x(3) {} }
+        class Derived : public Base { public Derived() : Base() {} }
+        use(d : Derived*) : int { return d->x; }
+        shadow(p : Base*, d : int) : int {
+            switch(p) { case d : Derived*: return use(d) + 100; default: return d; }
+        }
+        local(p : Base*) : int {
+            d : int = 5;
+            switch(p) { case d : Derived*: return use(d) + 100; default: return d; }
+        }
+        run() : int { d : Derived(); b : Base(); return shadow(&d, 1) + shadow(&b, 1) + local(&d); }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)()>("run")() == 103 + 1 + 103);
+}
+
+TEST_CASE("Switch case bindings: only compile-time constants keep the label reading", "[gen][switch][switch-binding]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_binding_11;
+        class Base { public x : int; public Base() : x(9) {} }
+        class Derived : public Base { public Derived() : Base() {} }
+        use(d : Derived*) : int { return d->x; }
+        param_shadow(p : Base*, d : const int) : int {
+            switch(p) { case d : Derived*: return use(d) + 100; default: return d; }
+        }
+        runtime_local(p : Base*, n : int) : int {
+            const d : int = n;
+            switch(p) { case d : Derived*: return use(d) + 100; default: return d; }
+        }
+        constant_local(v : int) : int {
+            const K : int = 2 + 1;
+            switch(v) {
+                default: return 0;
+                case K: y : Base(); return y.x;
+            }
+        }
+        folded_local(v : int) : int {
+            const K : int = 3 > 2 ? 4 : 5;
+            switch(v) {
+                default: return 0;
+                case K: y : Base(); return y.x;
+            }
+        }
+        five() : int { return 5; }
+        const RG : int = five();
+        runtime_global(p : Base*) : int {
+            switch(p) { case RG : Derived*: return use(RG) + 100; default: return RG; }
+        }
+        nested_label(v : int) : int {
+            const K : int = 2;
+            r : int = 0;
+            switch(v) {
+                default: return 0;
+                {
+                    case K: y : Base();
+                        r = y.x;
+                        r += 1;
+                }
+            }
+            return r;
+        }
+        tally : int = 0;
+        add(v : Derived&) : int { tally += v.x; return tally; }
+        sibling(p : Base*, n : int) : int {
+            const d : int = n;
+            tally = 0;
+            switch(p) {
+                case d : Derived: add(d);
+                    add(d);
+                    tally += d.x;
+                    break;
+                default: tally = d;
+            }
+            return tally;
+        }
+        run_sibling(n : int) : int { d : Derived(); return sibling(&d, n); }
+        run_param(a : int) : int { d : Derived(); b : Base(); return param_shadow(&d, 1) + param_shadow(&b, 1) * 1000; }
+        run_local() : int { d : Derived(); return runtime_local(&d, 2); }
+        run_global() : int { d : Derived(); return runtime_global(&d); }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)(int)>("run_param")(0) == 109 + 1000);
+    CHECK(jit->lookup_symbol<int(*)(int)>("run_sibling")(5) == 27);
+    CHECK(jit->lookup_symbol<int(*)()>("run_local")() == 109);
+    CHECK(jit->lookup_symbol<int(*)(int)>("nested_label")(2) == 10);
+    CHECK(jit->lookup_symbol<int(*)(int)>("nested_label")(3) == 0);
+    CHECK(jit->lookup_symbol<int(*)()>("run_global")() == 109);
+    CHECK(jit->lookup_symbol<int(*)(int)>("constant_local")(3) == 9);
+    CHECK(jit->lookup_symbol<int(*)(int)>("constant_local")(4) == 0);
+    CHECK(jit->lookup_symbol<int(*)(int)>("folded_local")(4) == 9);
+    CHECK(jit->lookup_symbol<int(*)(int)>("folded_local")(5) == 0);
+}
+
+TEST_CASE("Switch case bindings: the label reading leaves no declaration behind", "[gen][switch][switch-binding]") {
+    SECTION("The binding name is not visible after the switch") {
+        CHECK_THROWS_AS(gen_jit_throws(R"SRC(
+            module gen_switch_binding_err_leak;
+            class Base { public x : int; public Base() : x(3) {} }
+            f(p : Base*) : int {
+                switch(p) { case d : Base: break; default: break; }
+                return d.x;
+            }
+            )SRC"), k::log::compiler_error);
+    }
+}
+
+TEST_CASE("Switch case bindings: narrow integral selectors are matched on their own type", "[gen][switch][switch-binding]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_binding_08;
+        f1() : int { c : char = 65; switch(c) { case x : int: return 1; default: return 2; } }
+        f2() : int { c : char = 65; switch(c) { case x : char: x = 7; return c; default: return 2; } }
+        f3() : int { s : short = 5; switch(s) { case int: return 1; default: return 2; } }
+        f4() : int { s : short = 5; switch(s) { case x : short: return x + 1; default: return 2; } }
+        )SRC");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int(*)()>("f1")() == 2);
+    CHECK(jit->lookup_symbol<int(*)()>("f2")() == 7);
+    CHECK(jit->lookup_symbol<int(*)()>("f3")() == 2);
+    CHECK(jit->lookup_symbol<int(*)()>("f4")() == 6);
+}
+
+TEST_CASE("Switch case bindings: a static binding stays defined for labels nested in its statement", "[gen][switch][switch-binding]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_switch_binding_13;
+        class Base { public x : int; public Base() : x(10) {} public foo() : int { return x; } }
+        region(p : Base*, k : int) : int {
+            r : int = 0;
+            switch(p) {
+                case b : Base*: {
+                    r += b->foo();
+                    if(k > 0) {
+                        default: r += 100 + b->foo();
+                    }
+                }
+            }
+            return r;
+        }
+        run_region() : int { b : Base(); return region(&b, 1); }
+
+        // The normal flow keeps the modified binding: only a dispatch entry rebuilds it.
+        class Derived : public Base { public Derived() : Base() { x = 20; } }
+        reassign(p : Base*, q : Base*) : int {
+            r : int = 0;
+            i : int = 0;
+            switch(p) {
+                case b : Base*: {
+                    while(i < 2) {
+                        default: r += b->foo(); b = q; i += 1;
+                    }
+                }
+            }
+            return r;
+        }
+        run_reassign() : int { b : Base(); d : Derived(); return reassign(&b, &d); }
+        )SRC");
+    REQUIRE(jit);
+    // The nested default is reached by the normal flow when k > 0: 10 + 100 + 10.
+    CHECK(jit->lookup_symbol<int(*)()>("run_region")() == 120);
+    CHECK(jit->lookup_symbol<int(*)()>("run_reassign")() == 30);
+}

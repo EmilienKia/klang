@@ -696,6 +696,10 @@ protected:
     /** Check each type label of a switch against the selector type and record how it is tested. */
     void classify_switch_type_labels(switch_statement& sw, const std::shared_ptr<type>& selector_type,
                                      const lex::any_lexeme& selector_lexeme);
+    /** Validate the placement and type of a type-case binding and give its variable its type. */
+    void prepare_case_binding(case_statement& label);
+    /** Validate the selector of the binding labels and prove the fallthrough edges entering them. */
+    void check_case_bindings(switch_statement& sw, const std::shared_ptr<type>& selector_type);
     void visit_default_statement(default_statement&) override;
     void visit_for_statement(for_statement&) override;
     void visit_foreach_statement(foreach_statement&) override;

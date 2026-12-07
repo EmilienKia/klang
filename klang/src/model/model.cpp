@@ -325,6 +325,13 @@ bool variable_holder::rename_variable(const std::string& old_name, const std::st
 }
 
 
+bool variable_holder::erase_variable_if(const std::string& name, const std::shared_ptr<variable_definition>& var) {
+    auto it = _vars.find(name);
+    if (it == _vars.end() || it->second != var) return false;
+    _vars.erase(it);
+    return true;
+}
+
 variable_holder::variable_map_t::const_iterator variable_holder::variable_begin() const {
     return _vars.begin();
 }

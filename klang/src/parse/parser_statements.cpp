@@ -735,6 +735,82 @@ std::shared_ptr<ast::case_statement> parser::parse_case_statement() {
         return {};
     }
 
+    // Type-case binding: 'case' name ':' TypeSpec ':' statement.
+    // 'case name : statement' (a value or type label followed by a statement) shares its first tokens, and a
+    // variable declaration 'x : T ...' can follow the label, as in 'case FOO: x : int = 5;'. When both readings
+    // are complete, the label reading is parsed and the binding reading is kept as an alternative: the semantic
+    // resolution selects it when the first name is not an existing constant or type.
+    std::shared_ptr<ast::case_statement> alternative;
+    {
+        lex::lex_holder binding_holder(_lexer);
+        auto lname = _lexer.get();
+        if(lex::is<lex::identifier>(lname)) {
+            auto lbind_colon = _lexer.get();
+            if(lbind_colon == lex::operator_::COLON) {
+                lex::lex_holder after_name(_lexer);
+                std::shared_ptr<ast::type_specifier> spec;
+                {
+                    speculation_guard guard(*this);
+                    try {
+                        spec = parse_type_spec();
+                    } catch(const parsing_error&) {
+                        spec = nullptr;
+                    }
+                }
+                lex::opt_ref_any_lexeme lcolon_alt;
+                if(spec) lcolon_alt = _lexer.get();
+                if(spec && lcolon_alt == lex::operator_::COLON) {
+                    lex::lex_holder after_type(_lexer);
+                    bool label_reading = false;
+                    {
+                        after_name.rollback();
+                        speculation_guard guard(*this);
+                        try {
+                            label_reading = parse_statement() != nullptr;
+                        } catch(const parsing_error&) {
+                            label_reading = false;
+                        }
+                    }
+                    after_type.rollback();
+                    if(label_reading) {
+                        // The alternative reading: its statement is never a declaration, a label reading
+                        // followed by a declaration would not parse otherwise.
+                        std::shared_ptr<ast::statement> alt_stmt;
+                        {
+                            speculation_guard guard(*this);
+                            try {
+                                alt_stmt = parse_statement();
+                            } catch(const parsing_error&) {
+                                alt_stmt = nullptr;
+                            }
+                        }
+                        if(alt_stmt && !std::dynamic_pointer_cast<ast::declaration>(alt_stmt)) {
+                            alternative = std::make_shared<ast::case_statement>(lex::as<lex::keyword>(lcase), nullptr, alt_stmt);
+                            alternative->set_binding(lex::as<lex::identifier>(lname), lex::as<lex::operator_>(lbind_colon));
+                            alternative->set_colon(lex::as<lex::operator_>(lcolon_alt));
+                            alternative->set_type_spec(spec);
+                        }
+                    }
+                    if(!label_reading) {
+                        after_name.rollback();
+                        parse_type_spec();
+                        auto lcolon = _lexer.get();
+                        auto nested_stmt = parse_statement();
+                        if(!nested_stmt) {
+                            throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_CASE_EXPECT_STATEMENT), _lexer.pick_current(), "Case label expect a statement after the colon ':'");
+                        }
+                        auto res = std::make_shared<ast::case_statement>(lex::as<lex::keyword>(lcase), nullptr, nested_stmt);
+                        res->set_binding(lex::as<lex::identifier>(lname), lex::as<lex::operator_>(lbind_colon));
+                        res->set_colon(lex::as<lex::operator_>(lcolon));
+                        res->set_type_spec(spec);
+                        return res;
+                    }
+                }
+            }
+        }
+        binding_holder.rollback();
+    }
+
     // A label made of a type specifier directly followed by ':' is a type label.
     std::shared_ptr<ast::type_specifier> type_spec;
     {
@@ -776,6 +852,7 @@ std::shared_ptr<ast::case_statement> parser::parse_case_statement() {
     auto res = std::make_shared<ast::case_statement>(lex::as<lex::keyword>(lcase), value, nested_stmt);
     res->set_colon(lex::as<lex::operator_>(lcolon));
     res->set_type_spec(type_spec);
+    res->alt_binding = alternative;
     return res;
 }
 

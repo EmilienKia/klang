@@ -1462,6 +1462,14 @@ namespace k::parse {
             std::shared_ptr<type_specifier> type_spec;
             std::shared_ptr<statement> nested_stmt;
             std::optional<lex::operator_> colon;
+            /** Type-case binding: 'case' name ':' TypeSpec ':' (value_expr is null, type_spec is the target). */
+            std::optional<lex::identifier> binding_name;
+            std::optional<lex::operator_> binding_colon;
+            /**
+             * Binding reading of 'case a : T : stmt' kept next to the label reading when both parse: the label is
+             * 'a' and the statement is 'T : stmt'. The semantic resolution selects one of them.
+             */
+            std::shared_ptr<case_statement> alt_binding;
 
             case_statement(const lex::keyword &case_kw,
                            const std::shared_ptr<expression>& value_expr,
@@ -1470,6 +1478,8 @@ namespace k::parse {
 
             void set_colon(const lex::operator_& c) { colon = c; }
             void set_type_spec(const std::shared_ptr<type_specifier>& spec) { type_spec = spec; }
+            void set_binding(const lex::identifier& name, const lex::operator_& c) { binding_name = name; binding_colon = c; }
+            bool has_binding() const { return binding_name.has_value(); }
 
             void visit(ast_visitor &visitor) override;
             lex::opt_any_lexeme get_first_lexeme() const override;

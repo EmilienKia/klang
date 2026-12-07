@@ -127,6 +127,11 @@ enum class statement_diag : unsigned int {
     ERR_SWITCH_JUMP_INTO_TRY                      = 0x0E13,
     // Type case labels
     ERR_CASE_TYPE_UNRESOLVED                      = 0x0E14,
+    // Type case bindings
+    ERR_CASE_BINDING_PLACEMENT                    = 0x0E15,
+    ERR_CASE_BINDING_UNSUPPORTED_SELECTOR         = 0x0E16,
+    ERR_CASE_BINDING_UNSUPPORTED_TARGET           = 0x0E17,
+    ERR_CASE_BINDING_UNSAFE_FALLTHROUGH           = 0x0E18,
 };
 
 // ────────────────────────────────────────────────────────────────────────────

@@ -874,8 +874,14 @@ void k_source_emitter::emit_statement(const std::shared_ptr<statement>& stmt, in
     }
 
     if (auto cs = std::dynamic_pointer_cast<case_statement>(stmt)) {
+        // An undecided 'case a : T : stmt' is written in its binding form, which parses back to both readings.
+        if (cs->get_alternative()) {
+            emit_statement(cs->get_alternative(), ind);
+            return;
+        }
         indent(ind);
         _os << "case ";
+        if (cs->has_binding()) _os << cs->get_binding_name() << " : ";
         // A bare name keeps its value reading: it is re-resolved when the source is parsed again.
         if (cs->get_value_expr()) {
             emit_expression(cs->get_value_expr());

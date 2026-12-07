@@ -583,6 +583,9 @@ class ast_dump_visitor : public k::parse::ast_visitor {
 
         virtual void visit_case_statement(ast::case_statement& stmt) override {
             prefix() << "case ";
+            if(stmt.binding_name) {
+                _stm << std::string{stmt.binding_name->content} << " : ";
+            }
             if(stmt.value_expr) {
                 stmt.value_expr->visit(*this);
             } else if(stmt.type_spec) {

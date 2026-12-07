@@ -73,11 +73,20 @@ protected:
 
     k::parse::ast::unit _unit;
 
+    /** Non-zero while a reading is only tried: its parse errors are thrown but not reported. */
+    unsigned _speculation_depth = 0;
+
+    struct speculation_guard {
+        parser& _parser;
+        explicit speculation_guard(parser& p) : _parser(p) { ++_parser._speculation_depth; }
+        ~speculation_guard() { --_parser._speculation_depth; }
+    };
+
     [[noreturn]] void throw_error(unsigned int code, const lex::opt_ref_any_lexeme& lexeme, const std::string& message, const std::vector<std::string>& args = {}) {
         k::lex::opt_any_lexeme opt = lexeme ? k::lex::opt_any_lexeme{lexeme->get()} : std::nullopt;
         auto diag = k::log::diagnostic::make_error(code, message, args);
         if (opt) diag.at(*opt);
-        logger_relay::report(diag);
+        if (_speculation_depth == 0) logger_relay::report(diag);
         throw parsing_error(std::move(diag));
     }
 

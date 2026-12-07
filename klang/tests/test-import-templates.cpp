@@ -335,6 +335,74 @@ TEST_CASE("Imported function template keeps type case labels and case null",
     CHECK(test() == 1000 + 200 + 30 + 3);
 }
 
+TEST_CASE("Imported function template keeps case bindings and ambiguous labels",
+          "[import][template][switch][regression]") {
+    auto lib = compile_model(R"K(
+        module imported_switch_binding_template;
+
+        template<typename B, typename T>
+        bound(p : B*) : int {
+            switch(p) {
+                case d : T*: return d->x + 100;
+                case b : B*: return b->x;
+                default: return 0;
+            }
+        }
+        template<typename B, int N>
+        label(v : int, p : B*) : int {
+            switch(v) {
+                default: return 0;
+                case N: y : B(); return y.x * 7;
+            }
+        }
+    )K");
+    REQUIRE(lib);
+    k::model::kdi_builder builder(*lib->get_context_for_test());
+    lib->get_unit()->accept(builder);
+    auto file = builder.take();
+    auto path = fs::current_path() / "imported_switch_binding_template.kdi";
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove(path, ec); }
+    } cleanup{path};
+    REQUIRE(kdi::kdi_write_cbor_file(file, path.string()));
+
+    {
+        std::ifstream in(path, std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(bytes.find("case d : T*") != std::string::npos);
+    }
+
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_explicit_path("imported_switch_binding_template", path);
+    auto comp = k::compiler::create();
+    comp->set_file_resolver(resolver);
+    comp->parse_source("imported_switch_binding_template_consumer.k", R"K(
+        module imported_switch_binding_template_consumer;
+        import imported_switch_binding_template;
+
+        class Base { public x : int; public Base() : x(3) {} public dummy() : int { return 0; } }
+        class Derived : public Base { public Derived() : Base() {} }
+
+        test() : int {
+            d : Derived();
+            b : Base();
+            return bound<Base, Derived>(&d) * 10000 + bound<Base, Derived>(&b) * 100
+                 + label<Base, 2>(2, &b) + label<Base, 2>(5, &b);
+        }
+    )K", false, false);
+    REQUIRE_FALSE(comp->has_compilation_error());
+    std::string load_error;
+    REQUIRE_FALSE(llvm::sys::DynamicLibrary::LoadLibraryPermanently(
+        (std::string(KLANG_STDLIB_LIB_DIR) + "/libk.so").c_str(), &load_error));
+    INFO(load_error);
+    auto jit = comp->to_jit();
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test);
+    CHECK(test() == 103 * 10000 + 3 * 100 + 21);
+}
+
 TEST_CASE("import template return prvalues adopt resources and clean intermediate getters",
           "[import][template][return-prvalue][lifecycle][regression]") {
     const bool is_class = GENERATE(false, true);

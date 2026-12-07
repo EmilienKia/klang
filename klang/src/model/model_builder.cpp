@@ -2407,6 +2407,7 @@ namespace k::model {
         }
         if(_stmt) {
             switch_stmt->set_body_stmt(_stmt);
+            switch_stmt->rebuild_binding_scopes();
             _stmt.reset();
         } else {
             throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_SWITCH_STMT_NEEDS_BODY), stmt.switch_kw, "'switch' statement requires a body: 'switch (value) { ... }'");
@@ -2488,6 +2489,10 @@ namespace k::model {
 
         auto case_stmt = std::make_shared<model::case_statement>(parent_scope);
         case_stmt->set_ast_case_stmt(stmt.shared_as<parse::ast::case_statement>());
+        if(stmt.binding_name) {
+            case_stmt->set_binding_name(std::string(stmt.binding_name->content));
+            case_stmt->ensure_binding();
+        }
 
         _expr.reset();
         if(stmt.value_expr) {
@@ -2519,6 +2524,12 @@ namespace k::model {
             _stmt.reset();
         } else {
             throw_error(static_cast<unsigned int>(k::diag::model_diag::ERR_CASE_LABEL_NEEDS_BODY), stmt.case_kw, "'case' label must be followed by a statement or a declaration: 'case value: statement'");
+        }
+
+        if(stmt.alt_binding) {
+            // Binding reading of the same tokens, selected by the symbol resolution.
+            stmt.alt_binding->visit(*this);
+            case_stmt->set_alternative(std::dynamic_pointer_cast<model::case_statement>(_stmt));
         }
 
         _stmt = case_stmt;

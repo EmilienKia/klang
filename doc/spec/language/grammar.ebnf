@@ -861,7 +861,14 @@ SwitchStatement
    syntax; the disambiguation rule is given in statements/switch.md.                          *)
 CaseStatement
     = 'case' , CaseLabel , ':' , Statement
+    | 'case' , Identifier , ':' , TypeSpec , ':' , Statement
     ;
+
+(* The second form is a type-case binding: 'case name : T : statement'.  It is a type
+   label (a bare T is equivalent to T&) that also declares 'name', bound to the
+   selector viewed as T.  The binding is scoped to its case statement only, and is
+   never an ownership transfer (see statements/switch.md).  The form is recognised by
+   the ':' following the complete TypeSpec (which may itself contain ':', e.g. callable types); 'case Name:' stays a plain label.          *)
 
 CaseLabel
     = TypeSpec

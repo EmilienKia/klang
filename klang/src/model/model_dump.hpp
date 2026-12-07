@@ -452,6 +452,7 @@ public:
 
     void visit_case_statement(case_statement& stmt) override {
         prefix() << "case ";
+        if(stmt.has_binding()) _stm << stmt.get_binding_name() << " : ";
         if(auto val = stmt.get_value_expr()) {
             val->accept(*this);
         } else if(auto label_type = stmt.get_label_type()) {

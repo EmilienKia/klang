@@ -1223,6 +1223,7 @@ std::shared_ptr<statement> template_instantiator::clone_statement(
         }
         if (sws->get_body_stmt()) {
             new_sws->set_body_stmt(clone_statement(*sws->get_body_stmt(), new_sws, subst, val_subst));
+            new_sws->rebuild_binding_scopes();
         }
         return new_sws;
     }
@@ -1238,8 +1239,24 @@ std::shared_ptr<statement> template_instantiator::clone_statement(
         if (cs->get_label_type()) {
             new_cs->set_label_type(substitute_type(cs->get_label_type(), subst));
         }
+        if (cs->has_binding()) {
+            new_cs->set_binding_name(cs->get_binding_name());
+            new_cs->ensure_binding();
+        }
         if (cs->get_nested_stmt()) {
             new_cs->set_nested_stmt(clone_statement(*cs->get_nested_stmt(), new_cs, subst, val_subst));
+        }
+        // A label naming a template parameter is a value or a type of the instance: the binding reading is moot.
+        bool names_template_param = false;
+        if (auto lbl = std::dynamic_pointer_cast<const symbol_expression>(cs->get_value_expr())) {
+            const auto& nm = lbl->get_name();
+            if (!lbl->is_resolved() && nm.size() == 1 && !nm.has_root_prefix()) {
+                names_template_param = val_subst.count(nm.front()) || subst.count(nm.front());
+            }
+        }
+        if (cs->get_alternative() && !names_template_param) {
+            new_cs->set_alternative(std::dynamic_pointer_cast<case_statement>(
+                clone_statement(*cs->get_alternative(), parent_stmt, subst, val_subst)));
         }
         return new_cs;
     }
