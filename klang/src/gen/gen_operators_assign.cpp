@@ -1085,6 +1085,18 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
         }
         if (type::is_owner(source_type)) {
             // Direct owner value (e.g. from new_expression or already an owner_move_expression)
+            auto src_own_nc = type::remove_const(source_type->get_subtype());
+            auto tgt_own_nc = type::remove_const(target_type->get_subtype());
+            if (!same_conversion_type(src_own_nc, tgt_own_nc)) {
+                auto src_st = std::dynamic_pointer_cast<struct_type>(src_own_nc);
+                auto tgt_st = std::dynamic_pointer_cast<struct_type>(tgt_own_nc);
+                if (src_st && tgt_st && src_st->get_struct() && tgt_st->get_struct() &&
+                    src_st->get_struct()->is_derived_from(tgt_st->get_struct())) {
+                    auto upcast = cast_expression::make_shared(right, type::remove_const(target_type));
+                    upcast->set_type(type::remove_const(target_type));
+                    expr.assign_right(upcast);
+                }
+            }
             expr.set_type(ref_target_type);
             return;
         }
