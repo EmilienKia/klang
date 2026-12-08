@@ -1122,6 +1122,59 @@ inline bool aggregate_needs_memberwise_copy(const aggregate& st, const std::shar
     return constructed;
 }
 
+/** One base or member sub-object visited, in order, by a generated memberwise copy constructor. */
+struct memberwise_copy_step {
+    std::string field;                 ///< sub-object name in the LLVM struct type
+    std::shared_ptr<type> value_type;  ///< canonical type without top-level const, arrays kept
+    bool const_member = false;         ///< const member or const type: copied from a const source
+    bool construct = false;            ///< copied by its own copy constructor, else only cleanup-tracked
+};
+
+/** The aggregate whose copy constructor copies @p value_type (array elements included), if any. */
+inline std::shared_ptr<aggregate> memberwise_copy_leaf(std::shared_ptr<type> value_type) {
+    value_type = type::canonical(type::remove_const(value_type));
+    while (auto array = std::dynamic_pointer_cast<sized_array_type>(value_type)) {
+        value_type = type::canonical(type::remove_const(array->get_subtype()));
+    }
+    auto member_type = std::dynamic_pointer_cast<struct_type>(value_type);
+    auto agg = member_type ? member_type->get_struct() : nullptr;
+    return agg && agg->get_copy_constructor() ? agg : nullptr;
+}
+
+/**
+ * The ordered sub-objects of @p st that a generated memberwise copy constructor handles: bases
+ * first, then members in declaration order. Code emission and the exception-contract inference
+ * of that constructor both walk this list, so they cannot disagree on what is copied.
+ */
+inline std::vector<memberwise_copy_step> memberwise_copy_steps(const aggregate& st) {
+    std::vector<memberwise_copy_step> steps;
+    auto add_step = [&](const std::string& field, const std::shared_ptr<type>& field_type, bool readonly) {
+        if (!st.get_struct_type() || !st.get_struct_type()->get_member(field)) return;
+        const auto kind = member_copy_kind_of(field_type);
+        const auto bare_type = type::canonical(type::remove_const(field_type));
+        // Plain bytes are already copied, but their cleanup must start at the ordered step.
+        if (kind == member_copy_kind::plain && value_type_needs_cleanup(bare_type)) {
+            steps.push_back({field, bare_type, false, false});
+            return;
+        }
+        if (kind != member_copy_kind::constructed || !memberwise_copy_leaf(field_type)) return;
+        steps.push_back({field, bare_type,
+                         readonly || type::is_const(field_type) || type::is_const(type::canonical(field_type)),
+                         true});
+    };
+    for (const auto& bs : st.get_bases()) {
+        if (bs.base && bs.base->get_struct_type()) {
+            add_step("__base_" + bs.sanitised_name() + "__", bs.base->get_struct_type(), false);
+        }
+    }
+    for (const auto& entry : st.variables()) {
+        auto mv = std::dynamic_pointer_cast<member_variable_definition>(entry.second);
+        if (!mv || entry.first.rfind("__", 0) == 0) continue;
+        add_step(entry.first, mv->get_type(), mv->is_const());
+    }
+    return steps;
+}
+
 } // namespace k::model::gen
 
 namespace k::model::gen {

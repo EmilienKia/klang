@@ -330,7 +330,7 @@ Use this mapping to choose the smallest relevant executable first:
 | `klang-tests-gen-extern-intrinsics` | extern C, compiler intrinsics, varargs; CTest shards 0–1 |
 | `klang-tests-gen-functions` | callables/lambda/func-ref; CTest shards 0-4 |
 | `klang-tests-gen-control` | statements/control-flow/init-order/static ctor-dtor |
-| `klang-tests-gen-exceptions` | throw/catch/contracts/rethrow/unwinding; CTest shards 0-2 |
+| `klang-tests-gen-exceptions` | throw/catch/contracts/rethrow/unwinding; CTest shards 0-5 |
 | `klang-tests-gen-ternary` | ternary expression behavior matrix |
 | `klang-tests-gen-arithmetic-int8-16` | 8/16-bit integer arithmetic (byte..uint16); CTest shards 0–2 |
 | `klang-tests-gen-arithmetic-int32-64` | 32/64-bit integer arithmetic (int32..uint64) |
@@ -377,6 +377,9 @@ Grouping policy:
 - `SHARD_COUNT 2` likewise registers `<target>-shard-0` and
   `<target>-shard-1`, preserving the executable/build target name and 120-second
   per-entry timeout while running each normally enabled Catch2 case once.
+- `SHARD_COUNT 6` gives the exception suite six serial entries,
+  `<target>-shard-0` through `<target>-shard-5`, without changing its executable,
+  sources, case selection, lexical order, RNG seed or 120-second timeout.
 - `SHARD_COUNT 15` gives the import-template suite fifteen serial entries,
   `<target>-shard-0` through `<target>-shard-14`, without changing its executable,
   dependencies, case selection, lexical order, RNG seed or 120-second timeout.

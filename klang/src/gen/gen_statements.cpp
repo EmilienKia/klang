@@ -2831,11 +2831,93 @@ std::vector<std::shared_ptr<type>> type_reference_resolver::resolve_raw_function
     return exceptions;
 }
 
+void type_reference_resolver::analyse_generated_copy_throws(constructor& copy) {
+    copy.set_analysing_copy_throws(true);
+    auto finish = k::make_scope_exit([&copy] { copy.set_analysing_copy_throws(false); });
+
+    std::vector<std::shared_ptr<type>> effect;
+    bool unknown = false;
+    auto owner = copy.get_owner();
+    for (const auto& step : owner ? memberwise_copy_steps(*owner) : std::vector<memberwise_copy_step>{}) {
+        if (!step.construct) continue;
+        auto leaf = memberwise_copy_leaf(step.value_type);
+        auto callee = leaf ? leaf->get_copy_constructor() : nullptr;
+        if (!callee || callee->is_deleted()) continue;
+        // Emission calls the first copy-shaped constructor of the leaf, so does the contract.
+        infer_generated_copy_throws(*callee);
+        unknown = unknown || callee->is_throws_spec_unknown();
+        auto thrown = callee->get_throws_spec();
+        if (callee->get_throws_spec_raw().size() > thrown.size()) {
+            auto raw = resolve_raw_function_throws(*callee, std::nullopt);
+            thrown.insert(thrown.end(), raw.begin(), raw.end());
+        }
+        for (const auto& exception : thrown) {
+            const bool known = std::any_of(effect.begin(), effect.end(), [&](const auto& other) {
+                return type::are_equal(type::canonical(other), type::canonical(exception));
+            });
+            if (!known) effect.push_back(exception);
+        }
+    }
+
+    if (!copy.copy_throws_declared()) {
+        copy.set_throws_spec(std::move(effect));
+        copy.set_throws_spec_unknown(unknown);
+    } else if (!copy.is_throws_spec_unknown()) {
+        // An explicit clause is authoritative: the copies it emits must be covered by it.
+        auto declared = copy.get_throws_spec();
+        if (copy.get_throws_spec_raw().size() > declared.size()) {
+            auto raw = resolve_raw_function_throws(copy, owner ? owner->get_first_lexeme() : lex::opt_any_lexeme{});
+            declared.insert(declared.end(), raw.begin(), raw.end());
+        }
+        for (const auto& exception : effect) {
+            auto exception_agg = get_exception_aggregate(type::canonical(exception));
+            if (exception_agg && is_exception_type_covered(exception_agg, declared)) continue;
+            throw_error(static_cast<unsigned int>(k::diag::exception_diag::ERR_UNCAUGHT_EXCEPTION),
+                owner ? owner->get_first_lexeme() : lex::opt_any_lexeme{},
+                "Generated copy constructor of '{}' may throw '{}' which is not declared in its throws clause",
+                {owner ? owner->get_short_name() : std::string{},
+                 exception_agg ? exception_agg->get_short_name() : exception->to_string()});
+        }
+    }
+    copy.set_copy_throws_analysed(true);
+}
+
+void type_reference_resolver::infer_generated_copy_throws(const function& called_func) {
+    std::shared_ptr<constructor> copy;
+    std::shared_ptr<function> assignment;
+    if (auto ctor = dynamic_cast<const constructor*>(&called_func)) {
+        if (!ctor->analyses_copy_throws()) return;
+        copy = std::const_pointer_cast<constructor>(
+            std::static_pointer_cast<const constructor>(ctor->shared_as<const element>()));
+    } else if (called_func.is_compiler_generated() && called_func.get_short_name() == "__operator_aS_") {
+        auto owner = called_func.get_owner();
+        copy = owner ? owner->get_copy_constructor() : nullptr;
+        if (!copy || !copy->analyses_copy_throws()) return;
+        assignment = std::const_pointer_cast<function>(
+            std::static_pointer_cast<const function>(called_func.shared_as<const element>()));
+    } else {
+        return;
+    }
+    if (copy->is_analysing_copy_throws()) return;
+    if (!copy->copy_throws_analysed()) analyse_generated_copy_throws(*copy);
+    // The generated assignment emits exactly this constructor, so it carries the same contract.
+    if (assignment) {
+        auto contract = copy->get_throws_spec();
+        if (copy->get_throws_spec_raw().size() > contract.size()) {
+            auto raw = resolve_raw_function_throws(*copy, std::nullopt);
+            contract.insert(contract.end(), raw.begin(), raw.end());
+        }
+        assignment->set_throws_spec(std::move(contract));
+        assignment->set_throws_spec_unknown(copy->is_throws_spec_unknown());
+    }
+}
+
 void type_reference_resolver::check_call_contract(
     const function& called_func,
     const lex::opt_any_lexeme& lexeme,
     const element* use_site)
 {
+    infer_generated_copy_throws(called_func);
     if (check_imported_generic_constructor_contract(called_func, lexeme, use_site)) return;
     if (_function_stack.empty()) return;
     auto& current_func = _function_stack.back();
@@ -2898,6 +2980,7 @@ void type_reference_resolver::check_call_exception_types(
 
 void type_reference_resolver::check_union_lifecycle_constructor_contract(
     const constructor& ctor, const lex::opt_any_lexeme& lexeme) {
+    infer_generated_copy_throws(ctor);
     if (ctor.is_throws_spec_unknown()) {
         throw_error(static_cast<unsigned int>(k::diag::exception_diag::ERR_UNCAUGHT_EXCEPTION),
             lexeme, "Union lifecycle constructor '{}' has an unknown exception contract; regenerate its KDI descriptor",

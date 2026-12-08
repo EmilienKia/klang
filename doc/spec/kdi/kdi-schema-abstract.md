@@ -851,7 +851,8 @@ KdiConstructor {
 }
 ```
 
-For a concrete constructor with a resolved contract the producer must include
+For a concrete constructor with a resolved contract (including the inferred contract of a
+compiler-generated memberwise copy constructor) the producer must include
 `throws_spec`, including an empty array for a known empty checked-exception
 contract. It must omit the field if the contract is unknown. Entries use the
 same type encoding as function and method exception specifications. If a

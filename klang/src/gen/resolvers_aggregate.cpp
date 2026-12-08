@@ -1649,8 +1649,17 @@ void aggregate_type_resolver::resolve() {
             if (!agg_type || !aggregate_needs_memberwise_copy(*agg, existing)) continue;
             std::shared_ptr<type> source_type = agg_type->get_const()->get_reference();
             std::optional<visibility> declared_visibility;
+            std::vector<std::string> declared_throws_raw;
+            std::vector<std::shared_ptr<type>> declared_throws;
+            bool declared_throws_unknown = false;
+            bool declared_throws_clause = false;
             if (existing) {
                 declared_visibility = existing->get_visibility();
+                declared_throws_raw = existing->get_throws_spec_raw();
+                declared_throws = existing->get_throws_spec();
+                declared_throws_unknown = existing->is_throws_spec_unknown();
+                if (auto ast = existing->get_ast_function_decl())
+                    declared_throws_clause = ast->has_throws_clause;
                 // Only source constness is needed before its nominal type is resolved.
                 if (auto source = existing->copy_source_parameter();
                     source && type::is_reference(source->get_type())
@@ -1665,6 +1674,13 @@ void aggregate_type_resolver::resolve() {
             copy_ctor->set_copy_constructor(true);
             copy_ctor->set_memberwise_copy(true);
             if (declared_visibility) copy_ctor->set_visibility(*declared_visibility);
+            // A declared contract stays authoritative; an implicit one is inferred from the copies.
+            for (const auto& raw : declared_throws_raw) copy_ctor->add_throws_spec_raw(raw);
+            copy_ctor->set_throws_spec(std::move(declared_throws));
+            copy_ctor->set_throws_spec_unknown(declared_throws_unknown);
+            copy_ctor->set_copy_throws_declared(
+                declared_throws_clause || copy_ctor->has_throws_spec() || declared_throws_unknown);
+            copy_ctor->set_analyses_copy_throws(true);
             copy_ctor->append_parameter("other", source_type);
             agg->_constructors.push_back(copy_ctor);
             agg->_children.push_back(copy_ctor);

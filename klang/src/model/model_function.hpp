@@ -671,6 +671,12 @@ protected:
     // with "LLVM declaration not found for constructor of type ...").
     bool _base_inits_injected = false;
 
+    // The exception contract of a generated memberwise copy follows the sub-object copies it makes.
+    bool _analyses_copy_throws = false;
+    bool _copy_throws_declared = false;
+    bool _copy_throws_analysed = false;
+    bool _analysing_copy_throws = false;
+
     constructor(std::shared_ptr<aggregate> parent) :
         function(parent) {}
 
@@ -710,6 +716,20 @@ public:
     /** Guards template injection together with inits_injected(), which covers symbol resolution. */
     bool are_base_inits_injected() const { return _base_inits_injected; }
     void set_base_inits_injected(bool v) { _base_inits_injected = v; }
+
+    /**
+     * True for a generated memberwise copy whose exception contract depends on the sub-object
+     * copies it emits. An explicit clause on the defaulted declaration stays authoritative: it is
+     * validated against those copies, never replaced.
+     */
+    bool analyses_copy_throws() const { return _analyses_copy_throws; }
+    void set_analyses_copy_throws(bool v) { _analyses_copy_throws = v; }
+    bool copy_throws_declared() const { return _copy_throws_declared; }
+    void set_copy_throws_declared(bool v) { _copy_throws_declared = v; }
+    bool copy_throws_analysed() const { return _copy_throws_analysed; }
+    void set_copy_throws_analysed(bool v) { _copy_throws_analysed = v; }
+    bool is_analysing_copy_throws() const { return _analysing_copy_throws; }
+    void set_analysing_copy_throws(bool v) { _analysing_copy_throws = v; }
 };
 
 class destructor : public function {

@@ -268,6 +268,27 @@ reverse of the copy order, and rethrows. Subobjects not copied yet are not destr
 source is untouched. If one of those destructors throws, the remaining completed subobjects
 are destroyed before that exception propagates in place of the pending one.
 
+#### Exception contract of a generated copy
+
+A compiler-generated memberwise copy constructor has the checked-exception contract of the copy
+constructors it actually calls: for each base and member copied by its own copy constructor
+(array elements included), the exceptions of the copy constructor that code generation selects for
+that sub-object. Contracts of nested generated copies are computed leaf first, duplicates are
+merged by type, and a sub-object whose copy contract is unknown makes the whole contract unknown.
+The compiler-generated copy assignment, which copy-constructs the new value, has the same contract.
+Every site that copies an lvalue through such a constructor (variable initialisation, constructor
+expression, `new`, assignment, by-value argument, named return) applies the ordinary call rules
+(error `0x1207`), whether or not the copy constructor is used in the defining module; the
+inferred constructor contract is exported in the KDI metadata like a declared one.
+
+An explicitly defaulted copy constructor (`-> default`) keeps its declared `throws` clause. A
+declared clause must cover every exception of the copies it performs, otherwise the declaration is
+rejected with `0x1207`; the compiler never widens or drops it.
+
+**Implementation limitation:** destructor effects during old-target destruction in generated
+assignment and cleanup after a failed copy are not yet checked. This is a separate enforcement
+gap, not an exemption from checked-call rules.
+
 ---
 ## 8. Examples
 ### Basic constructor

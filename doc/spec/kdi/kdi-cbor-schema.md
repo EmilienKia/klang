@@ -393,7 +393,8 @@ Constructor = {
 ```
 
 Updated producers include `throws_spec` for concrete constructors with resolved
-contracts, including an empty array for an empty contract; unknown contracts
+contracts, including the inferred contract of a compiler-generated memberwise copy
+constructor (exported even if the copy is unused in the defining module), including an empty array for an empty contract; unknown contracts
 are omitted, including when an exception type cannot be exported. A template
 non-generic template signature may omit unresolved exception types because its
 source recipe remains authoritative. Generic aggregate signatures have no

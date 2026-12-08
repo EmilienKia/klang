@@ -1377,6 +1377,7 @@ void type_reference_resolver::visit_function(function& fn) {
     ensure_function_this_parameter(fn);
     catch_up_instantiated_body_symbols(fn);
     resolve_function_signature(fn);
+    infer_generated_copy_throws(fn);
     resolve_function_implementation(fn);
     _resolved_functions.insert(&fn);
 }
@@ -2315,16 +2316,6 @@ void implementation_generator::emit_memberwise_copy_fields(const std::shared_ptr
     auto st_type = st->get_struct_type();
     auto st_llvm = _context->get_llvm_type(st_type);
 
-    auto has_leaf_copy = [](std::shared_ptr<type> value_type) {
-        value_type = type::canonical(type::remove_const(value_type));
-        while (auto array = std::dynamic_pointer_cast<sized_array_type>(value_type)) {
-            value_type = type::canonical(type::remove_const(array->get_subtype()));
-        }
-        auto member_type = std::dynamic_pointer_cast<struct_type>(value_type);
-        auto agg = member_type ? member_type->get_struct() : nullptr;
-        return agg && agg->get_copy_constructor();
-    };
-
     struct copy_step {
         unsigned field;
         std::shared_ptr<type> value_type;
@@ -2332,31 +2323,11 @@ void implementation_generator::emit_memberwise_copy_fields(const std::shared_ptr
         bool construct;
     };
     std::vector<copy_step> steps;
-    auto add_step = [&](const std::string& field_name, const std::shared_ptr<type>& field_type,
-                        bool readonly) {
-        auto field = st_type->get_member(field_name);
-        if (!field) return;
-        const auto kind = member_copy_kind_of(field_type);
-        const auto bare_type = type::canonical(type::remove_const(field_type));
-        // Plain bytes are already copied, but their cleanup must start at the ordered step.
-        if (kind == member_copy_kind::plain && value_type_needs_cleanup(bare_type)) {
-            steps.push_back({static_cast<unsigned>(field->index), bare_type, false, false});
-            return;
-        }
-        if (kind != member_copy_kind::constructed || !has_leaf_copy(field_type)) return;
-        const bool const_source = source_const || readonly || type::is_const(field_type)
-            || type::is_const(type::canonical(field_type));
-        steps.push_back({static_cast<unsigned>(field->index), bare_type, const_source, true});
-    };
-    for (const auto& bs : st->get_bases()) {
-        if (bs.base && bs.base->get_struct_type()) {
-            add_step("__base_" + bs.sanitised_name() + "__", bs.base->get_struct_type(), false);
-        }
-    }
-    for (const auto& entry : st->variables()) {
-        auto mv = std::dynamic_pointer_cast<member_variable_definition>(entry.second);
-        if (!mv || entry.first.rfind("__", 0) == 0) continue;
-        add_step(entry.first, mv->get_type(), mv->is_const());
+    for (const auto& planned : memberwise_copy_steps(*st)) {
+        auto field = st_type->get_member(planned.field);
+        if (!field) continue;
+        steps.push_back({static_cast<unsigned>(field->index), planned.value_type,
+                         planned.construct && (source_const || planned.const_member), planned.construct});
     }
     size_t last_copy = steps.size();
     for (size_t i = 0; i < steps.size(); ++i) {

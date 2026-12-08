@@ -5182,3 +5182,176 @@ TEST_CASE("exceptions: a landing pad reached before an owner declaration must no
     if (!res.err.empty()) INFO("stderr: " << res.err);
     REQUIRE(res.exit_code == 7);
 }
+
+namespace {
+
+const char* const generated_copy_leaf = R"K(
+    class MyErr : public Exception { public: MyErr(code: int) : Exception(code) {} }
+    struct Leaf {
+        n : int;
+        Leaf() { n = 1; }
+        Leaf(other: const Leaf&) throws(MyErr) { if (other.n == 7) { throw MyErr(1); } n = other.n; }
+        ~Leaf() {}
+    }
+)K";
+
+void require_uncaught_generated_copy(const std::string& module_name, const std::string& body) {
+    const std::string src = "module " + module_name + ";\n" + generated_copy_leaf + body;
+    REQUIRE_THROWS_MATCHES(gen_jit_throws(src), k::log::compiler_error,
+        Catch::Matchers::Predicate<k::log::compiler_error>([](const auto& error) {
+            return error.get_diagnostic().code
+                == static_cast<unsigned int>(k::diag::exception_diag::ERR_UNCAUGHT_EXCEPTION);
+        }, "reports the uncaught exception of the generated copy"));
+}
+
+} // namespace
+
+TEST_CASE("Exception contract: generated copy constructors expose the copied leaf throws clause",
+          "[gen][exceptions][contract][constructor][copy]") {
+    SECTION("copy of a holder") {
+        require_uncaught_generated_copy("gen_exceptions_gcopy_1", R"K(
+            struct Outer { l : Leaf; Outer() {} }
+            run() : int { a : Outer; ro : const Outer& = a; b : Outer = ro; return b.l.n; }
+        )K");
+    }
+    SECTION("generated copy assignment") {
+        require_uncaught_generated_copy("gen_exceptions_gcopy_2", R"K(
+            struct Outer { l : Leaf; Outer() {} }
+            run() : int { a : Outer; b : Outer; b = a; return b.l.n; }
+        )K");
+    }
+    SECTION("nested holders and array members, leaf first") {
+        require_uncaught_generated_copy("gen_exceptions_gcopy_3", R"K(
+            struct Mid { items : Leaf[2]; Mid() {} }
+            struct Outer { m : Mid; Outer() {} }
+            run() : int { a : Outer; b : Outer = a; return 0; }
+        )K");
+    }
+    SECTION("base class sub-object") {
+        require_uncaught_generated_copy("gen_exceptions_gcopy_4", R"K(
+            struct Derived : Leaf { Derived() {} }
+            run() : int { a : Derived; b : Derived = a; return 0; }
+        )K");
+    }
+    SECTION("by-value argument") {
+        require_uncaught_generated_copy("gen_exceptions_gcopy_6", R"K(
+            struct Outer { l : Leaf; Outer() {} }
+            consume(value: Outer) {}
+            run() : int { a : Outer; consume(a); return 0; }
+        )K");
+    }
+    SECTION("temporary construction") {
+        require_uncaught_generated_copy("gen_exceptions_gcopy_7", R"K(
+            struct Outer { l : Leaf; Outer() {} }
+            consume(value: const Outer&) {}
+            run() : int { a : Outer; consume(Outer(a)); return 0; }
+        )K");
+    }
+    SECTION("heap construction") {
+        require_uncaught_generated_copy("gen_exceptions_gcopy_8", R"K(
+            struct Outer { l : Leaf; Outer() {} }
+            run() : int { a : Outer; b : Outer! = new Outer(a); return 0; }
+        )K");
+    }
+    SECTION("non-elided named return") {
+        require_uncaught_generated_copy("gen_exceptions_gcopy_9", R"K(
+            struct Outer { l : Leaf; Outer() {} }
+            source: Outer;
+            run() : Outer { return source; }
+        )K");
+    }
+}
+
+TEST_CASE("Exception contract: generated copy constructors propagate through handlers and clauses",
+          "[gen][exceptions][contract][constructor][copy]") {
+    const std::string module_prefix = "module gen_exceptions_gcopy_ok;\n";
+    const std::string holders = R"K(
+        struct Outer { l : Leaf; Outer() {} }
+    )K";
+    SECTION("caught copy unwinds to the handler at runtime") {
+        auto res = build_and_exec(module_prefix + generated_copy_leaf + holders + R"K(
+            main() : int {
+                a : Outer; a.l.n = 7;
+                ro : const Outer& = a;
+                try { b : Outer = ro; return 1; } catch (e : MyErr&) { return 99; }
+            }
+        )K");
+        REQUIRE(res.exit_code == 99);
+    }
+    SECTION("covering throws clause on copy and assignment") {
+        auto res = build_and_exec(module_prefix + generated_copy_leaf + holders + R"K(
+            copies() : int throws(MyErr) {
+                a : Outer; b : Outer = a; c : Outer; c = b;
+                return c.l.n;
+            }
+            main() : int { try { return copies(); } catch (e : MyErr&) { return 99; } }
+        )K");
+        REQUIRE(res.exit_code == 1);
+    }
+    SECTION("a non-throwing first copy keeps the current emitted callee") {
+        auto res = build_and_exec(module_prefix + R"K(
+            class MyErr : public Exception { public: MyErr(code: int) : Exception(code) {} }
+            struct Mixed {
+                n : int;
+                Mixed() { n = 1; }
+                Mixed(other: Mixed&) { n = other.n + 1; }
+                Mixed(other: const Mixed&) throws(MyErr) { throw MyErr(1); }
+                ~Mixed() {}
+            }
+            struct Outer { l : Mixed; Outer() {} }
+            main() : int { a : Outer; b : Outer = a; return b.l.n; }
+        )K");
+        REQUIRE(res.exit_code == 2);
+    }
+}
+
+TEST_CASE("Exception contract: explicit defaulted copy keeps its declared throws clause",
+          "[gen][exceptions][contract][constructor][copy]") {
+    const std::string prefix = std::string("module gen_exceptions_gcopy_def;\n") + generated_copy_leaf;
+    REQUIRE_NOTHROW(gen_jit_throws(prefix + R"K(
+        struct Outer { l : Leaf; Outer() {} Outer(other: const Outer&) throws(MyErr) -> default; }
+        run() : int throws(MyErr) { a : Outer; b : Outer = a; return b.l.n; }
+    )K"));
+    REQUIRE_THROWS_MATCHES(gen_jit_throws(prefix + R"K(
+        class OtherErr : public Exception { public: OtherErr(code: int) : Exception(code) {} }
+        struct Outer { l : Leaf; Outer() {} Outer(other: const Outer&) throws(OtherErr) -> default; }
+    )K"), k::log::compiler_error,
+        Catch::Matchers::Predicate<k::log::compiler_error>([](const auto& error) {
+            return error.get_diagnostic().code
+                == static_cast<unsigned int>(k::diag::exception_diag::ERR_UNCAUGHT_EXCEPTION);
+        }, "rejects an under-declared defaulted copy clause"));
+    REQUIRE_THROWS_MATCHES(gen_jit_throws(prefix + R"K(
+        struct Outer { l : Leaf; Outer() {} Outer(other: const Outer&) throws() -> default; }
+    )K"), k::log::compiler_error,
+        Catch::Matchers::Predicate<k::log::compiler_error>([](const auto& error) {
+            return error.get_diagnostic().code
+                == static_cast<unsigned int>(k::diag::exception_diag::ERR_UNCAUGHT_EXCEPTION);
+        }, "rejects an explicitly empty defaulted copy clause"));
+}
+
+TEST_CASE("Exception contract: unused generated assignment follows its emitted copy overload",
+          "[gen][exceptions][contract][constructor][copy]") {
+    auto comp = compile_model_with_stdlib(std::string("module gen_exceptions_gcopy_overloads;\n")
+        + generated_copy_leaf + R"K(
+        class OtherErr : public Exception {}
+        struct Outer {
+            l: Leaf;
+            Outer() {}
+            Outer(other: Outer&) throws(MyErr) -> default;
+            Outer(other: const Outer&) throws(MyErr, OtherErr) -> default;
+        }
+    )K");
+    auto outer = find_aggregate(comp, "Outer");
+    REQUIRE(outer);
+    auto copies = outer->constructors();
+    std::erase_if(copies, [](const auto& ctor) { return !ctor->is_copy_constructor(); });
+    REQUIRE(copies.size() == 2);
+    CHECK(copies.front()->get_throws_spec().size() == 1);
+    CHECK(copies.back()->get_throws_spec().size() == 2);
+    auto assignments = outer->get_functions("__operator_aS_");
+    REQUIRE(assignments.size() == 1);
+    const auto& contract = assignments.front()->get_throws_spec();
+    REQUIRE(contract.size() == 1);
+    CHECK(k::model::type::are_equal(k::model::type::canonical(contract.front()),
+          find_aggregate(comp, "MyErr")->get_struct_type()));
+}

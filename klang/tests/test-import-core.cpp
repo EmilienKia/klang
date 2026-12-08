@@ -1585,6 +1585,101 @@ TEST_CASE("KDI preserves imported default and copy constructor exception contrac
         }, "rejects a placeholder nested in a concrete constructor contract"));
 }
 
+TEST_CASE("KDI round-trips inferred generated copy exception contracts",
+          "[import][constructor][exceptions][copy][regression]") {
+    TmpKdi lib(R"K(
+        module gencopycontracts;
+        public class Failure : public Exception {}
+        public struct Leaf {
+            Leaf() {}
+            Leaf(other: const Leaf&) throws(Failure) {}
+        }
+        public struct Holder { l: Leaf; Holder() {} }
+        public struct Quiet { n: int; Quiet() {} }
+    )K", true);
+    auto metadata = kdi::kdi_read_cbor_file(lib.kdi_path);
+    auto find_copy = [&](const std::string& name) -> const kdi::kdi_constructor* {
+        for (const auto& agg : metadata.unit.root_ns.aggregates) {
+            if (agg.name != name) continue;
+            for (const auto& ctor : agg.constructors)
+                if (ctor.is_copy_constructor) return &ctor;
+        }
+        return nullptr;
+    };
+    // Holder is never copied in the library: the inferred contract is still exported.
+    auto holder_copy = find_copy("Holder");
+    REQUIRE(holder_copy);
+    REQUIRE(holder_copy->throws_spec);
+    REQUIRE(holder_copy->throws_spec->size() == 1);
+    CHECK(std::get<kdi::kdi_aggregate_ref>((*holder_copy->throws_spec)[0].value).fq_name
+          == "gencopycontracts::Failure");
+    if (auto quiet_copy = find_copy("Quiet")) {
+        REQUIRE(quiet_copy->throws_spec);
+        CHECK(quiet_copy->throws_spec->empty());
+    }
+
+    auto consumer = [&](const kdi::kdi_file& meta, const char* name, const char* body) {
+        REQUIRE(kdi::kdi_write_cbor_file(meta, lib.kdi_path));
+        auto compiler = k::compiler::create();
+        auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+        resolver->add_explicit_path("gencopycontracts", lib.kdi_path);
+        resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+        compiler->set_file_resolver(resolver);
+        compiler->parse_source(name, body, false, false);
+        return compiler;
+    };
+    const std::string handled = R"K(
+        module gencopycontracts_handled;
+        import gencopycontracts;
+        use(h: const gencopycontracts::Holder&) throws(gencopycontracts::Failure) {
+            copy: gencopycontracts::Holder(h);
+        }
+    )K";
+    const std::string unhandled = R"K(
+        module gencopycontracts_unhandled;
+        import gencopycontracts;
+        use(h: const gencopycontracts::Holder&) {
+            copy: gencopycontracts::Holder(h);
+        }
+    )K";
+    CHECK_NOTHROW(consumer(metadata, "gencopycontracts_handled.k", handled.c_str()));
+    CHECK_THROWS_MATCHES(consumer(metadata, "gencopycontracts_unhandled.k", unhandled.c_str()),
+        k::log::compiler_error,
+        Catch::Matchers::Predicate<k::log::compiler_error>([](const auto& error) {
+            return error.get_diagnostic().code == static_cast<unsigned int>(
+                k::diag::exception_diag::ERR_UNCAUGHT_EXCEPTION);
+        }, "rejects an imported inferred generated copy contract"));
+
+    const std::string local_holder = R"K(
+        module gencopycontracts_local;
+        import gencopycontracts;
+        struct Outer { l: gencopycontracts::Leaf; Outer() {} }
+        use() {
+            a: Outer;
+            b: Outer = a;
+        }
+    )K";
+    CHECK_THROWS_MATCHES(consumer(metadata, "gencopycontracts_local.k", local_holder.c_str()),
+        k::log::compiler_error,
+        Catch::Matchers::Predicate<k::log::compiler_error>([](const auto& error) {
+            return error.get_diagnostic().code == static_cast<unsigned int>(
+                k::diag::exception_diag::ERR_UNCAUGHT_EXCEPTION);
+        }, "rejects a local holder copy of an imported throwing leaf"));
+
+    // A leaf copy without contract data is unknown, and so is the holder copy built on it.
+    for (auto& agg : metadata.unit.root_ns.aggregates) {
+        if (agg.name != "Leaf") continue;
+        for (auto& ctor : agg.constructors)
+            if (ctor.is_copy_constructor) ctor.throws_spec.reset();
+    }
+    auto unknown = consumer(metadata, "gencopycontracts_local.k", local_holder.c_str());
+    auto outer = unknown->get_unit()->get_root_namespace()->get_aggregate("Outer");
+    REQUIRE(outer);
+    auto first_copy = outer->get_copy_constructor();
+    REQUIRE(first_copy);
+    CHECK(first_copy->is_throws_spec_unknown());
+}
+
 TEST_CASE("KDI completes late aliases in imported function and method contracts",
           "[import][exceptions][alias][regression]") {
     TmpKdi lib(R"K(

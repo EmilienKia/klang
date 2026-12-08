@@ -1234,8 +1234,7 @@ bool type_reference_resolver::check_imported_generic_constructor_contract(
         }
         signature = candidate;
     }
-    // No declared constructor matches: the selected overload is compiler-generated and
-    // carries no exception contract.
+    // No declared constructor matches: use the selected generated constructor's own contract.
     if (!uncertain && !signature) return false;
     if (uncertain || !signature) {
         fail("the selected erased overload cannot be associated with one original signature");

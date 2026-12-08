@@ -554,6 +554,15 @@ protected:
      */
     void check_call_contract(const function& called_func, const lex::opt_any_lexeme& lexeme,
                              const element* use_site = nullptr);
+    /**
+     * Infer the throws contract of a generated memberwise copy constructor, and of the generated
+     * copy assignment that emits it, from the copy constructors of the sub-objects it copies.
+     * An explicit clause on the defaulted declaration is kept and must cover those copies.
+     * Idempotent and lazy: it runs before any use of the contract and when the constructor is
+     * visited, so even an unused generated copy exports a truthful contract.
+     */
+    void infer_generated_copy_throws(const function& called_func);
+    void analyse_generated_copy_throws(constructor& copy);
     bool check_imported_generic_constructor_contract(const function& called_func,
                                                      const lex::opt_any_lexeme& lexeme,
                                                      const element* use_site);

@@ -139,6 +139,18 @@
       Found while adding `switch` support; a template body with a `foreach` loop
       should be used to reproduce.
 
+- [ ] **Confirmed: implicit destruction does not enforce checked exception contracts.**
+      The inferred contract of a generated memberwise copy covers only the copy
+      constructors it calls. A destructor declared `throws(E)` is not checked at
+      scope exit, in generated assignment (old target destruction) or in the
+      cleanup of a failed memberwise copy: with `struct D { ~D() throws(E) {} }`,
+      a caller without a `throws` clause that declares a local `D`, assigns a
+      holder of `D` or copies a holder of `D` compiles although the destructor
+      may throw. The destructor specification states no intended exemption;
+      decide the rule (check it, forbid `throws` on destructors, or document the
+      exemption) before changing it. This is a separate enforcement gap, not an
+      intended exception to checked-call rules.
+
 - [ ] **Confirmed: failed generated memberwise assignment destroys its target twice.**
       Deferred separately from the RTTI invocation prerequisites. The generated
       `__operator_aS_` body in `gen_function.cpp` destroys its target, zeroes it,

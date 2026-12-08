@@ -308,7 +308,7 @@ klang_gen_test(klang-tests-gen-control 120 SHARD_COUNT 3
 # Group 3f — Exception model and throw contracts
 # Catch2 shards keep this suite below the 120-second CTest budget.
 # ---------------------------------------------------------------------------
-klang_gen_test(klang-tests-gen-exceptions 120 SHARD_COUNT 3
+klang_gen_test(klang-tests-gen-exceptions 120 SHARD_COUNT 6
         tests/test-gen-exceptions.cpp
         tests/test-gen-main-uncaught.cpp
 )

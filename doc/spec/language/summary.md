@@ -2296,6 +2296,12 @@ Functions **without** a `throws` clause are **not checked** — they may throw f
 and are not required to handle exceptions from called functions. This allows gradual
 adoption and FFI interop.
 
+A constructor may declare a `throws` clause and is checked like any other call (see
+[constructors.md §9](structs/constructors.md#9-throws-clause-on-constructors)). The
+compiler-generated memberwise copy constructor and the generated copy assignment inherit the
+contracts of the copy constructors they call (see
+[constructors.md §7](structs/constructors.md#implicit-copy-constructor)).
+
 ### 27.6 Stack Unwinding and Cleanup
 
 When an exception propagates through a stack frame:
@@ -2344,7 +2350,8 @@ control to the host, which is told that an exception was uncaught.
 - No `finally` interaction with `return`/`break`/`continue` inside try/catch bodies
   (the finally block may be skipped if a return statement exits the function from
   within the try or catch body).
-- No exception specification on constructors/destructors.
+- Checking destructor effects during implicit destruction, generated assignment and failed-copy
+  cleanup is incomplete. Constructors support checked exception specifications.
 
 ---
 

@@ -1302,6 +1302,8 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
                             // The synthesized assignment takes a const reference.
                             check_union_payload_copy_contract(un->get_struct_type(), true,
                                                               expr.first_lexeme());
+                        } else {
+                            check_call_contract(*op_func, expr.first_lexeme());
                         }
                     }
                     // An inactive union alternative must be constructed even
