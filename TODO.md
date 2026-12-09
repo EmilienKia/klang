@@ -2055,6 +2055,35 @@
 
 #### Current bugs and gaps to fix
 
+- [ ] **Ordinary struct prvalues without a destructor still incur an extra copy.**
+  Outside the union/scalar-wrapper transfer paths, a constructed prvalue can still
+  be classified as a copy when it has no registered destructor cleanup.
+  `emit_value_copy_or_move()` in `klang/src/gen/gen_operators_assign.cpp`
+  recognizes semantic `source_prvalue` for scalar union wrappers, but not for an
+  ordinary struct with its own copy constructor. Both repro variants below compile
+  successfully and deterministically return **1**, meaning one extra copy;
+  prvalue transfer/elision should return **0**:
+  ```k
+  module ordinary_prvalue_copy;
+  copies: int = 0;
+  struct Value {
+      n: int;
+      Value() { n = 0; }
+      Value(other: const Value&) { ++copies; n = other.n; }
+  }
+  make(): Value { return Value(); }
+  main(): int {
+      copies = 0;
+      value: Value = Value(); // Also reproduces with: value: Value = make();
+      return copies;
+  }
+  ```
+  Compile with `cmake-build-debug/klang/klangc -o /tmp/ordinary_prvalue_copy
+  ordinary_prvalue_copy.k`, then run `/tmp/ordinary_prvalue_copy` and inspect its
+  exit status. Preserve lvalue copy/access/effect checks and caller-owned sret
+  cleanup when fixing this separately; the existing `[return-prvalue]` owner
+  regressions must remain green.
+
 - [ ] **Some whole sized-array assignments still bit-copy resource-bearing elements.**
   The cleanup-needing, non-move-only union-element case is fixed and covered by the
   assignment, throwing-copy, noncopyable and exception-contract regressions in
@@ -2100,11 +2129,13 @@
   generated `operator=`. Repro: `class H { public: n : k::String; }`, `g : H; h : H;
   g.n = k::String("a"); g = h;` in a loop and watch the heap.
 
-- [ ] **Generic aggregate instantiations do not receive the memberwise copy constructor.**
-  The implicit memberwise copy (`aggregate_needs_memberwise_copy`) is synthesized by
-  `aggregate_type_resolver::resolve()` for non-template, non-instantiated aggregates
-  only. `Pair<k::String>`-like instantiations holding a copyable-but-owning member
-  keep the old bytewise copy.
+- [x] **Generic aggregate instantiations receive memberwise copy plans.**
+  `synthesize_instantiated_memberwise_copy()` in
+  `klang/src/gen/resolvers_type_ref.cpp` now synthesizes or upgrades the ordinary
+  copy before binding uses, with leaf-first availability, source qualification and
+  selected constructor effects. Permanent `[ranked-copy]` regressions in
+  `test-gen-lifecycle.cpp` and `test-import-interop.cpp` cover local and imported
+  template owners.
 
 - [ ] **Temporary array of a class type rejects direct (implicit-constructor) element values.**
   `Marked[]{1, , 3}` where `Marked` is a `class` (not a `struct`) with

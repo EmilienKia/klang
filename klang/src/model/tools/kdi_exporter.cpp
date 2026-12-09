@@ -1061,6 +1061,7 @@ kdi::kdi_aggregate kdi_builder::build_generic_template_aggregate_signature(const
         kc.visibility = ctor->get_visibility() == PRIVATE ? kdi::kdi_visibility::protected_
                                                           : to_kdi_vis(ctor->get_visibility());
         kc.is_copy_constructor = agg.is_copy_constructor(*ctor);
+        kc.is_member_template_instance = ctor->is_member_template_instance();
         kc.is_defaulted = ctor->is_defaulted();
         kc.is_deleted = ctor->is_deleted();
         kc.is_private = ctor->get_visibility() == PRIVATE;
@@ -2134,6 +2135,8 @@ void kdi_builder::visit_constructor(constructor& ctor) {
     kc.is_defaulted        = ctor.is_defaulted();
     kc.is_deleted          = ctor.is_deleted();
     kc.is_private          = ctor.get_visibility() == PRIVATE;
+    // Provenance survives re-export: a consumer must not take the instance for a declared copy.
+    kc.is_member_template_instance = ctor.is_member_template_instance();
     kc.params              = to_kdi_params(ctor);
     kc.mangled_name        = ctor.get_mangled_name();
     if (auto imported = dynamic_cast<const imported_constructor*>(&ctor);

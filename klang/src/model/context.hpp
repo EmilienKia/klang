@@ -19,6 +19,7 @@
 #ifndef KLANG_CONTEXT_HPP
 #define KLANG_CONTEXT_HPP
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -58,6 +59,24 @@ class parameter;
 class function;
 class constructor;
 class global_variable_definition;
+class member_variable_definition;
+
+/**
+ * Identity of one sub-object visited by a generated memberwise copy constructor:
+ * either a base, by ordinal in the base list, or a member, by its definition.
+ */
+struct generated_copy_step_key {
+    const member_variable_definition* member = nullptr;
+    size_t base_ordinal = 0;
+
+    static generated_copy_step_key of_base(size_t ordinal) { return {nullptr, ordinal}; }
+    static generated_copy_step_key of_member(const member_variable_definition* definition) { return {definition, 0}; }
+    bool is_base() const { return member == nullptr; }
+    bool operator<(const generated_copy_step_key& other) const {
+        if (member != other.member) return std::less<const member_variable_definition*>{}(member, other.member);
+        return base_ordinal < other.base_ordinal;
+    }
+};
 
 namespace gen {
     class declaration_generator;
@@ -71,6 +90,7 @@ class context {
 protected:
     friend class k::model::gen::declaration_generator;
     friend class k::model::gen::implementation_generator;
+    friend class k::model::gen::type_reference_resolver;
 
     std::unique_ptr<llvm::LLVMContext> _context;
 
@@ -102,10 +122,26 @@ protected:
     // Entities:
     std::map<std::shared_ptr<global_variable_definition>, llvm::GlobalVariable*> _global_vars;
     std::map<std::shared_ptr<function>, llvm::Function*> _functions;
-    // Generated copy plans: function -> mangled source-qualified subobject type
-    // -> selected copy constructor. A null selection means none was made;
-    // consumers classify eligibility. Cleared by reset().
-    std::map<const function*, std::map<std::string, std::shared_ptr<constructor>>> _generated_copy_constructors;
+    // Generated copy plans: memberwise copy constructor -> memberwise step field
+    // -> selected leaf copy constructor and source constness. Built once by the
+    // type reference resolver and read by emission and exception analysis.
+    // Cleared by reset().
+    struct generated_copy_leaf_plan {
+        std::shared_ptr<constructor> callee;
+        bool source_const = false;
+        std::string label;  // sub-object name, for diagnostics only
+    };
+    std::map<const constructor*, std::map<generated_copy_step_key, generated_copy_leaf_plan>> _generated_copy_plans;
+    // Union payload copies: (payload aggregate, source constness) -> the copy constructor
+    // selected for it, shared by exception analysis and emission. Access stays a property
+    // of each use and is checked against the selected callee, never by ranking again.
+    // Cleared by reset().
+    struct union_payload_copy_plan {
+        bool has_copy = false;                // the payload declares ordinary copy constructors
+        std::shared_ptr<constructor> callee;  // null when none can copy it
+        bool promoted = false;                // a copy edge needs it: callee is a materialized constructor
+    };
+    std::map<std::pair<const aggregate*, bool>, union_payload_copy_plan> _union_payload_copy_plans;
     std::map<std::shared_ptr<parameter>, llvm::AllocaInst*> _parameter_variables;
     std::map<std::shared_ptr<function>, llvm::AllocaInst*> _function_this_variables;
     std::map<std::shared_ptr<variable_statement>, llvm::AllocaInst*> _variables;

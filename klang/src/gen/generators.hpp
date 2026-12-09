@@ -991,7 +991,8 @@ public:
                                  bool named_result_assignment = false,
                                  bool allow_move = true,
                                  const std::shared_ptr<constructor>& selected_copy = nullptr,
-                                 bool source_const = false);
+                                 bool source_const = false,
+                                 bool source_prvalue = false);
 
     /**
      * Emit union scope-exit cleanup: switch on the discriminant and call the
@@ -1022,8 +1023,8 @@ public:
                                         bool destroy_dest_first, bool source_const,
                                         bool move = false);
     /** Complete a synthesized memberwise copy, unwinding only completed subobjects on failure. */
-    void emit_memberwise_copy_fields(const std::shared_ptr<aggregate>& st, llvm::Value* dest,
-                                    llvm::Value* source, bool source_const);
+    void emit_memberwise_copy_fields(const std::shared_ptr<aggregate>& st, const constructor& copy,
+                                    llvm::Value* dest, llvm::Value* source, bool source_const);
     void emit_union_copy_failure();
     llvm::Value* union_live_state_ptr(llvm::Value* storage, union_type_def& udef);
     void set_union_live_state(llvm::Value* storage, union_type_def& udef, bool live);

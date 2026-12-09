@@ -161,7 +161,11 @@ operator, when provided, rather than constructing over a live object.
 Copying a live payload must respect the selected copy constructor's checked
 exceptions, including when a union copy dispatches to that payload. A copy of
 a `const` alternative uses const-source copy semantics even if the containing
-union is mutable. Union copy checks the contracts of potentially active
+union is mutable; const qualification is also preserved through array elements.
+Payload copies use ordinary copy-overload ranking, including eligible member-constructor
+templates and the dedicated class copy opt-in, independently of prior explicit instantiations.
+The selected overload supplies both the call and its checked-exception contract.
+Union copy checks the contracts of potentially active
 alternatives; at runtime it copies only the active payload. A default-unconstructed
 first class or struct alternative is not copied as a live object.
 

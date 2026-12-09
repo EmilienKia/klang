@@ -249,10 +249,7 @@ std::shared_ptr<constructor> type_reference_resolver::resolve_copy_constructor(
         type::canonical(type::remove_const(type::canonical(value_type))));
     auto owner = structure ? structure->get_struct() : nullptr;
     if (!owner) return nullptr;
-    std::vector<std::shared_ptr<constructor>> copies;
-    for (const auto& ctor : owner->constructors()) {
-        if (ctor && owner->is_copy_constructor(*ctor)) copies.push_back(ctor);
-    }
+    auto copies = copy_constructors_of(*owner);
     if (copies.empty()) return nullptr;
     auto [selected, adapted] = get_best_matching_constructor(
         copies, {source}, true, access_site.get_interest_lexeme());
@@ -583,6 +580,14 @@ type_reference_resolver::resolve_type_by_name(const k::name& type_name, const el
     // Step 3: Walk the scope chain: aggregates, enums, unions, using directives
     // Walk up the scope chain looking for the type
     for (auto current = context_elem.shared_as<const element>(); current; current = current->parent<element>()) {
+        // Inside a template instantiation, the bare template name designates the instance itself.
+        if (type_name.size() == 1) {
+            if (auto instance = std::dynamic_pointer_cast<const aggregate>(current);
+                instance && instance->has_tpl_args() && !instance->get_tpl_base_name().empty()
+                && instance->get_tpl_base_name() == type_name.front()) {
+                return instance->get_struct_type();
+            }
+        }
         if (auto st = resolve_struct_from(*current, type_name)) {
             return st->get_struct_type();
         }
@@ -2774,7 +2779,11 @@ void type_reference_resolver::ensure_template_type_ready(
         fn->accept(aggregates);
         signature_resolver signatures(*this, _context, _unit);
         fn->accept(signatures);
-        fn->accept(*this);
+        if (_copy_plan_depth > 0) {
+            _deferred_plan_work.push_back([this, fn] { fn->accept(*this); });
+        } else {
+            fn->accept(*this);
+        }
     }
 }
 
@@ -2981,8 +2990,18 @@ void type_reference_resolver::resolve_instantiated_aggregate(aggregate& agg) {
         }
     }
 
+    // Instances need the memberwise copy the declaration pass gives ordinary aggregates:
+    // member types are only classified once they are fully declared.
+    synthesize_instantiated_memberwise_copy(agg);
+
     // Step 2: Visit the aggregate with type_reference_resolver to resolve
-    //         method bodies and class-specific vtable types.
+    //         method bodies and class-specific vtable types. While a generated copy is
+    //         being planned only declarations are needed: bodies wait for the plan.
+    if (_copy_plan_depth > 0) {
+        auto instance = agg.shared_as<aggregate>();
+        _deferred_plan_work.push_back([this, instance] { instance->accept(*this); });
+        return;
+    }
     agg.accept(*this);
 }
 
@@ -4583,32 +4602,63 @@ type_reference_resolver::materialize_member_template_constructor(
     return result;
 }
 
-std::pair<std::shared_ptr<constructor>/*best_constructor*/, std::vector<std::shared_ptr<expression>>/*adapted_args*/>
-/**
- * Choose the best-matching constructor among candidates given a set of arguments.
- *
- * Scoring: max cast_weight across all parameters.
- * Handles arity mismatch, impossible casts, and ambiguity (same lowest score).
- *
- * @return {best_constructor, adapted_args} or {nullptr, {}} on failure.
- */
-type_reference_resolver::get_best_matching_constructor(
-    const std::vector<std::shared_ptr<constructor>>& constructors,
+std::shared_ptr<constructor> type_reference_resolver::probe_member_template_constructor(
+    const std::shared_ptr<constructor>& recipe,
+    const std::shared_ptr<aggregate>& owner,
+    tpl_info& ti,
+    const std::vector<template_argument>& deduced_args,
+    const std::string& key) {
+    const auto cache_key = std::make_pair(static_cast<const constructor*>(recipe.get()), key);
+    if (auto cached = _constructor_probe_cache.find(cache_key); cached != _constructor_probe_cache.end())
+        return cached->second;
+
+    // A detached declaration: it is neither registered in the owner nor cached in the
+    // template, and its body is never cloned or visited unless it wins the ranking.
+    auto probe = constructor::make_shared(owner);
+    probe->set_visibility(recipe->get_visibility());
+    probe->set_aliasing(recipe->get_aliasing());
+    probe->set_compiler_generated(recipe->is_compiler_generated());
+    auto subst = template_instantiator::build_substitution_map_public(ti, deduced_args);
+    auto val_subst = template_instantiator::build_value_substitution_map_public(ti, deduced_args);
+    auto pack_subst = template_instantiator::build_pack_substitution_map_public(ti, deduced_args);
+    template_instantiator::populate_function_from_template_public(
+        probe, *recipe, subst, val_subst, pack_subst, true);
+    probe->set_tpl_instantiation_info(recipe->get_short_name(), deduced_args);
+    probe->mark_instantiation();
+    // Mirror symbol_resolver::visit_constructor so the probe and the constructor it
+    // promotes to share one arity, parent-argument offset and cast sequence.
+    if (owner->is_inner() && !probe->get_parameter("__parent__")) {
+        if (auto outer_st = owner->get_enclosing_structure())
+            probe->insert_parameter("__parent__", outer_st->get_struct_type()->get_reference(), 0);
+    }
+    aggregate_type_resolver atr(*this, _context, _unit);
+    probe->accept(atr);
+    signature_resolver sigr(*this, _context, _unit);
+    probe->accept(sigr);
+    _constructor_probes[probe.get()] = {recipe, owner, &ti, deduced_args, key};
+    _constructor_probe_cache[cache_key] = probe;
+    return probe;
+}
+
+std::shared_ptr<constructor> type_reference_resolver::promote_constructor_probe(
+    const std::shared_ptr<constructor>& selected) {
+    if (!selected) return selected;
+    auto probe = _constructor_probes.find(selected.get());
+    if (probe == _constructor_probes.end()) return selected;
+    const auto info = probe->second;
+    auto materialized = materialize_member_template_constructor(
+        info.recipe, info.owner, *info.ti, info.deduced_args, info.key);
+    auto concrete = std::move(materialized.concrete);
+    if (!concrete) return nullptr;
+    if (materialized.needs_body_resolution) concrete->accept(*this);
+    return concrete;
+}
+
+type_reference_resolver::constructor_rank_result
+type_reference_resolver::rank_constructors_for_arguments(
+    const std::vector<std::shared_ptr<constructor>>& available,
     const std::vector<std::shared_ptr<expression>>& args,
-    bool throw_on_failure, const lex::opt_any_lexeme& failure_location,
-    bool throw_on_deleted) {
-    auto available = constructors;
-    if (!constructors.empty() && constructors.front()) {
-        if (auto owner = constructors.front()->get_owner()) {
-            const bool complete_set = available == owner->constructors();
-            ensure_template_type_ready(owner->get_struct_type(), *owner);
-            if (complete_set) available = owner->constructors();
-        }
-    }
-    for (const auto& arg : args) {
-        if (arg) ensure_template_type_ready(arg->get_type(), *arg);
-    }
-    debug("[type_reference_resolver::get_best_matching_constructor] {} candidates, {} args", {std::to_string(available.size()), std::to_string(args.size())});
+    bool copy_shaped_only) {
     const size_t arg_count = args.size();
 
     std::vector<std::shared_ptr<constructor>> candidates;
@@ -4678,8 +4728,20 @@ type_reference_resolver::get_best_matching_constructor(
         }
 
         auto deduction_params = ctor->parameters();
-        if (ctor->argument_parameter_offset(arg_count))
+        if (ctor->argument_parameter_offset(arg_count)) {
             deduction_params.erase(deduction_params.begin());
+        } else if (arg_count == 1 && ctor->has_parent_parameter() && deduction_params.size() >= 2
+                   && std::all_of(deduction_params.begin() + 2, deduction_params.end(), [](const auto& tail) {
+                          return tail->has_default_expr() || tail->is_pack_expansion();
+                      })
+                   && arg_types[0]) {
+            // A recipe is not copy-shaped before its deduction, so the hidden enclosing instance
+            // is only dropped for a one-argument call whose source is the owner itself:
+            // the specialization is then the copy, which binds its parent implicitly.
+            auto source = type::canonical(type::remove_const(arg_types[0]));
+            if (type::is_reference(source)) source = type::canonical(type::remove_const(source->get_subtype()));
+            if (type::are_equal(source, owner->get_struct_type())) deduction_params.erase(deduction_params.begin());
+        }
         auto deduction = deduce_template_arguments(*ti, deduction_params, arg_types);
         if (!deduction.success) continue;
 
@@ -4691,14 +4753,16 @@ type_reference_resolver::get_best_matching_constructor(
         }
 
         std::string key = build_instantiation_key(deduction.deduced_args);
-        auto materialized = materialize_member_template_constructor(
-            ctor, owner, *ti, deduction.deduced_args, key);
-        auto concrete = std::move(materialized.concrete);
-        if (!concrete) continue;
-        // Single point where a newly materialized body is typed (eagerly today).
-        if (materialized.needs_body_resolution) {
-            concrete->accept(*this);
+        std::shared_ptr<constructor> concrete;
+        if (auto it = ti->instantiations.find(key); it != ti->instantiations.end()) {
+            if (auto* cached = std::get_if<std::shared_ptr<function>>(&it->second))
+                concrete = std::dynamic_pointer_cast<constructor>(*cached);
         }
+        // Only a detached signature joins the ranking: the instance, its body and its
+        // diagnostics exist only if this candidate is finally selected.
+        if (!concrete) concrete = probe_member_template_constructor(ctor, owner, *ti, deduction.deduced_args, key);
+        if (!concrete) continue;
+        if (copy_shaped_only && !owner->is_copy_constructor(*concrete)) continue;
         if (concrete->is_instantiation()
             && !std::dynamic_pointer_cast<imported_constructor>(concrete)) {
             template_specificity[concrete.get()] = specificity;
@@ -4713,7 +4777,60 @@ type_reference_resolver::get_best_matching_constructor(
         resolve_parameter_type(*param);
         return compute_cast_weight(args[index - ctor.argument_parameter_offset(arg_count)], param->get_type());
     };
-    auto ranking = rank_constructor_candidates(candidates, template_specificity, arg_count, weigh_parameter);
+    return rank_constructor_candidates(candidates, template_specificity, arg_count, weigh_parameter);
+}
+
+std::pair<std::shared_ptr<constructor>/*best_constructor*/, std::vector<std::shared_ptr<expression>>/*adapted_args*/>
+/**
+ * Choose the best-matching constructor among candidates given a set of arguments.
+ *
+ * Scoring: max cast_weight across all parameters.
+ * Handles arity mismatch, impossible casts, and ambiguity (same lowest score).
+ *
+ * @return {best_constructor, adapted_args} or {nullptr, {}} on failure.
+ */
+type_reference_resolver::get_best_matching_constructor(
+    const std::vector<std::shared_ptr<constructor>>& constructors,
+    const std::vector<std::shared_ptr<expression>>& args,
+    bool throw_on_failure, const lex::opt_any_lexeme& failure_location,
+    bool throw_on_deleted, const element* access_site) {
+    auto available = constructors;
+    bool complete_set = false;
+    if (!constructors.empty() && constructors.front()) {
+        if (auto owner = constructors.front()->get_owner()) {
+            complete_set = available == owner->constructors();
+            ensure_template_type_ready(owner->get_struct_type(), *owner);
+            // A copy is bound against a settled plan: its availability and form are decided here.
+            if (args.size() == 1) ensure_generated_copies_planned(*owner);
+            if (complete_set) available = owner->constructors();
+        }
+    }
+    for (const auto& arg : args) {
+        if (arg) ensure_template_type_ready(arg->get_type(), *arg);
+    }
+    debug("[type_reference_resolver::get_best_matching_constructor] {} candidates, {} args", {std::to_string(available.size()), std::to_string(args.size())});
+    const size_t arg_count = args.size();
+
+    // A caller-filtered set of copy constructors cannot list member-template recipes.
+    // Add them here so the outcome never depends on which specializations an earlier
+    // expression happened to materialize.
+    bool copy_shaped_only = false;
+    if (!complete_set && arg_count == 1 && !available.empty()) {
+        auto owner = available.front() ? available.front()->get_owner() : nullptr;
+        const bool only_copies = owner && std::all_of(available.begin(), available.end(),
+            [&](const auto& ctor) {
+                return ctor && !ctor->is_template() && !ctor->is_member_template_instance()
+                    && owner->is_copy_constructor(*ctor);
+            });
+        if (only_copies) {
+            copy_shaped_only = true;
+            for (const auto& recipe : copy_recipe_candidates(*owner)) {
+                if (std::find(available.begin(), available.end(), recipe) == available.end())
+                    available.push_back(recipe);
+            }
+        }
+    }
+    auto ranking = rank_constructors_for_arguments(available, args, copy_shaped_only);
 
     if (ranking.status == constructor_rank_result::outcome::no_arity_match) {
         std::string avail;
@@ -4784,10 +4901,26 @@ type_reference_resolver::get_best_matching_constructor(
 
     // Adapt only the selected overload: discarded adaptations otherwise reparent
     // shared argument nodes to temporary wrappers that disappear after selection.
-    auto best_ctor = ranking.selected;
-    if (best_ctor->is_deleted()) {
+    // A deleted selection is rejected from its declaration: its body is never typed.
+    if (ranking.selected->is_deleted()) {
+        const auto& reason = ranking.selected->get_copy_unavailable_reason();
         auto d = k::log::diagnostic::make_error(static_cast<unsigned int>(k::diag::symbol_diag::ERR_OVERLOAD_AMBIGUOUS),
-            "Use of deleted constructor: the selected constructor has been explicitly deleted with '-> delete'", {});
+            "Use of deleted constructor: the selected constructor has been explicitly deleted with '-> delete'{}",
+            {reason.empty() ? std::string{} : "; the generated copy is unavailable: " + reason});
+        if (failure_location) d.at(*failure_location);
+        report(d);
+        if (throw_on_failure || throw_on_deleted) throw resolution_error(std::move(d));
+        return {nullptr, {}};
+    }
+    // The access decision comes from the detached declaration: an inaccessible selected
+    // member-template constructor is rejected before its body is ever typed.
+    if (_constructor_probes.contains(ranking.selected.get())) {
+        check_constructor_visibility(*ranking.selected, access_site ? *access_site : static_cast<const element&>(_unit));
+    }
+    auto best_ctor = promote_constructor_probe(ranking.selected);
+    if (!best_ctor) {
+        auto d = k::log::diagnostic::make_error(static_cast<unsigned int>(k::diag::symbol_diag::ERR_OVERLOAD_AMBIGUOUS),
+            "Cannot instantiate the selected member-template constructor", {});
         if (failure_location) d.at(*failure_location);
         report(d);
         if (throw_on_failure || throw_on_deleted) throw resolution_error(std::move(d));
@@ -4810,6 +4943,419 @@ type_reference_resolver::get_best_matching_constructor(
     return {best_ctor, std::move(adapted_args)};
 }
 
+
+bool type_reference_resolver::flush_deferred_plan_work() {
+    bool ran = false;
+    while (_copy_plan_depth == 0 && !_deferred_plan_work.empty()) {
+        auto work = std::move(_deferred_plan_work);
+        _deferred_plan_work.clear();
+        ran = true;
+        for (const auto& step : work) step();
+    }
+    return ran;
+}
+
+void type_reference_resolver::ensure_generated_copy_inputs(const aggregate& owner) {
+    // Classification of a sub-object needs its aggregate ready (a template instance only gets
+    // its generated copy when resolved), so readiness cannot depend on an existing copy.
+    const auto ready_aggregate_of = [&](std::shared_ptr<type> value_type) {
+        value_type = type::canonical(type::remove_const(value_type));
+        while (auto array = std::dynamic_pointer_cast<sized_array_type>(value_type)) {
+            value_type = type::canonical(type::remove_const(array->get_subtype()));
+        }
+        if (auto member_type = std::dynamic_pointer_cast<struct_type>(value_type)) {
+            ensure_template_type_ready(member_type, owner);
+        }
+    };
+    for (const auto& bs : owner.get_bases()) {
+        if (bs.base && bs.base->get_struct_type()) ensure_template_type_ready(bs.base->get_struct_type(), owner);
+    }
+    for (const auto& [name, var] : owner.variables()) {
+        if (name.rfind("__", 0) == 0 || !var || !var->get_type()) continue;
+        if (std::dynamic_pointer_cast<member_variable_definition>(var)) ready_aggregate_of(var->get_type());
+    }
+}
+
+type_reference_resolver::generated_copy_selection
+type_reference_resolver::select_generated_copy_leaf(
+    const std::shared_ptr<aggregate>& leaf, bool source_const,
+    const std::shared_ptr<constructor>& generated) {
+    generated_copy_selection result;
+    auto leaf_type = leaf->get_struct_type();
+    ensure_template_type_ready(leaf_type, *leaf);
+
+    // Settle the leaf's own generated copies first: their source form decides what they accept.
+    for (const auto& copy : ordinary_copy_constructors(*leaf)) {
+        if (!copy->is_memberwise_copy()) continue;
+        plan_generated_copy(copy);
+        if (auto state = _copy_plans.find(copy.get());
+            state != _copy_plans.end() && state->second == copy_plan_state::planning) {
+            result.reason = "the copy of '" + leaf->get_short_name() + "' depends on itself";
+            return result;
+        }
+    }
+
+    const std::string source_name = std::string(source_const ? "a const" : "a mutable") + " source";
+    auto available = ordinary_copy_constructors(*leaf);
+    if (available.empty()) {
+        result.reason = "'" + leaf->get_short_name() + "' has no copy constructor";
+        return result;
+    }
+    // Member-template recipes compete with the ordinary copies, like at any copy site.
+    for (const auto& recipe : copy_recipe_candidates(*leaf)) available.push_back(recipe);
+
+    auto source = symbol_expression::from_identifier(k::name("__copy_source__"));
+    source->set_type(source_const ? leaf_type->get_const()->get_reference() : leaf_type->get_reference());
+    std::vector<std::shared_ptr<expression>> args{source};
+    auto ranking = rank_constructors_for_arguments(available, args, true);
+
+    if (ranking.status == constructor_rank_result::outcome::ambiguous) {
+        result.reason = "the copy of '" + leaf->get_short_name() + "' from " + source_name + " is ambiguous";
+        return result;
+    }
+    if (ranking.status != constructor_rank_result::outcome::selected) {
+        result.reason = "no copy constructor of '" + leaf->get_short_name() + "' accepts " + source_name;
+        return result;
+    }
+
+    // The selected candidate may still be a detached signature: deleted and access checks
+    // use its declaration, and its body is only typed if the whole form is promoted.
+    auto callee = ranking.selected;
+    if (callee->is_deleted()) {
+        const auto& nested = callee->get_copy_unavailable_reason();
+        result.reason = "the copy constructor of '" + leaf->get_short_name() + "' selected for " + source_name
+            + " is deleted" + (nested.empty() ? std::string{} : " (" + nested + ")");
+        return result;
+    }
+    if (generated && callee->get_visibility() != PUBLIC) {
+        // The generated constructor is a member of its aggregate: its lexical owner,
+        // derived classes and friends decide what the leaf constructor grants.
+        std::vector<std::shared_ptr<function>> access_stack;
+        access_stack.push_back(generated);
+        if (!scope_lookup::is_struct_member_accessible(callee->get_visibility(), *leaf, leaf, access_stack)
+            && !scope_lookup::is_friend_of(*leaf, access_stack, _unit)) {
+            result.reason = std::string("the ") + (callee->get_visibility() == PROTECTED ? "protected" : "private")
+                + " copy constructor of '" + leaf->get_short_name() + "' is not accessible";
+            return result;
+        }
+    }
+    result.callee = std::move(callee);
+    return result;
+}
+
+void type_reference_resolver::plan_generated_copy(const std::shared_ptr<constructor>& copy) {
+    if (!copy || !copy->is_memberwise_copy()) return;
+    if (!_copy_plans.try_emplace(copy.get(), copy_plan_state::planning).second) return;
+    auto owner = copy->get_owner();
+    if (!owner) {
+        _copy_plans[copy.get()] = copy_plan_state::planned;
+        return;
+    }
+
+    {
+        // Planning is declaration-only: instance bodies and selected recipe bodies wait
+        // until the outermost plan is complete, so no body ever sees a partial plan.
+        struct depth_guard {
+            unsigned& depth;
+            explicit depth_guard(unsigned& d) : depth(d) { ++depth; }
+            ~depth_guard() { --depth; }
+        } guard(_copy_plan_depth);
+
+        ensure_generated_copy_inputs(*owner);
+        const auto steps = memberwise_copy_steps(*owner);
+
+        bool declared_const = true;
+        if (auto source = copy->copy_source_parameter()) {
+            const auto declared = type::canonical(source->get_type());
+            if (declared && type::is_reference(declared)) declared_const = type::is_const(declared->get_subtype());
+        }
+
+        using plan_map = std::map<generated_copy_step_key, context::generated_copy_leaf_plan>;
+        const auto build = [&](bool form_const, plan_map& plan, std::string& why) {
+            plan.clear();
+            for (const auto& step : steps) {
+                if (!step.construct) continue;
+                auto leaf = memberwise_copy_leaf(step.value_type);
+                if (!leaf) continue;
+                // A const member is read through a const source whatever the source form is.
+                const bool step_const = form_const || step.const_member;
+                auto selection = select_generated_copy_leaf(leaf, step_const, copy);
+                if (!selection.callee) {
+                    why = "sub-object '" + step.field + "' of type '" + leaf->get_short_name() + "': " + selection.reason;
+                    return false;
+                }
+                plan[step.key] = {std::move(selection.callee), step_const, step.field};
+            }
+            return true;
+        };
+
+        plan_map plan;
+        std::string reason;
+        bool form_const = declared_const;
+        bool available = false;
+        if (copy->is_copy_source_form_flexible()) {
+            // One const-source form when every sub-object accepts it, else one mutable form.
+            form_const = true;
+            available = build(true, plan, reason);
+            if (!available) {
+                std::string mutable_reason;
+                form_const = false;
+                available = build(false, plan, mutable_reason);
+                if (!available) reason += "; a mutable source form is not viable either (" + mutable_reason + ")";
+            }
+        } else {
+            available = build(declared_const, plan, reason);
+        }
+
+        if (!available) {
+            copy->set_aliasing(function::function_aliasing::DELETE);
+            copy->set_copy_unavailable_reason(reason);
+        } else {
+            if (copy->is_copy_source_form_flexible() && !form_const) {
+                if (auto source = copy->copy_source_parameter())
+                    source->set_type(owner->get_struct_type()->get_reference());
+                copy->update_mangled_name();
+            }
+            _context->_generated_copy_plans[copy.get()] = std::move(plan);
+            // Only the chosen complete form is promoted: its selected recipe bodies are typed.
+            _deferred_plan_work.push_back([this, copy] { promote_generated_copy_plan(copy); });
+        }
+        _copy_plans[copy.get()] = copy_plan_state::planned;
+
+        const auto siblings = ordinary_copy_constructors(*owner);
+        const bool owner_settled = std::all_of(siblings.begin(), siblings.end(),
+            [&](const std::shared_ptr<constructor>& sibling) {
+                if (!sibling->is_memberwise_copy()) return true;
+                auto state = _copy_plans.find(sibling.get());
+                return state != _copy_plans.end() && state->second == copy_plan_state::planned;
+            });
+        if (owner_settled) settle_generated_assignment(owner);
+    }
+    flush_deferred_plan_work();
+}
+
+void type_reference_resolver::settle_generated_assignment(const std::shared_ptr<aggregate>& owner) {
+    std::shared_ptr<constructor> const_copy, mutable_copy;
+    for (const auto& copy : ordinary_copy_constructors(*owner)) {
+        auto source = copy->copy_source_parameter();
+        if (!source) continue;
+        const auto declared = type::canonical(source->get_type());
+        if (!declared || !type::is_reference(declared)) continue;
+        auto& slot = type::is_const(declared->get_subtype()) ? const_copy : mutable_copy;
+        if (!slot) slot = copy;
+    }
+    // The generated assignment follows the copy of its own source form: it is only
+    // unavailable when neither form can be copied.
+    std::shared_ptr<constructor> chosen;
+    if (const_copy && !const_copy->is_deleted()) chosen = const_copy;
+    else if (mutable_copy && !mutable_copy->is_deleted()) chosen = mutable_copy;
+
+    for (const auto& fn : owner->get_functions("__operator_aS_")) {
+        if (!fn || !fn->is_compiler_generated() || fn->parameters().size() != 1) continue;
+        if (!chosen) {
+            fn->set_aliasing(function::function_aliasing::DELETE);
+            continue;
+        }
+        const bool want_const = chosen == const_copy;
+        auto struct_type = owner->get_struct_type();
+        const auto current = type::canonical(fn->parameters().back()->get_type());
+        const bool is_const_now = current && type::is_reference(current) && type::is_const(current->get_subtype());
+        if (is_const_now == want_const) continue;
+        fn->parameters().back()->set_type(
+            want_const ? struct_type->get_const()->get_reference() : struct_type->get_reference());
+        fn->update_mangled_name();
+    }
+}
+
+void type_reference_resolver::promote_generated_copy_plan(const std::shared_ptr<constructor>& copy) {
+    auto plan = _context->_generated_copy_plans.find(copy.get());
+    if (plan == _context->_generated_copy_plans.end()) return;
+    for (auto& [key, leaf] : plan->second) {
+        auto concrete = promote_constructor_probe(leaf.callee);
+        if (!concrete) {
+            throw_error(static_cast<unsigned int>(k::diag::symbol_diag::ERR_OVERLOAD_AMBIGUOUS),
+                copy->get_owner() ? copy->get_owner()->get_first_lexeme() : copy->get_first_lexeme(),
+                "Cannot instantiate the selected member-template constructor for sub-object '{}' of '{}'",
+                {leaf.label, copy->get_owner() ? copy->get_owner()->get_short_name() : std::string{"?"}});
+        }
+        leaf.callee = std::move(concrete);
+    }
+}
+
+void type_reference_resolver::ensure_generated_copies_planned(const aggregate& agg) {
+    if (agg.is_template() || agg.is_imported()) return;
+    for (const auto& copy : ordinary_copy_constructors(agg)) {
+        if (copy->is_memberwise_copy()) plan_generated_copy(copy);
+    }
+}
+
+bool type_reference_resolver::plan_generated_copies(const std::shared_ptr<aggregate>& agg) {
+    if (!agg || agg->is_template() || agg->is_imported()) return false;
+    bool changed = false;
+    for (const auto& copy : ordinary_copy_constructors(*agg)) {
+        if (copy->is_memberwise_copy() && !_copy_plans.contains(copy.get())) {
+            plan_generated_copy(copy);
+            changed = true;
+        }
+    }
+    const auto children = agg->get_children();
+    for (const auto& child : children) {
+        if (auto nested = std::dynamic_pointer_cast<aggregate>(child)) {
+            if (plan_generated_copies(nested)) changed = true;
+        }
+    }
+    return changed;
+}
+
+bool type_reference_resolver::plan_unit_generated_copies() {
+    bool changed = false;
+    const auto walk_aggregate = [&](const auto& self, const std::shared_ptr<aggregate>& agg) -> void {
+        if (!agg || agg->is_template()) return;
+        if (plan_generated_copies(agg)) changed = true;
+        if (plan_generated_union_copy_edges(agg)) changed = true;
+        for (const auto& child : agg->get_children()) {
+            if (auto nested = std::dynamic_pointer_cast<aggregate>(child)) self(self, nested);
+        }
+    };
+    const auto walk = [&](const auto& self, const std::shared_ptr<ns>& scope) -> void {
+        const auto children = scope->get_children();
+        for (const auto& child : children) {
+            if (auto nested_ns = std::dynamic_pointer_cast<ns>(child)) {
+                self(self, nested_ns);
+            } else if (auto agg = std::dynamic_pointer_cast<aggregate>(child)) {
+                walk_aggregate(walk_aggregate, agg);
+            }
+        }
+    };
+    walk(walk, _unit.get_root_namespace());
+    return changed;
+}
+
+const context::union_payload_copy_plan& type_reference_resolver::plan_union_payload_copy(
+    const std::shared_ptr<aggregate>& agg, bool source_const) {
+    const auto key = std::make_pair(static_cast<const aggregate*>(agg.get()), source_const);
+    if (auto found = _context->_union_payload_copy_plans.find(key); found != _context->_union_payload_copy_plans.end())
+        return found->second;
+    // A template payload is ready before its constructors are counted: a missing copy is never
+    // cached for an owner whose generated or declared copies are not synthesized yet.
+    ensure_template_type_ready(agg->get_struct_type(), *agg);
+    context::union_payload_copy_plan plan;
+    plan.has_copy = !ordinary_copy_constructors(*agg).empty();
+    if (plan.has_copy) plan.callee = select_generated_copy_leaf(agg, source_const, nullptr).callee;
+    return _context->_union_payload_copy_plans.emplace(key, std::move(plan)).first->second;
+}
+
+void type_reference_resolver::promote_union_payload_copy(const std::shared_ptr<aggregate>& agg, bool source_const) {
+    auto& entry = _context->_union_payload_copy_plans.at(
+        std::make_pair(static_cast<const aggregate*>(agg.get()), source_const));
+    if (entry.promoted || !entry.callee) return;
+    entry.promoted = true;
+    ++_union_copy_promotions;
+    // Only a selected copy reached by an accessible edge is typed: unselected recipes never are.
+    auto concrete = promote_constructor_probe(entry.callee);
+    if (!concrete) {
+        throw_error(static_cast<unsigned int>(k::diag::symbol_diag::ERR_OVERLOAD_AMBIGUOUS),
+            agg->get_first_lexeme(),
+            "Cannot instantiate the selected member-template constructor copying a union payload '{}'",
+            {agg->get_short_name()});
+    }
+    entry.callee = std::move(concrete);
+}
+
+bool type_reference_resolver::plan_generated_union_copy_edges(const std::shared_ptr<aggregate>& agg) {
+    if (!agg || agg->is_template() || agg->is_imported()) return false;
+    auto wrapped = scalar_union_wrapper(agg, _unit.get_root_namespace());
+    if (!wrapped) return false;
+    const auto before = _union_copy_promotions;
+    // A generated wrapper copy copies the active payload from its own source form; the lexical
+    // context of the access is the generated function itself.
+    for (const auto& copy : ordinary_copy_constructors(*agg)) {
+        if (!copy->is_compiler_generated() || copy->is_deleted()) continue;
+        auto source = copy->copy_source_parameter();
+        if (!source) continue;
+        const auto declared = type::canonical(source->get_type());
+        if (!declared || !type::is_reference(declared)) continue;
+        check_union_payload_copy_contract(wrapped->get_struct_type(), type::is_const(declared->get_subtype()),
+                                          {}, copy, false);
+    }
+    for (const auto& assignment : agg->get_functions("__operator_aS_")) {
+        if (!assignment || !assignment->is_compiler_generated() || assignment->is_deleted()) continue;
+        check_union_payload_copy_contract(wrapped->get_struct_type(), true, {}, assignment, false);
+    }
+    return _union_copy_promotions != before;
+}
+
+void type_reference_resolver::synthesize_instantiated_memberwise_copy(aggregate& agg) {
+    if (agg.is_template() || agg.is_imported()) return;
+    const auto nested_children = agg.get_children();
+    for (const auto& child : nested_children) {
+        if (auto nested = std::dynamic_pointer_cast<aggregate>(child)) {
+            synthesize_instantiated_memberwise_copy(*nested);
+        }
+    }
+    auto agg_type = agg.get_struct_type();
+    if (!agg_type || !(agg.is_struct() || agg.is_class())) return;
+
+    // Member and base types are classified below: they must be fully declared first.
+    for (const auto& bs : agg.get_bases()) {
+        if (bs.base && bs.base->get_struct_type()) ensure_template_type_ready(bs.base->get_struct_type(), agg);
+    }
+    for (const auto& [name, var] : agg.variables()) {
+        if (name.rfind("__", 0) == 0 || !var || !var->get_type()) continue;
+        ensure_template_type_ready(var->get_type(), agg);
+    }
+
+    auto copies = ordinary_copy_constructors(agg);
+    for (const auto& declared : copies) {
+        if (declared->is_defaulted()) declared->set_copy_constructor(true);
+    }
+    if (copies.empty()) copies.push_back(nullptr);
+    for (const auto& existing : copies) {
+        if (existing && !existing->is_deleted() && !existing->is_memberwise_copy()
+            && (existing->is_defaulted() || (agg.is_class() && existing->is_compiler_generated()))) {
+            if (auto cls = find_subobject_class_without_copy(agg, _unit.get_root_namespace())) {
+                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                    agg.get_first_lexeme(),
+                    "Type '{}' cannot have a generated copy constructor: it contains class '{}' by value, "
+                    "which has no copy constructor; declare a defaulted copy constructor ('{}(other: const {}&) -> default;') "
+                    "or annotate it with @CopyConstructor",
+                    {agg.get_short_name(), cls->get_short_name(), cls->get_short_name(), cls->get_short_name()});
+            }
+        }
+        if (!aggregate_needs_memberwise_copy(agg, existing)) continue;
+
+        if (existing) {
+            // Upgrade in place: the instance already owns the declaration other code may reference.
+            bool declared_clause = false;
+            if (auto ast = existing->get_ast_function_decl()) declared_clause = ast->has_throws_clause;
+            existing->set_memberwise_copy(true);
+            existing->set_copy_constructor(true);
+            existing->set_analyses_copy_throws(true);
+            existing->set_copy_throws_declared(
+                declared_clause || existing->has_throws_spec() || existing->is_throws_spec_unknown());
+            existing->set_copy_source_form_flexible(agg.is_struct() && !existing->is_defaulted());
+            continue;
+        }
+
+        auto copy_ctor = constructor::make_shared(agg.shared_as<aggregate>());
+        copy_ctor->set_compiler_generated(true);
+        copy_ctor->set_copy_constructor(true);
+        copy_ctor->set_memberwise_copy(true);
+        copy_ctor->set_copy_throws_declared(false);
+        copy_ctor->set_analyses_copy_throws(true);
+        copy_ctor->set_copy_source_form_flexible(agg.is_struct());
+        copy_ctor->append_parameter("other", agg_type->get_const()->get_reference());
+        agg._constructors.push_back(copy_ctor);
+        agg._children.push_back(copy_ctor);
+        symbol_resolver symbols(*this, _context, _unit);
+        copy_ctor->accept(symbols);
+        aggregate_type_resolver declarations(*this, _context, _unit);
+        copy_ctor->accept(declarations);
+        signature_resolver signatures(*this, _context, _unit);
+        copy_ctor->accept(signatures);
+        copy_ctor->update_mangled_name();
+    }
+}
 
 std::string format_user_type(const std::shared_ptr<type>& t) {
     if (!t) return "<unknown>";
@@ -5660,15 +6206,11 @@ std::shared_ptr<expression> type_reference_resolver::adapt_reference_load_value(
             check_union_payload_copy_contract(st, type::is_const(type->get_subtype()),
                                               expr->first_lexeme());
         }
-        if (copy_constructor_requires_binding_checks(first_copy)
+        if (agg && copy_constructors_require_binding_checks(*agg)
             && !std::dynamic_pointer_cast<temporary_construction_expression>(expr)) {
             auto access_site = expr->parent<element>();
-            std::vector<std::shared_ptr<constructor>> copies;
-            for (const auto& ctor : agg->constructors()) {
-                if (ctor && agg->is_copy_constructor(*ctor)) copies.push_back(ctor);
-            }
             auto [selected, adapted] = get_best_matching_constructor(
-                copies, {expr}, true, expr->first_lexeme());
+                copy_constructors_of(*agg), {expr}, true, expr->first_lexeme());
             check_constructor_visibility(*selected, access_site ? *access_site : *expr);
             check_call_contract(*selected, expr->first_lexeme());
             copy_ctor = selected;

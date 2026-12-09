@@ -156,6 +156,8 @@ bool implementation_generator::emit_scalar_union_wrapper_copy(
 bool implementation_generator::emit_union_payload_copy(
     llvm::Value* dest, llvm::Value* source, const std::shared_ptr<type>& payload_type,
     bool source_const, llvm::Value* allow_empty_default_owner) {
+    // Same accumulation as the contract check: a const qualifier at any level makes the source const.
+    source_const = source_const || type::is_const(payload_type) || type::is_const(type::canonical(payload_type));
     auto bare = type::canonical(type::remove_const(type::canonical(payload_type)));
     if (type::is_owner(bare)) {
         emit_union_copy_failure();
@@ -220,21 +222,18 @@ bool implementation_generator::emit_union_payload_copy(
         if ((!wrapper_copy || wrapper_copy->is_compiler_generated())
             && emit_scalar_union_wrapper_copy(dest, source, agg, false, source_const)) return true;
 
+        // The copy was selected once by the type reference resolver, whenever a copy edge reached
+        // it: emission applies that plan and never ranks the candidates again.
+        const bool has_copy = !ordinary_copy_constructors(*agg).empty();
         std::shared_ptr<constructor> selected;
-        bool has_copy = false;
-        bool selected_const = true;
-        for (const auto& ctor : agg->constructors()) {
-            if (!ctor || !agg->is_copy_constructor(*ctor)) continue;
-            has_copy = true;
-            if (!ctor->copy_source_parameter()) continue;
-            auto param = type::canonical(ctor->copy_source_parameter()->get_type());
-            if (!type::is_reference(param)) continue;
-            const bool param_const = type::is_const(param->get_subtype());
-            if (source_const && !param_const) continue;
-            if (!selected || (selected_const && !param_const)) {
-                selected = ctor;
-                selected_const = param_const;
+        if (has_copy) {
+            const auto planned = _context->_union_payload_copy_plans.find(
+                std::make_pair(static_cast<const aggregate*>(agg.get()), source_const));
+            if (planned == _context->_union_payload_copy_plans.end()) {
+                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031), {},
+                    "No planned copy constructor for union payload '{}'", {st->to_string()});
             }
+            selected = planned->second.callee;
         }
         std::vector<std::shared_ptr<function>> access_stack;
         if (_current_function) access_stack.push_back(_current_function);
@@ -440,7 +439,8 @@ void implementation_generator::emit_value_copy_or_move(llvm::Value* dest, llvm::
                                                        bool named_result_assignment,
                                                        bool allow_move,
                                                        const std::shared_ptr<constructor>& selected_copy,
-                                                       bool source_const) {
+                                                       bool source_const,
+                                                       bool source_prvalue) {
     auto nt = type::remove_const(type::canonical(t));
     llvm::Type* struct_llvm = _context->get_llvm_type(nt);
     if (!struct_llvm || struct_llvm->isPointerTy()) {
@@ -531,8 +531,9 @@ void implementation_generator::emit_value_copy_or_move(llvm::Value* dest, llvm::
         && scalar_union_wrapper(agg, _unit.get_root_namespace())) {
         call_argument_cleanup_scope incoming(*this, src_is_tracked_temp && destroy_dest_first);
         if (src_is_tracked_temp && destroy_dest_first) incoming.track_storage(nt, src);
+        // A prvalue is transferred even when its type registers no cleanup (no destructor).
         if (!emit_scalar_union_wrapper_copy(dest, src, agg, destroy_dest_first, source_const,
-                                            src_is_tracked_temp)) {
+                                            src_is_tracked_temp || (allow_move && source_prvalue))) {
             throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F024), lexeme,
                 "Invalid union wrapper '{}'", {agg->get_fq_name()});
         }
@@ -619,7 +620,7 @@ void implementation_generator::emit_value_copy_or_move(llvm::Value* dest, llvm::
             auto* source = _builder->CreateInBoundsGEP(data_type, source_data, {_builder->getInt32(0), index});
             if (type::is_struct(element) || type::is_sized_array(element))
                 emit_value_copy_or_move(target, source, element, false, lexeme, copy_context, false, false,
-                                        nullptr, element_const);
+                                        selected_copy, element_const);
             else
                 _builder->CreateStore(_builder->CreateLoad(_context->get_llvm_type(element), source), target);
             _builder->CreateStore(_builder->CreateAdd(index, _builder->getInt32(1)), target_count);
@@ -1316,14 +1317,9 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
                         && find_union_by_struct_type(_unit.get_root_namespace(), union_st)
                         && type::is_reference(source_type)
                         && !std::dynamic_pointer_cast<temporary_construction_expression>(right)) {
-                        auto first_copy = agg->get_copy_constructor();
-                        if (copy_constructor_requires_binding_checks(first_copy)) {
-                            std::vector<std::shared_ptr<constructor>> copies;
-                            for (const auto& ctor : agg->constructors()) {
-                                if (ctor && agg->is_copy_constructor(*ctor)) copies.push_back(ctor);
-                            }
+                        if (copy_constructors_require_binding_checks(*agg)) {
                             auto [selected, adapted] = get_best_matching_constructor(
-                                copies, {right}, true, expr.first_lexeme());
+                                copy_constructors_of(*agg), {right}, true, expr.first_lexeme());
                             check_constructor_visibility(*selected, expr);
                             check_union_lifecycle_constructor_contract(*selected, expr.first_lexeme());
                             check_call_contract(*selected, expr.first_lexeme());
@@ -1458,13 +1454,9 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
                     check_union_payload_copy_contract(st_type,
                         type::is_const(source_type->get_subtype()), expr.first_lexeme());
                 }
-                if (copy_constructor_requires_binding_checks(first_copy)) {
-                    std::vector<std::shared_ptr<constructor>> copies;
-                    for (const auto& ctor : owner->constructors()) {
-                        if (ctor && owner->is_copy_constructor(*ctor)) copies.push_back(ctor);
-                    }
+                if (copy_constructors_require_binding_checks(*owner)) {
                     auto [selected, adapted] = get_best_matching_constructor(
-                        copies, {right}, true, expr.first_lexeme());
+                        copy_constructors_of(*owner), {right}, true, expr.first_lexeme());
                     check_constructor_visibility(*selected, expr);
                     check_call_contract(*selected, expr.first_lexeme());
                     expr.set_copy_constructor(selected);
@@ -1645,7 +1637,8 @@ void implementation_generator::visit_simple_assignation_expression(simple_assign
             expr.right()->accept(*this);
             _sret_destination = saved_sret;
             auto* source = _value;
-            const bool move = source_drain || !source_reference || is_expression_temporary(source);
+            const bool move = source_drain || !source_reference || is_expression_temporary(source)
+                || is_struct_prvalue_expression(expr.right());
             if (!move && value_type_is_move_only(source_struct)) {
                 throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
                     expr.first_lexeme(), "Union '{}' is not copyable: owned payloads require a drain",
@@ -1806,7 +1799,8 @@ void implementation_generator::visit_simple_assignation_expression(simple_assign
         auto alt_struct = std::dynamic_pointer_cast<struct_type>(type::canonical(alt_type));
         std::shared_ptr<union_type_def> temporary_union;
         if (alt_struct && !alt_struct->get_struct() && !source_const
-            && !expr.has_operator_overload() && is_expression_temporary(source)) {
+            && !expr.has_operator_overload()
+            && (is_expression_temporary(source) || is_struct_prvalue_expression(expr.right()))) {
             temporary_union = find_union_by_struct_type(_unit.get_root_namespace(), alt_struct);
             if (!temporary_union) {
                 throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F024), {},
@@ -2182,7 +2176,8 @@ void implementation_generator::visit_simple_assignation_expression(simple_assign
                 && type::is_const(source_type->get_subtype());
             emit_value_copy_or_move(left, right, target_type, /*destroy_dest_first=*/true,
                                     expr.first_lexeme(), "assignment",
-                                    named_result_assignment, true, expr.get_copy_constructor(), source_const);
+                                    named_result_assignment, true, expr.get_copy_constructor(), source_const,
+                                    is_struct_prvalue_expression(expr.right()));
             publish_expression_result(expr, destination);
             return;
         }

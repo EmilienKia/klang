@@ -989,6 +989,21 @@ A struct may contain fields of struct type → composition.
 
 Calls via a `Base&` reference always invoke the `Base` implementation, regardless of the dynamic type.
 
+### 11.10 Copy Construction
+
+- An implicitly copyable struct has one generated copy source form: `const T&` when every
+  subobject supports it, otherwise `T&` when every subobject supports mutable-source copying.
+- Generated copies select each base/member/array-element copy with ordinary overload ranking,
+  visibility and friendship. Declaration order does not affect selection.
+- Mutable references may bind to const references, never the reverse; an exact mutable copy
+  beats a mutable-to-const conversion. Explicitly defaulted overloads retain their source form.
+- Eligible member-constructor templates participate deterministically, without an earlier explicit
+  instantiation. Only the selected specialization's body is instantiated.
+- A class requires a dedicated copy declaration, `-> default`, or `@CopyConstructor`.
+  A member-constructor template alone never opts a class into copying.
+
+See [constructors.md §7](structs/constructors.md#implicit-copy-constructor).
+
 ---
 
 ## 12. Classes (`class`)
@@ -1441,7 +1456,9 @@ member assignment may activate a new alternative. Copying a live payload must
 respect its copy constructor's checked-exception contract. A `const`
 alternative is copied from a const source even in a mutable union. Copy
 contract checking considers potentially active alternatives, while the
-runtime copy dispatches only to the active payload.
+runtime copy dispatches only to the active payload. Payload copies use ordinary
+overload ranking independently of prior template instantiations, preserving const
+qualification through array elements.
 Extracting an owner alternative by value moves it and nulls its source slot
 without changing the active discriminant. A const union or const alternative
 cannot be consumed; a mutable owner slot may own a const pointee. Reference
@@ -1839,6 +1856,10 @@ p : Pair<int>;
 result : int = max<int>(x, y);
 arr : FixedArray<float, 10>;
 ```
+
+Inside an aggregate specialization, the unqualified primary-template name used
+as a type denotes that specialization: `const Cell&` inside `Cell<int>` means
+`const Cell<int>&`, including in a dedicated copy-constructor declaration.
 
 #### Function Template Argument Deduction
 Function templates support automated deduction of type and value arguments from call-site
@@ -2299,7 +2320,8 @@ adoption and FFI interop.
 A constructor may declare a `throws` clause and is checked like any other call (see
 [constructors.md §9](structs/constructors.md#9-throws-clause-on-constructors)). The
 compiler-generated memberwise copy constructor and the generated copy assignment inherit the
-contracts of the copy constructors they call (see
+contracts of the copy constructors selected for their actual source qualification; unselected
+overloads contribute no exceptions (see
 [constructors.md §7](structs/constructors.md#implicit-copy-constructor)).
 
 ### 27.6 Stack Unwinding and Cleanup

@@ -379,6 +379,7 @@ is unchanged.
 Constructor = {
   "visibility"           : Visibility,
   ?"is_copy_constructor" : bool,
+  ?"is_member_template_instance" : bool, -- absent means false
   ?"is_defaulted"        : bool,
   ?"is_deleted"          : bool,
   ?"is_private"          : bool,   -- private deleted constructor metadata; absent means false
@@ -391,6 +392,17 @@ Constructor = {
   ?"doc"                 : DocFunction
 }
 ```
+
+`is_member_template_instance` records a concrete member-constructor template's
+origin, independently of copy shape. Emit `true` for such a specialization;
+omit false. An imported copy-shaped instance remains callable explicitly but
+does not opt its class into implicit copying. Ordinary constructors declared in
+an aggregate template do not acquire this flag from their enclosing specialization.
+Preserve the flag on re-export and do not remove the concrete constructor record.
+JSON and CBOR use the same boolean; reject non-boolean values.
+Legacy absence retains the old interpretation. Older readers ignore the field,
+so reliable cross-module class copy gating requires regenerated providers and an
+updated importer. Schema version `0.1` is unchanged.
 
 Updated producers include `throws_spec` for concrete constructors with resolved
 contracts, including the inferred contract of a compiler-generated memberwise copy

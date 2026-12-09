@@ -19,6 +19,7 @@
 #include "model.hpp"
 #include "context.hpp"
 #include "documentation.hpp"
+#include "imported.hpp"
 #include "expressions.hpp"
 #include "model_visitor.hpp"
 #include "mangler.hpp"
@@ -1523,9 +1524,17 @@ size_t constructor::argument_parameter_offset(size_t argument_count) const {
         && owner && owner->is_copy_constructor(*this) ? 1 : 0;
 }
 
+bool constructor::is_member_template_instance() const {
+    if (auto imported = dynamic_cast<const imported_constructor*>(this))
+        return imported->get_kdi_constructor() && imported->get_kdi_constructor()->is_member_template_instance;
+    return is_instantiation() && has_tpl_args();
+}
+
+// An instance of a member-template constructor never makes its owner copyable:
+// only a dedicated copy declaration does.
 std::shared_ptr<constructor> aggregate::get_copy_constructor() const {
     for (auto& ctor : _constructors)
-        if (ctor && is_copy_constructor(*ctor)) return ctor;
+        if (ctor && !ctor->is_member_template_instance() && is_copy_constructor(*ctor)) return ctor;
     return nullptr;
 }
 

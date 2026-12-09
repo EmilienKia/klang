@@ -458,6 +458,149 @@ TEST_CASE("Non-static inner constructors bind parents independently of overload 
     CHECK(run() == 336);
 }
 
+TEST_CASE("Non-static inner member-template copy recipes bind their parent whatever their order",
+          "[gen][nested][inner][copy][ranked-copy]") {
+    auto jit = gen_jit(R"K(
+        module gen_nested_structs_recipe_probe;
+        tpl : int = 0;
+        ded : int = 0;
+        struct Host {
+            marker : int = 7;
+            struct RecipeLast {
+                value : int;
+                RecipeLast() : value(1) {}
+                RecipeLast(other : const RecipeLast&) : value(other.value + marker) { ++ded; }
+                template<typename U> RecipeLast(other : U&) : value(2) { ++tpl; }
+            }
+            struct RecipeFirst {
+                value : int;
+                RecipeFirst() : value(1) {}
+                template<typename U> RecipeFirst(other : U&) : value(2) { ++tpl; }
+                RecipeFirst(other : const RecipeFirst&) : value(other.value + marker) { ++ded; }
+            }
+            last() : int {
+                tpl = 0; ded = 0;
+                a : RecipeLast;
+                ro : const RecipeLast& = a;
+                p : RecipeLast! = new RecipeLast(a);
+                q : RecipeLast! = new RecipeLast(ro);
+                result : int = tpl * 100 + ded + p.value * 1000 + q.value * 10000;
+                delete p;
+                delete q;
+                return result;
+            }
+            first() : int {
+                tpl = 0; ded = 0;
+                a : RecipeFirst;
+                ro : const RecipeFirst& = a;
+                p : RecipeFirst! = new RecipeFirst(a);
+                q : RecipeFirst! = new RecipeFirst(ro);
+                result : int = tpl * 100 + ded + p.value * 1000 + q.value * 10000;
+                delete p;
+                delete q;
+                return result;
+            }
+        }
+        last() : int { host : Host; return host.last(); }
+        first() : int { host : Host; return host.first(); }
+    )K");
+    REQUIRE(jit);
+    auto last = jit->lookup_symbol<int(*)()>("last");
+    auto first = jit->lookup_symbol<int(*)()>("first");
+    REQUIRE(last);
+    REQUIRE(first);
+    // The mutable source selects the generic recipe, the const source the dedicated copy.
+    CHECK(last() == 101 + 2 * 1000 + 8 * 10000);
+    CHECK(first() == 101 + 2 * 1000 + 8 * 10000);
+}
+
+TEST_CASE("Non-static inner generated copies rank their leaf copies and keep the parent",
+          "[gen][nested][inner][copy][ranked-copy]") {
+    auto jit = gen_jit(R"K(
+        module gen_nested_structs_ranked_leaf;
+        mutableCopies : int = 0;
+        recipes : int = 0;
+        struct Leaf {
+            n : int;
+            Leaf() { n = 1; }
+            Leaf(other : const Leaf&) -> delete;
+            Leaf(other : Leaf&) { ++mutableCopies; n = other.n + 100; }
+            ~Leaf() {}
+        }
+        struct RecipeLeaf {
+            n : int;
+            RecipeLeaf() { n = 1; }
+            RecipeLeaf(other : const RecipeLeaf&) -> delete;
+            template<typename U> RecipeLeaf(other : U&) { ++recipes; n = 2; }
+            ~RecipeLeaf() {}
+        }
+        struct Host {
+            marker : int = 7;
+            struct Pair {
+                leaf : Leaf;
+                Pair() {}
+                read() : int { return leaf.n + marker; }
+            }
+            struct RecipePair {
+                leaf : RecipeLeaf;
+                RecipePair() {}
+                read() : int { return leaf.n + marker; }
+            }
+            plain() : int {
+                mutableCopies = 0;
+                a : Pair;
+                b : Pair = a;
+                return mutableCopies * 1000 + b.read();
+            }
+            recipe() : int {
+                recipes = 0;
+                a : RecipePair;
+                b : RecipePair = a;
+                return recipes * 1000 + b.read();
+            }
+        }
+        plain() : int { host : Host; return host.plain(); }
+        recipe() : int { host : Host; return host.recipe(); }
+    )K");
+    REQUIRE(jit);
+    auto plain = jit->lookup_symbol<int(*)()>("plain");
+    auto recipe = jit->lookup_symbol<int(*)()>("recipe");
+    REQUIRE(plain);
+    REQUIRE(recipe);
+    // The deleted const leaf copy leaves the mutable-source form, whose leaf still reads the parent.
+    CHECK(plain() == 1000 + 101 + 7);
+    CHECK(recipe() == 1000 + 2 + 7);
+}
+
+TEST_CASE("Non-static inner copy recipes with an empty pack tail keep their parent",
+          "[gen][nested][inner][copy][ranked-copy]") {
+    auto jit = gen_jit(R"K(
+        module gen_nested_structs_pack_tail;
+        tpl : int = 0;
+        struct Host {
+            marker : int = 7;
+            struct Packed {
+                n : int;
+                Packed() { n = 1; }
+                template<typename U, typename... Ts> Packed(first : U&, Ts... rest) { ++tpl; n = marker + 100; }
+            }
+            run() : int {
+                tpl = 0;
+                a : Packed;
+                p : Packed! = new Packed(a);
+                result : int = tpl * 1000 + p.n;
+                delete p;
+                return result;
+            }
+        }
+        run() : int { host : Host; return host.run(); }
+    )K");
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run);
+    CHECK(run() == 1107);
+}
+
 TEST_CASE("Non-static inner struct: memberwise copy support does not break plain construction",
           "[gen][nested][inner][copy]") {
     auto jit = gen_jit(R"SRC(

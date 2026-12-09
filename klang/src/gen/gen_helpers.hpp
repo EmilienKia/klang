@@ -1059,6 +1059,43 @@ enum class member_copy_kind {
 
 inline bool aggregate_needs_memberwise_copy(const aggregate& st, const std::shared_ptr<constructor>& copy);
 
+/** Every ordinary (non member-template) copy overload of @p agg, in declaration order. */
+inline std::vector<std::shared_ptr<constructor>> ordinary_copy_constructors(const aggregate& agg) {
+    std::vector<std::shared_ptr<constructor>> copies;
+    for (const auto& ctor : agg.constructors()) {
+        if (ctor && !ctor->is_member_template_instance() && agg.is_copy_constructor(*ctor))
+            copies.push_back(ctor);
+    }
+    return copies;
+}
+
+/**
+ * The member-template copy candidates that compete with the ordinary copies of @p agg: the
+ * recipes callable with one argument, and the specializations a provider materialized (an
+ * imported specialization stands for the provider's recipe). Shared by every copy selection,
+ * so a direct copy and a generated sub-object copy rank the same set.
+ */
+inline std::vector<std::shared_ptr<constructor>> copy_recipe_candidates(const aggregate& agg) {
+    std::vector<std::shared_ptr<constructor>> recipes;
+    for (const auto& declaration : agg.constructors()) {
+        if (!declaration) continue;
+        if (declaration->is_template()) {
+            const auto& params = declaration->parameters();
+            const size_t first = declaration->has_parent_parameter() ? 1 : 0;
+            bool callable = params.size() > first;
+            // A trailing pack can expand to nothing, like a defaulted parameter.
+            for (size_t i = first + 1; callable && i < params.size(); ++i)
+                callable = params[i]->has_default_expr() || params[i]->is_pack_expansion();
+            if (callable) recipes.push_back(declaration);
+        } else if (declaration->is_member_template_instance()
+                   && std::dynamic_pointer_cast<imported_constructor>(declaration)
+                   && agg.is_copy_constructor(*declaration)) {
+            recipes.push_back(declaration);
+        }
+    }
+    return recipes;
+}
+
 inline bool aggregate_needs_memberwise_copy(const aggregate& st) {
     return aggregate_needs_memberwise_copy(st, st.get_copy_constructor());
 }
@@ -1080,12 +1117,26 @@ inline member_copy_kind member_copy_kind_of(const std::shared_ptr<type>& t) {
     if (!st_type) return member_copy_kind::plain;
     auto agg = st_type->get_struct();
     if (!agg) return member_copy_kind::blocked; // unions are handled by their own lifecycle
-    if (agg->is_class() && !agg->get_copy_constructor() && !is_implicit_root_object(*agg)) {
+    const auto copies = ordinary_copy_constructors(*agg);
+    if (agg->is_class() && copies.empty() && !is_implicit_root_object(*agg)) {
         return member_copy_kind::blocked;
     }
-    if (auto copy = agg->get_copy_constructor()) {
-        if (copy->is_deleted()) return member_copy_kind::blocked;
-        if (!copy->is_compiler_generated() || copy->is_memberwise_copy()) return member_copy_kind::constructed;
+    // A member-template recipe may accept a source that the ordinary copies delete or bypass:
+    // the selection decides, so neither an all-deleted set nor a trivial bytewise fallback
+    // may classify the sub-object before the recipe competes.
+    if (!copies.empty() && !copy_recipe_candidates(*agg).empty()) return member_copy_kind::constructed;
+    if (!copies.empty()) {
+        // Every overload explicitly deleted: nothing can copy it. A generated copy that
+        // turned out unavailable stays a copied sub-object, so that unavailability
+        // propagates to its container instead of being copied bytewise.
+        // Otherwise the leaf selection of each generated copy decides which overload applies.
+        if (std::all_of(copies.begin(), copies.end(), [](const auto& c) {
+                return c->is_deleted() && c->get_copy_unavailable_reason().empty(); }))
+            return member_copy_kind::blocked;
+        if (std::any_of(copies.begin(), copies.end(), [](const auto& c) {
+                return (!c->is_deleted() && (!c->is_compiler_generated() || c->is_memberwise_copy()))
+                    || !c->get_copy_unavailable_reason().empty(); }))
+            return member_copy_kind::constructed;
     }
     if (aggregate_needs_memberwise_copy(*agg)) return member_copy_kind::constructed;
     return aggregate_type_has_resource_field(nt) ? member_copy_kind::blocked : member_copy_kind::plain;
@@ -1124,7 +1175,8 @@ inline bool aggregate_needs_memberwise_copy(const aggregate& st, const std::shar
 
 /** One base or member sub-object visited, in order, by a generated memberwise copy constructor. */
 struct memberwise_copy_step {
-    std::string field;                 ///< sub-object name in the LLVM struct type
+    generated_copy_step_key key;       ///< identity: base ordinal or member definition
+    std::string field;                 ///< sub-object name in the LLVM struct type (layout label only)
     std::shared_ptr<type> value_type;  ///< canonical type without top-level const, arrays kept
     bool const_member = false;         ///< const member or const type: copied from a const source
     bool construct = false;            ///< copied by its own copy constructor, else only cleanup-tracked
@@ -1138,7 +1190,7 @@ inline std::shared_ptr<aggregate> memberwise_copy_leaf(std::shared_ptr<type> val
     }
     auto member_type = std::dynamic_pointer_cast<struct_type>(value_type);
     auto agg = member_type ? member_type->get_struct() : nullptr;
-    return agg && agg->get_copy_constructor() ? agg : nullptr;
+    return agg && !ordinary_copy_constructors(*agg).empty() ? agg : nullptr;
 }
 
 /**
@@ -1148,29 +1200,43 @@ inline std::shared_ptr<aggregate> memberwise_copy_leaf(std::shared_ptr<type> val
  */
 inline std::vector<memberwise_copy_step> memberwise_copy_steps(const aggregate& st) {
     std::vector<memberwise_copy_step> steps;
-    auto add_step = [&](const std::string& field, const std::shared_ptr<type>& field_type, bool readonly) {
+    // A const member, a const type or a const array element at any depth reads its source as const.
+    auto const_through_arrays = [](std::shared_ptr<type> t) {
+        const auto is_const_type = [](const std::shared_ptr<type>& x) {
+            return type::is_const(x) || type::is_const(type::canonical(x));
+        };
+        bool readonly = is_const_type(t);
+        t = type::canonical(type::remove_const(t));
+        while (auto array = std::dynamic_pointer_cast<sized_array_type>(t)) {
+            readonly = readonly || is_const_type(array->get_subtype());
+            t = type::canonical(type::remove_const(array->get_subtype()));
+        }
+        return readonly;
+    };
+    auto add_step = [&](const generated_copy_step_key& id, const std::string& field,
+                        const std::shared_ptr<type>& field_type, bool readonly) {
         if (!st.get_struct_type() || !st.get_struct_type()->get_member(field)) return;
         const auto kind = member_copy_kind_of(field_type);
         const auto bare_type = type::canonical(type::remove_const(field_type));
         // Plain bytes are already copied, but their cleanup must start at the ordered step.
         if (kind == member_copy_kind::plain && value_type_needs_cleanup(bare_type)) {
-            steps.push_back({field, bare_type, false, false});
+            steps.push_back({id, field, bare_type, false, false});
             return;
         }
         if (kind != member_copy_kind::constructed || !memberwise_copy_leaf(field_type)) return;
-        steps.push_back({field, bare_type,
-                         readonly || type::is_const(field_type) || type::is_const(type::canonical(field_type)),
-                         true});
+        steps.push_back({id, field, bare_type, readonly || const_through_arrays(field_type), true});
     };
+    size_t base_ordinal = 0;
     for (const auto& bs : st.get_bases()) {
+        const auto id = generated_copy_step_key::of_base(base_ordinal++);
         if (bs.base && bs.base->get_struct_type()) {
-            add_step("__base_" + bs.sanitised_name() + "__", bs.base->get_struct_type(), false);
+            add_step(id, "__base_" + bs.sanitised_name() + "__", bs.base->get_struct_type(), false);
         }
     }
     for (const auto& entry : st.variables()) {
         auto mv = std::dynamic_pointer_cast<member_variable_definition>(entry.second);
         if (!mv || entry.first.rfind("__", 0) == 0) continue;
-        add_step(entry.first, mv->get_type(), mv->is_const());
+        add_step(generated_copy_step_key::of_member(mv.get()), entry.first, mv->get_type(), mv->is_const());
     }
     return steps;
 }
@@ -1637,15 +1703,48 @@ inline bool copy_constructor_requires_binding_checks(const std::shared_ptr<const
         || (owner && owner->is_class());
 }
 
+/**
+ * True when any ordinary copy overload of @p agg must be ranked at a copy site. A generic
+ * member constructor recipe also competes there, so a bytewise copy cannot bypass it.
+ */
+inline bool copy_constructors_require_binding_checks(const aggregate& agg) {
+    const auto copies = ordinary_copy_constructors(agg);
+    for (const auto& copy : copies) {
+        if (copy_constructor_requires_binding_checks(copy)) return true;
+    }
+    return !copies.empty() && !copy_recipe_candidates(agg).empty();
+}
+
 // Copy-initialising an aggregate from an lvalue of its own type chooses among its
 // copy constructors only: a converting overload such as `C(base : Base&)` must
 // never outrank `C(other : const C&)` because of a cheaper upcast weight.
+// Member-template instances are not part of this set: the selection adds the
+// member-template recipes itself, so the outcome never depends on which
+// specializations an earlier expression happened to create.
 inline std::vector<std::shared_ptr<constructor>> copy_constructors_of(const aggregate& agg) {
-    std::vector<std::shared_ptr<constructor>> copies;
-    for (const auto& ctor : agg.constructors()) {
-        if (ctor && agg.is_copy_constructor(*ctor)) copies.push_back(ctor);
+    return ordinary_copy_constructors(agg);
+}
+
+/**
+ * The ordinary copy constructor a generated copy assignment applies: the one whose
+ * source constness matches the assignment's `other` parameter, else the first copy.
+ */
+inline std::shared_ptr<constructor> generated_assignment_copy_source(const aggregate& agg,
+                                                                      const function& assignment) {
+    bool source_const = true;
+    if (!assignment.parameters().empty()) {
+        const auto source_type = type::canonical(assignment.parameters().back()->get_type());
+        if (source_type && type::is_reference(source_type))
+            source_const = type::is_const(source_type->get_subtype());
     }
-    return copies;
+    for (const auto& copy : ordinary_copy_constructors(agg)) {
+        auto source = copy->copy_source_parameter();
+        if (!source) continue;
+        const auto declared = type::canonical(source->get_type());
+        if (declared && type::is_reference(declared)
+            && type::is_const(declared->get_subtype()) == source_const) return copy;
+    }
+    return agg.get_copy_constructor();
 }
 
 // Only one union leaf and otherwise trivial scalar fields can be copied without
@@ -1693,6 +1792,20 @@ inline std::shared_ptr<union_type_def> scalar_union_wrapper(
         return finish(result);
     };
     return classify(agg, false);
+}
+
+/**
+ * True when @p expr produces a struct prvalue: a constructed temporary or a call returning
+ * the struct by value. Such a source is moved or elided into its destination whether or not
+ * its type registers a cleanup, so no copy constructor ever runs for it.
+ */
+inline bool is_struct_prvalue_expression(const std::shared_ptr<expression>& expr) {
+    if (!expr) return false;
+    if (std::dynamic_pointer_cast<temporary_construction_expression>(expr)) return true;
+    if (!std::dynamic_pointer_cast<function_invocation_expression>(expr)
+        && !std::dynamic_pointer_cast<callable_invocation_expression>(expr)) return false;
+    const auto type = expr->get_type();
+    return type && !type::is_reference(type) && !type::is_drain(type);
 }
 
 /**

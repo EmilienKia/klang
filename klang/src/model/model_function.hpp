@@ -677,6 +677,12 @@ protected:
     bool _copy_throws_analysed = false;
     bool _analysing_copy_throws = false;
 
+    // Implicit struct copy whose source form (const or mutable) is chosen from
+    // its subobjects; an explicit declaration keeps the form it was written with.
+    bool _copy_source_form_flexible = false;
+    // Why a generated copy had to be deleted (diagnostic advice).
+    std::string _copy_unavailable_reason;
+
     constructor(std::shared_ptr<aggregate> parent) :
         function(parent) {}
 
@@ -730,6 +736,14 @@ public:
     void set_copy_throws_analysed(bool v) { _copy_throws_analysed = v; }
     bool is_analysing_copy_throws() const { return _analysing_copy_throws; }
     void set_analysing_copy_throws(bool v) { _analysing_copy_throws = v; }
+
+    bool is_copy_source_form_flexible() const { return _copy_source_form_flexible; }
+    void set_copy_source_form_flexible(bool v) { _copy_source_form_flexible = v; }
+    const std::string& get_copy_unavailable_reason() const { return _copy_unavailable_reason; }
+    void set_copy_unavailable_reason(std::string reason) { _copy_unavailable_reason = std::move(reason); }
+
+    /** True for an instance of a member-template constructor (never an ordinary copy). */
+    bool is_member_template_instance() const;
 };
 
 class destructor : public function {

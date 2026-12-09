@@ -612,6 +612,7 @@ static json to_json(const kdi_constructor& c) {
         {"llvm_def",            c.llvm_def},
     };
     if (c.is_private) j["is_private"] = true;
+    if (c.is_member_template_instance) j["is_member_template_instance"] = true;
     if (c.throws_spec) {
         json ts = json::array();
         for (const auto& t : *c.throws_spec) ts.push_back(to_json(t));
@@ -627,6 +628,7 @@ static kdi_constructor from_json_constructor(const json& j) {
     c.is_defaulted        = j.value("is_defaulted", false);
     c.is_deleted          = j.value("is_deleted", false);
     c.is_private          = j.value("is_private", false);
+    c.is_member_template_instance = j.value("is_member_template_instance", false);
     c.params              = params_from_json(j.value("params", json::array()));
     c.mangled_name        = j.value("mangled_name", "");
     c.mangled_name_c2     = j.value("mangled_name_c2", "");

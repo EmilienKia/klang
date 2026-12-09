@@ -1330,3 +1330,208 @@ TEST_CASE("imported covariant twins dispatch to their own body and return their 
     INFO(result.err);
     CHECK(result.exit_code == 42);
 }
+
+TEST_CASE("imported ranked leaf copies follow the provider's selected source form",
+          "[import][kdi][copy][ranked-copy][template][e2e][regression]") {
+    // The const leaf copy is deleted: every generated copy over it takes the mutable source form,
+    // for the provider's concrete aggregate, an imported template instance and a local holder.
+    auto result = build_exec_with_lib(R"K(
+        module ranked_copy_provider;
+        public:
+        struct Leaf {
+            n : int;
+            Leaf() { n = 1; }
+            Leaf(other : const Leaf&) -> delete;
+            Leaf(other : Leaf&) { n = other.n + 100; }
+            ~Leaf() {}
+        }
+        struct Outer { leaf : Leaf; Outer() {} }
+        template<typename T> struct Box { leaf : Leaf; v : T; Box() {} }
+    )K", R"K(
+        module ranked_copy_consumer;
+        import ranked_copy_provider;
+        struct Local { leaf : ranked_copy_provider::Leaf; Local() {} }
+        struct BoxHolder { b : ranked_copy_provider::Box<int>; BoxHolder() {} }
+        main() : int {
+            o : ranked_copy_provider::Outer;
+            co : ranked_copy_provider::Outer = o;
+            if (co.leaf.n != 101) return 1;
+            b : ranked_copy_provider::Box<int>;
+            cb : ranked_copy_provider::Box<int> = b;
+            if (cb.leaf.n != 101) return 2;
+            l : Local;
+            cl : Local = l;
+            if (cl.leaf.n != 101) return 3;
+            h : BoxHolder;
+            ch : BoxHolder = h;
+            if (ch.b.leaf.n != 101) return 4;
+            return 42;
+        }
+    )K");
+    INFO(result.out);
+    INFO(result.err);
+    CHECK(result.exit_code == 42);
+}
+
+TEST_CASE("imported inner generated copies keep their ranked leaf and the enclosing instance",
+          "[import][kdi][nested][inner][copy][ranked-copy][e2e][regression]") {
+    auto result = build_exec_with_lib(R"K(
+        module ranked_inner_provider;
+        public:
+        struct Leaf {
+            n : int;
+            Leaf() { n = 1; }
+            Leaf(other : const Leaf&) -> delete;
+            Leaf(other : Leaf&) { n = other.n + 100; }
+            ~Leaf() {}
+        }
+        struct Host {
+            marker : int = 7;
+            struct Pair {
+                leaf : Leaf;
+                Pair() {}
+                read() : int { return leaf.n + marker; }
+            }
+            make() : Pair! { return new Pair(); }
+        }
+    )K", R"K(
+        module ranked_inner_consumer;
+        import ranked_inner_provider;
+        main() : int {
+            host : ranked_inner_provider::Host;
+            source : ranked_inner_provider::Host::Pair! = host.make();
+            copied : ranked_inner_provider::Host::Pair = *source;
+            result : int = copied.read();
+            delete source;
+            if (result != 108) return 1;
+            return 42;
+        }
+    )K");
+    INFO(result.out);
+    INFO(result.err);
+    CHECK(result.exit_code == 42);
+}
+
+TEST_CASE("imported template union payload copies select the ranked constructor whether or not it was materialized",
+          "[import][kdi][union][copy][ranked-copy][template][e2e][regression]") {
+    // Either the provider exports the Payload<int> specialization or the consumer instantiates it
+    // from the template; the union copies must be ready and ranked identically in both cases.
+    auto run = [](bool provider_materializes) {
+        const std::string provider = std::string(R"K(
+            module ranked_union_provider;
+            public:
+            template<typename T>
+            struct Payload {
+                n : T;
+                Payload() { n = 1; }
+                Payload(other : const Payload<T>&) { n = 10 + other.n; }
+                template<typename U> Payload(other : U&) { n = 3; }
+            }
+            idle() : int { return 0; }
+        )K") + (provider_materializes ? R"K(
+            materialize() : int {
+                d : Payload<int>;
+                q : Payload<int>! = new Payload<int>(d);
+                r : int = q.n;
+                delete q;
+                return r;
+            }
+        )K" : "");
+        return build_exec_with_lib(provider, R"K(
+            module ranked_union_consumer;
+            import ranked_union_provider;
+            union Slot { empty : byte; value : ranked_union_provider::Payload<int>; }
+            main() : int {
+                s : ranked_union_provider::Payload<int>;
+                a : Slot(s);
+                b : Slot = a;
+                if (b.value.n != 3) return 1;
+                ro : const Slot& = a;
+                c : Slot = ro;
+                if (c.value.n != 13) return 2;
+                return 42;
+            }
+        )K");
+    };
+    for (const bool materializes : {false, true}) {
+        INFO("provider materializes the specialization: " << materializes);
+        auto result = run(materializes);
+        INFO(result.out);
+        INFO(result.err);
+        CHECK(result.exit_code == 42);
+    }
+}
+
+TEST_CASE("imported member-template copies keep explicit construction and ranking",
+          "[import][kdi][constructor][copy][class-copy][ranked-copy][e2e][regression]") {
+    // The provider materializes copy-shaped specializations: they are exported as instances,
+    // so a consumer can call them explicitly without them becoming dedicated copies.
+    auto result = build_exec_with_lib(R"K(
+        module ranked_generic_provider;
+        public:
+        class Gen {
+        public:
+            n : int;
+            Gen() { n = 1; }
+            template<typename U> Gen(other : U&) { n = 2; }
+        }
+        class Dedicated {
+        public:
+            n : int;
+            Dedicated() { n = 1; }
+            Dedicated(other : const Dedicated&) { n = 10 + other.n; }
+            template<typename U> Dedicated(other : U&) { n = 3; }
+        }
+        probe() : int {
+            a : Gen;
+            p : Gen! = new Gen(a);
+            d : Dedicated;
+            q : Dedicated! = new Dedicated(d);
+            r : int = p.n + q.n;
+            delete p;
+            delete q;
+            return r;
+        }
+        localcopy() : int {
+            d : Dedicated;
+            b : Dedicated = d;
+            return b.n;
+        }
+    )K", R"K(
+        module ranked_generic_consumer;
+        import ranked_generic_provider;
+        struct MutableHolder {
+            leaf : ranked_generic_provider::Dedicated;
+            MutableHolder() {}
+            MutableHolder(other : MutableHolder&) -> default;
+        }
+        main() : int {
+            a : ranked_generic_provider::Gen;
+            p : ranked_generic_provider::Gen! = new ranked_generic_provider::Gen(a);
+            if (p.n != 2) return 1;
+            delete p;
+
+            d : ranked_generic_provider::Dedicated;
+            q : ranked_generic_provider::Dedicated! = new ranked_generic_provider::Dedicated(d);
+            if (q.n != 3) return 2;
+            delete q;
+
+            c : const ranked_generic_provider::Dedicated = d;
+            q2 : ranked_generic_provider::Dedicated! = new ranked_generic_provider::Dedicated(c);
+            if (q2.n != 13) return 3;
+            delete q2;
+
+            b : ranked_generic_provider::Dedicated = d;
+            if (b.n != ranked_generic_provider::localcopy()) return 4;
+            if (ranked_generic_provider::probe() != 5) return 5;
+            // The generated leaf copy ranks the imported generic like the direct copy does.
+            holder : MutableHolder;
+            copied : MutableHolder = holder;
+            if (copied.leaf.n != 3) return 6;
+            return 42;
+        }
+    )K");
+    INFO(result.out);
+    INFO(result.err);
+    CHECK(result.exit_code == 42);
+}

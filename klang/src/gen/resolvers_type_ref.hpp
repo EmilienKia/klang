@@ -21,7 +21,10 @@
 
 #include "resolvers_common.hpp"
 
+#include <functional>
+#include <map>
 #include <unordered_map>
+#include <unordered_set>
 #include <tuple>
 
 namespace k::model::gen {
@@ -571,9 +574,18 @@ protected:
                                     const lex::opt_any_lexeme& lexeme);
     void check_union_lifecycle_constructor_contract(
         const constructor& ctor, const lex::opt_any_lexeme& lexeme);
+    /**
+     * Visit every payload copy a union copy of @p payload applies, from a source of the given
+     * constness (accumulated through every array, alternative and const qualifier). A reachable
+     * copy is promoted, and its exception contract enforced unless @p enforce_contract is false,
+     * only when the best candidate is accessible from @p access_context (default: the function
+     * being resolved). Inaccessible or deleted candidates keep the runtime failure policy.
+     */
     void check_union_payload_copy_contract(
         const std::shared_ptr<type>& payload, bool source_const,
-        const lex::opt_any_lexeme& lexeme);
+        const lex::opt_any_lexeme& lexeme,
+        const std::shared_ptr<function>& access_context = nullptr,
+        bool enforce_contract = true);
 
     void visit_unit(unit&) override;
 
@@ -876,6 +888,101 @@ protected:
         const std::vector<template_argument>& deduced_args,
         const std::string& key);
 
+    /** Deduction data of a detached member-template constructor signature. */
+    struct constructor_probe_info {
+        std::shared_ptr<constructor> recipe;
+        std::shared_ptr<aggregate> owner;
+        tpl_info* ti = nullptr;
+        std::vector<template_argument> deduced_args;
+        std::string key;
+    };
+    std::unordered_map<const constructor*, constructor_probe_info> _constructor_probes;
+    std::map<std::pair<const constructor*, std::string>, std::shared_ptr<constructor>> _constructor_probe_cache;
+
+    /**
+     * Detached signature of a member-template constructor for one deduction key:
+     * neither registered in its owner, nor cached, nor given a body or a symbol pass.
+     */
+    std::shared_ptr<constructor> probe_member_template_constructor(
+        const std::shared_ptr<constructor>& recipe,
+        const std::shared_ptr<aggregate>& owner,
+        tpl_info& ti,
+        const std::vector<template_argument>& deduced_args,
+        const std::string& key);
+
+    /** The concrete, body-typed constructor behind a selected probe; other constructors unchanged. */
+    std::shared_ptr<constructor> promote_constructor_probe(const std::shared_ptr<constructor>& selected);
+
+    /**
+     * Rank @p available (member-template recipes become detached probes) against
+     * @p args without any reporting. @p copy_shaped_only drops recipe instances that
+     * are not copy constructors of their owner.
+     */
+    constructor_rank_result rank_constructors_for_arguments(
+        const std::vector<std::shared_ptr<constructor>>& available,
+        const std::vector<std::shared_ptr<expression>>& args,
+        bool copy_shaped_only);
+
+    /**
+     * Outcome of selecting the copy constructor a generated copy applies to one sub-object.
+     * The callee may still be a detached probe: only the chosen complete form is promoted.
+     */
+    struct generated_copy_selection {
+        std::shared_ptr<constructor> callee;  // null when unavailable
+        std::string reason;                   // why no copy is available
+    };
+    enum class copy_plan_state { planning, planned };
+    std::unordered_map<const constructor*, copy_plan_state> _copy_plans;
+    // While a plan is being decided only declarations are resolved: bodies and promotions
+    // of selected recipes wait here until the outermost plan is complete.
+    unsigned _copy_plan_depth = 0;
+    std::vector<std::function<void()>> _deferred_plan_work;
+
+    /** Run deferred bodies/promotions once no plan is being decided; true if anything ran. */
+    bool flush_deferred_plan_work();
+
+    /** Make every base and by-value member of @p owner declaration-complete with its copies planned. */
+    void ensure_generated_copy_inputs(const aggregate& owner);
+
+    generated_copy_selection select_generated_copy_leaf(
+        const std::shared_ptr<aggregate>& leaf, bool source_const,
+        const std::shared_ptr<constructor>& generated);
+
+    /** Choose the source form of a generated memberwise copy and record its leaf plan (idempotent). */
+    void plan_generated_copy(const std::shared_ptr<constructor>& copy);
+
+    /** Give the generated copy assignment the source form of the copy it applies (or delete it). */
+    void settle_generated_assignment(const std::shared_ptr<aggregate>& owner);
+
+    /** Replace the selected probes of a decided plan by their materialized constructors. */
+    void promote_generated_copy_plan(const std::shared_ptr<constructor>& copy);
+
+    /** Plan every memberwise copy of @p agg (on demand, before a copy is bound). */
+    void ensure_generated_copies_planned(const aggregate& agg);
+
+    /** Plan every memberwise copy of @p agg and its nested aggregates; true if one was planned. */
+    bool plan_generated_copies(const std::shared_ptr<aggregate>& agg);
+
+    /** Plan every generated copy of the unit (instances and nested aggregates included). */
+    bool plan_unit_generated_copies();
+
+    /**
+     * Select (once, declaration-only) the copy constructor a union applies to a payload of
+     * aggregate @p agg from a source of the given constness. Nothing is promoted or typed.
+     */
+    const context::union_payload_copy_plan& plan_union_payload_copy(
+        const std::shared_ptr<aggregate>& agg, bool source_const);
+
+    /** Materialize the selected copy (a member-template specialization) once a copy edge needs it. */
+    void promote_union_payload_copy(const std::shared_ptr<aggregate>& agg, bool source_const);
+    unsigned _union_copy_promotions = 0;
+
+    /** Request the payload copies of the generated copy constructors/assignment of a scalar union wrapper. */
+    bool plan_generated_union_copy_edges(const std::shared_ptr<aggregate>& agg);
+
+    /** Create or upgrade the memberwise copy of an instantiated aggregate (same rules as the declaration pass). */
+    void synthesize_instantiated_memberwise_copy(aggregate& agg);
+
     void resolve_parameter_type(parameter& param);
     void ensure_template_type_ready(const std::shared_ptr<type>& t, const element& scope);
     std::vector<std::shared_ptr<expression>> bind_inner_constructor_arguments(
@@ -892,6 +999,9 @@ protected:
      * @param args          Argument expressions.
      * @param throw_on_deleted  Throw when the selected constructor is deleted,
      *                          even if other resolution failures return null.
+     * @param access_site   Lexical site granting access (e.g. an enumeration); defaults to the
+     *                      function-stack access rules. Used to reject an inaccessible member-template
+     *                      constructor before its body is typed.
      * @return {best_constructor, adapted_args} or {nullptr, {}} on failure.
      */
     std::pair<std::shared_ptr<constructor>/*best_constructor*/, std::vector<std::shared_ptr<expression>>/*adapted_args*/>
@@ -899,7 +1009,8 @@ protected:
                                   const std::vector<std::shared_ptr<expression>>& args,
                                   bool throw_on_failure = false,
                                   const lex::opt_any_lexeme& failure_location = {},
-                                  bool throw_on_deleted = false);
+                                  bool throw_on_deleted = false,
+                                  const element* access_site = nullptr);
 
 
     /**

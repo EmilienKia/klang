@@ -387,8 +387,10 @@ test() : int {
 A compiler-generated memberwise copy constructor (and the generated copy assignment that
 copy-constructs the new value) carries the union of the `throws` contracts of the base and member
 copy constructors it calls, so copying such a value follows the same call rules as a direct
-copy. An unknown sub-object contract makes the generated contract unknown; an explicitly
-declared clause on a defaulted copy constructor is kept and must cover those exceptions.
+copy. These are the overloads selected for the generated copy's source qualification, not every
+copy overload declared by a subobject. An unknown sub-object contract makes the generated contract
+unknown; an explicitly declared clause on a defaulted copy constructor is kept and must cover
+those exceptions.
 
 **Implementation limitation:** checking destructor effects during implicit destruction, including
 old-target destruction in generated assignment and cleanup after a failed copy, is incomplete.

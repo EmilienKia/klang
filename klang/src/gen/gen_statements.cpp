@@ -2838,12 +2838,15 @@ void type_reference_resolver::analyse_generated_copy_throws(constructor& copy) {
     std::vector<std::shared_ptr<type>> effect;
     bool unknown = false;
     auto owner = copy.get_owner();
+    // The generated copy applies the leaf constructors its plan selected, exactly as emission does.
+    plan_generated_copy(copy.shared_as<constructor>());
+    promote_generated_copy_plan(copy.shared_as<constructor>());
+    const auto plan_it = _context->_generated_copy_plans.find(&copy);
     for (const auto& step : owner ? memberwise_copy_steps(*owner) : std::vector<memberwise_copy_step>{}) {
-        if (!step.construct) continue;
-        auto leaf = memberwise_copy_leaf(step.value_type);
-        auto callee = leaf ? leaf->get_copy_constructor() : nullptr;
+        if (!step.construct || plan_it == _context->_generated_copy_plans.end()) continue;
+        auto leaf_plan = plan_it->second.find(step.key);
+        auto callee = leaf_plan != plan_it->second.end() ? leaf_plan->second.callee : nullptr;
         if (!callee || callee->is_deleted()) continue;
-        // Emission calls the first copy-shaped constructor of the leaf, so does the contract.
         infer_generated_copy_throws(*callee);
         unknown = unknown || callee->is_throws_spec_unknown();
         auto thrown = callee->get_throws_spec();
@@ -2891,7 +2894,7 @@ void type_reference_resolver::infer_generated_copy_throws(const function& called
             std::static_pointer_cast<const constructor>(ctor->shared_as<const element>()));
     } else if (called_func.is_compiler_generated() && called_func.get_short_name() == "__operator_aS_") {
         auto owner = called_func.get_owner();
-        copy = owner ? owner->get_copy_constructor() : nullptr;
+        copy = owner ? generated_assignment_copy_source(*owner, called_func) : nullptr;
         if (!copy || !copy->analyses_copy_throws()) return;
         assignment = std::const_pointer_cast<function>(
             std::static_pointer_cast<const function>(called_func.shared_as<const element>()));
@@ -2991,11 +2994,16 @@ void type_reference_resolver::check_union_lifecycle_constructor_contract(
 
 void type_reference_resolver::check_union_payload_copy_contract(
     const std::shared_ptr<type>& payload, bool source_const,
-    const lex::opt_any_lexeme& lexeme) {
+    const lex::opt_any_lexeme& lexeme,
+    const std::shared_ptr<function>& access_context,
+    bool enforce_contract) {
     std::set<const struct_type*> visited_mutable;
     std::set<const struct_type*> visited_const;
     std::function<void(const std::shared_ptr<type>&, bool)> check =
         [&](const auto& value, bool value_const) {
+        // A const qualifier at any level (array, element, alternative) makes the source const
+        // for everything below it: a const source never reaches a mutable-only copy.
+        value_const = value_const || type::is_const(value) || type::is_const(type::canonical(value));
         auto bare = type::canonical(type::remove_const(type::canonical(value)));
         if (auto array = std::dynamic_pointer_cast<sized_array_type>(bare)) {
             check(array->get_subtype(), value_const);
@@ -3018,6 +3026,7 @@ void type_reference_resolver::check_union_payload_copy_contract(
             return;
         }
 
+        ensure_template_type_ready(st, *agg);
         auto wrapper_copy = agg->get_copy_constructor();
         if ((!wrapper_copy || wrapper_copy->is_compiler_generated())) {
             if (auto un = scalar_union_wrapper(agg, _unit.get_root_namespace())) {
@@ -3026,26 +3035,21 @@ void type_reference_resolver::check_union_payload_copy_contract(
             }
         }
 
-        std::shared_ptr<constructor> selected;
-        bool selected_const = true;
-        for (const auto& ctor : agg->constructors()) {
-            if (!ctor || !agg->is_copy_constructor(*ctor) || !ctor->copy_source_parameter()) continue;
-            auto param = type::canonical(ctor->copy_source_parameter()->get_type());
-            if (!type::is_reference(param)) continue;
-            const bool param_const = type::is_const(param->get_subtype());
-            if (value_const && !param_const) continue;
-            if (!selected || (selected_const && !param_const)) {
-                selected = ctor;
-                selected_const = param_const;
-            }
-        }
+        // The selection is shared with the emission and never depends on which recipes were
+        // materialized; the candidate is only promoted (its body typed) when this edge reaches it.
+        const auto selected = plan_union_payload_copy(agg, value_const).callee;
         if (!selected || selected->is_deleted()) return;
         std::vector<std::shared_ptr<function>> access_stack;
-        if (!_function_stack.empty() && _function_stack.back())
+        if (access_context) access_stack.push_back(access_context);
+        else if (!_function_stack.empty() && _function_stack.back())
             access_stack.push_back(_function_stack.back());
         if (!scope_lookup::is_struct_member_accessible(selected->get_visibility(), *agg, agg, access_stack)
             && !scope_lookup::is_friend_of(*agg, access_stack, _unit)) return;
-        check_union_lifecycle_constructor_contract(*selected, lexeme);
+        promote_union_payload_copy(agg, value_const);
+        if (enforce_contract)
+            check_union_lifecycle_constructor_contract(
+                *_context->_union_payload_copy_plans.at(std::make_pair(static_cast<const aggregate*>(agg.get()), value_const)).callee,
+                lexeme);
     };
     check(payload, source_const);
 }

@@ -1791,7 +1791,7 @@ TEST_CASE("Lifecycle Cat8: memberwise copy applies to arguments, returns, arrays
 
         struct Tracked {
             Tracked()               { ++g_live; }
-            Tracked(other: Tracked&){ ++g_live; ++g_copies; }
+            Tracked(other: const Tracked&){ ++g_live; ++g_copies; }
             ~Tracked()              { --g_live; }
         }
 
@@ -2379,6 +2379,903 @@ TEST_CASE("Lifecycle Cat8: every defaulted class copy overload copies its source
             REQUIRE(run != nullptr);
             CHECK(run() == (memberwise ? 772 : 770));
         }
+    }
+}
+
+TEST_CASE("Lifecycle Cat8: generated memberwise copy selects the const leaf copy in either declaration order",
+          "[gen][lifecycle][cat8][value-semantics][memberwise-copy][ranked-copy][regression]") {
+    // The generated copy constructor takes a const source, so its leaf copies are always the
+    // const-source ones, whatever the order of the leaf copy constructors and whatever the
+    // constness of the expression that is copied.
+    auto jit = gen_jit(R"SRC(
+        module gen_lifecycle_ranked_leaf;
+
+        constLeafCopies   : int = 0;
+        mutableLeafCopies : int = 0;
+
+        struct MutableFirst {
+            n : int;
+            MutableFirst() { n = 1; }
+            MutableFirst(other : MutableFirst&)       { ++mutableLeafCopies; n = other.n; }
+            MutableFirst(other : const MutableFirst&) { ++constLeafCopies; n = other.n; }
+            ~MutableFirst() {}
+        }
+        struct ConstFirst {
+            n : int;
+            ConstFirst() { n = 1; }
+            ConstFirst(other : const ConstFirst&) { ++constLeafCopies; n = other.n; }
+            ConstFirst(other : ConstFirst&)       { ++mutableLeafCopies; n = other.n; }
+            ~ConstFirst() {}
+        }
+        struct MemberOuter   { leaf : MutableFirst; MemberOuter() {} }
+        struct ReversedOuter { leaf : ConstFirst; ReversedOuter() {} }
+        struct ArrayOuter    { leaves : MutableFirst[2]; ArrayOuter() {} }
+        struct BaseOuter : MutableFirst {}
+
+        tally() : int { return constLeafCopies * 10 + mutableLeafCopies; }
+        reset() { constLeafCopies = 0; mutableLeafCopies = 0; }
+
+        memberCopies() : int {
+            reset();
+            a : MemberOuter;
+            ro : const MemberOuter& = a;
+            b : MemberOuter = ro;
+            c : MemberOuter = a;
+            return tally();
+        }
+        reversedCopies() : int {
+            reset();
+            a : ReversedOuter;
+            ro : const ReversedOuter& = a;
+            b : ReversedOuter = ro;
+            c : ReversedOuter = a;
+            return tally();
+        }
+        arrayCopies() : int {
+            reset();
+            a : ArrayOuter;
+            ro : const ArrayOuter& = a;
+            b : ArrayOuter = ro;
+            c : ArrayOuter = a;
+            return tally();
+        }
+        baseCopies() : int {
+            reset();
+            a : BaseOuter;
+            ro : const BaseOuter& = a;
+            b : BaseOuter = ro;
+            c : BaseOuter = a;
+            return tally();
+        }
+    )SRC");
+    REQUIRE(jit);
+
+    auto member   = jit->lookup_symbol<int(*)()>("memberCopies");
+    auto reversed = jit->lookup_symbol<int(*)()>("reversedCopies");
+    auto array    = jit->lookup_symbol<int(*)()>("arrayCopies");
+    auto base     = jit->lookup_symbol<int(*)()>("baseCopies");
+    REQUIRE(member != nullptr);
+    REQUIRE(reversed != nullptr);
+    REQUIRE(array != nullptr);
+    REQUIRE(base != nullptr);
+
+    CHECK(member()   == 20);
+    CHECK(reversed() == 20);
+    CHECK(array()    == 40);
+    CHECK(base()     == 20);
+}
+
+TEST_CASE("Lifecycle Cat8: memberwise copy uses the valid const leaf copy when a deleted mutable copy is declared first",
+          "[gen][lifecycle][cat8][value-semantics][memberwise-copy][ranked-copy][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_lifecycle_ranked_deleted;
+
+        constLeafCopies : int = 0;
+
+        struct DeletedFirst {
+            n : int;
+            DeletedFirst() { n = 1; }
+            DeletedFirst(other : DeletedFirst&) -> delete;
+            DeletedFirst(other : const DeletedFirst&) { ++constLeafCopies; n = other.n; }
+            ~DeletedFirst() {}
+        }
+        struct MemberOuter { leaf : DeletedFirst; MemberOuter() {} }
+        struct ArrayOuter  { leaves : DeletedFirst[2]; ArrayOuter() {} }
+        struct BaseOuter : DeletedFirst {}
+
+        directCopy() : int {
+            constLeafCopies = 0;
+            a : DeletedFirst;
+            ro : const DeletedFirst& = a;
+            b : DeletedFirst = ro;
+            return constLeafCopies;
+        }
+        memberCopies() : int {
+            constLeafCopies = 0;
+            a : MemberOuter;
+            ro : const MemberOuter& = a;
+            b : MemberOuter = ro;
+            c : MemberOuter = a;
+            return constLeafCopies;
+        }
+        arrayCopies() : int {
+            constLeafCopies = 0;
+            a : ArrayOuter;
+            ro : const ArrayOuter& = a;
+            b : ArrayOuter = ro;
+            c : ArrayOuter = a;
+            return constLeafCopies;
+        }
+        baseCopies() : int {
+            constLeafCopies = 0;
+            a : BaseOuter;
+            ro : const BaseOuter& = a;
+            b : BaseOuter = ro;
+            c : BaseOuter = a;
+            return constLeafCopies;
+        }
+    )SRC");
+    REQUIRE(jit);
+
+    auto direct = jit->lookup_symbol<int(*)()>("directCopy");
+    auto member = jit->lookup_symbol<int(*)()>("memberCopies");
+    auto array  = jit->lookup_symbol<int(*)()>("arrayCopies");
+    auto base   = jit->lookup_symbol<int(*)()>("baseCopies");
+    REQUIRE(direct != nullptr);
+    REQUIRE(member != nullptr);
+    REQUIRE(array != nullptr);
+    REQUIRE(base != nullptr);
+
+    CHECK(direct() == 1);
+    CHECK(member() == 2);
+    CHECK(array()  == 4);
+    CHECK(base()   == 2);
+}
+
+TEST_CASE("Lifecycle Cat8: memberwise copy of a mutable-only leaf accepts mutable sources and rejects const sources",
+          "[gen][lifecycle][cat8][value-semantics][memberwise-copy][ranked-copy][error][regression]") {
+    const std::string_view leaf = R"SRC(
+        mutableLeafCopies : int = 0;
+
+        struct MutableOnly {
+            n : int;
+            MutableOnly() { n = 1; }
+            MutableOnly(other : MutableOnly&) { ++mutableLeafCopies; n = other.n; }
+            ~MutableOnly() {}
+        }
+        struct Outer { leaf : MutableOnly; Outer() {} }
+    )SRC";
+
+    SECTION("a mutable source is copied through the mutable leaf constructor") {
+        auto jit = gen_jit(std::string("module gen_lifecycle_mutable_only;\n") + std::string(leaf) + R"SRC(
+            copyMutable() : int {
+                mutableLeafCopies = 0;
+                a : Outer;
+                b : Outer = a;
+                return mutableLeafCopies;
+            }
+        )SRC");
+        REQUIRE(jit);
+        auto copy = jit->lookup_symbol<int(*)()>("copyMutable");
+        REQUIRE(copy != nullptr);
+        CHECK(copy() == 1);
+    }
+
+    SECTION("a const source is rejected like a direct const copy of the leaf") {
+        auto first_error = [](const std::string& source) {
+            test_logger logger;
+            const bool ok = compile_collect_diagnostics(source, nullptr, logger);
+            unsigned int code = 0;
+            for (const auto& diag : logger.diagnostics) {
+                if (diag.level == k::log::diagnostic::severity::error
+                    || diag.level == k::log::diagnostic::severity::fatal) {
+                    code = diag.code;
+                    break;
+                }
+            }
+            return std::pair{ok, code};
+        };
+        const auto direct = first_error(std::string("module gen_lifecycle_mutable_only_direct;\n")
+            + std::string(leaf) + R"SRC(
+            copyConst(source : const MutableOnly&) { b : MutableOnly = source; }
+        )SRC");
+        const auto generated = first_error(std::string("module gen_lifecycle_mutable_only_const;\n")
+            + std::string(leaf) + R"SRC(
+            copyConst(source : const Outer&) { b : Outer = source; }
+        )SRC");
+        CHECK_FALSE(direct.first);
+        CHECK_FALSE(generated.first);
+        CHECK(generated.second == direct.second);
+    }
+}
+
+TEST_CASE("Lifecycle Cat8: explicit defaulted copy overloads pick their own leaf copy",
+          "[gen][lifecycle][cat8][value-semantics][memberwise-copy][ranked-copy][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_lifecycle_defaulted_leaf_exact;
+        cl : int = 0;
+        ml : int = 0;
+        struct Leaf {
+            n : int;
+            Leaf() { n = 1; }
+            Leaf(other : Leaf&)       { ++ml; n = other.n; }
+            Leaf(other : const Leaf&) { ++cl; n = other.n; }
+            ~Leaf() {}
+        }
+        class Both {
+        public:
+            leaf : Leaf;
+            Both() {}
+            Both(src : Both&) -> default;
+            Both(src : const Both&) -> default;
+        }
+        mutableCopy() : int { cl = 0; ml = 0; a : Both; b : Both = a; return cl * 10 + ml; }
+        constCopy() : int {
+            cl = 0; ml = 0;
+            a : Both;
+            ro : const Both& = a;
+            b : Both = ro;
+            return cl * 10 + ml;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto mutable_copy = jit->lookup_symbol<int(*)()>("mutableCopy");
+    auto const_copy = jit->lookup_symbol<int(*)()>("constCopy");
+    REQUIRE(mutable_copy != nullptr);
+    REQUIRE(const_copy != nullptr);
+    CHECK(mutable_copy() == 1);
+    CHECK(const_copy() == 10);
+}
+
+TEST_CASE("Lifecycle Cat8: a trivial leaf never bypasses its member-template copy recipe",
+          "[gen][lifecycle][cat8][value-semantics][memberwise-copy][ranked-copy][template][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_lifecycle_scalar_leaf_recipe;
+        tpl : int = 0;
+        struct O {
+            n : int;
+            O() { n = 1; }
+            template<typename U> O(other : U&) { ++tpl; n = 100; }
+        }
+        struct MutHolder {
+            o : O;
+            MutHolder() {}
+            MutHolder(src : MutHolder&) -> default;
+        }
+        struct ConstHolder {
+            o : O;
+            ConstHolder() {}
+            ConstHolder(src : const ConstHolder&) -> default;
+        }
+        struct Implicit {
+            o : O;
+            Implicit() {}
+        }
+        mutableHolder() : int { tpl = 0; a : MutHolder; b : MutHolder = a; return tpl * 1000 + b.o.n; }
+        constHolder() : int {
+            tpl = 0;
+            a : ConstHolder;
+            ro : const ConstHolder& = a;
+            b : ConstHolder = ro;
+            return tpl * 1000 + b.o.n;
+        }
+        implicitHolder() : int { tpl = 0; a : Implicit; b : Implicit = a; return tpl * 1000 + b.o.n; }
+        implicitConstHolder() : int {
+            tpl = 0;
+            a : Implicit;
+            ro : const Implicit& = a;
+            b : Implicit = ro;
+            return tpl * 1000 + b.o.n;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto mutable_holder = jit->lookup_symbol<int(*)()>("mutableHolder");
+    auto const_holder = jit->lookup_symbol<int(*)()>("constHolder");
+    auto implicit_holder = jit->lookup_symbol<int(*)()>("implicitHolder");
+    auto implicit_const = jit->lookup_symbol<int(*)()>("implicitConstHolder");
+    REQUIRE(mutable_holder != nullptr);
+    REQUIRE(const_holder != nullptr);
+    REQUIRE(implicit_holder != nullptr);
+    REQUIRE(implicit_const != nullptr);
+    // An explicit mutable copy runs the exact generic recipe; a const source cannot bind it.
+    // An implicit struct copy has one const source form, which the recipe never accepts.
+    CHECK(mutable_holder() == 1100);
+    CHECK(const_holder() == 1);
+    CHECK(implicit_holder() == 1);
+    CHECK(implicit_const() == 1);
+}
+
+TEST_CASE("Lifecycle Cat8: a member-template copy recipe with an empty pack tail still competes",
+          "[gen][lifecycle][cat8][value-semantics][memberwise-copy][ranked-copy][template][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_lifecycle_pack_tail_recipe;
+        tpl : int = 0;
+        struct P {
+            n : int;
+            P() { n = 1; }
+            template<typename U, typename... Ts> P(first : U&, Ts... rest) { ++tpl; n = 100; }
+        }
+        struct Holder {
+            p : P;
+            Holder() {}
+            Holder(src : Holder&) -> default;
+        }
+        explicitNew() : int { tpl = 0; a : P; q : P! = new P(a); return tpl * 1000 + q.n; }
+        holderCopy() : int { tpl = 0; a : Holder; b : Holder = a; return tpl * 1000 + b.p.n; }
+    )SRC");
+    REQUIRE(jit);
+    auto explicit_new = jit->lookup_symbol<int(*)()>("explicitNew");
+    auto holder_copy = jit->lookup_symbol<int(*)()>("holderCopy");
+    REQUIRE(explicit_new != nullptr);
+    REQUIRE(holder_copy != nullptr);
+    CHECK(explicit_new() == 1100);
+    CHECK(holder_copy() == 1100);
+}
+
+TEST_CASE("Lifecycle Cat8: generated memberwise copy uses the generated copy's access context",
+          "[gen][lifecycle][cat8][value-semantics][memberwise-copy][ranked-copy][friend][error][regression]") {
+    auto compiles = [](const std::string& source) {
+        test_logger logger;
+        return compile_collect_diagnostics(source, nullptr, logger);
+    };
+    const std::string private_leaf = R"SRC(
+        copies : int = 0;
+        struct Leaf {
+            n : int;
+            Leaf() { n = 1; }
+        private:
+            Leaf(other : const Leaf&) { ++copies; n = other.n; }
+        }
+        struct Outer { leaf : Leaf; Outer() {} }
+    )SRC";
+    SECTION("an unused generated copy over a private leaf copy is accepted") {
+        CHECK(compiles("module gen_lifecycle_private_leaf_unused;\n" + private_leaf
+            + "run() : int { a : Outer; return a.leaf.n; }"));
+    }
+    SECTION("a used generated copy over a private leaf copy is rejected") {
+        CHECK_FALSE(compiles("module gen_lifecycle_private_leaf_used;\n" + private_leaf
+            + "run() : int { a : Outer; b : Outer = a; return b.leaf.n; }"));
+    }
+    SECTION("a friend of the leaf may generate the copy") {
+        auto jit = gen_jit(R"SRC(
+            module gen_lifecycle_friend_leaf;
+            copies : int = 0;
+            struct Leaf {
+                friend Outer;
+                n : int;
+                Leaf() { n = 1; }
+            private:
+                Leaf(other : const Leaf&) { ++copies; n = other.n; }
+            }
+            struct Outer { leaf : Leaf; Outer() {} }
+            run() : int { copies = 0; a : Outer; b : Outer = a; return copies; }
+        )SRC");
+        REQUIRE(jit);
+        auto run = jit->lookup_symbol<int(*)()>("run");
+        REQUIRE(run != nullptr);
+        CHECK(run() == 1);
+    }
+}
+
+TEST_CASE("Lifecycle Cat8: the best deleted leaf copy is never skipped",
+          "[gen][lifecycle][cat8][value-semantics][memberwise-copy][ranked-copy][delete][error][regression]") {
+    auto compiles = [](const std::string& source) {
+        test_logger logger;
+        return compile_collect_diagnostics(source, nullptr, logger);
+    };
+    const std::string deleted_only = R"SRC(
+        struct Leaf {
+            n : int;
+            Leaf() { n = 1; }
+            Leaf(other : const Leaf&) -> delete;
+        }
+        struct Outer { leaf : Leaf; Outer() {} }
+    )SRC";
+    SECTION("an unused generated copy over a deleted leaf copy is accepted") {
+        CHECK(compiles("module gen_lifecycle_deleted_leaf_unused;\n" + deleted_only
+            + "run() : int { a : Outer; return a.leaf.n; }"));
+    }
+    SECTION("a used generated copy over a deleted leaf copy is rejected") {
+        CHECK_FALSE(compiles("module gen_lifecycle_deleted_leaf_used;\n" + deleted_only
+            + "run() : int { a : Outer; b : Outer = a; return b.leaf.n; }"));
+    }
+
+    const std::string deleted_const = R"SRC(
+        mutableCopies : int = 0;
+        struct Leaf {
+            n : int;
+            Leaf() { n = 1; }
+            Leaf(other : const Leaf&) -> delete;
+            Leaf(other : Leaf&) { ++mutableCopies; n = other.n; }
+            ~Leaf() {}
+        }
+        struct Outer { leaf : Leaf; Outer() {} }
+    )SRC";
+    SECTION("a deleted const leaf copy leaves a mutable-source generated copy") {
+        auto jit = gen_jit("module gen_lifecycle_deleted_const_leaf;\n" + deleted_const + R"SRC(
+            run() : int { mutableCopies = 0; a : Outer; b : Outer = a; return mutableCopies; }
+        )SRC");
+        REQUIRE(jit);
+        auto run = jit->lookup_symbol<int(*)()>("run");
+        REQUIRE(run != nullptr);
+        CHECK(run() == 1);
+    }
+    SECTION("the mutable-source generated copy rejects a const source") {
+        CHECK_FALSE(compiles("module gen_lifecycle_deleted_const_leaf_source;\n" + deleted_const
+            + "copyConst(source : const Outer&) { b : Outer = source; }"));
+    }
+}
+
+TEST_CASE("Lifecycle Cat8: template owners deep-copy their leaf members",
+          "[gen][lifecycle][cat8][value-semantics][memberwise-copy][ranked-copy][template][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_lifecycle_template_owner_deep_copy;
+        copies : int = 0;
+        struct Leaf {
+            n : int;
+            Leaf() { n = 1; }
+            Leaf(other : const Leaf&) { ++copies; n = other.n; }
+            ~Leaf() {}
+        }
+        template<typename T> struct Box { leaf : Leaf; v : T; Box() {} }
+        template<typename T> struct Wrap { v : T; Wrap() {} }
+        struct Holder { t : Box<int>; Holder() {} }
+
+        boxCopy() : int {
+            copies = 0;
+            a : Box<int>;
+            ro : const Box<int>& = a;
+            b : Box<int> = ro;
+            c : Box<int> = a;
+            return copies;
+        }
+        boxAssign() : int { copies = 0; a : Box<int>; b : Box<int>; b = a; return copies; }
+        wrapCopy() : int { copies = 0; a : Wrap<Leaf>; ro : const Wrap<Leaf>& = a; b : Wrap<Leaf> = ro; return copies; }
+        holderCopy() : int { copies = 0; a : Holder; ro : const Holder& = a; b : Holder = ro; return copies; }
+    )SRC");
+    REQUIRE(jit);
+    auto box_copy = jit->lookup_symbol<int(*)()>("boxCopy");
+    auto box_assign = jit->lookup_symbol<int(*)()>("boxAssign");
+    auto wrap_copy = jit->lookup_symbol<int(*)()>("wrapCopy");
+    auto holder_copy = jit->lookup_symbol<int(*)()>("holderCopy");
+    REQUIRE(box_copy != nullptr);
+    REQUIRE(box_assign != nullptr);
+    REQUIRE(wrap_copy != nullptr);
+    REQUIRE(holder_copy != nullptr);
+    CHECK(box_copy() == 2);
+    CHECK(box_assign() == 1);
+    CHECK(wrap_copy() == 1);
+    CHECK(holder_copy() == 1);
+}
+
+TEST_CASE("Lifecycle Cat8: member-template constructors participate in copies whatever the call order",
+          "[gen][lifecycle][cat8][value-semantics][memberwise-copy][ranked-copy][template][regression]") {
+    // An actual 'new LOuter(a)' instantiates the generic recipe for a mutable source; the
+    // same-type direct copy shortcut never did. Results must not depend on which comes first.
+    const std::string prelude = R"SRC(
+        tpl : int = 0;
+        copies : int = 0;
+        struct Leaf {
+            n : int;
+            Leaf() { n = 1; }
+            Leaf(other : const Leaf&) { ++copies; n = other.n; }
+            ~Leaf() {}
+        }
+        struct LOuter {
+            leaf : Leaf;
+            LOuter() {}
+            template<typename U> LOuter(other : U&) { ++tpl; }
+        }
+        struct CH { x : LOuter; CH() {} }
+        struct O {
+            n : int;
+            O() { n = 1; }
+            template<typename U> O(other : U&) { ++tpl; }
+        }
+    )SRC";
+    const std::string with_new = R"SRC(
+        explicitNew() : int { tpl = 0; copies = 0; a : LOuter; p : LOuter! = new LOuter(a); return tpl * 100 + copies; }
+        scalarNew() : int { tpl = 0; a : O; p : O! = new O(a); return tpl * 100; }
+    )SRC";
+    const std::string implicit_copies = R"SRC(
+        directCopy() : int { tpl = 0; copies = 0; a : LOuter; b : LOuter = a; return tpl * 100 + copies; }
+        holderCopy() : int { tpl = 0; copies = 0; h : CH; ro : const CH& = h; h2 : CH = ro; return tpl * 100 + copies; }
+        assignment() : int { tpl = 0; copies = 0; a : LOuter; b : LOuter; b = a; return tpl * 100 + copies; }
+        scalarCopy() : int { tpl = 0; a : O; b : O = a; return tpl * 100; }
+        scalarConstCopy() : int { tpl = 0; a : O; ro : const O& = a; b : O = ro; return tpl * 100; }
+        scalarAssignment() : int { tpl = 0; a : O; b : O; b = a; return tpl * 100; }
+    )SRC";
+    const std::vector<std::pair<const char*, int>> expected{
+        {"explicitNew", 100}, {"scalarNew", 100},
+        {"directCopy", 100}, {"holderCopy", 1}, {"assignment", 1},
+        {"scalarCopy", 100}, {"scalarConstCopy", 0}, {"scalarAssignment", 0}};
+    auto run_all = [&](const std::string& module_name, const std::string& functions) {
+        auto jit = gen_jit("module " + module_name + ";\n" + prelude + functions);
+        REQUIRE(jit);
+        for (const auto& [name, value] : expected) {
+            auto fn = jit->lookup_symbol<int(*)()>(name);
+            REQUIRE(fn != nullptr);
+            INFO(name);
+            CHECK(fn() == value);
+        }
+    };
+    SECTION("new before the implicit copies") {
+        run_all("gen_lifecycle_recipe_order_new_first", with_new + implicit_copies);
+    }
+    SECTION("new after the implicit copies") {
+        run_all("gen_lifecycle_recipe_order_new_last", implicit_copies + with_new);
+    }
+}
+
+TEST_CASE("Lifecycle Cat8: a class copies only through a dedicated copy constructor",
+          "[gen][lifecycle][cat8][value-semantics][class-copy][ranked-copy][template][regression]") {
+    auto compiles = [](const std::string& source) {
+        test_logger logger;
+        return compile_collect_diagnostics(source, nullptr, logger);
+    };
+    const std::string generic_class = R"SRC(
+        class Gen {
+        public:
+            n : int;
+            Gen() { n = 1; }
+            template<typename U> Gen(other : U&) { n = 2; }
+        }
+    )SRC";
+    SECTION("a generic constructor may build from a Gen") {
+        CHECK(compiles("module gen_lifecycle_generic_class_new;\n" + generic_class
+            + "run() : int { a : Gen; p : Gen! = new Gen(a); return p.n; }"));
+    }
+    SECTION("the implicit copy is rejected on its own") {
+        CHECK_FALSE(compiles("module gen_lifecycle_generic_class_copy;\n" + generic_class
+            + "run() : int { a : Gen; b : Gen = a; return b.n; }"));
+    }
+    SECTION("the implicit copy is still rejected once the generic recipe was materialized by new") {
+        CHECK_FALSE(compiles("module gen_lifecycle_generic_class_copy_after_new;\n" + generic_class + R"SRC(
+            run() : int { a : Gen; p : Gen! = new Gen(a); b : Gen = a; return p.n + b.n; }
+        )SRC"));
+    }
+    SECTION("a dedicated copy and a generic recipe compete deterministically") {
+        auto jit = gen_jit(R"SRC(
+            module gen_lifecycle_class_dedicated_and_generic;
+            tpl : int = 0;
+            ded : int = 0;
+            class P {
+            public:
+                n : int;
+                P() { n = 0; }
+                P(other : const P&) { ++ded; n = other.n; }
+                template<typename U> P(other : U&) { ++tpl; }
+            }
+            mutableCopy() : int { tpl = 0; ded = 0; a : P; b : P = a; return tpl * 100 + ded; }
+            constCopy() : int { tpl = 0; ded = 0; a : P; ro : const P& = a; b : P = ro; return tpl * 100 + ded; }
+            explicitNew() : int { tpl = 0; ded = 0; a : P; p : P! = new P(a); return tpl * 100 + ded; }
+        )SRC");
+        REQUIRE(jit);
+        auto mutable_copy = jit->lookup_symbol<int(*)()>("mutableCopy");
+        auto const_copy = jit->lookup_symbol<int(*)()>("constCopy");
+        auto explicit_new = jit->lookup_symbol<int(*)()>("explicitNew");
+        REQUIRE(mutable_copy != nullptr);
+        REQUIRE(const_copy != nullptr);
+        REQUIRE(explicit_new != nullptr);
+        CHECK(mutable_copy() == 100);
+        CHECK(const_copy() == 1);
+        CHECK(explicit_new() == 100);
+    }
+    SECTION("an ordinary copy declared in a class template is dedicated") {
+        auto jit = gen_jit(R"SRC(
+            module gen_lifecycle_class_template_dedicated_copy;
+            ded : int = 0;
+            template<typename T> class Cell {
+            public:
+                v : T;
+                Cell() {}
+                Cell(other : const Cell&) { ++ded; }
+            }
+            run() : int { ded = 0; a : Cell<int>; b : Cell<int> = a; return ded; }
+        )SRC");
+        REQUIRE(jit);
+        auto run = jit->lookup_symbol<int(*)()>("run");
+        REQUIRE(run != nullptr);
+        CHECK(run() == 1);
+    }
+    SECTION("a class template without a copy is not copyable") {
+        CHECK_FALSE(compiles(R"SRC(
+            module gen_lifecycle_class_template_no_copy;
+            template<typename T> class Bare { public: v : T; Bare() {} }
+            run() : int { a : Bare<int>; b : Bare<int> = a; return 0; }
+        )SRC"));
+    }
+}
+
+TEST_CASE("Lifecycle Cat8: only the selected member-template constructor body is resolved",
+          "[gen][lifecycle][cat8][value-semantics][memberwise-copy][ranked-copy][template][error][regression]") {
+    auto compiles = [](const std::string& source) {
+        test_logger logger;
+        return compile_collect_diagnostics(source, nullptr, logger);
+    };
+    SECTION("an unselected invalid body stays silent") {
+        CHECK(compiles(R"SRC(
+            module gen_lifecycle_unselected_template_body;
+            struct Leaf {
+                n : int;
+                Leaf() { n = 1; }
+                Leaf(other : const Leaf&) { n = other.n; }
+                ~Leaf() {}
+            }
+            struct DCtl {
+                leaf : Leaf;
+                DCtl() {}
+                template<typename U> DCtl(other : U&) { other.nonexistent(); }
+            }
+            struct DH { x : DCtl; DH() {} }
+            copyProbe(s : const DH&) : int { b : DH = s; return 1; }
+            unusedProbe() : int { a : DH; return 1; }
+        )SRC"));
+    }
+    SECTION("a selected invalid body is diagnosed") {
+        CHECK_FALSE(compiles(R"SRC(
+            module gen_lifecycle_selected_template_body;
+            struct Sel {
+                n : int;
+                Sel() { n = 1; }
+                template<typename U> Sel(other : U&) { other.nonexistent(); }
+            }
+            run() : int { i : int = 3; s : Sel(i); return s.n; }
+        )SRC"));
+    }
+    SECTION("the recipe of a discarded source form is never typed") {
+        // The const source form would select the invalid recipe for 'a', but 'b' only
+        // copies from a mutable source: the whole const form is dropped, unpromoted.
+        CHECK(compiles(R"SRC(
+            module gen_lifecycle_discarded_form_template_body;
+            struct Leaf {
+                n : int;
+                Leaf() { n = 1; }
+                Leaf(other : Leaf&) { n = other.n; }
+                template<typename U> Leaf(other : const U&) { other.nonexistent(); }
+                ~Leaf() {}
+            }
+            struct MutOnly {
+                n : int;
+                MutOnly() { n = 1; }
+                MutOnly(other : MutOnly&) { n = other.n; }
+                ~MutOnly() {}
+            }
+            struct H { a : Leaf; b : MutOnly; H() {} }
+            run() : int { x : H; y : H = x; return y.a.n + y.b.n; }
+        )SRC"));
+    }
+    SECTION("an inaccessible selected recipe reports its access, not its body") {
+        test_logger logger;
+        const bool ok = compile_collect_diagnostics(R"SRC(
+            module gen_lifecycle_private_template_body;
+            struct Sel {
+                n : int;
+                Sel() { n = 1; }
+            private:
+                template<typename U> Sel(other : U&) { other.nonexistent(); }
+            }
+            run() : int { i : int = 3; s : Sel(i); return s.n; }
+        )SRC", nullptr, logger);
+        CHECK_FALSE(ok);
+        REQUIRE_FALSE(logger.diagnostics.empty());
+        CHECK(logger.diagnostics.front().code
+              == static_cast<unsigned int>(k::diag::function_diag::ERR_FUNC_CTOR_VISIBILITY_MISMATCH));
+    }
+    SECTION("a selected recipe of the chosen form is diagnosed") {
+        CHECK_FALSE(compiles(R"SRC(
+            module gen_lifecycle_chosen_form_template_body;
+            struct Leaf {
+                n : int;
+                Leaf() { n = 1; }
+                Leaf(other : Leaf&) { n = other.n; }
+                template<typename U> Leaf(other : const U&) { other.nonexistent(); }
+                ~Leaf() {}
+            }
+            struct H { a : Leaf; H() {} }
+            run() : int { x : H; y : H = x; return y.a.n; }
+        )SRC"));
+    }
+}
+
+TEST_CASE("Lifecycle Cat8: a const array element copies through the const leaf copy",
+          "[gen][lifecycle][cat8][value-semantics][memberwise-copy][ranked-copy][regression]") {
+    auto compiles = [](const std::string& source) {
+        test_logger logger;
+        return compile_collect_diagnostics(source, nullptr, logger);
+    };
+    SECTION("both leaf overloads: the const element selects the const copy") {
+        auto jit = gen_jit(R"SRC(
+            module gen_lifecycle_const_array_element;
+            cl : int = 0;
+            ml : int = 0;
+            struct Leaf {
+                n : int;
+                Leaf() { n = 1; }
+                Leaf(other : Leaf&)       { ++ml; n = other.n; }
+                Leaf(other : const Leaf&) { ++cl; n = other.n; }
+                ~Leaf() {}
+            }
+            struct Frozen { items : const Leaf[2]; Frozen() {} }
+            struct Mixed  { items : Leaf[2]; Mixed() {} }
+            frozen() : int { cl = 0; ml = 0; a : Frozen; b : Frozen = a; return cl * 10 + ml; }
+            mixed() : int { cl = 0; ml = 0; a : Mixed; b : Mixed = a; return cl * 10 + ml; }
+        )SRC");
+        REQUIRE(jit);
+        auto frozen = jit->lookup_symbol<int(*)()>("frozen");
+        auto mixed = jit->lookup_symbol<int(*)()>("mixed");
+        REQUIRE(frozen != nullptr);
+        REQUIRE(mixed != nullptr);
+        CHECK(frozen() == 20);
+        CHECK(mixed() == 20);
+    }
+    SECTION("a mutable-only leaf cannot copy a const element") {
+        CHECK_FALSE(compiles(R"SRC(
+            module gen_lifecycle_const_array_element_mutable_only;
+            struct Leaf {
+                n : int;
+                Leaf() { n = 1; }
+                Leaf(other : Leaf&) { n = other.n; }
+                ~Leaf() {}
+            }
+            struct Frozen { items : const Leaf[2]; Frozen() {} }
+            run() : int { a : Frozen; b : Frozen = a; return 0; }
+        )SRC"));
+    }
+}
+
+TEST_CASE("Lifecycle Cat8: protected and ambiguous leaf copies follow the leaf's own rules",
+          "[gen][lifecycle][cat8][value-semantics][memberwise-copy][ranked-copy][error][regression]") {
+    auto compiles = [](const std::string& source) {
+        test_logger logger;
+        return compile_collect_diagnostics(source, nullptr, logger);
+    };
+    const std::string protected_base = R"SRC(
+        copies : int = 0;
+        struct Base {
+            n : int;
+            Base() { n = 1; }
+        protected:
+            Base(other : const Base&) { ++copies; n = other.n; }
+        }
+    )SRC";
+    SECTION("a derived struct may copy its protected base") {
+        auto jit = gen_jit("module gen_lifecycle_protected_base;\n" + protected_base + R"SRC(
+            struct Derived : Base { Derived() {} }
+            run() : int { copies = 0; a : Derived; b : Derived = a; return copies; }
+        )SRC");
+        REQUIRE(jit);
+        auto run = jit->lookup_symbol<int(*)()>("run");
+        REQUIRE(run != nullptr);
+        CHECK(run() == 1);
+    }
+    SECTION("an unrelated holder may not") {
+        CHECK_FALSE(compiles("module gen_lifecycle_protected_member;\n" + protected_base + R"SRC(
+            struct Holder { b : Base; Holder() {} }
+            run() : int { a : Holder; c : Holder = a; return 0; }
+        )SRC"));
+    }
+
+    const std::string ambiguous_leaf = R"SRC(
+        struct Leaf {
+            n : int;
+            Leaf() { n = 1; }
+            Leaf(other : Leaf&) { n = other.n; }
+            template<typename U> Leaf(other : U&) { n = 2; }
+            template<typename V> Leaf(other : const V&) { n = 3; }
+            ~Leaf() {}
+        }
+        struct H { leaf : Leaf; H() {} }
+    )SRC";
+    SECTION("a leaf copy that is ambiguous for a const source makes the const copy unavailable") {
+        CHECK_FALSE(compiles("module gen_lifecycle_ambiguous_leaf_const;\n" + ambiguous_leaf
+            + "run(s : const H&) : int { b : H = s; return b.leaf.n; }"));
+    }
+    SECTION("the mutable-source form of the same holder stays usable") {
+        CHECK(compiles("module gen_lifecycle_ambiguous_leaf_mutable;\n" + ambiguous_leaf
+            + "run() : int { a : H; b : H = a; return b.leaf.n; }"));
+    }
+}
+
+TEST_CASE("Lifecycle Cat8: each generated assignment follows the copy of its own source form",
+          "[gen][lifecycle][cat8][value-semantics][memberwise-copy][ranked-copy][error][regression]") {
+    auto compiles = [](const std::string& source) {
+        test_logger logger;
+        return compile_collect_diagnostics(source, nullptr, logger);
+    };
+    SECTION("an unavailable mutable defaulted form leaves the const assignment valid") {
+        auto jit = gen_jit(R"SRC(
+            module gen_lifecycle_assignment_const_form;
+            cl : int = 0;
+            struct Leaf {
+                n : int;
+                Leaf() { n = 1; }
+                Leaf(other : Leaf&) -> delete;
+                Leaf(other : const Leaf&) { ++cl; n = other.n; }
+                ~Leaf() {}
+            }
+            struct Both {
+                leaf : Leaf;
+                Both() {}
+                Both(src : Both&) -> default;
+                Both(src : const Both&) -> default;
+            }
+            run() : int {
+                cl = 0;
+                a : Both;
+                b : Both;
+                ro : const Both& = a;
+                b = ro;
+                c : Both = ro;
+                return cl;
+            }
+        )SRC");
+        REQUIRE(jit);
+        auto run = jit->lookup_symbol<int(*)()>("run");
+        REQUIRE(run != nullptr);
+        CHECK(run() == 2);
+    }
+    SECTION("the unavailable mutable defaulted copy itself is rejected when used") {
+        CHECK_FALSE(compiles(R"SRC(
+            module gen_lifecycle_assignment_mutable_unavailable;
+            struct Leaf {
+                n : int;
+                Leaf() { n = 1; }
+                Leaf(other : Leaf&) -> delete;
+                Leaf(other : const Leaf&) { n = other.n; }
+                ~Leaf() {}
+            }
+            struct Both {
+                leaf : Leaf;
+                Both() {}
+                Both(src : Both&) -> default;
+                Both(src : const Both&) -> default;
+            }
+            run() : int { a : Both; b : Both = a; return 0; }
+        )SRC"));
+    }
+    SECTION("an unavailable const defaulted form leaves a mutable assignment") {
+        auto jit = gen_jit(R"SRC(
+            module gen_lifecycle_assignment_mutable_form;
+            ml : int = 0;
+            struct Leaf {
+                n : int;
+                Leaf() { n = 1; }
+                Leaf(other : const Leaf&) -> delete;
+                Leaf(other : Leaf&) { ++ml; n = other.n; }
+                ~Leaf() {}
+            }
+            struct Both {
+                leaf : Leaf;
+                Both() {}
+                Both(src : Both&) -> default;
+                Both(src : const Both&) -> default;
+            }
+            run() : int { ml = 0; a : Both; b : Both; b = a; return ml; }
+        )SRC");
+        REQUIRE(jit);
+        auto run = jit->lookup_symbol<int(*)()>("run");
+        REQUIRE(run != nullptr);
+        CHECK(run() == 1);
+    }
+    SECTION("the mutable assignment rejects a const source") {
+        CHECK_FALSE(compiles(R"SRC(
+            module gen_lifecycle_assignment_mutable_form_const_source;
+            struct Leaf {
+                n : int;
+                Leaf() { n = 1; }
+                Leaf(other : const Leaf&) -> delete;
+                Leaf(other : Leaf&) { n = other.n; }
+                ~Leaf() {}
+            }
+            struct Both {
+                leaf : Leaf;
+                Both() {}
+                Both(src : Both&) -> default;
+                Both(src : const Both&) -> default;
+            }
+            run(s : const Both&) : int { b : Both; b = s; return 0; }
+        )SRC"));
     }
 }
 

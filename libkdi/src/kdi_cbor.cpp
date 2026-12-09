@@ -806,6 +806,7 @@ cbor_item_t* encode_constructor(const kdi_constructor& c) {
     if (c.is_defaulted)        map_push(m, "is_defaulted",        cbor_bool(true));
     if (c.is_deleted)          map_push(m, "is_deleted",          cbor_bool(true));
     if (c.is_private)          map_push(m, "is_private",          cbor_bool(true));
+    if (c.is_member_template_instance) map_push(m, "is_member_template_instance", cbor_bool(true));
     map_push(m, "params",          encode_params(c.params));
     map_push(m, "mangled_name",    cbor_str(c.mangled_name));
     map_push(m, "mangled_name_c2", cbor_str(c.mangled_name_c2));
@@ -826,6 +827,7 @@ kdi_constructor decode_constructor(cbor_item_t* item, const std::string& path) {
     c.is_defaulted       = opt_bool(item, "is_defaulted");
     c.is_deleted         = opt_strict_bool(item, "is_deleted", path);
     c.is_private         = opt_strict_bool(item, "is_private", path);
+    c.is_member_template_instance = opt_strict_bool(item, "is_member_template_instance", path);
     c.params             = decode_params(item, "params", path);
     c.mangled_name       = req_string(item, "mangled_name", path);
     c.mangled_name_c2    = opt_string(item, "mangled_name_c2");

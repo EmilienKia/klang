@@ -807,11 +807,22 @@ void symbol_resolver::visit_aggregate(aggregate& st) {
         if (needs_copy_ctor && st_type && find_class_without_copy(st_type, _unit.get_root_namespace())) {
             needs_copy_ctor = false;
         }
+        // A generic constructor competes with the copy at every copy site, so even a
+        // scalar-only struct needs an ordinary copy to fall back on when it does not win.
+        bool generic_only = false;
+        if (!needs_copy_ctor && st_type && aggregate_type_is_trivially_copyable(st_type)
+            && !find_class_without_copy(st_type, _unit.get_root_namespace())) {
+            for (const auto& declared : st.constructors()) {
+                if (declared && declared->is_template()) { generic_only = needs_copy_ctor = true; break; }
+            }
+        }
         if (needs_copy_ctor && !st.get_copy_constructor()) {
-            warn(static_cast<unsigned int>(k::diag::structure_diag::WARN_IMPLICIT_COPY_CTOR_GENERATED), st_lexeme,
-                "struct '{}' has bases or struct members but no copy constructor; "
-                "a default copy constructor will be generated",
-                {st.get_short_name()});
+            if (!generic_only) {
+                warn(static_cast<unsigned int>(k::diag::structure_diag::WARN_IMPLICIT_COPY_CTOR_GENERATED), st_lexeme,
+                    "struct '{}' has bases or struct members but no copy constructor; "
+                    "a default copy constructor will be generated",
+                    {st.get_short_name()});
+            }
             auto copy_ctor = constructor::make_shared(st.shared_as<aggregate>());
             copy_ctor->set_compiler_generated(true);
             copy_ctor->set_copy_constructor(true);
@@ -1038,7 +1049,9 @@ void type_reference_resolver::visit_aggregate(aggregate& st) {
     }
     finalize_aggregate_destructor(st);
 
-    // Visit all other children (functions, constructors, destructors), skip nested aggregates and unions.
+    // Generated copies pick their leaf constructors before any body can copy this type.
+    plan_generated_copies(st.shared_as<aggregate>());
+
     const auto members = st.get_children();
     for(const auto& child : members) {
         if(std::dynamic_pointer_cast<aggregate>(child)) continue;
@@ -1821,7 +1834,7 @@ void type_reference_resolver::visit_enumeration(enumeration& en) {
             }
         }
         auto [ctor, adapted] = get_best_matching_constructor(
-            aggregate->constructors(), entry.ctor_args, true, location);
+            aggregate->constructors(), entry.ctor_args, true, location, false, &en);
         if (!ctor) {
             throw_error(static_cast<unsigned int>(k::diag::type_diag::ERR_INVOKE_MEMBER_NO_MATCH),
                 location, "No matching constructor for enum entry '{}' of type '{}'",

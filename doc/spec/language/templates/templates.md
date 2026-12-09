@@ -55,6 +55,8 @@ The following template features are fully implemented, tested, and usable:
   another (via KDI export/import with reconstructed source fragments).
 - Name mangling of template instantiations.
 - Constructor member-initializer lists in template aggregates.
+- Member-constructor templates, including deterministic participation in copy
+  overload ranking when their substituted signature is a copy constructor.
 
 Cross-module instantiation must preserve the template's defining lexical namespace.
 In particular, an unqualified sibling type in a member signature or body denotes
@@ -68,7 +70,7 @@ The following features are planned for future development:
 - Template specialization (partial or full).
 - Template template parameters (`template<template<typename> class C>`).
 - Concepts or type traits beyond simple base-type constraints.
-- Templates on constructors, destructors, operators, or enumerations independently.
+- Templates on destructors, operators, or enumerations independently.
 - `extern template` declarations.
 
 ---
@@ -403,6 +405,21 @@ not the declaration in the primary template. This also applies inside callable
 parameter, return, owner and exception types, while preserving indirections and
 `const` qualifiers. Declarations outside that template and nominal aliases retain
 their identity; a same-named declaration must not be selected as a replacement.
+
+Inside an aggregate specialization, its unqualified primary-template name used
+as a type denotes that enclosing specialization. For example, `const Cell&` in
+`Cell<int>` denotes `const Cell<int>&`, retaining its reference and const
+qualification. This permits an ordinary dedicated copy declaration in a template:
+
+```k
+template<typename T>
+class Cell {
+public:
+    value : T;
+    Cell() {}
+    Cell(other : const Cell&) { value = other.value; }
+}
+```
 
 ### 5.4 Instantiation Context
 

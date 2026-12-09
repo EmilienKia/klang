@@ -5288,7 +5288,10 @@ TEST_CASE("Exception contract: generated copy constructors propagate through han
         )K");
         REQUIRE(res.exit_code == 1);
     }
-    SECTION("a non-throwing first copy keeps the current emitted callee") {
+    SECTION("the generated copy follows the const leaf copy and its throws clause") {
+        // The implicit struct copy takes a const source whenever every leaf can
+        // copy from one, so the throwing const leaf copy is the selected callee
+        // even though a non-throwing mutable overload is declared first.
         auto res = build_and_exec(module_prefix + R"K(
             class MyErr : public Exception { public: MyErr(code: int) : Exception(code) {} }
             struct Mixed {
@@ -5299,9 +5302,31 @@ TEST_CASE("Exception contract: generated copy constructors propagate through han
                 ~Mixed() {}
             }
             struct Outer { l : Mixed; Outer() {} }
-            main() : int { a : Outer; b : Outer = a; return b.l.n; }
+            main() : int {
+                a : Outer;
+                try { b : Outer = a; return b.l.n; } catch (e : MyErr&) { return 99; }
+            }
         )K");
-        REQUIRE(res.exit_code == 2);
+        REQUIRE(res.exit_code == 99);
+    }
+    SECTION("a template instance and a nested aggregate follow the selected const leaf copy") {
+        auto res = build_and_exec(module_prefix + R"K(
+            class MyErr : public Exception { public: MyErr(code: int) : Exception(code) {} }
+            struct Mixed {
+                n : int;
+                Mixed() { n = 1; }
+                Mixed(other: Mixed&) { n = other.n + 1; }
+                Mixed(other: const Mixed&) throws(MyErr) { throw MyErr(1); }
+                ~Mixed() {}
+            }
+            template<typename T> struct Tpl { l : Mixed; v : T; Tpl() {} }
+            struct Holder { t : Tpl<int>; Holder() {} }
+            main() : int {
+                a : Holder;
+                try { b : Holder = a; return b.t.l.n; } catch (e : MyErr&) { return 99; }
+            }
+        )K");
+        REQUIRE(res.exit_code == 99);
     }
 }
 
@@ -5350,8 +5375,39 @@ TEST_CASE("Exception contract: unused generated assignment follows its emitted c
     CHECK(copies.back()->get_throws_spec().size() == 2);
     auto assignments = outer->get_functions("__operator_aS_");
     REQUIRE(assignments.size() == 1);
+    // The generated assignment copies from a const source, so it follows the
+    // const-source copy overload, not the first declared one.
     const auto& contract = assignments.front()->get_throws_spec();
-    REQUIRE(contract.size() == 1);
+    REQUIRE(contract.size() == 2);
     CHECK(k::model::type::are_equal(k::model::type::canonical(contract.front()),
           find_aggregate(comp, "MyErr")->get_struct_type()));
+    CHECK(k::model::type::are_equal(k::model::type::canonical(contract.back()),
+          find_aggregate(comp, "OtherErr")->get_struct_type()));
+}
+
+TEST_CASE("Exception contract: unused generated copy exposes the selected const leaf throws",
+          "[gen][exceptions][contract][constructor][copy][ranked-copy]") {
+    auto comp = compile_model_with_stdlib(R"K(
+        module gen_exceptions_gcopy_selected;
+        class MyErr : public Exception { public: MyErr(code: int) : Exception(code) {} }
+        struct Mixed {
+            n : int;
+            Mixed() { n = 1; }
+            Mixed(other: Mixed&) { n = other.n; }
+            Mixed(other: const Mixed&) throws(MyErr) { throw MyErr(1); }
+            ~Mixed() {}
+        }
+        struct Outer { l : Mixed; Outer() {} }
+    )K");
+    auto outer = find_aggregate(comp, "Outer");
+    REQUIRE(outer);
+    auto copies = outer->constructors();
+    std::erase_if(copies, [](const auto& ctor) { return !ctor->is_copy_constructor(); });
+    REQUIRE(copies.size() == 1);
+    REQUIRE(copies.front()->get_throws_spec().size() == 1);
+    CHECK(k::model::type::are_equal(k::model::type::canonical(copies.front()->get_throws_spec().front()),
+          find_aggregate(comp, "MyErr")->get_struct_type()));
+    auto assignments = outer->get_functions("__operator_aS_");
+    REQUIRE(assignments.size() == 1);
+    CHECK(assignments.front()->get_throws_spec().size() == 1);
 }

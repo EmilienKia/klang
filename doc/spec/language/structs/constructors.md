@@ -219,6 +219,13 @@ struct NonCopyable {
 - Copy-initialising a value from an lvalue of its own type (`b : Box(a)`, `Box(a)`) selects only among the
   copy constructors of that type. A converting constructor such as `Box(base : Base&)` is never preferred
   over `Box(other : const Box&)`, even though the base-reference binding has a cheaper conversion weight.
+- Eligible member-constructor templates whose substituted signature is a copy constructor participate
+  from the first copy, whether or not an earlier explicit construction instantiated them. Ordinary
+  overload ranking applies: an exact mutable-reference binding beats a mutable-to-const binding;
+  for otherwise equally ranked candidates, a non-template copy is preferred. Only the selected
+  template specialization's body is instantiated.
+- A selected deleted or inaccessible copy is an error; the compiler must not fall back to a worse
+  overload. Equally ranked best candidates are ambiguous.
 
 ### Implicit copy constructor
 
@@ -231,11 +238,15 @@ can be copied implicitly:
 - If at least one base or member has its own copy constructor (for instance a `k::String` member) and
   none of the others owns or aliases a resource (owner, pointer, link, view, union), the compiler
   synthesizes a *memberwise* copy constructor. It copies the object bytewise, then re-initialises each
-  such base or member through its own copy constructor. The
+  such base or member through its selected copy constructor, including each array element. The
   compiler-generated copy assignment of a struct then destroys the old value and copy-constructs the
-  new one. The synthesized constructor takes `const T&`, like a user-written copy constructor, and is
-  exported as an ordinary copy constructor.
-- Otherwise (a raw resource member, or a deleted member copy constructor) no copy constructor is
+  new one. The synthesized constructor is exported as an ordinary copy constructor.
+- The compiler synthesizes **one** implicit copy source form: `const T&` if every subobject can be
+  copied from a const source, otherwise `T&` if every subobject can be copied from a mutable source.
+  Selection is then performed with that source qualification: a mutable-only leaf does not make
+  an enclosing value const-copyable. A const member (or const array element) always requires a
+  const-source copy, even when the enclosing source is mutable.
+- Otherwise (a raw resource member, or no usable member copy constructor) no copy constructor is
   synthesized: copying an lvalue of that type is rejected (`00F06`) until a copy constructor is declared.
 - A constructor-call initializer (`a : Box = Box()`) is a prvalue, not an lvalue copy: it is moved into
   the variable and never requires a copy constructor.
@@ -252,12 +263,40 @@ copy constructor. A class is copyable through one of:
 - an explicitly defaulted copy constructor, `Box(other : const Box&) -> default;` (generated); or
 - the `@CopyConstructor` annotation (generated).
 
+An unconstrained or constrained member-constructor template alone is not a class copy opt-in, even
+after an explicit construction has instantiated a copy-shaped specialization. Once a dedicated copy
+declaration or annotation exists, eligible member-constructor templates participate in copy ranking.
+A dedicated copy declared inside a class template remains a dedicated declaration in each enclosing
+class specialization.
+
 The two generated opt-ins behave like the struct *memberwise* copy above when a base or member has
 its own copy constructor (the declared visibility and source qualification are kept); otherwise the
 object is copied bytewise. Bytewise generation does not waive access or reference-binding rules:
 a mutable source may bind to a `const` reference, but a `const` source must not bind to a mutable
 reference. Copying an lvalue through a temporary (`Box(source)`) or into a named return variable
 still requires an accessible copy constructor accepting that source.
+
+Explicitly defaulted mutable and const copy overloads are checked independently; their source
+qualification is not silently changed. Each generated base/member copy uses ordinary overload
+ranking in the generated constructor's lexical context, including visibility and friendship.
+Declaration order must not affect the selected subobject copy or the implicit source form.
+These rules also apply to generated copies of aggregate-template specializations.
+
+```k
+struct MutableLeaf {
+    MutableLeaf() {}
+    MutableLeaf(other : MutableLeaf&) {}
+}
+struct Envelope {
+    leaf : MutableLeaf;
+}
+copyMutable(source : Envelope&) {
+    copy : Envelope(source);       // OK: implicit Envelope(Envelope&)
+}
+copyConst(source : const Envelope&) {
+    copy : Envelope(source);       // Error: const must not bind to Envelope&
+}
+```
 
 A struct or union that has a class base, member or alternative without a
 copy constructor receives no implicit copy constructor or copy assignment either, and copying it is
@@ -272,9 +311,10 @@ are destroyed before that exception propagates in place of the pending one.
 
 A compiler-generated memberwise copy constructor has the checked-exception contract of the copy
 constructors it actually calls: for each base and member copied by its own copy constructor
-(array elements included), the exceptions of the copy constructor that code generation selects for
-that sub-object. Contracts of nested generated copies are computed leaf first, duplicates are
-merged by type, and a sub-object whose copy contract is unknown makes the whole contract unknown.
+(array elements included), the exceptions of the constructor selected for that sub-object and
+source qualification. Unselected overloads contribute no exceptions. Contracts of nested generated
+copies are computed leaf first, duplicates are merged by type, and a sub-object whose copy contract
+is unknown makes the whole contract unknown.
 The compiler-generated copy assignment, which copy-constructs the new value, has the same contract.
 Every site that copies an lvalue through such a constructor (variable initialisation, constructor
 expression, `new`, assignment, by-value argument, named return) applies the ordinary call rules

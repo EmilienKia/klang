@@ -1681,6 +1681,9 @@ void aggregate_type_resolver::resolve() {
             copy_ctor->set_copy_throws_declared(
                 declared_throws_clause || copy_ctor->has_throws_spec() || declared_throws_unknown);
             copy_ctor->set_analyses_copy_throws(true);
+            // An implicit struct copy picks its source form (const, else mutable) from its sub-objects.
+            copy_ctor->set_copy_source_form_flexible(
+                agg->is_struct() && (!existing || (!existing->is_defaulted() && existing->is_compiler_generated())));
             copy_ctor->append_parameter("other", source_type);
             agg->_constructors.push_back(copy_ctor);
             agg->_children.push_back(copy_ctor);

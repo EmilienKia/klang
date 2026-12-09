@@ -682,11 +682,17 @@ void symbol_resolver::visit_unit(unit& unit)
 void type_reference_resolver::visit_unit(unit& unit)
 {
     trace("[type_reference_resolver::visit_unit] begin");
+    // Choose every generated copy's source form and leaf constructors before any body
+    // is resolved, so no call site can bind to a form that is changed afterwards.
+    plan_unit_generated_copies();
     visit_namespace(*_unit.get_root_namespace());
 
     // Late declaration resolution can append signature-only dependencies to an
     // imported namespace whose body walk has finished. Drain those bodies before
     // leaving this pass; their already-resolved signatures cannot trigger catch-up.
+    // Planning a late generated copy can itself instantiate declarations, so
+    // both run to a joint fixed point.
+    do {
     for (;;) {
         std::vector<std::shared_ptr<aggregate>> pending;
         auto collect = [&](auto&& self, const auto& scope) -> void {
@@ -714,6 +720,11 @@ void type_reference_resolver::visit_unit(unit& unit)
         // and rescan until no unvisited concrete bodies remain.
         for (const auto& agg : pending) resolve_instantiated_aggregate(*agg);
     }
+    } while ([&] {
+        const bool flushed = flush_deferred_plan_work();
+        const bool planned = plan_unit_generated_copies();
+        return flushed || planned;
+    }());
 
     // Compute unified initialization/finalization order over all static constructors
     // and global variables, resolving cross-dependencies.

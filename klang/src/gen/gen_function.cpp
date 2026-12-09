@@ -2205,7 +2205,10 @@ bool implementation_generator::emit_constructor_pre_block(function& function, ll
                 auto other_ptr = _builder->CreateLoad(other_ref_type, other_alloca_it->second, "other_ref");
                 auto st_llvm_type = _context->get_llvm_type(st->get_struct_type());
 
-                if (!emit_scalar_union_wrapper_copy(this_ptr, other_ptr, st, false, false)) {
+                const auto declared_source = model::type::canonical(other_param->get_type());
+                const bool wrapper_source_const = declared_source && model::type::is_reference(declared_source)
+                    && model::type::is_const(declared_source->get_subtype());
+                if (!emit_scalar_union_wrapper_copy(this_ptr, other_ptr, st, false, wrapper_source_const)) {
                     auto& dl = _context->_module->getDataLayout();
                     uint64_t size = dl.getTypeAllocSize(st_llvm_type);
                     _builder->CreateMemCpy(
@@ -2217,7 +2220,7 @@ bool implementation_generator::emit_constructor_pre_block(function& function, ll
                         const auto other_type = model::type::canonical(other_param->get_type());
                         const bool source_const = other_type && model::type::is_reference(other_type)
                             && model::type::is_const(other_type->get_subtype());
-                        emit_memberwise_copy_fields(st, this_ptr, other_ptr, source_const);
+                        emit_memberwise_copy_fields(st, *ctor, this_ptr, other_ptr, source_const);
                         if (auto kl = std::dynamic_pointer_cast<klass>(st); kl && kl->has_vtable()) {
                             emit_vptr_store(*_builder, *kl, this_ptr, _context);
                         }
@@ -2311,6 +2314,7 @@ bool implementation_generator::emit_constructor_pre_block(function& function, ll
  * in the existing copy order and unwind only completed lifetimes.
  */
 void implementation_generator::emit_memberwise_copy_fields(const std::shared_ptr<aggregate>& st,
+                                                           const constructor& copy,
                                                            llvm::Value* dest, llvm::Value* source,
                                                            bool source_const) {
     auto st_type = st->get_struct_type();
@@ -2321,13 +2325,33 @@ void implementation_generator::emit_memberwise_copy_fields(const std::shared_ptr
         std::shared_ptr<type> value_type;
         bool source_const;
         bool construct;
+        std::shared_ptr<constructor> callee;
     };
+    // The resolver chose each leaf copy constructor and its source constness once,
+    // before any body was visited; emission and exception analysis both read that plan.
+    const auto plan_it = _context->_generated_copy_plans.find(&copy);
     std::vector<copy_step> steps;
     for (const auto& planned : memberwise_copy_steps(*st)) {
         auto field = st_type->get_member(planned.field);
         if (!field) continue;
-        steps.push_back({static_cast<unsigned>(field->index), planned.value_type,
-                         planned.construct && (source_const || planned.const_member), planned.construct});
+        copy_step step{static_cast<unsigned>(field->index), planned.value_type,
+                       planned.construct && (source_const || planned.const_member), planned.construct, nullptr};
+        if (planned.construct) {
+            const context::generated_copy_leaf_plan* leaf_plan = nullptr;
+            if (plan_it != _context->_generated_copy_plans.end()) {
+                if (auto found = plan_it->second.find(planned.key); found != plan_it->second.end())
+                    leaf_plan = &found->second;
+            }
+            if (!leaf_plan || !leaf_plan->callee) {
+                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031),
+                    copy.get_first_lexeme(),
+                    "No planned leaf copy constructor for sub-object '{}' of generated copy of '{}'",
+                    {planned.field, st->get_struct_type()->to_string()});
+            }
+            step.source_const = leaf_plan->source_const;
+            step.callee = leaf_plan->callee;
+        }
+        steps.push_back(std::move(step));
     }
     size_t last_copy = steps.size();
     for (size_t i = 0; i < steps.size(); ++i) {
@@ -2351,7 +2375,7 @@ void implementation_generator::emit_memberwise_copy_fields(const std::shared_ptr
                     llvm::Constant::getNullValue(_context->get_llvm_type(steps[i].value_type)), targets[i]);
             }
             emit_value_copy_or_move(targets[i], sources[i], steps[i].value_type, false, {},
-                                    "memberwise copy", false, false, nullptr, steps[i].source_const);
+                                    "memberwise copy", false, false, steps[i].callee, steps[i].source_const);
         }
         if (i < last_copy) completed.track_storage(steps[i].value_type, targets[i]);
     }
@@ -2397,7 +2421,7 @@ bool implementation_generator::emit_copy_assignment_operator(function& function,
             auto other_ref_type = _context->get_llvm_type(st->get_struct_type()->get_reference());
             auto other_ptr = _builder->CreateLoad(other_ref_type, other_alloca_it->second, "other_ref");
             auto st_llvm_type = _context->get_llvm_type(st->get_struct_type());
-            auto copy_ctor = st->get_copy_constructor();
+            auto copy_ctor = generated_assignment_copy_source(*st, function);
             if (copy_ctor && copy_ctor->is_memberwise_copy()) {
                 // Resource-owning members: destroy the old value, then copy-construct in place.
                 auto copy_it = _context->_functions.find(copy_ctor->shared_as<model::function>());

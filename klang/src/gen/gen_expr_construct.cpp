@@ -311,7 +311,7 @@ void type_reference_resolver::visit_constructor_invocation_expression(constructo
                 // For lvalue copies: reject non-trivial structs that have no copy constructor.
                 if (is_lvalue_copy && st) {
                     auto copy_ctor = st->get_copy_constructor();
-                    if (copy_constructor_requires_binding_checks(copy_ctor)) {
+                    if (copy_constructors_require_binding_checks(*st)) {
                         auto [selected, adapted] = get_best_matching_constructor(
                             copy_constructors_of(*st), ctor_args, true, expr.first_lexeme());
                         check_constructor_visibility(*selected, expr);
@@ -553,7 +553,7 @@ void type_reference_resolver::visit_temporary_construction_expression(temporary_
                         {st_type->to_string(), class_copy_opt_in_advice(st_type, _unit.get_root_namespace())});
                 }
                 auto copy_ctor = st->get_copy_constructor();
-                if (copy_constructor_requires_binding_checks(copy_ctor)) {
+                if (copy_constructors_require_binding_checks(*st)) {
                     auto [selected, adapted] = get_best_matching_constructor(
                         copy_constructors_of(*st), expr.arguments(), true, expr.first_lexeme());
                     check_constructor_visibility(*selected, expr);
@@ -741,7 +741,8 @@ void implementation_generator::visit_constructor_invocation_expression(construct
                         const bool source_const = type::is_reference(arg_type)
                             && type::is_const(arg_type->get_subtype());
                         const bool move = type::is_drain(arg_type) || !type::is_reference(arg_type)
-                            || is_expression_temporary(src_val);
+                            || is_expression_temporary(src_val)
+                            || is_struct_prvalue_expression(expr.argument(0));
                         if (move) {
                             // The whole header (tag and live word) moves with the payload.
                             if (src_val->getType()->isPointerTy()) {
@@ -872,7 +873,8 @@ void implementation_generator::visit_constructor_invocation_expression(construct
                     // This handles lvalue copy-ctor calls and prvalue move (cancel cleanup).
                     emit_value_copy_or_move(object_ref, _value, st_type, /*destroy_dest_first=*/false,
                         expr.first_lexeme(), "variable initialisation", false, true, nullptr,
-                        type::is_reference(arg_type) && type::is_const(arg_type->get_subtype()));
+                        type::is_reference(arg_type) && type::is_const(arg_type->get_subtype()),
+                        is_struct_prvalue_expression(expr.argument(0)));
                 } else {
                     // Source is an immediate aggregate value (e.g. template aggregate constant):
                     // store directly without going through memcpy.
@@ -1399,7 +1401,8 @@ void implementation_generator::visit_temporary_construction_expression(temporary
             }
             if (same_union_declaration(arg_nc, st_type)) {
                 const bool move = type::is_drain(arg_type) || !type::is_reference(arg_type)
-                    || is_expression_temporary(init_val);
+                    || is_expression_temporary(init_val)
+                    || is_struct_prvalue_expression(expr.argument(0));
                 if (move) {
                     if (init_val->getType()->isPointerTy()) {
                         _builder->CreateStore(_builder->CreateLoad(union_llvm_ty, init_val), temp_alloca);
@@ -1507,7 +1510,8 @@ void implementation_generator::visit_temporary_construction_expression(temporary
                                         /*destroy_dest_first=*/false,
                                         expr.first_lexeme(), "temporary construction", false, true, nullptr,
                                         type::is_reference(expr.argument(0)->get_type())
-                                            && type::is_const(expr.argument(0)->get_type()->get_subtype()));
+                                            && type::is_const(expr.argument(0)->get_type()->get_subtype()),
+                                        is_struct_prvalue_expression(expr.argument(0)));
             } else {
                 // Already a loaded scalar/aggregate value: store directly.
                 _builder->CreateStore(_value, temp_alloca);

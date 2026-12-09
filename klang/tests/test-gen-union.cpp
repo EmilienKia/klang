@@ -206,6 +206,335 @@ TEST_CASE("Union copies respect const alternatives and unconstructed first paylo
     CHECK(fn() == 42);
 }
 
+TEST_CASE("Union payload copies select the same constructor as an ordinary copy, whatever the call order",
+          "[gen][union][copy][const][lifecycle][ranked-copy][template][regression]") {
+    // The exact mutable member-template recipe beats the widening const copy for a mutable
+    // source; a const source can only use the const copy. An actual 'new' of the payload
+    // materializes the recipe, but the selection must not depend on it.
+    const std::string prelude = R"K(
+        genericCopies: int = 0;
+        dedicated: int = 0;
+        struct Payload {
+            n: int;
+            Payload() { n = 1; }
+            Payload(other: const Payload&) { ++dedicated; n = other.n; }
+            template<typename U> Payload(other: U&) { ++genericCopies; n = other.n; }
+        }
+        class Guarded {
+        public:
+            n: int;
+            Guarded() { n = 1; }
+            Guarded(other: const Guarded&) { ++dedicated; n = other.n; }
+            template<typename U> Guarded(other: U&) { ++genericCopies; n = other.n; }
+        }
+        union Slot { empty: byte; value: Payload; }
+        union GuardedSlot { empty: byte; value: Guarded; }
+    )K";
+    const std::string copies = R"K(
+        mutableCopy(): int {
+            s: Payload; a: Slot(s); genericCopies = 0; dedicated = 0;
+            b: Slot = a;
+            return genericCopies * 100 + dedicated;
+        }
+        constCopy(): int {
+            s: Payload; a: Slot(s); genericCopies = 0; dedicated = 0;
+            ro: const Slot& = a;
+            b: Slot = ro;
+            return genericCopies * 100 + dedicated;
+        }
+        mutableAssign(): int {
+            s: Payload; a: Slot(s); b: Slot; genericCopies = 0; dedicated = 0;
+            b = a;
+            return genericCopies * 100 + dedicated;
+        }
+        guardedMutable(): int {
+            g: Guarded; a: GuardedSlot(g); genericCopies = 0; dedicated = 0;
+            b: GuardedSlot = a;
+            return genericCopies * 100 + dedicated;
+        }
+        guardedConst(): int {
+            g: Guarded; a: GuardedSlot(g); genericCopies = 0; dedicated = 0;
+            ro: const GuardedSlot& = a;
+            b: GuardedSlot = ro;
+            return genericCopies * 100 + dedicated;
+        }
+    )K";
+    const std::string materializing = R"K(
+        warm(): int {
+            genericCopies = 0; dedicated = 0;
+            x: Payload; y: Guarded;
+            p: Payload! = new Payload(x);
+            q: Guarded! = new Guarded(y);
+            return genericCopies * 100 + dedicated;
+        }
+    )K";
+    const std::vector<std::pair<const char*, int>> expected{
+        {"warm", 200}, {"mutableCopy", 100}, {"constCopy", 1}, {"mutableAssign", 100},
+        {"guardedMutable", 100}, {"guardedConst", 1}};
+    auto run_all = [&](const std::string& module_name, const std::string& functions) {
+        auto jit = gen_jit("module " + module_name + ";\n" + prelude + functions);
+        REQUIRE(jit);
+        for (const auto& [name, value] : expected) {
+            auto fn = jit->lookup_symbol<int (*)()>(name);
+            REQUIRE(fn);
+            INFO(name);
+            CHECK(fn() == value);
+        }
+    };
+    SECTION("the payload was materialized before the union copies") {
+        run_all("union_ranked_payload_new_first", materializing + copies);
+    }
+    SECTION("the payload is materialized after the union copies") {
+        run_all("union_ranked_payload_new_last", copies + materializing);
+    }
+}
+
+TEST_CASE("A template payload is ready before a union copy selects its constructor",
+          "[gen][union][copy][const][ranked-copy][template][regression]") {
+    // The first use of the instantiated payload may be the union copy itself: the declared copies
+    // of the specialization are synthesized before the copy is classified, not after.
+    const std::string prelude = R"K(
+        genericCopies: int = 0;
+        dedicated: int = 0;
+        template<typename T>
+        struct Box {
+            n: T;
+            Box() { n = 1; }
+            Box(other: const Box<T>&) { ++dedicated; n = other.n; }
+            template<typename U> Box(other: U&) { ++genericCopies; n = other.n; }
+        }
+        union Slot { empty: byte; value: Box<int>; }
+    )K";
+    const std::string copies = R"K(
+        mutableCopy(): int {
+            a: Slot; genericCopies = 0; dedicated = 0;
+            b: Slot = a;
+            return genericCopies * 100 + dedicated;
+        }
+        constCopy(): int {
+            a: Slot; genericCopies = 0; dedicated = 0;
+            ro: const Slot& = a;
+            b: Slot = ro;
+            return genericCopies * 100 + dedicated;
+        }
+        activeMutable(): int {
+            s: Box<int>; a: Slot(s); genericCopies = 0; dedicated = 0;
+            b: Slot = a;
+            return genericCopies * 100 + dedicated;
+        }
+        activeConst(): int {
+            s: Box<int>; a: Slot(s); genericCopies = 0; dedicated = 0;
+            ro: const Slot& = a;
+            b: Slot = ro;
+            return genericCopies * 100 + dedicated;
+        }
+    )K";
+    const std::string materializing = R"K(
+        warm(): int {
+            genericCopies = 0; dedicated = 0;
+            x: Box<int>;
+            p: Box<int>! = new Box<int>(x);
+            return genericCopies * 100 + dedicated;
+        }
+    )K";
+    const std::vector<std::pair<const char*, int>> expected{
+        {"warm", 100}, {"mutableCopy", 0}, {"constCopy", 0}, {"activeMutable", 100}, {"activeConst", 1}};
+    auto run_all = [&](const std::string& module_name, const std::string& functions) {
+        auto jit = gen_jit("module " + module_name + ";\n" + prelude + functions);
+        REQUIRE(jit);
+        for (const auto& [name, value] : expected) {
+            auto fn = jit->lookup_symbol<int (*)()>(name);
+            REQUIRE(fn);
+            INFO(name);
+            CHECK(fn() == value);
+        }
+    };
+    SECTION("the instantiation is first reached by the union copies") {
+        run_all("union_template_payload_ready_first", copies + materializing);
+    }
+    SECTION("the instantiation was materialized before the union copies") {
+        run_all("union_template_payload_ready_last", materializing + copies);
+    }
+}
+
+TEST_CASE("Union payload copies type only the selected, reachable and accessible recipe body",
+          "[gen][union][copy][ranked-copy][template][access][error][regression]") {
+    // The invalid body of a recipe is never typed unless a copy edge actually selects it
+    // through an accessible constructor.
+    SECTION("a declaration and a const-only copy never type the mutable recipe") {
+        auto jit = gen_jit(R"K(
+            module union_unused_invalid_recipe;
+            class Payload {
+            public:
+                Payload() {}
+                Payload(other: const Payload&) {}
+                template<typename U> Payload(other: U&) { missingSymbol(); }
+            }
+            union Declared { empty: byte; value: Payload; }
+            constOnly(): int {
+                a: Declared;
+                ro: const Declared& = a;
+                b: Declared = ro;
+                return 42;
+            }
+        )K");
+        REQUIRE(jit);
+        auto fn = jit->lookup_symbol<int (*)()>("constOnly");
+        REQUIRE(fn);
+        CHECK(fn() == 42);
+    }
+    SECTION("an inaccessible best recipe keeps the runtime copy failure and is never typed") {
+        auto jit = gen_jit(R"K(
+            module union_inaccessible_invalid_recipe;
+            class Payload {
+            public:
+                Payload() {}
+                Payload(other: const Payload&) {}
+            private:
+                template<typename U> Payload(other: U&) { missingSymbol(); }
+            }
+            union Storage { empty: byte; value: Payload; }
+            test(): int {
+                source: Payload;
+                frozen: const Payload& = source;
+                active: Storage(frozen);
+                caught: bool = false;
+                try { forbidden: Storage = active; }
+                catch (error: FatalError&) { caught = error.getCode() == 0x55434f50; }
+                return caught ? 42 : -1;
+            }
+        )K");
+        REQUIRE(jit);
+        auto fn = jit->lookup_symbol<int (*)()>("test");
+        REQUIRE(fn);
+        CHECK(fn() == 42);
+    }
+    SECTION("a selected accessible recipe body is fully diagnosed") {
+        REQUIRE_THROWS(gen_jit_throws(R"K(
+            module union_selected_invalid_recipe;
+            class Payload {
+            public:
+                Payload() {}
+                Payload(other: const Payload&) {}
+                template<typename U> Payload(other: U&) { missingSymbol(); }
+            }
+            union Storage { empty: byte; value: Payload; }
+            copy(source: Storage&): int { result: Storage = source; return 0; }
+        )K"));
+    }
+}
+
+TEST_CASE("Union array payload copies propagate a const element to every nested copy",
+          "[gen][union][copy][array][const][ranked-copy][template][regression]") {
+    const std::string prelude = R"K(
+        genericCopies: int = 0;
+        dedicated: int = 0;
+        struct Payload {
+            Payload() {}
+            Payload(other: const Payload&) { ++dedicated; }
+            template<typename U> Payload(other: U&) { ++genericCopies; }
+        }
+        union Frozen { empty: byte; items: const Payload[2]; }
+        union Mutable { empty: byte; items: Payload[2]; }
+        frozenCopies(): int {
+            genericCopies = 0; dedicated = 0;
+            source: const Payload[2];
+            first: Frozen(source);
+            second: Frozen = first;
+            return genericCopies * 100 + dedicated;
+        }
+        mutableCopies(): int {
+            genericCopies = 0; dedicated = 0;
+            source: Payload[2];
+            first: Mutable(source);
+            second: Mutable = first;
+            return genericCopies * 100 + dedicated;
+        }
+    )K";
+    auto jit = gen_jit("module union_const_element_copies;\n" + prelude);
+    REQUIRE(jit);
+    auto frozen = jit->lookup_symbol<int (*)()>("frozenCopies");
+    auto mutables = jit->lookup_symbol<int (*)()>("mutableCopies");
+    REQUIRE(frozen);
+    REQUIRE(mutables);
+    // A const element is only ever read as const: the mutable recipe never runs.
+    CHECK(frozen() == 4);
+    CHECK(mutables() == 400);
+}
+
+TEST_CASE("A class payload is copied by a union only through a dedicated copy",
+          "[gen][union][copy][class-copy][ranked-copy][template][regression]") {
+    // A member-template specialization materialized by 'new' never makes a class copyable.
+    REQUIRE_THROWS(gen_jit_throws(R"K(
+        module union_generic_only_class_new_first;
+        class Gen {
+        public:
+            Gen() {}
+            template<typename U> Gen(other: U&) {}
+        }
+        union Slot { empty: byte; value: Gen; }
+        run(): int {
+            x: Gen;
+            p: Gen! = new Gen(x);
+            a: Slot;
+            b: Slot = a;
+            return 0;
+        }
+    )K"));
+    REQUIRE_THROWS(gen_jit_throws(R"K(
+        module union_generic_only_class;
+        class Gen {
+        public:
+            Gen() {}
+            template<typename U> Gen(other: U&) {}
+        }
+        union Slot { empty: byte; value: Gen; }
+        run(): int { a: Slot; b: Slot = a; return 0; }
+    )K"));
+}
+
+TEST_CASE("Union payload copies apply the exception contract of the selected recipe",
+          "[gen][union][copy][exceptions][contract][ranked-copy][template][regression]") {
+    const std::string declarations = R"K(
+        class CopyError : public Exception {}
+        struct Payload {
+            Payload() {}
+            Payload(other: const Payload&) {}
+            template<typename U> Payload(other: U&) throws(CopyError) {}
+        }
+        union Storage { empty: byte; value: Payload; }
+    )K";
+    const std::string materializing = R"K(
+        warm() throws(CopyError) { x: Payload; p: Payload! = new Payload(x); }
+    )K";
+    auto compile = [&](const std::string& source) {
+        auto compiler = k::compiler::create();
+        auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+        resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+        compiler->set_file_resolver(resolver);
+        compiler->parse_source("union_selected_recipe_contract.k", "module union_selected_recipe_contract;\n" + source,
+                               false, false);
+    };
+    auto uncaught = Catch::Matchers::Predicate<k::log::compiler_error>(
+        [](const auto& error) {
+            return error.get_diagnostic().message.find("neither caught nor declared") != std::string::npos;
+        }, "rejects an unhandled recipe exception");
+    const std::string const_copy = "copyConst(value: const Storage&) throws() { result: Storage = value; }\n";
+    const std::string mutable_copy = "copyMutable(value: Storage&) throws() { result: Storage = value; }\n";
+    const std::string declared_copy = "copyMutable(value: Storage&) throws(CopyError) { result: Storage = value; }\n";
+    SECTION("the const source selects the non-throwing dedicated copy") {
+        REQUIRE_NOTHROW(compile(declarations + const_copy));
+        REQUIRE_NOTHROW(compile(declarations + materializing + const_copy));
+        REQUIRE_NOTHROW(compile(declarations + const_copy + materializing));
+    }
+    SECTION("the mutable source selects the throwing recipe whether it was materialized or not") {
+        REQUIRE_THROWS_MATCHES(compile(declarations + mutable_copy), k::log::compiler_error, uncaught);
+        REQUIRE_THROWS_MATCHES(compile(declarations + materializing + mutable_copy), k::log::compiler_error, uncaught);
+        REQUIRE_THROWS_MATCHES(compile(declarations + mutable_copy + materializing), k::log::compiler_error, uncaught);
+        REQUIRE_NOTHROW(compile(declarations + declared_copy));
+    }
+}
+
 TEST_CASE("Const union alternatives reject mutable-only ownership copies",
           "[gen][union][wrapper][nested][copy][const][owner][regression]") {
     auto jit = gen_jit(R"K(
@@ -901,6 +1230,73 @@ TEST_CASE("Nested scalar union wrapper retains the default unconstructed alterna
     auto fn = jit->lookup_symbol<int (*)()>("test");
     REQUIRE(fn);
     CHECK(fn() == 42);
+}
+
+TEST_CASE("Scalar union wrapper prvalues are transferred without a payload copy",
+          "[gen][union][wrapper][copy][const][ranked-copy][template][regression]") {
+    // A prvalue wrapper is moved into its destination whether or not it registers a cleanup, so
+    // only the explicit const copy runs and the invalid mutable recipe is never selected or typed.
+    const std::string body = R"K(
+        dedicated: int = 0;
+        struct Payload {
+            Payload() {}
+            Payload(other: const Payload&) { ++dedicated; }
+            template<typename U> Payload(other: U&) { missingSymbol(); }
+        }
+        union Storage { empty: byte; value: Payload; }
+        struct WRAPPER { marker: int; data: Storage; DTOR }
+        make(value: const WRAPPER&): WRAPPER { return WRAPPER(value); }
+        consume(value: WRAPPER): int { return value.data.index(); }
+        test(): int {
+            source: Payload;
+            frozen: const Payload& = source;
+            holder: WRAPPER;
+            holder.data = Storage(frozen);
+            ro: const WRAPPER& = holder;
+            before: int = dedicated;
+            copy: WRAPPER = ro;
+            if (dedicated - before != 1) return -1;
+            before = dedicated;
+            direct: WRAPPER = WRAPPER(ro);
+            if (dedicated - before != 1) return -2;
+            before = dedicated;
+            assigned: WRAPPER;
+            assigned = WRAPPER(ro);
+            if (dedicated - before != 1) return -3;
+            before = dedicated;
+            returned: WRAPPER = make(ro);
+            if (dedicated - before != 1) return -4;
+            before = dedicated;
+            if (consume(WRAPPER(ro)) != 1) return -5;
+            if (dedicated - before != 1) return -6;
+            return 42;
+        }
+    )K";
+    auto instantiate = [&](const std::string& module_name, const std::string& wrapper,
+                           const std::string& destructor) {
+        std::string source = "module " + module_name + ";\n" + body;
+        auto replace_all = [&](const std::string& from, const std::string& to) {
+            for (size_t at = source.find(from); at != std::string::npos; at = source.find(from, at + to.size()))
+                source.replace(at, from.size(), to);
+        };
+        replace_all("WRAPPER", wrapper);
+        replace_all("DTOR", destructor);
+        return source;
+    };
+    SECTION("a wrapper without a destructor has no registered temporary") {
+        auto jit = gen_jit(instantiate("union_wrapper_prvalue_plain", "Plain", ""));
+        REQUIRE(jit);
+        auto fn = jit->lookup_symbol<int (*)()>("test");
+        REQUIRE(fn);
+        CHECK(fn() == 42);
+    }
+    SECTION("a wrapper with a destructor behaves identically") {
+        auto jit = gen_jit(instantiate("union_wrapper_prvalue_owned", "Owned", "~Owned() {}"));
+        REQUIRE(jit);
+        auto fn = jit->lookup_symbol<int (*)()>("test");
+        REQUIRE(fn);
+        CHECK(fn() == 42);
+    }
 }
 
 TEST_CASE("Nested scalar union wrapper copies enforce payload exception contracts",

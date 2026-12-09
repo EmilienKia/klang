@@ -835,6 +835,7 @@ JSON and CBOR carry the same optional object; the schema version remains `0.1`.
 KdiConstructor {
   visibility         : "public" | "protected"
   is_copy_constructor: bool
+  is_member_template_instance : bool -- optional, absent means false
   is_defaulted       : bool
   is_deleted         : bool
   is_private         : bool        -- absent means false; private deleted constructor metadata
@@ -850,6 +851,23 @@ KdiConstructor {
   doc                : KdiDocFunction?
 }
 ```
+
+`is_member_template_instance` preserves the origin of a concrete constructor
+specialization. Producers emit it as `true` for instances of a member-constructor
+template and may omit it when false. It is independent of copy-shaped parameter
+types and `is_copy_constructor`: a copy-shaped member-template instance is still
+available for explicit construction, but does not constitute a dedicated class
+copy opt-in. A constructor declared ordinarily inside an aggregate template is
+not a member-template instance merely because its enclosing type is specialized.
+Importers and re-exporters must preserve this distinction without hiding the
+concrete callable or changing its native prototype, variants or exception contract.
+
+The optional field must be a boolean in JSON and CBOR. Legacy descriptors without
+it retain the prior origin interpretation; consumers cannot recover missing
+provenance from a parameter shape or mangled name. Regenerate providers and use an
+updated importer to enforce dedicated class copy opt-in across these instances.
+Older readers ignore this additive field. The schema remains `0.1`; this is not a
+fail-closed compatibility change.
 
 For a concrete constructor with a resolved contract (including the inferred contract of a
 compiler-generated memberwise copy constructor) the producer must include

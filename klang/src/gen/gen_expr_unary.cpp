@@ -447,7 +447,8 @@ void implementation_generator::visit_load_value_expression(load_value_expression
                         emit_value_copy_or_move(staging, src_ptr, st_type_nc,
                             /*destroy_dest_first=*/false, expr.first_lexeme(), "by-value copy",
                             false, true, nullptr,
-                            sub_type->get_subtype() && type::is_const(sub_type->get_subtype()));
+                            sub_type->get_subtype() && type::is_const(sub_type->get_subtype()),
+                            is_struct_prvalue_expression(expr.sub_expr()));
                     }
                     // Load the struct value from staging so it can be passed by value.
                     // A call's argument cleanup scope owns successful copies until

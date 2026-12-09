@@ -672,7 +672,7 @@ void type_reference_resolver::validate_struct_variable(var_init_context& ctx) {
             // For lvalue copies: reject non-trivial structs that have no copy constructor.
             if (is_lvalue_copy && struct_model) {
                 auto copy_ctor = struct_model->get_copy_constructor();
-                if (copy_constructor_requires_binding_checks(copy_ctor)) {
+                if (copy_constructors_require_binding_checks(*struct_model)) {
                     auto [selected, adapted] = get_best_matching_constructor(
                         copy_constructors_of(*struct_model), ctor_args, true, ctx.var_lexeme);
                     if (auto var_elem = dynamic_cast<const element*>(&ctx.var))
