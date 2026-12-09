@@ -866,7 +866,17 @@
       destruction/source clearing when fixing assignment; no production
       assignment change is included in the template qualifier-identity fix.
 
-- [ ] **Imported container instantiations can retain an unresolved RTTI receiver base.**
+- [x] **Imported container instantiations can retain an unresolved RTTI receiver base.**
+      Resolved by the prerequisite repairs through `090885d`: the ListMap
+      regression below now passes all 102 assertions without suppressing RTTI.
+      The permanent `[nested-receiver-base]` regression also passes using a
+      native shared provider, CBOR KDI import and a separately linked consumer.
+      It checks that a nested `Channel<Pair<int,int>>` receiver has a nonzero
+      address adjustment, dispatches `read()` to 42, and retains `marker() == 7`.
+      These checks close this receiver-base blocker; virtual-base lifetime
+      remains a separate prerequisite.
+
+      Historical reproduction:
       Reproduced on unchanged `859fb06`, independently of intrinsic-template
       recipe reconstruction, by the existing regression in
       `klang/tests/test-import-templates.cpp`:
