@@ -970,7 +970,7 @@ klang_scale_ctest_timeout(_libk_test_timeout 120)
 set_tests_properties(libk-tests-application-ffi-c23 PROPERTIES TIMEOUT "${_libk_test_timeout}")
 
 # ── libk foundational types & memory tests ───────────────────────────────────
-libk_add_test_sharded(libk-tests-types 120 3
+libk_add_test_sharded(libk-tests-types 120 4
     tests/test-expected.cpp
     tests/test-optional.cpp
     tests/test-shared.cpp
