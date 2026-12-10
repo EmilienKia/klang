@@ -18,6 +18,7 @@ set(LIBK_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/object.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/rtti.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/argument.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/rtti_invocation.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/exception.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/big_integer.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/memory.k
@@ -186,7 +187,7 @@ add_custom_command(
     OUTPUT  ${RTTI_OBJ}
     COMMAND ${CMAKE_C_COMPILER} ${FATAL_C_FLAGS}
             -o ${RTTI_OBJ} ${RTTI_C}
-    DEPENDS ${RTTI_C}
+    DEPENDS ${RTTI_C} ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/rtti_invocation.h
     COMMENT "Compiling K runtime RTTI helpers (rtti.c)"
     VERBATIM
 )
@@ -578,13 +579,25 @@ set(RUNTIME_FFI_OBJ ${LIBK_OUTPUT_DIR}/runtime_ffi.o)
 set(FFI_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/ffi_ffi.c)
 set(FFI_FFI_OBJ ${LIBK_OUTPUT_DIR}/ffi_ffi.o)
 set(RUNTIME_FFI_H ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/runtime_ffi.h)
+set(RUNTIME_FFI_INTERNAL_H ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/runtime_ffi_internal.h)
+set(RTTI_INVOCATION_C ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/rtti_invocation.c)
+set(RTTI_INVOCATION_H ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/rtti_invocation.h)
+set(RTTI_INVOCATION_OBJ ${LIBK_OUTPUT_DIR}/rtti_invocation.o)
 
 add_custom_command(
     OUTPUT ${RUNTIME_FFI_OBJ}
     COMMAND ${CMAKE_C_COMPILER} ${FATAL_C_FLAGS} -std=c11 ${LIBFFI_CFLAGS}
             -o ${RUNTIME_FFI_OBJ} ${RUNTIME_FFI_C}
-    DEPENDS ${RUNTIME_FFI_C} ${RUNTIME_FFI_H}
+    DEPENDS ${RUNTIME_FFI_C} ${RUNTIME_FFI_H} ${RUNTIME_FFI_INTERNAL_H}
     COMMENT "Compiling K fixed-signature native call engine (runtime_ffi.c)"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT ${RTTI_INVOCATION_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${FATAL_C_FLAGS} -std=c11 ${LIBFFI_CFLAGS}
+            -pthread -o ${RTTI_INVOCATION_OBJ} ${RTTI_INVOCATION_C}
+    DEPENDS ${RTTI_INVOCATION_C} ${RTTI_INVOCATION_H} ${RUNTIME_FFI_INTERNAL_H}
+    COMMENT "Compiling data-only K invocation plans and frames (rtti_invocation.c)"
     VERBATIM
 )
 add_custom_command(
@@ -760,7 +773,7 @@ set(C_RUNTIME_OBJS ${FATAL_OBJ} ${RTTI_OBJ} ${SYMBOL_MANGLING_OBJ} ${IO_HELPERS_
                    ${EXECUTOR_RUNTIME_OBJ}
                    ${APP_FFI_OBJ}
                    ${MODULE_FFI_OBJ}
-                   ${RUNTIME_FFI_OBJ} ${FFI_FFI_OBJ}
+                   ${RUNTIME_FFI_OBJ} ${FFI_FFI_OBJ} ${RTTI_INVOCATION_OBJ}
                    ${UUID_FFI_OBJ}
                    ${PLATFORM_CLOCK_POSIX_OBJ}
                    ${LEAP_SECOND_DATA_OBJ}
@@ -869,6 +882,21 @@ target_link_libraries(libk-tests-ffi-native PRIVATE
 add_test(NAME libk-tests-ffi-native COMMAND libk-tests-ffi-native)
 klang_scale_ctest_timeout(_libk_test_timeout 120)
 set_tests_properties(libk-tests-ffi-native PROPERTIES TIMEOUT "${_libk_test_timeout}")
+
+set_source_files_properties(${RTTI_INVOCATION_OBJ} ${RTTI_OBJ}
+    PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+add_executable(libk-tests-rtti-invocation-native tests/test-rtti-invocation-native.cpp
+    ${RTTI_INVOCATION_OBJ} ${RUNTIME_FFI_OBJ} ${RTTI_OBJ})
+target_include_directories(libk-tests-rtti-invocation-native PRIVATE src/runtime)
+target_link_libraries(libk-tests-rtti-invocation-native PRIVATE
+    Catch2::Catch2WithMain PkgConfig::LIBFFI pthread dl)
+add_test(NAME libk-tests-rtti-invocation-native COMMAND libk-tests-rtti-invocation-native)
+klang_scale_ctest_timeout(_libk_test_timeout 120)
+set_tests_properties(libk-tests-rtti-invocation-native PROPERTIES TIMEOUT "${_libk_test_timeout}")
+
+libk_add_test(libk-tests-rtti-invocation 120 tests/test-rtti-invocation.cpp)
+target_include_directories(libk-tests-rtti-invocation PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../klang/src ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime)
 
 set_source_files_properties(${BIG_INTEGER_FFI_OBJ}
     PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)

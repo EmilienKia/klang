@@ -1,0 +1,1110 @@
+/*
+ * Direct actual-body invocation through the production K engine.
+ * Copyright 2026 Emilien Kia
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include <catch2/catch_all.hpp>
+#include "helpers.hpp"
+#include "gen/gen_invocation.hpp"
+#include "model/mangler.hpp"
+#include "rtti_invocation.h"
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/Support/raw_ostream.h>
+#include <cstddef>
+#include <cstring>
+#include <fstream>
+#include <array>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace {
+constexpr std::string_view source = R"K(
+    module rtti_invocation;
+    currentUnit : const Unit* = null;
+    calls : int = 0;
+    descriptorEvaluations : int = 0;
+    arrayEvaluations : int = 0;
+    defaults : int = 0;
+    drops : int = 0;
+    marker : int = 0;
+    @ffi::Extern("C") private k_invocation_plan_count() : unsigned long;
+    @ffi::Extern("C") private k_invocation_live_frames() : unsigned long;
+    setUnit(unit : const Unit&) { currentUnit = &unit; }
+    lookup(functions : const Function?[]?, name : const char[]&) : const Function& {
+        if (functions != null) {
+            i : unsigned int = 0u;
+            while (i < functions->size) {
+                candidate : const Function? = functions[i];
+                if (String(candidate->getName()) == String(name)) return *candidate;
+                ++i;
+            }
+        }
+        throw FatalError(999);
+    }
+    find(name : const char[]&) : const Function& {
+        return lookup(currentUnit->getFunctions(), name);
+    }
+    countedDescriptor() : const Function& {
+        ++descriptorEvaluations;
+        return find("intIdentity");
+    }
+    countedArray(arguments : const Argument[]&) : const Argument[]& {
+        ++arrayEvaluations;
+        return arguments;
+    }
+    getCalls() : int { return calls; }
+    enum Color { RED = 3; BLUE = 9; }
+    typedef Strong : int;
+    typedef OtherStrong : int;
+    boolIdentity(value : bool) : bool { ++calls; return value; }
+    byteIdentity(value : byte) : byte { ++calls; return value; }
+    ubyteIdentity(value : unsigned byte) : unsigned byte { ++calls; return value; }
+    shortIdentity(value : short) : short { ++calls; return value; }
+    ushortIdentity(value : unsigned short) : unsigned short { ++calls; return value; }
+    intIdentity(value : int) : int { ++calls; return value; }
+    uintIdentity(value : unsigned int) : unsigned int { ++calls; return value; }
+    longIdentity(value : long) : long { ++calls; return value; }
+    ulongIdentity(value : unsigned long) : unsigned long { ++calls; return value; }
+    charIdentity(value : char) : char { ++calls; return value; }
+    floatIdentity(value : float) : float { ++calls; return value; }
+    doubleIdentity(value : double) : double { ++calls; return value; }
+    enumIdentity(value : Color) : Color { ++calls; return value; }
+    strongIdentity(value : Strong) : Strong { ++calls; return value; }
+    addOne(value : int) : int { ++calls; return value + 1; }
+    zero() { ++calls; }
+    nullPointer() : int* { ++calls; return null; }
+    readReference(value : const int&) : int { ++calls; return value; }
+    writeLink(value : int+) { ++calls; *value = 71; }
+    readPointer(value : const int*) : int {
+        ++calls;
+        if (value == null) return -1;
+        return *value;
+    }
+    arrayLength(value : const int[]&) : int { ++calls; return (int) value.size; }
+    packed(value... : int&) : int { ++calls; return (int) value.size; }
+    defaultValue() : int { ++defaults; return 41; }
+    defaulted(value : int = defaultValue()) : int { ++calls; return value; }
+    consume(value : int!) { ++calls; }
+    consumeTwice(first : int!, second : int!) { ++calls; }
+    phaseThenDuplicates(value : long long, first : int!, second : int!) { ++calls; }
+    drainValue(value : int#) { ++calls; }
+    struct Pair {
+        public first : long;
+        public second : int;
+        Pair(a : long, b : int) : first(a), second(b) {}
+    }
+    struct Nontrivial { ~Nontrivial() { ++drops; } }
+    aggregateInput(value : Pair) { ++calls; }
+    wide(value : long long) { ++calls; }
+    wideResult() : long long { ++calls; return 1LL; }
+    arrayResult() : int[2] { ++calls; result : int[2]{3, 4}; return result; }
+    callableResult() : !():int { ++calls; return null; }
+    ownerResult() : int! { ++calls; return new int(1); }
+    nontrivialResult() : Nontrivial { ++calls; result : Nontrivial; return result; }
+    pairResult(seed : int) : Pair { ++calls; return Pair(1000L + seed, seed + 2); }
+    class Service {
+        public bias : int = 20;
+        public Service() {}
+        public static staticValue(value : int) : int { ++calls; return value + 9; }
+        public compute(value : int) : int { ++calls; marker = 1; return bias + value; }
+        public final nonvirtual(value : int) : int { ++calls; marker = 7; return bias + value + 200; }
+        public makePair(value : int) : Pair { ++calls; return Pair((long) bias, value); }
+        public forwarded(value : int) : int -> serviceProvider;
+    }
+    serviceProvider(self : Service&, value : int) : int {
+        ++calls; marker = 2; return self.bias + value + 100;
+    }
+    memberProvider(self : Service&, value : int) : int -> Service::compute;
+    class Padding {
+        public padding : long = 123L;
+        public Padding() {}
+        public paddingValue() : int { return (int) padding; }
+    }
+    class Derived : public Padding, public Service {
+        public Derived() {}
+        public override compute(value : int) : int {
+            ++calls; marker = 3; return 500 + value;
+        }
+    }
+    abstract class Abstract {
+        public abstract score(value : int) : int;
+    }
+    class Concrete : public Padding, public Abstract {
+        public Concrete() {}
+        public override score(value : int) : int { ++calls; marker = 4; return 600 + value; }
+    }
+    interface Scored {
+        score(value : int) : int;
+    }
+    class ScoredImpl : public Padding, public Scored {
+        public ScoredImpl() {}
+        public override score(value : int) : int { ++calls; marker = 8; return 900 + value; }
+    }
+    class Root {
+        public Root() {}
+        public score(value : int) : int { ++calls; marker = 5; return 700 + value; }
+    }
+    class Left : public Root { public Left() {} }
+    class Right : public Root { public Right() {} }
+    class Repeated : public Left, public Right { public Repeated() {} }
+    class VirtualLeft : public Root { public VirtualLeft() {} }
+    class VirtualRight : public Root { public VirtualRight() {} }
+    class Diamond : public VirtualLeft, public VirtualRight {
+        public Diamond() {}
+        public override score(value : int) : int { ++calls; marker = 6; return 800 + value; }
+    }
+    class Guarded : protected Root { public Guarded() {} }
+    service : Service;
+    derived : Derived;
+    concrete : Concrete;
+    scored : ScoredImpl;
+    repeated : Repeated;
+    diamond : Diamond;
+    guarded : Guarded;
+    class Offsets : public Padding, public Service {
+        public extra : int = 31;
+        public Offsets() { bias = 44; }
+        public override compute(value : int) : int {
+            ++calls; marker = 10; return bias + extra + value + (int) padding;
+        }
+        public override makePair(value : int) : Pair {
+            ++calls; return Pair((long) bias + padding, extra + value);
+        }
+    }
+    struct PhaseLog {
+        public tagOrdinary : int = -1;
+        public tagReflected : int = -2;
+        public ownOrdinary : int = -1;
+        public ownReflected : int = -2;
+        public reason : int = 0;
+        public detail : int = 0;
+        public viewReflected : int = -2;
+        public midTagOrdinary : int = -1;
+        public midTagReflected : int = -2;
+    }
+    phaseArmed : bool = false;
+    phaseRootCtors : int = 0;
+    phaseRootDtors : int = 0;
+    phaseSharedRoot : bool = false;
+    logRootCtor : PhaseLog;
+    logMidCtor : PhaseLog;
+    logLeafCtor : PhaseLog;
+    logLeafDtor : PhaseLog;
+    logMidDtor : PhaseLog;
+    logRootDtor : PhaseLog;
+    class PhaseRoot {
+        public rootBias : int = 1000;
+        public PhaseRoot() {
+            self : PhaseRoot& = this;
+            if (phaseArmed) ++phaseRootCtors;
+            phaseProbeRoot(self, logRootCtor);
+        }
+        ~PhaseRoot() {
+            self : PhaseRoot& = this;
+            if (phaseArmed) ++phaseRootDtors;
+            phaseProbeRoot(self, logRootDtor);
+        }
+        public tag(value : int) : int { return rootBias + value; }
+    }
+    class PhaseMid : public Padding, public PhaseRoot {
+        public midBias : int = 2000;
+        public midOwn : int = 2500;
+        public PhaseMid() { self : PhaseMid& = this; phaseProbeMid(self, logMidCtor); }
+        ~PhaseMid() { self : PhaseMid& = this; phaseProbeMid(self, logMidDtor); }
+        public override tag(value : int) : int { return midBias + value; }
+        public own(value : int) : int { return midOwn + value; }
+    }
+    class PhaseSibling : public PhaseRoot {
+        public PhaseSibling() {}
+        ~PhaseSibling() {}
+    }
+    class PhaseLeaf : public PhaseMid, public PhaseSibling {
+        public leafBias : int = 3000;
+        public leafOwn : int = 3500;
+        public PhaseLeaf() { self : PhaseMid& = this; phaseProbeMid(self, logLeafCtor); }
+        ~PhaseLeaf() { self : PhaseMid& = this; phaseProbeMid(self, logLeafDtor); }
+        public override tag(value : int) : int { return leafBias + value; }
+        public override own(value : int) : int { return leafOwn + value; }
+    }
+    phaseRootProbe : PhaseRoot;
+    phaseMidProbe : PhaseMid;
+    phaseTagFn() : const Function& {
+        return lookup(phaseRootProbe.getClass().getFunctions(), "tag");
+    }
+    phaseOwnFn() : const Function& {
+        return lookup(phaseMidProbe.getClass().getFunctions(), "own");
+    }
+    phaseMidTagFn() : const Function& {
+        return lookup(phaseMidProbe.getClass().getFunctions(), "tag");
+    }
+    phaseCall(function : const Function&, receiver : const Argument&, log : PhaseLog&) : int {
+        value : int = 5; args : Argument[1]{Argument::capture(value)};
+        report : rtti::InvocationValidation = function.validateOnArgs(receiver, args);
+        if (!report.isValid()) {
+            log.reason = (int) report.getReason();
+            log.detail = (int) report.getDetail();
+            return -3;
+        }
+        return function.invokeOnAs<int>(receiver, args);
+    }
+    phaseProbeRoot(self : PhaseRoot&, log : PhaseLog&) {
+        log.tagOrdinary = self.tag(5);
+        if (!phaseArmed) return;
+        receiver : Argument = Argument::capture(self);
+        log.tagReflected = phaseCall(phaseTagFn(), receiver, log);
+    }
+    phaseProbeMid(self : PhaseMid&, log : PhaseLog&) {
+        rootView : PhaseRoot& = self;
+        log.tagOrdinary = rootView.tag(5);
+        log.midTagOrdinary = self.tag(5);
+        log.ownOrdinary = self.own(5);
+        if (!phaseArmed) return;
+        receiver : Argument = Argument::capture(self);
+        rootReceiver : Argument = Argument::capture(rootView);
+        log.viewReflected = phaseCall(phaseTagFn(), rootReceiver, log);
+        log.tagReflected = phaseCall(phaseTagFn(), receiver, log);
+        log.midTagReflected = phaseCall(phaseMidTagFn(), receiver, log);
+        log.ownReflected = phaseCall(phaseOwnFn(), receiver, log);
+    }
+    struct PlainRoot {
+        public value : int = 4;
+        public compute(input : int) : int { ++calls; marker = 9; return value + input + 50; }
+    }
+    struct PlainPadding { public padding : long = 17L; }
+    struct PlainOffset : public PlainPadding, public PlainRoot {}
+    struct PlainLeft : public PlainRoot {}
+    struct PlainRight : public PlainRoot {}
+    struct PlainRepeated : public PlainLeft, public PlainRight {}
+    repeatedInput(value : const PlainRoot&) : int { ++calls; return value.value; }
+    structProvider(self : PlainRoot&, value : int) : int -> PlainRoot::compute;
+    class ProbeError : public FatalError { public ProbeError(code : int) : FatalError(code) {} }
+    struct Scope { ~Scope() { ++drops; } }
+    throwing(value : int) : int { ++calls; guard : Scope; throw ProbeError(value); }
+    class Observer : public rtti::InvocationObserver {
+        public value : int = 0;
+        public fail : bool = false;
+        public Observer() {}
+        public override onVoid() { value = 42; }
+        public override onValue(argument : const Argument&) {
+            value = argument.read<int>();
+            if (fail) throw ProbeError(93);
+        }
+    }
+    class NullObserver : public rtti::InvocationObserver {
+        public seen : bool = false;
+        public NullObserver() {}
+        public override onVoid() { seen = false; }
+        public override onValue(argument : const Argument&) {
+            seen = argument.isBound() && argument.isNull() && argument.get<int>() == null;
+        }
+    }
+    testScalars() : int {
+        b : bool = true; bArgs : Argument[1]{Argument::capture(b)};
+        if (!find("boolIdentity").invokeAs<bool>(bArgs)) return 1;
+        a : byte = (byte) -101; aArgs : Argument[1]{Argument::capture(a)};
+        if (find("byteIdentity").invokeAs<byte>(aArgs) != a) return 2;
+        ua : unsigned byte = (unsigned byte) 251; uaArgs : Argument[1]{Argument::capture(ua)};
+        if (find("ubyteIdentity").invokeAs<unsigned byte>(uaArgs) != ua) return 3;
+        s : short = (short) -31001; sArgs : Argument[1]{Argument::capture(s)};
+        if (find("shortIdentity").invokeAs<short>(sArgs) != s) return 4;
+        us : unsigned short = (unsigned short) 65001; usArgs : Argument[1]{Argument::capture(us)};
+        if (find("ushortIdentity").invokeAs<unsigned short>(usArgs) != us) return 5;
+        i : int = -2000000001; iArgs : Argument[1]{Argument::capture(i)};
+        if (find("intIdentity").invokeAs<int>(iArgs) != i) return 6;
+        ui : unsigned int = 4000000001u; uiArgs : Argument[1]{Argument::capture(ui)};
+        if (find("uintIdentity").invokeAs<unsigned int>(uiArgs) != ui) return 7;
+        l : long = -8000000000000000001L; lArgs : Argument[1]{Argument::capture(l)};
+        if (find("longIdentity").invokeAs<long>(lArgs) != l) return 8;
+        ul : unsigned long = 18000000000000000001uL; ulArgs : Argument[1]{Argument::capture(ul)};
+        if (find("ulongIdentity").invokeAs<unsigned long>(ulArgs) != ul) return 9;
+        ch : char = (char) 128578u; chArgs : Argument[1]{Argument::capture(ch)};
+        if (find("charIdentity").invokeAs<char>(chArgs) != ch) return 10;
+        f : float = 1.25f; fArgs : Argument[1]{Argument::capture(f)};
+        if (find("floatIdentity").invokeAs<float>(fArgs) != f) return 11;
+        d : double = -2.75; dArgs : Argument[1]{Argument::capture(d)};
+        if (find("doubleIdentity").invokeAs<double>(dArgs) != d) return 12;
+        color : Color = Color::BLUE; cArgs : Argument[1]{Argument::capture(color)};
+        if (find("enumIdentity").invokeAs<Color>(cArgs) != color) return 13;
+        strong : Strong = (Strong) 37; strongArgs : Argument[1]{Argument::capture(strong)};
+        strongResult : Strong = find("strongIdentity").invokeAs<Strong>(strongArgs);
+        if ((int) strongResult != (int) strong) return 14;
+        staticFn : const Function& = lookup(service.getClass().getFunctions(), "staticValue");
+        small : int = 3; smallArgs : Argument[1]{Argument::capture(small)};
+        if (staticFn.invokeAs<int>(smallArgs) != 12) return 15;
+        return 0;
+    }
+    testBindings() : int {
+        value : int = 9; pointer : int* = &value; link : int+ = &value;
+        reference : int& = value; view : int? = &value; owner : int! = new int(13);
+        values : Argument[6]{Argument::capture(value), Argument::capture(pointer),
+            Argument::capture(link), Argument::capture(reference), Argument::capture(view),
+            Argument::capture(owner)};
+        i : unsigned int = 0u;
+        while (i < values.size) {
+            args : Argument[1]{values[i]};
+            expected : int = 9;
+            if (i == 5u) expected = 13;
+            if (find("readReference").invokeAs<int>(args) != expected) return (int) i + 1;
+            ++i;
+        }
+        if (owner == null || *owner != 13) return 7;
+        nullValue : const int* = null; nullArgs : Argument[1]{Argument::capture(nullValue)};
+        if (find("readPointer").invokeAs<int>(nullArgs) != -1) return 8;
+        linkArgs : Argument[1]{Argument::capture(link)};
+        find("writeLink").invokeArgs(linkArgs);
+        if (value != 71 || owner == null) return 9;
+        return 0;
+    }
+    testArrays() : int {
+        storage : int[3]{1, 2, 3};
+        args : Argument[1]{Argument::capture(storage)};
+        if (find("arrayLength").invokeAs<int>(args) != 3) return 1;
+        empty : int&[0]{};
+        emptyArgs : Argument[1]{Argument::capture(empty)};
+        if (find("packed").invokeAs<int>(emptyArgs) != 0) return 2;
+        return 0;
+    }
+    testArity() : int {
+        empty : Argument[0]{};
+        report : rtti::InvocationValidation = find("defaulted").validateArgs(empty);
+        if (report.getReason() != rtti::InvocationReason::ARGUMENT_COUNT
+            || report.getIndex() != -1 || report.getExpectedCount() != 1u
+            || report.getActualCount() != 0u || defaults != 0) return 1;
+        value : int = 7; args : Argument[1]{Argument::capture(value)};
+        if (find("defaulted").invokeAs<int>(args) != 7 || defaults != 0) return 2;
+        extra : Argument[2]{args[0], args[0]};
+        if (find("defaulted").validateArgs(extra).getReason()
+            != rtti::InvocationReason::ARGUMENT_COUNT) return 3;
+        if (find("zero").validateArgs(args).isValid()) return 4;
+        if (find("packed").validateArgs(empty).getReason()
+            != rtti::InvocationReason::ARGUMENT_COUNT) return 5;
+        return 0;
+    }
+    testRejections() : int {
+        before : int = calls;
+        unbound : Argument; bad : Argument[1]{unbound};
+        if (find("intIdentity").validateArgs(bad).getReason()
+            != rtti::InvocationReason::UNBOUND_ARGUMENT) return 1;
+        number : double = 1.0; wrong : Argument[1]{Argument::capture(number)};
+        if (find("intIdentity").validateArgs(wrong).getIndex() != 0) return 2;
+        constant : const int = 1; readonlyArgs : Argument[1]{Argument::capture(constant)};
+        if (find("writeLink").validateArgs(readonlyArgs).getReason()
+            != rtti::InvocationReason::CONST_VIOLATION) return 3;
+        pointer : int* = null; nullArgs : Argument[1]{Argument::capture(pointer)};
+        if (find("writeLink").validateArgs(nullArgs).getReason()
+            != rtti::InvocationReason::NULL_NOT_ALLOWED) return 4;
+        owner : int! = new int(19); holder : Argument = Argument::capture(owner);
+        duplicate : Argument[2]{holder, holder};
+        if (find("consumeTwice").validateArgs(duplicate).getReason()
+            != rtti::InvocationReason::DUPLICATE_CONSUMPTION) return 5;
+        wideValue : long long = (long long) 1;
+        phased : Argument[3]{Argument::capture(wideValue), holder, holder};
+        if (find("phaseThenDuplicates").validateArgs(phased).getReason()
+            != rtti::InvocationReason::DUPLICATE_CONSUMPTION) return 15;
+        borrowed : Argument[1]{Argument::borrow(owner)};
+        if (find("consume").validateArgs(borrowed).getReason()
+            != rtti::InvocationReason::OWNER_TAKE_FORBIDDEN) return 6;
+        value : int = 2; args : Argument[1]{Argument::capture(value)};
+        if (find("drainValue").validateArgs(args).getReason()
+            != rtti::InvocationReason::DRAIN_FORBIDDEN) return 7;
+        receiver : Argument = Argument::capture(service);
+        if (find("intIdentity").validateOnArgs(receiver, args).getReason()
+            != rtti::InvocationReason::RECEIVER_MISMATCH) return 8;
+        try { find("intIdentity").invokeAs<unsigned int>(args); return 9; }
+        catch (error : rtti::InvocationError&) {
+            if (error.getReason() != rtti::InvocationReason::RESULT_TYPE_MISMATCH
+                || error.getIndex() != -3) return 10;
+        }
+        if (owner == null || *owner != 19 || calls != before) return 11;
+        strong : Strong = (Strong) 1; strongArgs : Argument[1]{Argument::capture(strong)};
+        try { find("strongIdentity").invokeAs<OtherStrong>(strongArgs); return 12; }
+        catch (error : rtti::InvocationError&) {
+            if (error.getReason() != rtti::InvocationReason::RESULT_TYPE_MISMATCH) return 13;
+        }
+        if (calls != before) return 14;
+        return 0;
+    }
+    testRedirects() : int {
+        value : int = 3; args : Argument[1]{Argument::capture(value)};
+        receiver : Argument = Argument::capture(service);
+        direct : const Function& = lookup(service.getClass().getFunctions(), "forwarded");
+        if (direct.invokeOnAs<int>(receiver, args) != 123 || marker != 2) return 1;
+        nonvirtual : const Function& = lookup(service.getClass().getFunctions(), "nonvirtual");
+        if (nonvirtual.invokeOnAs<int>(receiver, args) != 223 || marker != 7) return 3;
+        serviceReference : Service& = service;
+        freeArgs : Argument[2]{Argument::capture(serviceReference), Argument::capture(value)};
+        if (find("memberProvider").invokeAs<int>(freeArgs) != 23 || marker != 1) return 2;
+        plain : PlainOffset;
+        plainReference : PlainOffset& = plain;
+        plainArgs : Argument[2]{Argument::capture(plainReference), Argument::capture(value)};
+        if (find("structProvider").invokeAs<int>(plainArgs) != 57 || marker != 9) return 4;
+        return 0;
+    }
+    testVirtual() : int {
+        value : int = 7; args : Argument[1]{Argument::capture(value)};
+        base : Service& = derived; receiver : Argument = Argument::capture(base);
+        declaration : const Function& = lookup(service.getClass().getFunctions(), "compute");
+        if (declaration.invokeOnAs<int>(receiver, args) != 507 || marker != 3) return 1;
+        complete : Argument = Argument::capture(derived);
+        if (declaration.invokeOnAs<int>(complete, args) != 507 || marker != 3) return 2;
+        abstractView : Abstract& = concrete;
+        abstractReceiver : Argument = Argument::capture(abstractView);
+        concreteMethods : const Function?[]? = concrete.getClass().getFunctions();
+        selected : const Function& = lookup(concreteMethods, "score");
+        actualReceiver : Argument = Argument::capture(concrete);
+        if (selected.invokeOnAs<int>(actualReceiver, args) != 607 || marker != 4) return 3;
+        interfaceView : Scored& = scored;
+        interfaceReceiver : Argument = Argument::capture(interfaceView);
+        bases : const TypeInfo?[]? = scored.getClass().getBases();
+        if (bases == null) return 4;
+        i : unsigned int = 0u;
+        while (i < bases->size) {
+            if (String(bases[i]->getName()) == String("Scored")) {
+                interfaceType : const Interface? = (const Interface?) bases[i];
+                if (interfaceType == null) return 5;
+                method : const Function& = lookup(interfaceType->getFunctions(), "score");
+                if (method.invokeOnAs<int>(interfaceReceiver, args) != 907 || marker != 8) return 6;
+                return 0;
+            }
+            ++i;
+        }
+        return 7;
+    }
+    abstractDeclaration(function : const Function&) : int {
+        value : int = 8; args : Argument[1]{Argument::capture(value)};
+        reference : Abstract& = concrete;
+        receiver : Argument = Argument::capture(reference);
+        return function.invokeOnAs<int>(receiver, args);
+    }
+    testDiamonds() : int {
+        value : int = 5; args : Argument[1]{Argument::capture(value)};
+        rootObject : Root;
+        declaration : const Function& = lookup(rootObject.getClass().getFunctions(), "score");
+        root : Root& = diamond; receiver : Argument = Argument::capture(root);
+        if (declaration.invokeOnAs<int>(receiver, args) != 805 || marker != 6) return 1;
+        left : Left& = repeated; leftRoot : Root& = left;
+        right : Right& = repeated; rightRoot : Root& = right;
+        leftReceiver : Argument = Argument::capture(leftRoot);
+        rightReceiver : Argument = Argument::capture(rightRoot);
+        if (declaration.invokeOnAs<int>(leftReceiver, args) != 705) return 2;
+        if (declaration.invokeOnAs<int>(rightReceiver, args) != 705) return 3;
+        complete : Argument = Argument::capture(repeated);
+        if (declaration.invokeOnAs<int>(complete, args) != 705) return 4;
+        plain : PlainRepeated;
+        ambiguous : Argument[1]{Argument::capture(plain)};
+        if (find("repeatedInput").validateArgs(ambiguous).getReason()
+            != rtti::InvocationReason::TYPE_MISMATCH) return 5;
+        guardedReceiver : Argument = Argument::capture(guarded);
+        if (declaration.validateOnArgs(guardedReceiver, args).getReason()
+            != rtti::InvocationReason::RECEIVER_MISMATCH) return 6;
+        return 0;
+    }
+    testResults() : int {
+        empty : Argument[0]{};
+        observer : Observer;
+        find("zero").invokeWithResultArgs(observer, empty);
+        if (observer.value != 42) return 1;
+        pointer : int* = find("nullPointer").invokeAs<int*>(empty);
+        if (pointer != null) return 2;
+        nullObserver : NullObserver;
+        find("nullPointer").invokeWithResultArgs(nullObserver, empty);
+        if (!nullObserver.seen) return 7;
+        value : int = 4; args : Argument[1]{Argument::capture(value)};
+        find("intIdentity").invokeWithResultArgs(observer, args);
+        if (observer.value != 4) return 3;
+        pair : Pair = find("pairResult").invokeAs<Pair>(args);
+        if (pair.first != 1004L || pair.second != 6) return 4;
+        receiver : Argument = Argument::capture(service);
+        member : const Function& = lookup(service.getClass().getFunctions(), "makePair");
+        memberPair : Pair = member.invokeOnAs<Pair>(receiver, args);
+        if (memberPair.first != 20L || memberPair.second != 4) return 5;
+        find("pairResult").invokeArgs(args);
+        descriptorEvaluations = 0;
+        arrayEvaluations = 0;
+        if (countedDescriptor().invokeAs<int>(countedArray(args)) != 4
+            || descriptorEvaluations != 1 || arrayEvaluations != 1) return 6;
+        return 0;
+    }
+    testThrows() : int {
+        drops = 0;
+        value : int = 81; args : Argument[1]{Argument::capture(value)};
+        try {
+            scope : Scope;
+            find("throwing").invokeAs<int>(args);
+            return 1;
+        } catch (error : ProbeError&) { if (error.getCode() != 81) return 2; }
+        if (drops != 2) return 3;
+        try {
+            try { find("throwing").invokeArgs(args); }
+            catch (error : ProbeError&) { throw; }
+        } catch (error : FatalError&) { if (error.getCode() != 81) return 4; }
+        try {
+            try { find("throwing").invokeAs<int>(args); }
+            catch (outer : ProbeError&) {
+                try { throw ProbeError(97); }
+                catch (inner : FatalError&) { if (inner.getCode() != 97) return 9; }
+                throw;
+            }
+        } catch (original : ProbeError&) { if (original.getCode() != 81) return 10; }
+        observer : Observer;
+        observer.fail = true;
+        try { find("intIdentity").invokeWithResultArgs(observer, args); return 5; }
+        catch (error : ProbeError&) { if (error.getCode() != 93) return 6; }
+        if (k_invocation_live_frames() != 0uL) return 7;
+        if (find("intIdentity").invokeAs<int>(args) != 81) return 8;
+        return 0;
+    }
+    testPhases() : int {
+        before : int = calls;
+        empty : Argument[0]{};
+        if (find("wideResult").validateArgs(empty).getDetail()
+            != rtti::InvocationDetail::INCOMPLETE_S4_I128) return 1;
+        if (find("ownerResult").validateArgs(empty).getDetail()
+            != rtti::InvocationDetail::INCOMPLETE_S4_OWNER) return 2;
+        if (find("nontrivialResult").validateArgs(empty).getDetail()
+            != rtti::InvocationDetail::INCOMPLETE_S4_NONTRIVIAL_RESULT) return 3;
+        if (find("arrayResult").validateArgs(empty).getDetail()
+            != rtti::InvocationDetail::INCOMPLETE_S4_ARRAY_RESULT) return 7;
+        if (find("callableResult").validateArgs(empty).getDetail()
+            != rtti::InvocationDetail::INCOMPLETE_S4_CALLABLE_RESULT) return 8;
+        pair : Pair(1L, 2); aggregateArgs : Argument[1]{Argument::capture(pair)};
+        if (find("aggregateInput").validateArgs(aggregateArgs).getDetail()
+            != rtti::InvocationDetail::DEFERRED_BY_VALUE_AGGREGATE_INPUT) return 4;
+        owner : int! = new int(4); ownerArgs : Argument[1]{Argument::capture(owner)};
+        if (find("consume").validateArgs(ownerArgs).getDetail()
+            != rtti::InvocationDetail::INCOMPLETE_S4_OWNER) return 5;
+        if (calls != before || owner == null) return 6;
+        return 0;
+    }
+    testReuse() : int {
+        value : int = 10; args : Argument[1]{Argument::capture(value)};
+        find("intIdentity").invokeAs<int>(args);
+        method : const Function& = lookup(service.getClass().getFunctions(), "nonvirtual");
+        other : Service;
+        other.bias = 90;
+        firstReceiver : Argument = Argument::capture(service);
+        secondReceiver : Argument = Argument::capture(other);
+        method.invokeOnAs<int>(firstReceiver, args);
+        before : unsigned long = k_invocation_plan_count();
+        i : int = 0;
+        while (i < 100) {
+            value = i;
+            if (find("addOne").invokeAs<int>(args) != i + 1) return 1;
+            if (method.invokeOnAs<int>(firstReceiver, args) != i + 220) return 3;
+            if (method.invokeOnAs<int>(secondReceiver, args) != i + 290) return 4;
+            ++i;
+        }
+        if (k_invocation_plan_count() != before || k_invocation_live_frames() != 0uL) return 2;
+        return 0;
+    }
+    testOffsets() : int {
+        offsets : Offsets;
+        value : int = 5; args : Argument[1]{Argument::capture(value)};
+        empty : Argument[0]{};
+        serviceView : Service& = offsets;
+        paddingView : Padding& = offsets;
+        serviceMethods : const Function?[]? = service.getClass().getFunctions();
+        compute : const Function& = lookup(serviceMethods, "compute");
+        nonvirtual : const Function& = lookup(serviceMethods, "nonvirtual");
+        pairMaker : const Function& = lookup(serviceMethods, "makePair");
+        secondary : Argument = Argument::capture(serviceView);
+        complete : Argument = Argument::capture(offsets);
+        completePtr : Offsets* = &offsets;
+        servicePtr : Service* = &serviceView;
+        if (((const byte*) servicePtr) == ((const byte*) completePtr)) return 10;
+        if (servicePtr->bias != 44) return 11;
+        if (compute.invokeOnAs<int>(secondary, args) != 203 || marker != 10) return 1;
+        if (compute.invokeOnAs<int>(complete, args) != 203) return 2;
+        if (compute.invokeOnAs<int>(secondary, args) != serviceView.compute(value)) return 3;
+        if (nonvirtual.invokeOnAs<int>(secondary, args) != 249 || marker != 7) return 4;
+        pair : Pair = pairMaker.invokeOnAs<Pair>(secondary, args);
+        ordinaryPair : Pair = serviceView.makePair(value);
+        if (pair.first != 167L || pair.second != 36) return 5;
+        if (pair.first != ordinaryPair.first || pair.second != ordinaryPair.second) return 6;
+        offsets.bias = 7; offsets.extra = 2; offsets.padding = 11L;
+        if (compute.invokeOnAs<int>(secondary, args) != 25) return 7;
+        probe : Padding;
+        paddingValue : const Function& = lookup(probe.getClass().getFunctions(), "paddingValue");
+        primary : Argument = Argument::capture(paddingView);
+        if (paddingValue.invokeOnAs<int>(primary, empty) != 11) return 8;
+        constView : const Service& = offsets;
+        constReceiver : Argument = Argument::capture(constView);
+        before : int = calls;
+        if (compute.validateOnArgs(constReceiver, args).getReason()
+            != rtti::InvocationReason::CONST_VIOLATION || calls != before) return 9;
+        return 0;
+    }
+    testDecodeComplete() : int {
+        offsets : Offsets;
+        serviceView : Service& = offsets;
+        paddingView : Padding& = offsets;
+        if (!(String(serviceView.getClass().getName()) == String("Offsets"))) return 1;
+        if (!(String(paddingView.getClass().getName()) == String("Offsets"))) return 2;
+        rootView : Root& = diamond;
+        if (!(String(rootView.getClass().getName()) == String("Diamond"))) return 3;
+        left : Left& = repeated; leftRoot : Root& = left;
+        right : Right& = repeated; rightRoot : Root& = right;
+        if (!(String(leftRoot.getClass().getName()) == String("Repeated"))) return 4;
+        if (!(String(rightRoot.getClass().getName()) == String("Repeated"))) return 5;
+        value : int = 5; args : Argument[1]{Argument::capture(value)};
+        compute : const Function& = lookup(service.getClass().getFunctions(), "compute");
+        missing : Service* = null;
+        nullReceiver : Argument = Argument::capture(missing);
+        before : int = calls;
+        report : rtti::InvocationValidation = compute.validateOnArgs(nullReceiver, args);
+        if (report.getReason() != rtti::InvocationReason::NULL_NOT_ALLOWED
+            || report.getIndex() != -2) return 6;
+        try { compute.invokeOnAs<int>(nullReceiver, args); return 7; }
+        catch (error : rtti::InvocationError&) {
+            if (error.getReason() != rtti::InvocationReason::NULL_NOT_ALLOWED) return 8;
+        }
+        if (calls != before) return 9;
+        return 0;
+    }
+    scribble() : long {
+        pad : long[64];
+        i : unsigned int = 0u;
+        while (i < 64u) { pad[i] = -2459565876494606883L; ++i; }
+        return pad[3];
+    }
+    expectedFresh(round : int) : int {
+        if ((round % 2) == 0) return 5 * round + 224;
+        return 3 * round + 501;
+    }
+    reuseOnce(compute : const Function&, round : int) : int {
+        value : int = round * 3 + 1; args : Argument[1]{Argument::capture(value)};
+        fresh : Offsets; plain : Derived;
+        fresh.bias = round + 100; fresh.extra = round;
+        offsetsView : Service& = fresh; derivedView : Service& = plain;
+        if ((round % 2) == 0) {
+            offsetsReceiver : Argument = Argument::capture(offsetsView);
+            return compute.invokeOnAs<int>(offsetsReceiver, args);
+        }
+        derivedReceiver : Argument = Argument::capture(derivedView);
+        return compute.invokeOnAs<int>(derivedReceiver, args);
+    }
+    testFreshStorage() : int {
+        compute : const Function& = lookup(service.getClass().getFunctions(), "compute");
+        if (reuseOnce(compute, 0) != expectedFresh(0)) return 1;
+        if (reuseOnce(compute, 1) != expectedFresh(1)) return 2;
+        before : unsigned long = k_invocation_plan_count();
+        round : int = 2;
+        while (round < 66) {
+            if (scribble() == 0L) return 5;
+            if (reuseOnce(compute, round) != expectedFresh(round)) return 3;
+            ++round;
+        }
+        if (k_invocation_plan_count() != before || k_invocation_live_frames() != 0uL) return 4;
+        return 0;
+    }
+    phaseClear(log : PhaseLog&) {
+        log.tagOrdinary = -1; log.tagReflected = -2; log.ownOrdinary = -1;
+        log.ownReflected = -2; log.reason = 0; log.detail = 0;
+        log.viewReflected = -2; log.midTagOrdinary = -1; log.midTagReflected = -2;
+    }
+    phaseWalk() {
+        leaf : PhaseLeaf;
+        mid : PhaseMid& = leaf; side : PhaseSibling& = leaf;
+        midRoot : PhaseRoot& = mid; sideRoot : PhaseRoot& = side;
+        midPtr : PhaseRoot* = &midRoot; sidePtr : PhaseRoot* = &sideRoot;
+        phaseSharedRoot = ((const byte*) midPtr) == ((const byte*) sidePtr);
+    }
+    phaseMatches(log : const PhaseLog&, hasMid : bool) : bool {
+        if (log.reason != 0 || log.tagReflected != log.tagOrdinary) return false;
+        if (!hasMid) return true;
+        return log.viewReflected == log.tagOrdinary && log.midTagReflected == log.midTagOrdinary
+            && log.ownReflected == log.ownOrdinary;
+    }
+    phaseCode(log : const PhaseLog&) : int { return log.reason * 1000 + log.detail; }
+    phaseFailure() : int {
+        code : int = phaseCode(logRootCtor);
+        if (code == 0) code = phaseCode(logMidCtor);
+        if (code == 0) code = phaseCode(logLeafCtor);
+        if (code == 0) code = phaseCode(logLeafDtor);
+        if (code == 0) code = phaseCode(logMidDtor);
+        if (code == 0) code = phaseCode(logRootDtor);
+        return code;
+    }
+    testPhaseLifecycle() : int {
+        phaseClear(logRootCtor); phaseClear(logMidCtor); phaseClear(logLeafCtor);
+        phaseClear(logLeafDtor); phaseClear(logMidDtor); phaseClear(logRootDtor);
+        phaseRootCtors = 0; phaseRootDtors = 0; phaseSharedRoot = false;
+        phaseArmed = true;
+        phaseWalk();
+        phaseArmed = false;
+        if (!phaseSharedRoot) return 12;
+        if (phaseRootCtors != 1 || phaseRootDtors != 1) return 13;
+        if (!phaseMatches(logRootCtor, false)) return 1;
+        if (!phaseMatches(logMidCtor, true)) return 2;
+        if (!phaseMatches(logLeafCtor, true)) return 3;
+        if (!phaseMatches(logLeafDtor, true)) return 4;
+        if (!phaseMatches(logMidDtor, true)) return 5;
+        if (!phaseMatches(logRootDtor, false)) return 6;
+        // Base construction retains per-subobject tables; destruction keeps the finalized tables.
+        if (logRootCtor.tagOrdinary != 1005 || logRootDtor.tagOrdinary != 3005) return 7;
+        if (logMidCtor.tagOrdinary != 1005 || logMidCtor.midTagOrdinary != 2005
+            || logMidCtor.ownOrdinary != 2505) return 8;
+        if (logLeafCtor.tagOrdinary != 1005 || logLeafCtor.midTagOrdinary != 2005
+            || logLeafCtor.ownOrdinary != 2505) return 9;
+        if (logLeafDtor.tagOrdinary != 3005 || logLeafDtor.midTagOrdinary != 3005
+            || logLeafDtor.ownOrdinary != 3505) return 10;
+        if (logMidDtor.tagOrdinary != 3005 || logMidDtor.midTagOrdinary != 3005
+            || logMidDtor.ownOrdinary != 3505) return 11;
+        return 0;
+    }
+    phaseDescriptor(function : const Function&) : int {
+        empty : Argument[0]{};
+        report : rtti::InvocationValidation = function.validateArgs(empty);
+        return (int) report.getDetail();
+    }
+)K";
+
+llvm::Constant* record(llvm::Constant* pointer);
+llvm::Constant* field(llvm::Constant* value, unsigned index);
+void mirror(const llvm::DataLayout& layout, const llvm::Constant* value,
+            size_t size, std::initializer_list<size_t> offsets);
+
+struct Fixture {
+    std::shared_ptr<k::compiler> compiler;
+    std::unique_ptr<k::model::gen::jit> jit;
+    const void* unitAddress = nullptr;
+    size_t unitFunctionsOffset = 0, arrayDataOffset = 0, abstractFunctionsOffset = 0;
+    size_t descriptorSize = 0, signatureSize = 0;
+    uint64_t zeroOrdinal = 0;
+    std::array<size_t, 9> functionOffsets{};
+    std::array<size_t, 11> signatureOffsets{};
+    std::string abstractRttiName;
+    bool storageInvoke = false, storageDeclarationsOnly = true, dataOnly = true;
+    bool nativeSignatureMirror = false, nativeValueMirror = false;
+    Fixture() : compiler(compile_model_with_stdlib(source)) {
+        REQUIRE(compiler);
+        auto& module = compiler->get_context_for_test()->module();
+        REQUIRE_FALSE(llvm::verifyModule(module, &llvm::errs()));
+        const auto& layout = module.getDataLayout();
+        auto unit_name = k::model::mangler::mangle_rtti_unit(compiler->get_unit()->get_unit_name());
+        auto* unit_ir = module.getNamedGlobal(unit_name);
+        REQUIRE(unit_ir);
+        auto* unit_value = unit_ir->getInitializer();
+        unitFunctionsOffset = layout.getStructLayout(
+            llvm::cast<llvm::StructType>(unit_value->getType()))->getElementOffset(4);
+        auto* pointers = record(field(unit_value, 4));
+        arrayDataOffset = layout.getStructLayout(
+            llvm::cast<llvm::StructType>(pointers->getType()))->getElementOffset(1);
+        auto zero = compiler->get_unit()->get_root_namespace()->get_function("zero");
+        REQUIRE(zero);
+        auto* zero_ir = module.getNamedGlobal(k::model::mangler::mangle_rtti_function(zero->get_name()));
+        REQUIRE(zero_ir);
+        auto* elements = field(pointers, 1);
+        uint64_t count = elements->getType()->getArrayNumElements();
+        zeroOrdinal = count;
+        for (uint64_t index = 0; index < count; ++index)
+            if (field(elements, index)->stripPointerCastsAndAliases() == zero_ir) zeroOrdinal = index;
+        REQUIRE(zeroOrdinal < count);
+        auto* function_value = zero_ir->getInitializer();
+        auto* function_layout = layout.getStructLayout(llvm::cast<llvm::StructType>(function_value->getType()));
+        descriptorSize = layout.getTypeAllocSize(function_value->getType()).getFixedValue();
+        for (unsigned i = 0; i < functionOffsets.size(); ++i)
+            functionOffsets[i] = function_layout->getElementOffset(i);
+        auto* signature_value = record(field(function_value, 8));
+        auto* signature_layout = layout.getStructLayout(llvm::cast<llvm::StructType>(signature_value->getType()));
+        signatureSize = layout.getTypeAllocSize(signature_value->getType()).getFixedValue();
+        for (unsigned i = 0; i < signatureOffsets.size(); ++i)
+            signatureOffsets[i] = signature_layout->getElementOffset(i);
+        auto abstract = find_klass(compiler, "Abstract");
+        REQUIRE(abstract);
+        abstractRttiName = k::model::mangler::mangle_rtti(abstract->get_name());
+        auto* abstract_value = record(abstract->get_vtable()->llvm_rtti_global);
+        abstractFunctionsOffset = layout.getStructLayout(
+            llvm::cast<llvm::StructType>(abstract_value->getType()))->getElementOffset(12);
+        auto nominal = find_klass(compiler, "Service");
+        REQUIRE(nominal);
+        mirror(layout, record(nominal->get_vtable()->llvm_rtti_global), sizeof(KInvocationNominal),
+            {offsetof(KInvocationNominal, primary_vptr), offsetof(KInvocationNominal, aggregate_vptr),
+             offsetof(KInvocationNominal, type_info_vptr), offsetof(KInvocationNominal, object_vptr),
+             offsetof(KInvocationNominal, name), offsetof(KInvocationNominal, full_name),
+             offsetof(KInvocationNominal, bases), offsetof(KInvocationNominal, nested),
+             offsetof(KInvocationNominal, enclosing), offsetof(KInvocationNominal, flags),
+             offsetof(KInvocationNominal, annotations), offsetof(KInvocationNominal, cast_map),
+             offsetof(KInvocationNominal, functions), offsetof(KInvocationNominal, constructors),
+             offsetof(KInvocationNominal, semantic)});
+        for (const auto& global : module.globals()) {
+            if (!global.hasInitializer()) continue;
+            if (global.getName().starts_with("__k_rtti_native_signature")) {
+                mirror(layout, global.getInitializer(), sizeof(KInvocationNativeSignature),
+                    {offsetof(KInvocationNativeSignature, revision), offsetof(KInvocationNativeSignature, convention),
+                     offsetof(KInvocationNativeSignature, target), offsetof(KInvocationNativeSignature, layout),
+                     offsetof(KInvocationNativeSignature, result), offsetof(KInvocationNativeSignature, arguments),
+                     offsetof(KInvocationNativeSignature, result_index), offsetof(KInvocationNativeSignature, receiver_index),
+                     offsetof(KInvocationNativeSignature, result_size), offsetof(KInvocationNativeSignature, result_alignment),
+                     offsetof(KInvocationNativeSignature, flags), offsetof(KInvocationNativeSignature, body_receiver_index)});
+                nativeSignatureMirror = true;
+            } else if (global.getName().starts_with("__k_rtti_native_value")) {
+                mirror(layout, global.getInitializer(), sizeof(KInvocationNativeValue),
+                    {offsetof(KInvocationNativeValue, kind), offsetof(KInvocationNativeValue, bits),
+                     offsetof(KInvocationNativeValue, size), offsetof(KInvocationNativeValue, alignment),
+                     offsetof(KInvocationNativeValue, semantic), offsetof(KInvocationNativeValue, logical),
+                     offsetof(KInvocationNativeValue, flags), offsetof(KInvocationNativeValue, pointee_size),
+                     offsetof(KInvocationNativeValue, pointee_alignment), offsetof(KInvocationNativeValue, attributes),
+                     offsetof(KInvocationNativeValue, offset), offsetof(KInvocationNativeValue, fields),
+                     offsetof(KInvocationNativeValue, extent)});
+                nativeValueMirror = true;
+            }
+        }
+        for (const auto& function : module) {
+            if (function.getName().contains("invokeAs") || function.getName().contains("invokeOnAs"))
+                storageDeclarationsOnly &= function.isDeclaration();
+            dataOnly &= !function.getName().contains("ffi_closure")
+                && !function.getName().contains("trampoline")
+                && !function.getName().contains("reflection_invoker");
+            for (const auto& block : function) {
+                for (const auto& instruction : block) {
+                    const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+                    if (!call || !call->getCalledFunction()) continue;
+                    const auto name = call->getCalledFunction()->getName();
+                    if (llvm::isa<llvm::InvokeInst>(call) && name.contains("_invokeInto"))
+                        storageInvoke = true;
+                    dataOnly &= !name.contains("boolIdentity") && !name.contains("intIdentity")
+                        && !name.contains("pairResult");
+                }
+            }
+        }
+        jit = compiler->to_jit();
+        REQUIRE(jit);
+        unitAddress = jit->lookup_symbol<const void*>(unit_name);
+        REQUIRE(unitAddress);
+        auto set_unit = jit->lookup_symbol<void(*)(const void*)>("setUnit");
+        REQUIRE(set_unit);
+        set_unit(unitAddress);
+    }
+    int run(const char* name) {
+        auto function = jit->lookup_symbol<int(*)()>(name);
+        REQUIRE(function);
+        return function();
+    }
+};
+Fixture& fixture() {
+    static Fixture instance;
+    return instance;
+}
+std::set<std::string> executable_mappings() {
+    std::ifstream input("/proc/self/maps");
+    REQUIRE(input);
+    std::set<std::string> result;
+    std::string line;
+    while (std::getline(input, line)) {
+        auto first_space = line.find(' ');
+        if (first_space != std::string::npos && line.substr(first_space + 1, 4).find('x') != std::string::npos)
+            result.insert(line);
+    }
+    return result;
+}
+llvm::Constant* record(llvm::Constant* pointer) {
+    auto* global = llvm::dyn_cast<llvm::GlobalVariable>(pointer->stripPointerCastsAndAliases());
+    REQUIRE(global);
+    REQUIRE(global->hasInitializer());
+    return global->getInitializer();
+}
+llvm::Constant* field(llvm::Constant* value, unsigned index) {
+    auto* result = value->getAggregateElement(index);
+    REQUIRE(result);
+    return result;
+}
+void mirror(const llvm::DataLayout& layout, const llvm::Constant* value,
+            size_t size, std::initializer_list<size_t> offsets) {
+    auto* structure = llvm::dyn_cast<llvm::StructType>(value->getType());
+    REQUIRE(structure);
+    REQUIRE(structure->getNumElements() == offsets.size());
+    CHECK(layout.getTypeAllocSize(structure).getFixedValue() == size);
+    unsigned index = 0;
+    for (size_t offset : offsets) CHECK(layout.getStructLayout(structure)->getElementOffset(index++) == offset);
+}
+
+struct DescriptorCopy {
+    std::vector<unsigned char> descriptor, signature;
+    KInvocationNativeSignature native{};
+    DescriptorCopy() {
+        auto& instance = fixture();
+        const void* native_pointers;
+        std::memcpy(&native_pointers, static_cast<const char*>(instance.unitAddress)
+            + instance.unitFunctionsOffset, sizeof(native_pointers));
+        const void* native_descriptor;
+        std::memcpy(&native_descriptor, static_cast<const char*>(native_pointers)
+            + instance.arrayDataOffset + instance.zeroOrdinal * sizeof(void*), sizeof(native_descriptor));
+        descriptor.resize(instance.descriptorSize);
+        signature.resize(instance.signatureSize);
+        std::memcpy(descriptor.data(), native_descriptor, descriptor.size());
+        const void* native_signature;
+        std::memcpy(&native_signature, descriptor.data() + instance.functionOffsets[8],
+                    sizeof(native_signature));
+        std::memcpy(signature.data(), native_signature, signature.size());
+        const void* copied_signature = signature.data();
+        std::memcpy(descriptor.data() + instance.functionOffsets[8],
+                    &copied_signature, sizeof(copied_signature));
+        const void* native_signature_pointer;
+        std::memcpy(&native_signature_pointer, signature.data() + instance.signatureOffsets[3],
+                    sizeof(native_signature_pointer));
+        REQUIRE(native_signature_pointer);
+        std::memcpy(&native, native_signature_pointer, sizeof(native));
+        const void* native_copy = &native;
+        std::memcpy(signature.data() + instance.signatureOffsets[3], &native_copy, sizeof(native_copy));
+    }
+    void eligibility(uint32_t code) {
+        std::memcpy(signature.data() + fixture().signatureOffsets[6], &code, sizeof(code));
+    }
+    void visibility(uint32_t code) {
+        std::memcpy(descriptor.data() + fixture().functionOffsets[5], &code, sizeof(code));
+    }
+};
+}
+
+TEST_CASE("K invocation: exact free and static scalar families", "[rtti-invocation][scalar]") {
+    CHECK(fixture().run("testScalars") == 0);
+}
+TEST_CASE("K invocation: non-consuming bindings preserve original owners", "[rtti-invocation][binding]") {
+    CHECK(fixture().run("testBindings") == 0);
+    CHECK(fixture().run("testArrays") == 0);
+}
+TEST_CASE("K invocation: all source parameters remain explicit", "[rtti-invocation][arity]") {
+    CHECK(fixture().run("testArity") == 0);
+}
+TEST_CASE("K invocation: indexed preflight never enters or consumes", "[rtti-invocation][negative]") {
+    CHECK(fixture().run("testRejections") == 0);
+    DescriptorCopy corrupted;
+    auto driver = fixture().jit->lookup_symbol<int(*)(const void*)>("phaseDescriptor");
+    REQUIRE(driver);
+    const auto before = fixture().run("getCalls");
+    corrupted.visibility(2);
+    CHECK(driver(corrupted.descriptor.data()) == 2); // VISIBILITY.
+    corrupted.visibility(0);
+    corrupted.native.revision = 2;
+    CHECK(driver(corrupted.descriptor.data()) == 10); // NATIVE_ABI.
+    CHECK(fixture().run("getCalls") == before);
+}
+TEST_CASE("K invocation: receiver roles follow actual redirect providers", "[rtti-invocation][redirect]") {
+    CHECK(fixture().run("testRedirects") == 0);
+}
+TEST_CASE("K invocation: secondary and abstract virtual declarations select actual bodies",
+          "[rtti-invocation][virtual]") {
+    CHECK(fixture().run("testVirtual") == 0);
+    auto* native = fixture().jit->lookup_symbol<const void*>(fixture().abstractRttiName);
+    REQUIRE(native);
+    const void* native_functions;
+    std::memcpy(&native_functions, static_cast<const char*>(native)
+        + fixture().abstractFunctionsOffset, sizeof(native_functions));
+    REQUIRE(native_functions);
+    const void* native_descriptor;
+    std::memcpy(&native_descriptor, static_cast<const char*>(native_functions)
+        + fixture().arrayDataOffset, sizeof(native_descriptor));
+    REQUIRE(native_descriptor);
+    auto driver = fixture().jit->lookup_symbol<int(*)(const void*)>("abstractDeclaration");
+    REQUIRE(driver);
+    CHECK(driver(native_descriptor) == 608);
+    CHECK(fixture().dataOnly);
+}
+TEST_CASE("K invocation: virtual diamonds and repeated bases preserve subobject identity",
+          "[rtti-invocation][diamond]") {
+    CHECK(fixture().run("testDiamonds") == 0);
+}
+TEST_CASE("K invocation: primary and nonzero secondary receivers read native fields",
+          "[rtti-invocation][receiver][offsets]") {
+    CHECK(fixture().run("testOffsets") == 0);
+    CHECK(fixture().run("testDecodeComplete") == 0);
+}
+TEST_CASE("K invocation: construction and destruction phases equal the ordinary call",
+          "[rtti-invocation][lifecycle][phase-virtual]") {
+    auto& instance = fixture();
+    const int code = instance.run("testPhaseLifecycle");
+    const int refusal = instance.run("phaseFailure");
+    CAPTURE(code, refusal); // refusal is reason * 1000 + detail of the first refused phase call.
+    CHECK(code == 0);
+    CHECK(refusal == 0);
+}
+TEST_CASE("K invocation: cached plans bind only fresh borrowed storage",
+          "[rtti-invocation][cache][fresh-storage]") {
+    auto& instance = fixture();
+    REQUIRE(instance.run("testFreshStorage") == 0);
+    const auto mappings = executable_mappings();
+    REQUIRE(instance.run("testFreshStorage") == 0);
+    CHECK(executable_mappings() == mappings);
+}
+TEST_CASE("K invocation: observers and exact trivial sret sinks", "[rtti-invocation][result]") {
+    CHECK(fixture().run("testResults") == 0);
+}
+TEST_CASE("K invocation: original target and observer exceptions unwind production frames",
+          "[rtti-invocation][unwind]") {
+    CHECK(fixture().run("testThrows") == 0);
+    CHECK(fixture().storageInvoke);
+}
+TEST_CASE("K invocation: incomplete S4 and deferred inputs fail before entry",
+          "[rtti-invocation][phase]") {
+    CHECK(fixture().run("testPhases") == 0);
+    DescriptorCopy imported;
+    imported.eligibility(9);
+    auto driver = fixture().jit->lookup_symbol<int(*)(const void*)>("phaseDescriptor");
+    REQUIRE(driver);
+    const auto before = fixture().run("getCalls");
+    CHECK(driver(imported.descriptor.data()) == 8); // PRODUCER_METADATA_REQUIRED (S6).
+    imported.eligibility(6);
+    CHECK(driver(imported.descriptor.data()) == 10); // Producer refused unsupported native attributes.
+    CHECK(fixture().run("getCalls") == before);
+}
+TEST_CASE("K invocation: canonical typed storage rejects forged declarations",
+          "[rtti-invocation][intrinsic][negative]") {
+    for (const std::string declaration : {
+        "template<typename R> invokeAs(arguments : const Argument[]&) : R;",
+        "template<typename R> static invokeAs(arguments : const Argument[]&) : R;",
+        "template<typename R> const invokeAs(arguments : int) : R;",
+        "template<typename R> const invokeAs(arguments : const Argument[]&) : R { return R(); }"}) {
+        auto compiler = k::compiler::create();
+        auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+        resolver->add_search_dir(LIBK_KDI_DIR);
+        compiler->set_file_resolver(resolver);
+        const auto invalid = std::string("module forged_invocation; class Forged { "
+            "@annotations::Intrinsic(\"invocation.result_storage.v1\") ") + declaration + " }";
+        CHECK_THROWS(compiler->parse_source("forged-invocation.k", invalid, false, false));
+    }
+    for (const std::string call : {"descriptor.invokeAs<int>()",
+                                  "descriptor.invokeAs<int>(arguments, arguments)",
+                                  "descriptor.invokeAs<int>(42)"}) {
+        auto compiler = k::compiler::create();
+        auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+        resolver->add_search_dir(LIBK_KDI_DIR);
+        compiler->set_file_resolver(resolver);
+        const auto invalid = "module invalid_storage; run(descriptor : const Function&) { "
+            "arguments : Argument[0]{}; " + call + "; }";
+        CHECK_THROWS(compiler->parse_source("invalid-storage.k", invalid, false, false));
+    }
+    CHECK(fixture().storageDeclarationsOnly);
+}
+TEST_CASE("K invocation: physical reuse has no executable growth and mirrors producer layout",
+          "[rtti-invocation][cache][no-wrapper][mirror]") {
+    auto& instance = fixture();
+    REQUIRE(instance.run("testReuse") == 0);
+    const auto mappings = executable_mappings();
+    REQUIRE(instance.run("testReuse") == 0);
+    CHECK(executable_mappings() == mappings);
+    CHECK(instance.nativeSignatureMirror);
+    CHECK(instance.nativeValueMirror);
+    CHECK(instance.dataOnly);
+    auto definitions = [](unsigned count) {
+        std::string program = "module invocation_growth;";
+        for (unsigned index = 0; index < count; ++index)
+            program += "public onlyReflected" + std::to_string(index)
+                + "(value : int) : int { return value; }";
+        auto compiler = compile_model_with_stdlib(program);
+        REQUIRE(compiler);
+        auto& generated = compiler->get_context_for_test()->module();
+        REQUIRE_FALSE(llvm::verifyModule(generated, &llvm::errs()));
+        unsigned bodies = 0;
+        for (const auto& function : generated) {
+            if (!function.isDeclaration()) ++bodies;
+            CHECK_FALSE(function.getName().contains("invokeAs"));
+            CHECK_FALSE(function.getName().contains("reflection_invoker"));
+        }
+        return bodies;
+    };
+    CHECK(definitions(8) - definitions(4) == 4);
+}

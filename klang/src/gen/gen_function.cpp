@@ -28,6 +28,7 @@
 #include "gen_intrinsics.hpp"
 #include "ffi_validation.hpp"
 #include "gen_arguments.hpp"
+#include "gen_invocation.hpp"
 
 #include "../model/expressions.hpp"
 #include "../model/statements.hpp"
@@ -1589,6 +1590,7 @@ void declaration_generator::visit_function(function &function) {
     // Template instantiations use linkonce_odr + COMDAT so identical
     // instantiations are merged across translation units / modules (C++ ODR model).
     if (get_argument_intrinsic(function) == argument_intrinsic::none
+        && get_invocation_intrinsic(function) == invocation_intrinsic::none
         && (function.is_instantiation() ||
             (function.get_owner() && function.get_owner()->is_instantiation()))) {
         apply_instantiation_linkage(*_context->_module, func, function.get_mangled_name());
@@ -1764,6 +1766,14 @@ llvm::Function* implementation_generator::ensure_function_declared(k::model::fun
 }
 
 void implementation_generator::visit_function(function &function) {
+    if (const auto intrinsic = get_invocation_intrinsic(function);
+        intrinsic != invocation_intrinsic::none) {
+        if (intrinsic == invocation_intrinsic::invalid
+            || (!function.is_template() && !has_invocation_intrinsic_contract(function)))
+            throw_error(static_cast<unsigned>(k::diag::type_diag::ERR_INVOKE_METHOD_ARG_MISMATCH),
+                lex::opt_any_lexeme{}, "Invalid or non-canonical invocation result-storage intrinsic");
+        return;
+    }
     if (const auto intrinsic = get_argument_intrinsic(function);
         intrinsic != argument_intrinsic::none) {
         if (intrinsic == argument_intrinsic::invalid

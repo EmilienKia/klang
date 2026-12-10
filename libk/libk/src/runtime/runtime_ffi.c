@@ -1,4 +1,5 @@
 #include "runtime_ffi.h"
+#include "runtime_ffi_internal.h"
 
 #include <errno.h>
 #include <ffi.h>
@@ -183,6 +184,29 @@ static ffi_type *native_type(int32_t canonical) {
     }
 }
 
+ffi_type *k_ffi_integer_type(unsigned bits, bool sign_extend) {
+    if (bits == 1) return &ffi_type_uint8;
+    if (bits != 8 && bits != 16 && bits != 32 && bits != 64) return NULL;
+    return native_type(integer_type(bits / CHAR_BIT, sign_extend));
+}
+
+ffi_type *k_ffi_float_type(unsigned bits) {
+    return bits == 32 ? &ffi_type_float : bits == 64 ? &ffi_type_double : NULL;
+}
+
+ffi_type *k_ffi_pointer_type(void) {
+    return &ffi_type_pointer;
+}
+
+ffi_status k_ffi_prepare_fixed(ffi_cif *cif, unsigned count,
+                               ffi_type *result, ffi_type **arguments) {
+    return ffi_prep_cif(cif, FFI_DEFAULT_ABI, count, result, arguments);
+}
+
+void k_ffi_call_prepared(ffi_cif *cif, const void *entry, void *result, void **arguments) {
+    ffi_call(cif, FFI_FN(entry), result, arguments);
+}
+
 static bool allocation_fits(uint32_t count, size_t element_size) {
     return (size_t)count <= SIZE_MAX / element_size;
 }
@@ -239,8 +263,8 @@ KFFISignature *k_ffi_prepare(int32_t return_type, const int32_t *parameter_types
             signature->parameters[i] = native_type(parameter);
         }
     }
-    ffi_status prepared = ffi_prep_cif(&signature->cif, FFI_DEFAULT_ABI, count,
-                                       native_type(canonical), signature->parameters);
+    ffi_status prepared = k_ffi_prepare_fixed(&signature->cif, count,
+                                             native_type(canonical), signature->parameters);
     if (prepared != FFI_OK) {
         set_status(status, prepared == FFI_BAD_ABI
                    ? K_FFI_UNSUPPORTED_ABI : K_FFI_INVALID_SIGNATURE);
@@ -507,9 +531,9 @@ int32_t k_ffi_frame_invoke(void *function, KFFIFrame *frame, uint32_t count,
         errno = 0;
     }
     /* Unix dlsym symbols are converted using libffi's function-pointer macro. */
-    ffi_call(&signature->cif, FFI_FN(function),
-             signature->return_canonical == K_FFI_VOID ? NULL : &frame->result,
-             frame->argv);
+    k_ffi_call_prepared(&signature->cif, function,
+                      signature->return_canonical == K_FFI_VOID ? NULL : &frame->result,
+                      frame->argv);
     int foreign_errno = errno;
     if (capture_errno) {
         frame->captured_errno = foreign_errno;

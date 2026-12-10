@@ -116,6 +116,9 @@ Unless fully qualified, paths below are relative to `libk/libk/src/`.
 - Dynamic modules: `application.k` (`loadModule`), `module.k`, `runtime/module_ffi.c`
 - Core: `libk/src/object.k`, `libk/src/string.k`, `libk/src/rtti.c`, `libk/src/fatal.c`
 - Core: `object.k`, `string.k`, `rtti.c`, `fatal.c`
+- Explicit RTTI invocation: `rtti.k`, `rtti_invocation.k`,
+  `runtime/rtti_invocation.[ch]`, `runtime/runtime_ffi_internal.h`;
+  compiler typed-storage lowering lives in `klang/src/gen/gen_invocation.cpp`.
 - Thread/time: `thread.k`, `thread_exceptions.k`, `time.k`, `runtime/runtime_thread.c`, `runtime/thread_ffi.c`
 - Futures: `future.k`, `runtime/future_state.c`, `runtime/future_ffi.c`
 - Sync: `sync/*.k`, `runtime/sync_primitives.c`, `runtime/sync_ffi.c`
@@ -151,6 +154,15 @@ Unless fully qualified, paths below are relative to `libk/libk/src/`.
 - `libk-tests-rtti-exceptions`: functional RTTI and exception handling tests.
 - `libk-tests-rtti-signatures`: exact semantic/native graphs, body relocations,
   sret/receiver mappings, templates and explicit ineligibility metadata.
+- `libk-tests-rtti-invocation`: explicit borrowed arrays, exact indexed
+  preflight, actual free/member/virtual/redirect bodies, trivial result sinks,
+  original target/observer unwind and no-wrapper/cache-growth audits.
+- `libk-tests-rtti-invocation-native`: production native graph validation,
+  owned structural cache, aligned frames/narrow canaries, allocation failure,
+  concurrency/reentry and ABI mirrors. Both targets have 120-second budgets;
+  run serially with `ctest -j1 -R '^libk-tests-rtti-invocation(-native)?$'`.
+  K invocation and public C FFI share only low-level type/CIF/call primitives,
+  not semantic validation, error policy, or descriptor containers.
 - `libk-tests-arguments`: immutable borrowed bindings, original local/field/array
   slots, exact typed access, owner/drain capability checks and normal/unwind cleanup;
   `[scoped-materialization]` exercises actual retained union/array/owner/callable
@@ -201,8 +213,8 @@ If in a working session, only `libk` changes (`.c` and/or `.k`), only recompile 
 
 ```bash
 # Build libk tests
-cd cmake-build-debug && ninja -j3 libk-tests-rtti-exceptions libk-tests-strings libk-tests-types libk-tests-io libk-tests-collections-sequential libk-tests-collections-associative libk-thread-io-tests libk-tests-module
-ninja -C cmake-build-debug -j3 libk_stdlib libk-tests-rtti-exceptions libk-tests-strings libk-tests-types libk-tests-big-integer-native libk-tests-io libk-tests-io-text libk-tests-io-print-stream libk-tests-collections-sequential libk-tests-collections-associative libk-thread-io-tests libk-tests-io-proactor libk-tests-io-proactor-kernel libk-tests-io-foundations-api libk-tests-file-channel-fully libk-tests-stream-channels libk-tests-datagram-channels libk-tests-application-lifecycle libk-tests-executor libk-tests-uuid libk-tests-time
+cd cmake-build-debug && ninja -j3 libk-tests-rtti-exceptions libk-tests-rtti-invocation libk-tests-rtti-invocation-native libk-tests-strings libk-tests-types libk-tests-io libk-tests-collections-sequential libk-tests-collections-associative libk-thread-io-tests libk-tests-module
+ninja -C cmake-build-debug -j3 libk_stdlib libk-tests-rtti-exceptions libk-tests-rtti-invocation libk-tests-rtti-invocation-native libk-tests-strings libk-tests-types libk-tests-big-integer-native libk-tests-io libk-tests-io-text libk-tests-io-print-stream libk-tests-collections-sequential libk-tests-collections-associative libk-thread-io-tests libk-tests-io-proactor libk-tests-io-proactor-kernel libk-tests-io-foundations-api libk-tests-file-channel-fully libk-tests-stream-channels libk-tests-datagram-channels libk-tests-application-lifecycle libk-tests-executor libk-tests-uuid libk-tests-time
 
 # Run libk tests
 /usr/bin/ctest --test-dir cmake-build-debug -j1 -R "^(libk-tests-.*|libk-thread-io-tests(-shard-[0-9]+)?)$" --output-on-failure

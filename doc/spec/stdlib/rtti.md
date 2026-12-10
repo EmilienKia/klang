@@ -3,7 +3,7 @@
 [← Standard Library](index.md)
 
 **Module:** `k`  
-**Source:** `libk/libk/src/rtti.k`  
+**Source:** `libk/libk/src/rtti.k`, `libk/libk/src/rtti_invocation.k`
 **Auto-imported:** yes (part of the base library)
 
 This page documents the Runtime Type Information (RTTI) types provided by the
@@ -29,6 +29,7 @@ allowing programs to inspect type metadata at runtime.
 13. [Meta-annotation types](#13-meta-annotation-types)
 14. [Visitor API](#16-visitor-api)
 15. [Exact semantic and native signatures](#17-exact-semantic-and-native-signatures)
+16. [Explicit synchronous invocation](#18-explicit-synchronous-invocation)
 
 ---
 
@@ -57,13 +58,18 @@ The RTTI system supports:
   RTTI globals.
 - **Exact signatures** — inspect semantic type graphs, declared parameter
   positions/default markers, native argument mappings, and actual body
-  relocations. These are metadata APIs, not a public invocation API.
+  relocations.
+- **Explicit synchronous invocation** — validate and invoke an eligible
+  descriptor using an ordinary `Argument[]`, optionally with a receiver,
+  observer, or exact typed result destination. Current coverage and explicit
+  incomplete families are listed in [section 18](#18-explicit-synchronous-invocation).
 
   [`Argument` and `ArgumentPack`](arguments.md) capture synchronous borrowed
   bindings and expose these exact semantic type descriptors. Capture is not
   ownership transfer; only an authorized checked take clears the original owner
   slot. Holders must not outlive or invalidate their source slots. They do not
-  provide reflective invocation or asynchronous retention.
+  extend a source lifetime or provide asynchronous retention. `Function`'s
+  invocation methods consume the borrowed bindings synchronously.
 
 ---
 
@@ -1007,8 +1013,9 @@ collect(moduleHandle : k::Shared<k::Module>) {
 ## 17. Exact semantic and native signatures
 
 `k::rtti` contains compiler-owned, immutable metadata records. They describe
-semantic types and the actual compiled K function ABI; they do not introduce
-a public `invoke` API, argument holder, or result container. Existing
+semantic types and the actual compiled K function ABI. The explicit invocation
+API in [section 18](#18-explicit-synchronous-invocation) uses these records and
+the separate borrowed [`Argument`](arguments.md) API. Existing
 `TypeInfo`, `Class`, `Interface`, annotation, and visitor APIs remain available.
 The records require [module manifest ABI 3](module.md#k-rtti-manifest).
 
@@ -1123,7 +1130,7 @@ ones, and no general owning type registry is provided.
 | `isVararg()` | `bool` | The existing typed-vararg source marker. |
 
 `Function.getArity()` and `Signature.getArity()` count **every** declared
-parameter, including source-defaulted parameters. Any future reflective call
+parameter, including source-defaulted parameters. Every reflective call
 must supply all of them explicitly. The metadata does not copy source ASTs or
 generate default-evaluation helpers.
 
@@ -1329,6 +1336,208 @@ entry/vtable relocations are borrowed from their producer image. Keep the
 owning module handle or owner-retaining unit/namespace view alive throughout
 inspection and any later use. Copying a metadata pointer does not retain or
 pin the image.
+
+---
+
+## 18. Explicit synchronous invocation
+
+`Function` provides the following **const** methods. All argument lists are
+ordinary homogeneous arrays with the parameter type `const Argument[]&`;
+`ArgumentPack` remains an alias for an ordinary array, not a second container.
+
+| Method | Result |
+|--------|--------|
+| `validateArgs(arguments)` | `rtti::InvocationValidation` |
+| `validateOnArgs(receiver, arguments)` | `rtti::InvocationValidation` |
+| `invokeArgs(arguments)` | Discard the supported result. |
+| `invokeOnArgs(receiver, arguments)` | Invoke with a receiver and discard the supported result. |
+| `invokeWithResultArgs(observer, arguments)` | Observe the result while call storage is alive. |
+| `invokeOnWithResultArgs(receiver, observer, arguments)` | Observe a member-call result. |
+| `invokeAs<R>(arguments)` | Return an exact `R` through typed uninitialized storage. |
+| `invokeOnAs<R>(receiver, arguments)` | Return an exact `R` with an explicit receiver. |
+
+Receiver parameters have type `const Argument&`; observers have type
+`rtti::InvocationObserver&`. A free/static descriptor rejects an extraneous
+receiver, and a non-static member requires one. Constructors and destructor
+overload search are not exposed through these methods.
+
+For example, given a descriptor for an eligible local `(int) : int` function:
+
+```k
+apply(function : const Function&, value : int) : int {
+    arguments : Argument[1]{Argument::capture(value)};
+    report : rtti::InvocationValidation = function.validateArgs(arguments);
+    if (!report.isValid()) throw rtti::InvocationError(report);
+    return function.invokeAs<int>(arguments);
+}
+```
+
+Validation is a snapshot, **not** a lifetime lease or permission to skip checks
+on a later invocation. It validates a discard result request; typed invocation
+also verifies exact `R`, including nominal identity, before entry. Capture and
+invocation do not copy or box an owned argument.
+
+### 18.1. Arity, borrowing, and supported bindings
+
+Every reflected parameter must be supplied. A source default is only a marker:
+its expression is never evaluated by reflection. A typed-vararg declaration
+has one array parameter, which must be supplied as one captured K array,
+including when the array is empty. There is no C ellipsis, omitted tail,
+heterogeneous vararg syntax, spread operation, or concise `invoke(...)` API.
+Ordinary compiled calls retain their existing defaults and typed-vararg rules.
+
+The current exact-value slice supports bool, signed/unsigned 8/16/32/64-bit
+integers, K `char` (unsigned 32-bit), float/double, enums, and strong aliases
+whose representation is supported. It preserves primitive kind, enum and
+strong-alias identity; an ABI-identical signedness or nominal mismatch is not
+an implicit conversion.
+
+Non-consuming bindings support exact non-owning addressers, permitted observer
+weakening, value-lvalue borrowing, and accessible nominal upcasts. Required
+read/slot/mutation capabilities are checked independently. Null remains valid
+for nullable pointer/view destinations, but is rejected for references, links,
+and receivers. Referent const is never removed. An owner can be borrowed into
+a supported non-owning formal without clearing its original slot.
+Reference/view-to-link/pointer conversions outside this slice are explicitly
+incomplete, not guessed from their common pointer representation.
+
+K array addressers retain the array header, element qualification, and extent
+rules; they are never substituted with an element-data pointer. Public base
+projections must be unambiguous. Virtual dispatch uses the dynamic source
+subobject's metadata and its actual body/receiver projection, including
+secondary bases and interfaces. It does not call a vtable adjustment thunk
+as a reflection fallback.
+
+For an eligible ordinary method called during construction or destruction,
+virtual dispatch must match an ordinary call of the same declared method
+through the same declaring receiver subobject. Different subobjects can retain
+different virtual tables during construction; invocation uses the actual
+receiver's table, not a guessed most-derived table. Receiver adjustment follows
+live base links. Missing authoritative binding fails before target entry.
+Constructors and destructors are not themselves eligible reflected targets.
+
+All source slots, pointees and metadata must remain live throughout the call.
+Holder copies still observe original source slots; copying an argument array
+does not extend their lifetime. Invocation checks live pointer bindings before
+entry but does not make concurrent mutation or invalidated storage safe.
+
+### 18.2. Results and observers
+
+Supported results are void, the supported exact scalar families, non-owning
+addressers, and fixed-layout aggregates with **verified trivial destruction**
+returned through the emitted hidden `sret` slot. Discarding a result still
+receives its real native return; a nontrivial result cannot be ignored by
+pretending the function returns void.
+
+```k
+namespace rtti {
+    interface InvocationObserver {
+        onVoid();
+        onValue(value : const Argument&);
+    }
+}
+```
+
+An observer receives `onVoid()` for void, or a borrowed holder for the exact
+result. A null pointer result is bound-null, not unbound or void. The holder and
+any address into call-result storage **must not escape the callback's dynamic
+extent**. Observation does not grant ownership transfer. A pointer/reference
+result does not extend the lifetime of its pointee.
+
+`invokeAs<R>` and `invokeOnAs<R>` are canonical bodyless
+`@annotations::Intrinsic("invocation.result_storage.v1")` declarations.
+Their compiler operation only creates/binds typed destination storage and
+calls the shared engine. It performs no reflected target call or lookup.
+For a supported trivial `sret` result, construction targets that destination
+directly, without an extra default construction or result copy.
+Descriptor, receiver and array expressions are evaluated once in ordinary
+call order, with existing normal/unwind temporary cleanup.
+An annotation string on an arbitrary declaration does not create this intrinsic.
+
+### 18.3. Reports, errors, and first-failure indices
+
+`InvocationValidation` exposes `isValid()`, `getReason()`, `getDetail()`,
+`getIndex()`, `getExpectedCount()`, and `getActualCount()`. Count fields describe
+an arity mismatch. Invocation failures throw unchecked
+`rtti::InvocationError : FatalError`, with `getReason()`, `getDetail()`, and
+`getIndex()`; `getCode()` also contains the reason ordinal.
+
+| `InvocationReason` | Value | Meaning |
+|--------------------|-------|---------|
+| `VALID` | 0 | This validation snapshot succeeded. |
+| `NOT_INVOKABLE` | 1 | Missing/ineligible/untrusted declaration or body. |
+| `UNSUPPORTED_NATIVE_ABI` | 2 | Unsupported native recipe or explicit incomplete family. |
+| `ARGUMENT_COUNT` | 3 | Exact reflected arity was not supplied. |
+| `UNBOUND_ARGUMENT` | 4 | A holder has no source slot. |
+| `TYPE_MISMATCH` | 5 | Exact type or supported binding conversion does not match. |
+| `NULL_NOT_ALLOWED` | 6 | Null cannot satisfy the required non-null binding. |
+| `CONST_VIOLATION` | 7 | Const or read/slot/mutation capability would be weakened. |
+| `OWNER_TAKE_FORBIDDEN` | 8 | The source grants no owner take. |
+| `DRAIN_FORBIDDEN` | 9 | The source grants no drain. |
+| `DUPLICATE_CONSUMPTION` | 10 | Two consuming positions alias the same original slot. |
+| `RECEIVER_MISMATCH` | 11 | Receiver presence, type, or projection is invalid. |
+| `RESULT_TYPE_MISMATCH` | 12 | Exact requested result or typed storage does not match. |
+| `SOURCE_CHANGED` | 13 | A checked live pointer binding changed before entry. |
+| `INVALID_METADATA` | 14 | A semantic/native mapping or storage contract is malformed. |
+| `ALLOCATION_FAILED` | 15 | Native planner/frame allocation failed. |
+
+Indices are parameter ordinals `0..arity-1`, `-1` for the whole call/arity/ABI,
+`-2` for the receiver, and `-3` for the result. The report records a deterministic
+first failure, not a list. Publication/eligibility, arity and receiver checks
+precede parameter binding. Consuming-source alias checks precede the first
+remaining unsupported-phase failure. All preflight rejection occurs before
+target entry or owner movement.
+
+`InvocationDetail` separates missing signature, visibility, deleted/unresolved,
+missing entry, foreign declaration, incompatible provider, malformed native
+mapping, ABI, capability, ambiguous projection, missing virtual body,
+result-storage, allocation and source-binding failures. Incomplete support
+has the following explicit details:
+
+| Detail | Current boundary |
+|--------|------------------|
+| `DEFERRED_BY_VALUE_AGGREGATE_INPUT` | By-value aggregate inputs are explicitly deferred. |
+| `INCOMPLETE_S4_OWNER`, `INCOMPLETE_S4_DRAIN` | Consuming formals and owner/drain results are not yet implemented. |
+| `INCOMPLETE_S4_NONTRIVIAL_RESULT` | Nontrivial result lifecycle is not yet implemented. |
+| `INCOMPLETE_S4_ARRAY_RESULT` | Array result delivery is not yet implemented. |
+| `INCOMPLETE_S4_CALLABLE_RESULT` | Callable result delivery is not yet implemented. |
+| `INCOMPLETE_S4_DIRECT_RESULT` | Direct native aggregate return classification is not yet implemented. |
+| `INCOMPLETE_S4_I128` | The required 128-bit scalar backend recipe remains unverified. |
+| `INCOMPLETE_S4_CONVERSION` | A finite conversion is outside the current exact slice. |
+| `PRODUCER_METADATA_REQUIRED` | S6 producer/import binding is required; names/layout are not identity proof. |
+
+These phase failures are not permanent exclusions of result/scalar families.
+Full ownership/lifecycle, finite conversions, aggregate/array/callable returns
+and i128 remain required follow-up work; only by-value aggregate **inputs**
+are explicitly deferred.
+
+### 18.4. Native boundary, exceptions, and image lifetime
+
+Semantic policy remains in K. The private native substrate validates revision,
+the supported Linux x86-64 ELF triple/DataLayout/convention, numeric physical
+layout, attributes and logical mappings before constructing a data-only plan.
+It fails closed for unknown attributes or unsupported ABI contracts rather than
+deriving lowering from diagnostic attribute strings.
+Plans own normalized physical data and copied key text; they retain no entry,
+type/signature/producer/image, receiver, holder, source-slot, or observer pointer.
+Each call has separate aligned argument cells, padded native return storage
+and a logical/native/backend mapping. A single shared libffi call executes the
+existing actual K body. Reflection generates no per-function executable
+wrapper, trampoline, closure, JIT stub, or executable allocation.
+
+Target and observer K exceptions propagate unchanged through the shared C
+unwind tables and ordinary K cleanup guards. The engine does not translate,
+swallow or replace them, and does not replace K's thrown-type TLS dispatch.
+The separate public foreign-C FFI API and its prohibition on exceptions
+crossing that boundary are unchanged.
+
+Imported reflected targets without authoritative producer binding fail closed;
+there is no declaration-name, symbol-lookup, layout-equality or consumer-wrapper
+fallback. Keep the owning module handle or retaining view alive for every
+borrowed descriptor and call. Image leases and cross-image producer resolution
+are not implemented by this local synchronous slice.
+The checks assume valid, live compiler-produced metadata and source storage;
+they cannot prove that an arbitrary native pointer addresses mapped memory.
 
 ---
 

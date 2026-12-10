@@ -169,6 +169,30 @@ successful cleanup transfers the result to its caller without consuming it.
 These infrastructure rules do not make explicit temporary capture valid or
 introduce concise-call syntax.
 
-This API does not implement reflective invocation, a generic FFI call planner,
-result storage/observers, heterogeneous source varargs, ownership transactions,
-source-change detection, asynchronous retention, or cross-image type binding.
+## Explicit synchronous invocation
+
+[`Function`](rtti.md#18-explicit-synchronous-invocation) accepts an ordinary
+`const Argument[]&` in its explicit validation/invocation methods. A member
+receiver is a separate `const Argument&`. The array preserves each holder's
+original borrowed binding; forwarding it does not recapture or own its sources.
+Every reflected parameter is required, including source-defaulted parameters
+and the single array parameter of an existing typed-vararg declaration.
+
+The current exact/non-consuming slice borrows permitted addressers (including
+owners into non-owning formals), checks capabilities/const/null and exact
+nominal identity, then calls the actual compiled K body through a shared
+data-only native plan. It never clears an owner to satisfy a non-owning formal.
+Owner/drain consumption and unfinished conversions/result lifecycles fail with
+explicit incomplete-phase details before target entry. This does not change
+the existing checked `takeOwner`/`take` holder operations.
+
+A result observer's holder refers to per-call result storage and must not
+escape its callback's dynamic extent. Typed result methods use compiler-created
+exact destination storage, not an owned erased box. See the RTTI page for
+supported result families, indexed reports/errors, unwind behavior and current
+S4/S6 boundaries.
+
+The holder itself is not a call planner or result owner. Neither capture nor
+invocation adds heterogeneous source varargs, asynchronous retention, an escape
+checker, or cross-image producer binding. Keep source storage and the producer
+image alive for the whole synchronous use.

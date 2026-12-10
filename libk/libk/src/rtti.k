@@ -467,6 +467,53 @@ final const class Function {
     const getReturnType() : const rtti::Type? { return signature->getReturnType(); }
     const getArity() : unsigned int { return signature->getArity(); }
 
+    /** Borrowed synchronous-call arguments only; every source parameter is required. */
+    const validateArgs(arguments : const Argument[]&) : rtti::InvocationValidation {
+        receiver : Argument;
+        return rtti::Invocation::validate(this, receiver, false, arguments);
+    }
+    const validateOnArgs(receiver : const Argument&,
+                         arguments : const Argument[]&) : rtti::InvocationValidation {
+        return rtti::Invocation::validate(this, receiver, true, arguments);
+    }
+    const invokeArgs(arguments : const Argument[]&) {
+        receiver : Argument;
+        rtti::Invocation::invoke(this, receiver, false, arguments, null);
+    }
+    const invokeOnArgs(receiver : const Argument&, arguments : const Argument[]&) {
+        rtti::Invocation::invoke(this, receiver, true, arguments, null);
+    }
+    const invokeWithResultArgs(observer : rtti::InvocationObserver&,
+                              arguments : const Argument[]&) {
+        receiver : Argument;
+        rtti::Invocation::invoke(this, receiver, false, arguments, &observer);
+    }
+    const invokeOnWithResultArgs(receiver : const Argument&,
+                                observer : rtti::InvocationObserver&,
+                                arguments : const Argument[]&) {
+        rtti::Invocation::invoke(this, receiver, true, arguments, &observer);
+    }
+    @annotations::Intrinsic("invocation.result_storage.v1")
+    template<typename R>
+    const invokeAs(arguments : const Argument[]&) : R;
+
+    @annotations::Intrinsic("invocation.result_storage.v1")
+    template<typename R>
+    const invokeOnAs(receiver : const Argument&, arguments : const Argument[]&) : R;
+
+    private const _invokeInto(receiver : const Argument?, arguments : const Argument[]&,
+                              expected : const rtti::Type?, destination : byte*,
+                              size : unsigned long, alignment : unsigned long) {
+        empty : Argument;
+        if (receiver == null) {
+            rtti::Invocation::into(this, empty, false, arguments, expected,
+                                   destination, size, alignment);
+        } else {
+            rtti::Invocation::into(this, *receiver, true, arguments, expected,
+                                   destination, size, alignment);
+        }
+    }
+
     /**
      * Internal bit-flag layout for the 'flags' field.
      * Bits 0-1: visibility (matches Visibility enum values: 0=PUBLIC, 1=PROTECTED, 2=PRIVATE).

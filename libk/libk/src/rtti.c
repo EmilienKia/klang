@@ -19,6 +19,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+#include "runtime/rtti_invocation.h"
 
 /**
  * __k_object_get_class — Extract the RTTI Class reference from an object.
@@ -203,6 +205,51 @@ void* __k_dynamic_cast_adjust(void* object, void* source_type, void* target_type
     if (!source || !target) return (void*)0;
 
     return (void*)((char*)object - source->offset + target->offset);
+}
+
+/* ABI 3 flattened nominal record. Type.nominal addresses type_info_vptr, not
+   the complete record. Keep normalization in one named, layout-tested helper. */
+typedef KInvocationNominal k_nominal_abi3;
+
+void *__k_invocation_load_pointer(const void *slot) {
+    void *pointer = NULL;
+    if (slot) memcpy(&pointer, slot, sizeof(pointer));
+    return pointer;
+}
+
+void __k_invocation_store_pointer(void *slot, const void *value) {
+    if (slot) memcpy(slot, &value, sizeof(value));
+}
+
+const void *__k_invocation_vtable(const void *object) {
+    return __k_invocation_load_pointer(object);
+}
+
+const void *__k_invocation_dynamic_type(const void *object) {
+    if (!object || !__k_invocation_vtable(object)) return NULL;
+    const void *nominal = __k_object_get_class((void *)object);
+    return nominal ? __k_class_get_semantic_type(nominal) : NULL;
+}
+
+void *__k_invocation_project_step(void *object, int64_t offset, int32_t load) {
+    if (!object) return NULL;
+    uintptr_t address = (uintptr_t)object;
+    if (offset >= 0) {
+        if ((uint64_t)offset > UINTPTR_MAX - address) return NULL;
+        address += (uintptr_t)offset;
+    } else {
+        uint64_t magnitude = (uint64_t)(-(offset + 1)) + 1;
+        if (magnitude > address) return NULL;
+        address -= magnitude;
+    }
+    return load ? __k_invocation_load_pointer((const void *)address) : (void *)address;
+}
+
+void *__k_invocation_cast_nominal(void *object, const void *source, const void *target) {
+    const size_t adjustment = offsetof(k_nominal_abi3, type_info_vptr);
+    if (!source || !target || (uintptr_t)source < adjustment || (uintptr_t)target < adjustment)
+        return NULL;
+    return __k_dynamic_cast_adjust(object, (char *)source - adjustment, (char *)target - adjustment);
 }
 
 

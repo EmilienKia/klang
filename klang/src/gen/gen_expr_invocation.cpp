@@ -2608,6 +2608,7 @@ implementation_generator::call_argument_cleanup_scope::~call_argument_cleanup_sc
  * virtual/indirect dispatch and the sret destination.
  */
 void implementation_generator::visit_function_invocation_expression(function_invocation_expression &expr) {
+    if (emit_invocation_intrinsic(expr)) return;
     if (emit_argument_intrinsic(expr)) return;
     // ── Union index() intrinsic ─────────────────────────────────────────────
     // Load the discriminant (uint32 at struct index 0) and return it as the

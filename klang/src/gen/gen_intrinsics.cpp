@@ -23,6 +23,7 @@
 //
 #include "gen_intrinsics.hpp"
 #include "gen_arguments.hpp"
+#include "gen_invocation.hpp"
 #include "resolvers.hpp"
 #include "generators.hpp"
 #include "gen_helpers.hpp"
@@ -83,6 +84,10 @@ std::optional<std::string> get_intrinsic_name(const function& fn) {
             auto& args = ann_inst.ast_node->args;
             if (!args.empty()) {
                 if (auto name = extract_string(args[0])) {
+                    if (name->starts_with("invocation.")
+                        && ((ann_inst.resolved_type && !is_resolved_intrinsic)
+                            || !is_canonical_invocation_intrinsic(fn, *name)))
+                        return std::string("invocation.invalid");
                     if ((name->starts_with("argument.") || argument_owner)
                         && (!name->starts_with("argument.")
                             || (ann_inst.resolved_type && !is_resolved_intrinsic)
@@ -99,6 +104,10 @@ std::optional<std::string> get_intrinsic_name(const function& fn) {
                 std::string member{des->member_name.content};
                 if (member == "name") {
                     if (auto name = extract_string(des->value)) {
+                        if (name->starts_with("invocation.")
+                            && ((ann_inst.resolved_type && !is_resolved_intrinsic)
+                                || !is_canonical_invocation_intrinsic(fn, *name)))
+                            return std::string("invocation.invalid");
                         if ((name->starts_with("argument.") || argument_owner)
                             && (!name->starts_with("argument.")
                                 || (ann_inst.resolved_type && !is_resolved_intrinsic)
@@ -1196,6 +1205,5 @@ void implementation_generator::emit_ctor_invoke_with_construction_exception_wrap
 }
 
 } // namespace k::model::gen
-
 
 

@@ -43,6 +43,7 @@ public:
  * slot. Copies, including array elements, observe the same current binding.
  */
 struct Argument {
+    friend ::k::rtti::Invocation;
 private:
     _slot : byte* = null;
     _logical : const rtti::Type? = null;
@@ -51,6 +52,11 @@ private:
     _category : unsigned int = 0u;
     _capabilities : unsigned int = 0u;
     _indirect : bool = false;
+
+    private Argument(slot : byte*, logical : const rtti::Type?, referent : const rtti::Type?,
+                     category : unsigned int, capabilities : unsigned int, indirect : bool)
+        : _slot(slot), _logical(logical), _binding(logical), _referent(referent),
+          _category(category), _capabilities(capabilities), _indirect(indirect) {}
 
     private static _unqualified(t : const rtti::Type?) : const rtti::Type? {
         if (t != null && t->getKind() == rtti::TypeKind::CONST)
@@ -143,6 +149,8 @@ private:
     private const _isNull() : bool;
 
 public:
+    Argument() {}
+
     /** Capture an addressable caller binding without copying or moving its value.
      * Borrowed synchronous use only; the original slot must remain alive and stable.
      */

@@ -24,6 +24,7 @@
 #include "gen_helpers.hpp"
 #include "gen_intrinsics.hpp"
 #include "gen_arguments.hpp"
+#include "gen_invocation.hpp"
 #include "gen_callable_helpers.hpp"
 #include "ffi_validation.hpp"
 #include "../model/imported.hpp"
@@ -5855,6 +5856,29 @@ type_reference_resolver::get_best_matching_function(
             // Preserve the original caller expression BEFORE any by-value owner
             // adaptation or numeric/nominal conversion. These are inline operations.
             valid.push_back({func, args, CAST_NONE, false, nullptr, 0, 0, false});
+            continue;
+        }
+
+        const auto invocation_op = get_invocation_intrinsic(*func);
+        if (invocation_op != invocation_intrinsic::none) {
+            if (invocation_op == invocation_intrinsic::invalid || !this_expr) {
+                throw_error(static_cast<unsigned>(k::diag::type_diag::ERR_INVOKE_METHOD_ARG_MISMATCH),
+                    call_lexeme, "Invalid or non-canonical invocation result-storage intrinsic");
+            }
+            if (args.size() != params.size()) continue;
+            std::vector<std::shared_ptr<expression>> adapted;
+            bool matches = true;
+            for (size_t index = 0; index < args.size(); ++index) {
+                const auto formal = params[index]->get_type();
+                if (compute_cast_weight(args[index], formal) == CAST_IMPOSSIBLE) {
+                    matches = false;
+                    break;
+                }
+                auto argument = adapt_type(args[index], formal);
+                adapted.push_back(argument ? argument : args[index]);
+            }
+            if (matches)
+                valid.push_back({func, std::move(adapted), CAST_NONE, false, nullptr, 0, 0, false});
             continue;
         }
 

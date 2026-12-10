@@ -176,7 +176,19 @@ mutation and consumption permissions. `alias ArgumentPack : Argument[];` is an
 ordinary homogeneous array. Explicit capture of known temporaries diagnoses.
 **Synchronous use only:** do not retain/enqueue holders, return expired local
 bindings, or invalidate/relocate their source storage. No general escape checker,
-boxing, invocation engine, or heterogeneous vararg grammar is implied.
+boxing, or heterogeneous vararg grammar is implied.
+
+[`Function`'s explicit RTTI invocation methods](../stdlib/rtti.md#18-explicit-synchronous-invocation)
+accept a `const Argument[]&`, plus a separate borrowed receiver for members.
+All reflected parameters remain required: defaults are not evaluated and an
+existing typed-vararg parameter requires one explicit K array. The current
+synchronous slice supports exact non-consuming scalar/addresser inputs,
+metadata-selected actual virtual bodies, and void/scalar/non-owning/trivial
+`sret` results through discard, observer or exact typed storage.
+Ownership/drain consumption, unfinished conversions, i128 and other required
+result families report explicit incomplete-S4 details; unbound imported
+producer metadata fails closed pending S6. By-value aggregate inputs remain
+explicitly deferred. Ordinary calls and language grammar are unchanged.
 
 #### Drain (`T#`)
 - Immutable binding, non-null, drain permission.

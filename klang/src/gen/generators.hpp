@@ -928,6 +928,7 @@ public:
     void visit_subscript_expression(subscript_expression&) override;
     void visit_function_invocation_expression(function_invocation_expression&) override;
     bool emit_argument_intrinsic(function_invocation_expression&);
+    bool emit_invocation_intrinsic(function_invocation_expression&);
     llvm::Constant* describe_argument_type(const std::shared_ptr<type>&);
     /** Shared binding-record hook. The caller must keep slot storage alive.
      * S5 temporary packaging pairs this with materialize_borrowed(), never

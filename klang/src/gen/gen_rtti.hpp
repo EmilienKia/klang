@@ -9,6 +9,7 @@
 #include "gen_helpers.hpp"
 #include "gen_redirect.hpp"
 #include "gen_arguments.hpp"
+#include "gen_invocation.hpp"
 #include "resolvers_scope_lookup.hpp"
 #include "../model/context.hpp"
 #include "../model/mangler.hpp"
@@ -934,7 +935,12 @@ public:
             || (argument_op != argument_intrinsic::none && !fn->is_template()
                 && !has_argument_intrinsic_contract(*fn)))
             throw std::runtime_error("Invalid or non-canonical Argument intrinsic declaration");
-        auto* body = argument_op == argument_intrinsic::none
+        const auto invocation_op = get_invocation_intrinsic(*fn);
+        if (invocation_op == invocation_intrinsic::invalid
+            || (invocation_op != invocation_intrinsic::none && !fn->is_template()
+                && !has_invocation_intrinsic_contract(*fn)))
+            throw std::runtime_error("Invalid or non-canonical invocation result-storage intrinsic");
+        auto* body = argument_op == argument_intrinsic::none && invocation_op == invocation_intrinsic::none
             ? ctx->lookup_body_llvm_function(fn) : nullptr;
         const auto& provider = body ? native_source(*fn) : *fn;
         auto provider_model = std::const_pointer_cast<function>(provider.shared_as<const function>());
