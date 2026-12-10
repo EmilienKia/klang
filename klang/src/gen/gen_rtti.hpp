@@ -927,7 +927,7 @@ public:
                 && !has_argument_intrinsic_contract(*fn)))
             throw std::runtime_error("Invalid or non-canonical Argument intrinsic declaration");
         auto* body = argument_op == argument_intrinsic::none
-            ? ctx->lookup_llvm_function(fn) : nullptr;
+            ? ctx->lookup_body_llvm_function(fn) : nullptr;
         const auto& provider = body ? native_source(*fn) : *fn;
         auto provider_model = std::const_pointer_cast<function>(provider.shared_as<const function>());
         const auto provider_return = std::const_pointer_cast<type>(provider.get_return_type());
@@ -1211,7 +1211,7 @@ public:
                         fail("RTTI virtual table contract count differs from its initializer", slot, target, model);
                     if (!model || !has_receiver(*model))
                         fail("Missing semantic RTTI virtual slot contract", slot, target, model);
-                    auto* actual_body = ctx->lookup_llvm_function(model);
+                    auto* actual_body = ctx->lookup_body_llvm_function(model);
                     if (!actual_body)
                         fail("Missing registered RTTI virtual body", slot, target, model);
                     if (target != actual_body) {

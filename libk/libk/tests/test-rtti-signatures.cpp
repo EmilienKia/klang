@@ -1877,6 +1877,139 @@ TEST_CASE("RTTI recursive lifecycle graphs, deleted entries and fixed source-var
         if (global.getName().starts_with("__k_rtti_type")) CHECK(global.hasInitializer());
 }
 
+TEST_CASE("RTTI Application chain deleted standard main owns no body shared with its defined twin",
+          "[libk][rtti][signature][application-chain][negative]") {
+    auto compiler = compile_model_with_stdlib(R"SRC(
+        module rtti_signature_application_chain;
+
+        abstract class Layer1 : public k::Application {
+            public main() -> delete;
+            public main() : int -> delete;
+            public main(args : const String[]) : int -> delete;
+            public main(args : const String[]) : int {
+                return main(args.size);
+            }
+            protected abstract main(n : int) : int;
+        }
+
+        class Application : public Layer1 {
+            protected main(n : int) : int {
+                return 100 + n;
+            }
+        }
+    )SRC");
+    REQUIRE(compiler != nullptr);
+    auto layer = find_klass(compiler, "Layer1");
+    REQUIRE(layer != nullptr);
+    auto context = compiler->get_context_for_test();
+
+    // The deleted and defined standard mains differ by return type but share one mangled symbol.
+    std::shared_ptr<k::model::function> deleted, defined;
+    for (const auto& candidate : layer->get_functions("main")) {
+        if (candidate->get_parameter_size() != 1 || candidate->is_abstract_func()) continue;
+        auto& slot = candidate->is_deleted() ? deleted : defined;
+        REQUIRE(slot == nullptr);
+        slot = candidate;
+    }
+    REQUIRE(deleted != nullptr);
+    REQUIRE(defined != nullptr);
+    CHECK(deleted->get_mangled_name() == defined->get_mangled_name());
+
+    auto* body = context->registered_llvm_function(defined);
+    REQUIRE(body != nullptr);
+    CHECK_FALSE(body->isDeclaration());
+    CHECK(context->registered_llvm_function(deleted) == nullptr);
+    CHECK(context->lookup_body_llvm_function(deleted) == nullptr);
+
+    auto* deleted_signature = signature(compiler, deleted);
+    CHECK(number(field(deleted_signature, 6)) == 2);
+    CHECK(field(deleted_signature, 3)->isNullValue());
+    CHECK(field(deleted_signature, 8)->isNullValue());
+
+    auto* defined_signature = signature(compiler, defined);
+    CHECK(defined_signature != deleted_signature);
+    CHECK_FALSE(field(defined_signature, 3)->isNullValue());
+    CHECK(actual_entry(defined_signature) == body);
+}
+
+TEST_CASE("RTTI Application chain secondary vtables never resurrect a deleted standard main",
+          "[libk][rtti][signature][application-chain][secondary][negative]") {
+    // The polymorphic prefix is the primary base, so k::Application is a secondary subobject.
+    auto compiler = compile_model_with_stdlib(R"SRC(
+        module rtti_signature_application_secondary;
+
+        interface Prefix {
+            tag() : int;
+        }
+
+        abstract class Layer1 : public Prefix, public k::Application {
+            public main() -> delete;
+            public main() : int -> delete;
+            public main(args : const String[]) : int -> delete;
+            public main(args : const String[]) : int {
+                return main(args.size);
+            }
+            protected abstract main(n : int) : int;
+        }
+
+        class Application : public Layer1 {
+            public override tag() : int {
+                return 7;
+            }
+            protected main(n : int) : int {
+                return 100 + n;
+            }
+        }
+    )SRC");
+    REQUIRE(compiler != nullptr);
+    auto layer = find_klass(compiler, "Layer1");
+    REQUIRE(layer != nullptr);
+    auto context = compiler->get_context_for_test();
+
+    std::shared_ptr<k::model::function> deleted, defined;
+    for (const auto& candidate : layer->get_functions("main")) {
+        if (candidate->get_parameter_size() != 1 || candidate->is_abstract_func()) continue;
+        auto& slot = candidate->is_deleted() ? deleted : defined;
+        REQUIRE(slot == nullptr);
+        slot = candidate;
+    }
+    REQUIRE(deleted != nullptr);
+    REQUIRE(defined != nullptr);
+    CHECK(deleted->get_mangled_name() == defined->get_mangled_name());
+    auto* body = context->registered_llvm_function(defined);
+    REQUIRE(body != nullptr);
+
+    unsigned deleted_slots = 0, defined_slots = 0;
+    // Abstract classes get no filled vtables; only the concrete class carries populated tables.
+    {
+        auto owner = find_klass(compiler, "Application");
+        REQUIRE(owner != nullptr);
+        REQUIRE_FALSE(owner->is_abstract());
+        REQUIRE_FALSE(owner->get_secondary_vtables().empty());
+        for (const auto& [subobject, layout] : owner->get_secondary_vtables()) {
+            REQUIRE(layout != nullptr);
+            REQUIRE(layout->llvm_global != nullptr);
+            auto* initializer = record(layout->llvm_global);
+            REQUIRE(layout->entries.size() + 1 == llvm::cast<llvm::StructType>(initializer->getType())->getNumElements());
+            for (unsigned slot = 0; slot < layout->entries.size(); ++slot) {
+                const auto& model = layout->entries[slot].func;
+                if (!model) continue;
+                auto* target = field(initializer, slot + 1);
+                if (model->is_deleted()) {
+                    // A deleted override owns no body: neither its twin's nor the base's.
+                    CHECK(target->isNullValue());
+                    ++deleted_slots;
+                } else if (model == defined) {
+                    CHECK_FALSE(target->isNullValue());
+                    ++defined_slots;
+                }
+            }
+        }
+    }
+    CHECK(deleted_slots > 0);
+    CHECK(defined_slots > 0);
+}
+
 TEST_CASE("RTTI erased generic receivers preserve unresolved contracts and exact stand-in kinds",
           "[libk][rtti][signature][generic][erased]") {
     auto compiler = compile_model_with_stdlib(R"SRC(
