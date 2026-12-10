@@ -648,12 +648,20 @@ class rtti_emitter {
         return nullptr;
     }
 
+    static uint32_t rtti_visibility_bits(visibility vis) {
+        switch (vis) {
+            case PROTECTED: return 1;
+            case PRIVATE: return 2;
+            default: return 0;
+        }
+    }
+
     llvm::Constant* lifecycle(const std::shared_ptr<aggregate>& agg) {
         if (unresolved(agg->get_struct_type())) return nil;
         std::vector<llvm::Constant*> operations;
         auto add = [&](const std::shared_ptr<function>& fn, uint32_t operation) {
             if (!fn) return;
-            uint32_t flags = static_cast<uint32_t>(fn->get_visibility());
+            uint32_t flags = rtti_visibility_bits(fn->get_visibility());
             if (fn->is_deleted()) flags |= 4;
             if (fn->is_compiler_generated()) flags |= 8;
             operations.push_back(global(record({u32(operation), u32(flags), signature(fn)}),
@@ -687,7 +695,7 @@ class rtti_emitter {
         for (const auto& base : agg->get_bases()) {
             if (!base.base) throw std::runtime_error("Unresolved RTTI receiver base [aggregate="
                 + agg->get_fq_name() + ", base=" + base.raw_name + "]");
-            const uint32_t flags = static_cast<uint32_t>(base.vis) | (base.is_virtual ? 4 : 0);
+            const uint32_t flags = rtti_visibility_bits(base.vis) | (base.is_virtual ? 4 : 0);
             bases.push_back(global(record({describe(base.base->get_struct_type()),
                 projection(*agg, *agg, *base.base), u32(flags)}), "__k_rtti_projection"));
         }

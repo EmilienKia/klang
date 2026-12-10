@@ -1703,6 +1703,9 @@ TEST_CASE("RTTI recursive lifecycle graphs, deleted entries and fixed source-var
         class DeletedCopy {
             public DeletedCopy(other : const DeletedCopy&) -> delete;
         }
+        class ProtectedCopy {
+            protected ProtectedCopy(other : const ProtectedCopy&) {}
+        }
         class SoftCopy {
             public:
             alias Self : SoftCopy;
@@ -1733,6 +1736,7 @@ TEST_CASE("RTTI recursive lifecycle graphs, deleted entries and fixed source-var
         }
         observe(value : Recursive&) {}
         observeCopies(hidden : PrivateCopy&, deleted : DeletedCopy&) {}
+        observeProtected(guarded : ProtectedCopy&) {}
         observeConversions(reference : StrongReference&, drain : StrongDrain&, wrapper : StrongWrapper&,
                            soft : SoftCopy&, moved : DrainSelf&) {}
     )SRC");
@@ -1806,7 +1810,9 @@ TEST_CASE("RTTI recursive lifecycle graphs, deleted entries and fixed source-var
             if (number(field(operation, 0)) != operation_kind) continue;
             ++copies;
             const auto flags = number(field(operation, 1));
-            CHECK((flags & 3) == static_cast<uint32_t>(visibility));
+            const uint32_t abi_visibility = visibility == k::model::PRIVATE ? 2u
+                : visibility == k::model::PROTECTED ? 1u : 0u;
+            CHECK((flags & 3) == abi_visibility);
             CHECK(((flags & 4) != 0) == deleted_copy);
             CHECK(((flags & 8) != 0) == constructor->is_compiler_generated());
             auto* copy = record(field(operation, 2));
@@ -1831,6 +1837,7 @@ TEST_CASE("RTTI recursive lifecycle graphs, deleted entries and fixed source-var
     check_operation("Recursive", k::model::PUBLIC, false, 1);
     check_operation("PrivateCopy", k::model::PRIVATE, false, 1);
     check_operation("DeletedCopy", k::model::PUBLIC, true, 1);
+    check_operation("ProtectedCopy", k::model::PROTECTED, false, 1);
     check_operation("SoftCopy", k::model::PUBLIC, false, 1);
     check_operation("DrainSelf", k::model::PUBLIC, false, 2);
 
@@ -1875,6 +1882,35 @@ TEST_CASE("RTTI recursive lifecycle graphs, deleted entries and fixed source-var
     }
     for (auto& global : compiler->get_context_for_test()->module().globals())
         if (global.getName().starts_with("__k_rtti_type")) CHECK(global.hasInitializer());
+}
+
+TEST_CASE("RTTI base projections publish K visibility bits, not model enum values",
+          "[libk][rtti][signature][visibility]") {
+    auto compiler = compile_model_with_stdlib(R"SRC(
+        module rtti_projection_visibility;
+        class OpenBase { public OpenBase() {} }
+        class GuardedBase { public GuardedBase() {} }
+        class Mixed : public OpenBase, protected GuardedBase {
+            public Mixed() {}
+        }
+        observeMixed(value : Mixed&) {}
+    )SRC");
+    REQUIRE(compiler != nullptr);
+    auto mixed = find_klass(compiler, "Mixed");
+    REQUIRE(mixed != nullptr);
+    const auto& bases = mixed->get_bases();
+    REQUIRE(bases.size() == 2);
+    CHECK(bases[0].vis == k::model::PUBLIC);
+    CHECK(bases[1].vis == k::model::PROTECTED);
+    auto* type = record(field(record(mixed->get_vtable()->llvm_rtti_global), 14));
+    auto projections = array(field(type, 18));
+    REQUIRE(projections.size() == 2);
+    const uint64_t expected[] = {0, 1};
+    for (unsigned n = 0; n < 2; ++n) {
+        const auto flags = number(field(record(projections[n]), 2));
+        CHECK((flags & 3) == expected[n]);
+        CHECK(((flags & 4) != 0) == bases[n].is_virtual);
+    }
 }
 
 TEST_CASE("RTTI Application chain deleted standard main owns no body shared with its defined twin",
