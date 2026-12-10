@@ -986,6 +986,7 @@ libk_add_test_sharded(libk-tests-types 120 3
 # Fixture libraries: K libraries (a registry and two plugins whose global objects
 # register themselves in the registry) plus C libraries producing load errors.
 set(MODFX_DIR ${LIBK_OUTPUT_DIR}/module-fixtures)
+file(MAKE_DIRECTORY "${MODFX_DIR}")
 set(MODFX_SRC ${CMAKE_CURRENT_SOURCE_DIR}/tests/modules)
 set(MODFX_KLANGC $<TARGET_FILE:klangc>
     -I ${LIBK_OUTPUT_DIR} -L ${LIBK_OUTPUT_DIR} -I ${MODFX_DIR} -L ${MODFX_DIR})
