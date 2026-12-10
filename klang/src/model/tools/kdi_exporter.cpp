@@ -2105,8 +2105,9 @@ void kdi_builder::visit_function(function& fn) {
     }
 }
 
-// The compiler currently defines only the C1/D1 bodies. A C2/D2 entry is advertised
-// only when this module really defines that symbol; a declaration is not a definition.
+// The base-object variants (C2/D2) exist only for classes owning shared virtual bases. A C2/D2
+// entry is advertised only when this module really defines that symbol; a declaration is not
+// a definition.
 static std::string defined_variant_symbol(llvm::Module& module, const std::string& symbol) {
     if (symbol.empty()) return {};
     const auto* function = module.getFunction(symbol);

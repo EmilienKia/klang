@@ -185,25 +185,9 @@ void symbol_resolver::visit_constructor(constructor& ctor) {
             for (auto& bs : st->get_bases()) {
                 if (!bs.base) continue;
                 if (bs.is_virtual) {
-                    // Virtual base: sub-object is __vbase_X__ (only constructed in most-derived class)
-                    std::string vbase_name = "__vbase_" + bs.sanitised_name() + "__";
-                    auto vbase_var_it = st->variables().find(vbase_name);
-                    if (vbase_var_it == st->variables().end()) continue; // not the most-derived class
-                    auto vbase_var = std::dynamic_pointer_cast<member_variable_definition>(vbase_var_it->second);
-                    if (!vbase_var) continue;
-
-                    std::vector<std::shared_ptr<expression>> args;
-                    auto it = base_init_by_name.find(base_init_simple_name(bs.raw_name));
-                    if (it != base_init_by_name.end()) {
-                        for (auto& arg : it->second->args) args.push_back(arg->clone());
-                    }
-                    auto init_expr = constructor_invocation_expression::make_shared(vbase_var, args);
-                    auto stmt = std::make_shared<expression_statement>(blck);
-                    stmt->set_expression(init_expr);
-                    auto fresh_pos = blck->begin();
-                    std::advance(fresh_pos, insert_idx1);
-                    blck->insert_statement(fresh_pos, stmt);
-                    ++insert_idx1;
+                    // Virtual bases are initialised by the complete-object constructor in
+                    // dependency order; their statements are injected in Step 1b.
+                    continue;
                 } else {
                     // Non-virtual base: embedded as __base_X__
                     std::string subobj_name = "__base_" + bs.sanitised_name() + "__";
@@ -228,11 +212,10 @@ void symbol_resolver::visit_constructor(constructor& ctor) {
             }
         }
 
-        // ── Step 1b: inject transitively-collected virtual base constructor calls ──
-        // For classes like D that collect virtual bases through non-virtual bases (e.g., D has
-        // B,C as non-virtual bases where B,C each declare virtual A), D gets __vbase_A__ in its
-        // layout. D must construct A. This is NOT handled by the direct-bases loop above (A is
-        // not in D's direct base list). We inject these after all direct-base ctor calls.
+        // ── Step 1b: inject the virtual base constructor calls ──
+        // Every class owns one __vbase_X__ per virtual base X of its closure (direct or
+        // reached through other bases). The statements are only executed by the
+        // complete-object constructor; the base-object constructor skips them.
         {
             auto vbases = st->get_all_virtual_base_structs();
             if (!vbases.empty()) {
@@ -244,13 +227,11 @@ void symbol_resolver::visit_constructor(constructor& ctor) {
                     }
                 }
 
-                // Insert position: after all ACTUALLY-injected direct-base ctor calls.
-                // We use insert_idx1 which was incremented for each actual injection in Step 1.
+                // Insert position: after all non-virtual base constructor calls.
                 size_t insert_idx = insert_idx1;
 
                 for (auto& vbase : vbases) {
                     std::string vbase_name = "__vbase_" + vbase->get_short_name() + "__";
-                    // Only inject if this class actually owns the __vbase_X__ field
                     auto vbase_var_it = st->variables().find(vbase_name);
                     if (vbase_var_it == st->variables().end()) continue;
                     auto vbase_var = std::dynamic_pointer_cast<member_variable_definition>(vbase_var_it->second);
@@ -258,6 +239,14 @@ void symbol_resolver::visit_constructor(constructor& ctor) {
 
                     std::vector<std::shared_ptr<expression>> args;
                     auto it = vbase_init_by_name.find(base_init_aggregate_name(*vbase));
+                    if (it == vbase_init_by_name.end()) {
+                        for (auto& bs : st->get_bases()) {
+                            if (bs.base == vbase && bs.is_virtual) {
+                                it = vbase_init_by_name.find(base_init_simple_name(bs.raw_name));
+                                break;
+                            }
+                        }
+                    }
                     if (it != vbase_init_by_name.end()) {
                         for (auto& arg : it->second->args) {
                             args.push_back(arg->clone());
@@ -421,33 +410,16 @@ void type_reference_resolver::inject_constructor_fallback_member_inits(
     // Use an index counter to avoid iterator invalidation from vector reallocation.
     size_t insert_idx2 = 0;
 
-    // Skip already-injected base init stmts
+    // Skip already-injected non-virtual base init stmts
     for (auto& bs : st->get_bases()) {
-        if (!bs.base) continue;
-        if (bs.is_virtual) {
-            std::string vbase_name = "__vbase_" + bs.sanitised_name() + "__";
-            if (st->variables().count(vbase_name)) ++insert_idx2;
-        } else {
-            std::string sub_name = "__base_" + bs.sanitised_name() + "__";
-            if (st->variables().count(sub_name)) ++insert_idx2;
-        }
+        if (!bs.base || bs.is_virtual) continue;
+        std::string sub_name = "__base_" + bs.sanitised_name() + "__";
+        if (st->variables().count(sub_name)) ++insert_idx2;
     }
-    // Also skip vbase stmts injected in step 1b for transitively-collected virtual bases
-    {
-        auto vbases = st->get_all_virtual_base_structs();
-        for (auto& vbase : vbases) {
-            std::string vbase_name = "__vbase_" + vbase->get_short_name() + "__";
-            if (st->variables().count(vbase_name)) {
-                bool already_counted = false;
-                for (auto& bs : st->get_bases()) {
-                    if (bs.base && bs.is_virtual &&
-                        base_init_simple_name(bs.raw_name) == base_init_aggregate_name(*vbase)) {
-                        already_counted = true; break;
-                    }
-                }
-                if (!already_counted) ++insert_idx2;
-            }
-        }
+    // Also skip the virtual base stmts injected in step 1b
+    for (auto& vbase : st->get_all_virtual_base_structs()) {
+        std::string vbase_name = "__vbase_" + vbase->get_short_name() + "__";
+        if (st->variables().count(vbase_name)) ++insert_idx2;
     }
 
     // Step 3: Match initializer expressions to constructor overloads for field types

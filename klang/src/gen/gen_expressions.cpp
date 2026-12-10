@@ -698,17 +698,34 @@ void implementation_generator::visit_symbol_expression(symbol_expression &symbol
                     std::function<bool(std::shared_ptr<aggregate>, llvm::Value*)> walk_bases;
                     walk_bases = [&](std::shared_ptr<aggregate> cur_agg, llvm::Value* cur_ptr) -> bool {
                         for (auto& bs : cur_agg->get_bases()) {
-                            if (!bs.base || bs.is_virtual) continue;
-                            std::string field_name = "__base_" + bs.sanitised_name() + "__";
+                            if (!bs.base) continue;
                             auto cur_st = cur_agg->get_struct_type();
-                            auto field = cur_st->get_member(field_name);
-                            if (!field) continue;
-                            llvm::Value* base_ptr = _builder->CreateStructGEP(
-                                    _context->get_llvm_type(cur_st),
-                                    cur_ptr,
-                                    (unsigned)field->index,
-                                    "base_" + bs.sanitised_name() + "_ptr"
-                            );
+                            llvm::Value* base_ptr = nullptr;
+                            if (bs.is_virtual) {
+                                // The wired link reaches the live shared copy; the owned
+                                // __vbase_X__ is only the storage of the complete object.
+                                auto vbptr = cur_st->get_member("__vbptr_" + bs.base->get_short_name() + "__");
+                                if (vbptr) {
+                                    auto* vbptr_addr = _builder->CreateStructGEP(
+                                        _context->get_llvm_type(cur_st), cur_ptr, (unsigned)vbptr->index,
+                                        "vbptr_" + bs.sanitised_name() + "_addr");
+                                    base_ptr = _builder->CreateLoad(
+                                        llvm::PointerType::get(_context->llvm_context(), 0), vbptr_addr,
+                                        "vbase_" + bs.sanitised_name() + "_ptr");
+                                } else if (auto vbase = cur_st->get_member("__vbase_" + bs.sanitised_name() + "__")) {
+                                    base_ptr = _builder->CreateStructGEP(
+                                        _context->get_llvm_type(cur_st), cur_ptr, (unsigned)vbase->index,
+                                        "vbase_" + bs.sanitised_name() + "_ptr");
+                                }
+                            } else if (auto field = cur_st->get_member("__base_" + bs.sanitised_name() + "__")) {
+                                base_ptr = _builder->CreateStructGEP(
+                                        _context->get_llvm_type(cur_st),
+                                        cur_ptr,
+                                        (unsigned)field->index,
+                                        "base_" + bs.sanitised_name() + "_ptr"
+                                );
+                            }
+                            if (!base_ptr) continue;
                             bool same_owner = (bs.base.get() == member_owner.get());
                             if (!same_owner && bs.base && member_owner) {
                                 same_owner = (bs.base->get_fq_name() == member_owner->get_fq_name());

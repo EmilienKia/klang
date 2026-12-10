@@ -217,8 +217,9 @@
       defines it, and keeps a provider's entries for imported records; an empty
       field means the variant is unavailable. Regression: `check-symbols:
       advertised constructor and destructor variants exist in the .so`
-      (`[ctor-variants]`, `test-prod-lib.cpp`). Separate C1/C2 and D1/D2 bodies
-      for types with virtual bases remain future lifecycle work.
+      (`[ctor-variants]`, `test-prod-lib.cpp`). Classes with virtual bases now
+      emit C1/D1 complete-object wrappers and canonical C2/D2 base-object bodies;
+      the virtual-closure symbol regression verifies their actual definitions.
 
 - [ ] **STATIC candidate: constness of union array-alternative assignment.**
       In `gen_operators_assign.cpp`, the `union_moe` array-alternative branch
@@ -336,36 +337,28 @@
       destination states, normal and self-assignment, a throwing RHS, and an
       upcast incoming owner.
 
-- [ ] **Check standalone virtual-base constructor contracts.** In
-      `klang/src/gen/gen_constructor.cpp`, base-initializer injection skips a
-      virtual base when the class has no `__vbase_X__` storage. Nevertheless,
-      `implementation_generator::emit_constructor_pre_block` in
-      `klang/src/gen/gen_function.cpp` allocates standalone storage for a class
-      with `__vbptr_X__` but no `__vbase_X__`, selects the first non-copy
-      zero-argument constructor, and emits a direct LLVM `call` without
-      `check_call_contract` or an unwind-aware cleanup path. It also silently
-      omits the call if no LLVM declaration is found.
+- [ ] **Arrow access rejects a readonly owner slot.** Reading
+      `other.payload->n` in a constructor taking `other : const Base&`,
+      where `Base::payload` has type `Token!` and `Token::n` is an integer,
+      fails with `00C12`: the arrow operand is `const (Token!)`.
+      `type_reference_resolver::visit_member_of_pointer_expression` in
+      `klang/src/gen/gen_expr_member.cpp` unwraps the reference but does not
+      remove slot-level const before identifying its owner addresser.
+      The existing dot form `other.payload.n` is the workaround used by the
+      virtual-base resource-copy regression. Preserve readonly slot semantics
+      and referent constness separately; never cast a const referent to mutable.
+      Reproduced while validating the virtual-base lifecycle repair.
 
-      Source-level reproduction to add as a compiler regression (not run):
-      ```k
-      module virtual_base_contract;
-      class Failure : public Exception {}
-      class Root { Root() throws(Failure) { throw Failure(); } }
-      class Left : public Root { Left() {} }
-      class Right : public Root { Right() {} }
-      class Diamond : public Left, public Right {
-          Diamond() throws(Failure) {}
-      }
-      use() { value: Left; }
-      ```
-      The diamond prepass can promote the `Left`/`Right` edges to `Root` to
-      virtual, leaving `Left` with a pointer but no collector field; constructing
-      `Left` then executes `Root()` despite `Left()` neither catching nor
-      declaring `Failure`. `Diamond`'s separately injected collector initializer
-      does not check the standalone call in `Left`. Validate this reproduction
-      and fix selection and contract checking in the semantic pass, then pass
-      the selected constructor and appropriate unwind handling to codegen.
-      No imported-generic reachability has been established.
+- [x] **Check standalone virtual-base constructor contracts.** Persistent
+      virtual-base storage now routes standalone initialization through the
+      ordinary semantically selected constructor invocation, including contract
+      checking and unwind cleanup; no constructor-frame fallback remains.
+      Regression `Virtual lifecycle: standalone base initializer checks its
+      declared exception contract` in `test-gen-virtual-inheritance.cpp`
+      rejects `Leaf() throws(Other)` when `Root() throws(Failure)` is injected,
+      and accepts `Leaf() throws(Failure)` with runtime propagation to its catch.
+      An absent `throws` clause is intentionally unchecked, not an empty
+      contract; the old unconstrained `Left()` sketch was not a valid negative.
 
 - [x] **Preserve imported KDI generic-reference arguments.**
       The converter retains nested arguments through substitution, resolution
@@ -377,9 +370,9 @@
       constructors now use per-site type bindings and their facade contracts
       for the tested variable, member, temporary, allocation and array paths.
       Unknown contracts and unresolvable or ambiguous signatures are diagnosed.
-      Verify the separate standalone virtual-base path described above and
-      constructor selection in slot intrinsics; their interaction with
-      imported generics is not established.
+      The standalone virtual-base path is now covered separately above.
+      Constructor selection in slot intrinsics and its interaction with
+      imported generics remain unverified.
 - [x] **Validate imported union layouts.**
       The importer now rejects unions whose `llvm_def` is missing, malformed,
       uses a non-`i64` header, or whose payload cannot hold a resolvable
@@ -421,13 +414,13 @@
       `__cxa_end_catch()`. Fix all catch exits and their cleanup ordering with
       focused regressions; see also the constructor try/finally issue below.
 
-- [ ] **Implicit member access through a virtual diamond fails codegen.**
-      The following source was rejected with internal diagnostic `0F01E`:
-      unable to reach owning struct `Root` for member `x` from `Diamond`.
-      `klang/src/gen/gen_expressions.cpp` walks non-virtual `__base_` fields
-      and skips virtual base edges when lowering an implicit member symbol.
-      The constructor return is not needed to explain that lookup path; the
-      reported failure was observed with the complete fixture below.
+- [x] **Implicit member access through a virtual diamond fails codegen.**
+      Fixed by following live virtual-base links when lowering an implicit
+      member symbol in `klang/src/gen/gen_expressions.cpp`. The following source
+      previously raised internal diagnostic `0F01E`: unable to reach owning
+      struct `Root` for member `x` from `Diamond`. Regression `Constructor
+      returns restore virtual diamond links` in `test-gen-virtual-inheritance.cpp`
+      covers the inherited `x + 5` expression and both early and normal returns.
       ```k
       module constructor_return_diamond;
       class Root {

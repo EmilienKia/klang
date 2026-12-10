@@ -440,7 +440,8 @@ void implementation_generator::emit_value_copy_or_move(llvm::Value* dest, llvm::
                                                        bool allow_move,
                                                        const std::shared_ptr<constructor>& selected_copy,
                                                        bool source_const,
-                                                       bool source_prvalue) {
+                                                       bool source_prvalue,
+                                                       bool base_object_role) {
     auto nt = type::remove_const(type::canonical(t));
     llvm::Type* struct_llvm = _context->get_llvm_type(nt);
     if (!struct_llvm || struct_llvm->isPointerTy()) {
@@ -709,7 +710,17 @@ void implementation_generator::emit_value_copy_or_move(llvm::Value* dest, llvm::
         if (auto cc = selected_copy ? selected_copy : agg->get_copy_constructor()) {
             auto cc_it = _context->_functions.find(cc->shared_as<k::model::function>());
             if (cc_it != _context->_functions.end()) {
-                create_constructor_call(*cc, cc_it->second, {dest, src});
+                llvm::Function* callee = cc_it->second;
+                if (base_object_role && needs_base_object_variants(*agg)) {
+                    callee = ensure_base_object_function(*_context, cc->shared_as<k::model::function>());
+                    if (!callee) {
+                        throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031), lexeme,
+                            "The base-object copy constructor of '{}' is not available; "
+                            "rebuild the library that provides it",
+                            {nt ? nt->to_string() : "?"});
+                    }
+                }
+                create_constructor_call(*cc, callee, {dest, src});
                 return;
             }
             throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031), lexeme,

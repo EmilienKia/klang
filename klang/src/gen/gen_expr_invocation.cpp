@@ -2351,7 +2351,7 @@ llvm::Value* implementation_generator::call_argument_cleanup_scope::track(
 }
 
 void implementation_generator::call_argument_cleanup_scope::track_storage(
-    const std::shared_ptr<type>& value_type, llvm::Value* storage) {
+    const std::shared_ptr<type>& value_type, llvm::Value* storage, llvm::Function* static_destructor) {
     if (!_enabled || !value_type || !storage) return;
     auto* func = _gen._builder->GetInsertBlock()->getParent();
     llvm::IRBuilder<> entry_builder(&func->getEntryBlock(), func->getEntryBlock().begin());
@@ -2359,6 +2359,7 @@ void implementation_generator::call_argument_cleanup_scope::track_storage(
     entry_builder.CreateStore(entry_builder.getFalse(), live);
     _gen._builder->CreateStore(_gen._builder->getTrue(), live);
     _entries.push_back({storage, live, value_type});
+    _entries.back().static_destructor = static_destructor;
 }
 
 void implementation_generator::call_argument_cleanup_scope::track_variable(
@@ -2441,7 +2442,12 @@ implementation_generator::call_argument_cleanup_scope::~call_argument_cleanup_sc
         _gen._builder->CreateCondBr(live, destroy_bb, next_bb);
         _gen._builder->SetInsertPoint(destroy_bb);
         _gen._builder->CreateStore(_gen._builder->getFalse(), it->live);
-        if (auto own = std::dynamic_pointer_cast<owner_type>(it->value_type)) {
+        if (it->static_destructor) {
+            // The destructor of a subobject in base role is selected statically: its vptr may not
+            // describe a complete object yet, and the complete destructor would release shared bases.
+            _gen.make_virtual_call_emitter()(it->static_destructor->getFunctionType(), it->static_destructor,
+                                             {it->storage}, "");
+        } else if (auto own = std::dynamic_pointer_cast<owner_type>(it->value_type)) {
             emit_owner_cleanup_if_nonnull(_gen._builder.get(), _gen.get_module(), _gen._context->_functions,
                 it->storage, own->get_owned_type(), "argument_owner", _gen.make_virtual_call_emitter());
         } else if (auto ct = std::dynamic_pointer_cast<callable_type>(it->value_type)) {

@@ -6392,7 +6392,7 @@ TEST_CASE("import layout — empty bases retain dynamic root receivers in second
     REQUIRE(result.exit_code == 42);
 }
 
-TEST_CASE("class layout — a vbptr-only root has a receiver path without a physical offset",
+TEST_CASE("class layout — an owned virtual root retains a live receiver path",
           "[gen][virtual-base-layout][empty-base][regression]") {
     auto comp = compile_model(R"K(
         module k;
@@ -6416,7 +6416,7 @@ TEST_CASE("class layout — a vbptr-only root has a receiver path without a phys
     REQUIRE(empty->get_struct_type()->get_member("__vbptr_Object__"));
     CHECK_FALSE(empty->get_struct_type()->get_member(
         "__base_" + root_base.sanitised_name() + "__"));
-    CHECK_FALSE(empty->get_struct_type()->get_member("__vbase_Object__"));
+    REQUIRE(empty->get_struct_type()->get_member("__vbase_Object__"));
     REQUIRE(empty->has_vtable());
     auto* root_llvm = llvm::cast<llvm::StructType>(root->get_struct_type()->get_llvm_type());
     REQUIRE(root_llvm->getNumElements() == 1);
@@ -6522,8 +6522,19 @@ TEST_CASE("template stream layout — late virtual promotion retains empty Objec
             auto* thunk = llvm::dyn_cast<llvm::Function>(
                 vtable->getOperand(entry.slot_index + 1)->stripPointerCasts());
             REQUIRE(thunk);
-            CHECK(thunk->getName().str().find("_fwdthunk_adj" + std::to_string(expected_offset))
-                != std::string::npos);
+            if (object_base.is_virtual) {
+                CHECK(thunk->getName().str().find("_fwdthunk_vbase_") != std::string::npos);
+                bool loads_receiver = false;
+                for (const auto& block : *thunk) {
+                    for (const auto& instruction : block) {
+                        if (llvm::isa<llvm::LoadInst>(instruction)) loads_receiver = true;
+                    }
+                }
+                CHECK(loads_receiver);
+            } else {
+                CHECK(thunk->getName().str().find("_fwdthunk_adj" + std::to_string(expected_offset))
+                    != std::string::npos);
+            }
         }
         CHECK(found_hash);
     }
@@ -6678,6 +6689,198 @@ TEST_CASE("imported transitive template interface has a distinct initialized vpt
     auto test = jit->lookup_symbol<int(*)()>("test");
     REQUIRE(test);
     CHECK(test() == 1);
+}
+
+TEST_CASE("cross-module template - nested base arguments bind before layout",
+          "[import][e2e][template][nested-receiver-base][regression]") {
+    auto result = build_exec_with_lib(R"K(
+        module nested_receiver_base_lib;
+        template<typename K, typename V>
+        public struct Pair {
+            public key : K;
+            public value : V;
+        }
+        template<typename T>
+        public interface Channel {
+            read() : int;
+        }
+        template<typename K, typename V>
+        public interface Nested : public Channel<Pair<K,V>> {}
+        public interface Prefix {
+            marker() : int;
+        }
+        template<typename K, typename V>
+        public class Receiver : public Prefix, public Nested<K,V> {
+            _value : int;
+        public:
+            Receiver() : _value(42) {}
+            override marker() : int { return 7; }
+            override read() : int { return _value; }
+        }
+    )K", R"K(
+        module nested_receiver_base_exe;
+        import nested_receiver_base_lib;
+        main() : int {
+            receiver : Receiver<int,int>;
+            view : Channel<Pair<int,int>>* = &receiver;
+            if ((byte*) view == (byte*) &receiver) return 1;
+            if (view->read() != 42 || receiver.marker() != 7) return 2;
+            return 42;
+        }
+    )K");
+    if (!result.out.empty()) INFO("stdout: " << result.out);
+    if (!result.err.empty()) INFO("stderr: " << result.err);
+    REQUIRE(result.exit_code == 42);
+}
+
+namespace {
+
+// Provider whose Leaf:Base edge is promoted to virtual by the (unused) Sibling/Diamond pair.
+constexpr const char* virtual_lifecycle_provider = R"K(
+    module virtual_lifecycle_lib;
+    public struct Counts {
+        public made : int = 0;
+        public dropped : int = 0;
+    }
+    public class Base {
+    public:
+        n : int;
+        counts : Counts*;
+        Base(c : Counts*) : n(11), counts(c) { ++c->made; }
+        Base(c : Counts*, v : int) : n(v), counts(c) { ++c->made; }
+        ~Base() { ++counts->dropped; }
+    }
+    public class Leaf : public Base {
+    public:
+        Leaf(c : Counts*) : Base(c, 73) {}
+    }
+    public class Sibling : public Base {
+    public:
+        Sibling(c : Counts*) : Base(c, 9) {}
+    }
+    public class Diamond : public Leaf, public Sibling {
+    public:
+        Diamond(c : Counts*) : Base(c, 5), Leaf(c), Sibling(c) {}
+    }
+)K";
+
+} // namespace
+
+TEST_CASE("cross-module virtual lifecycle - provider diamond keeps standalone Leaf counted once",
+          "[import][e2e][virtual-lifecycle][regression]") {
+    auto result = build_exec_with_lib(virtual_lifecycle_provider, R"K(
+        module virtual_lifecycle_standalone_exe;
+        import virtual_lifecycle_lib;
+        main() : int {
+            counts : Counts;
+            {
+                value : Leaf(&counts);
+                if (value.n != 73) return 1;
+                value.n = 5;
+                if (value.n != 5 || counts.made != 1 || counts.dropped != 0) return 2;
+            }
+            if (counts.made != 1 || counts.dropped != 1) return 3;
+            {
+                d : Diamond(&counts);
+                if (d.n != 5 || counts.made != 2) return 4;
+            }
+            return counts.made == 2 && counts.dropped == 2 ? 42 : 5;
+        }
+    )K");
+    if (!result.out.empty()) INFO("stdout: " << result.out);
+    if (!result.err.empty()) INFO("stderr: " << result.err);
+    REQUIRE(result.exit_code == 42);
+}
+
+TEST_CASE("cross-module virtual lifecycle - consumer classes over imported virtual closure",
+          "[import][e2e][virtual-lifecycle][regression]") {
+    auto result = build_exec_with_lib(virtual_lifecycle_provider, R"K(
+        module virtual_lifecycle_consumer_exe;
+        import virtual_lifecycle_lib;
+        class Single : public Leaf {
+        public:
+            Single(c : Counts*) : Base(c, 73), Leaf(c) {}
+        }
+        class Joined : public Leaf, public Sibling {
+        public:
+            Joined(c : Counts*) : Base(c, 91), Leaf(c), Sibling(c) {}
+        }
+        class DefaultJoined : public Leaf, public Sibling {
+        public:
+            DefaultJoined(c : Counts*) : Base(c), Leaf(c), Sibling(c) {}
+        }
+        readLeaf(l : Leaf&) : int { return l.n; }
+        readSibling(s : Sibling&) : int { return s.n; }
+        main() : int {
+            counts : Counts;
+            {
+                s : Single(&counts);
+                if (s.n != 73 || counts.made != 1 || counts.dropped != 0) return 1;
+            }
+            if (counts.made != 1 || counts.dropped != 1) return 2;
+            {
+                j : Joined(&counts);
+                // The most-derived consumer initializer is the single shared construction.
+                if (j.n != 91 || readLeaf(j) != 91 || readSibling(j) != 91) return 3;
+                j.n = 7;
+                if (readLeaf(j) != 7 || readSibling(j) != 7 || counts.made != 2) return 4;
+            }
+            if (counts.made != 2 || counts.dropped != 2) return 5;
+            {
+                d : DefaultJoined(&counts);
+                if (d.n != 11 || counts.made != 3) return 6;
+            }
+            return counts.made == 3 && counts.dropped == 3 ? 42 : 7;
+        }
+    )K");
+    if (!result.out.empty()) INFO("stdout: " << result.out);
+    if (!result.err.empty()) INFO("stderr: " << result.err);
+    REQUIRE(result.exit_code == 42);
+}
+
+TEST_CASE("cross-module virtual lifecycle - missing base-object entries are diagnosed only when required",
+          "[import][virtual-lifecycle][legacy-descriptor][regression]") {
+    auto lib = compile_model(virtual_lifecycle_provider);
+    REQUIRE(lib);
+    k::model::kdi_builder builder(*lib->get_context_for_test());
+    lib->get_unit()->accept(builder);
+    auto file = builder.take();
+    for (auto& agg : file.unit.root_ns.aggregates) {
+        for (auto& ctor : agg.constructors) ctor.mangled_name_c2.clear();
+        if (agg.destructor) agg.destructor->mangled_name_d2.clear();
+    }
+
+    auto path = fs::current_path() / "virtual_lifecycle_legacy_lib.kdi";
+    REQUIRE(kdi::kdi_write_cbor_file(file, path.string()));
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove(path, ec); }
+    } cleanup{path};
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_explicit_path("virtual_lifecycle_lib", path);
+
+    // Complete objects of the imported classes never need a base-object entry.
+    CHECK_FALSE(compile_should_fail(R"K(
+        module virtual_lifecycle_legacy_complete;
+        import virtual_lifecycle_lib;
+        main() : int {
+            counts : Counts;
+            value : Leaf(&counts);
+            return value.n;
+        }
+    )K", resolver));
+
+    // A consumer class that embeds an imported class as a base needs its base-object
+    // constructor; the complete-object constructor is never substituted for it.
+    CHECK(compile_should_fail(R"K(
+        module virtual_lifecycle_legacy_base_role;
+        import virtual_lifecycle_lib;
+        class Joined : public Leaf, public Sibling {
+        public:
+            Joined(c : Counts*) : Base(c, 91), Leaf(c), Sibling(c) {}
+        }
+        main() : int { return 0; }
+    )K", resolver));
 }
 
 TEST_CASE("cross-module template — empty ListMap nested returns preserve imported Entry identity",

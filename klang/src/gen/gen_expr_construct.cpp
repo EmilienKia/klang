@@ -621,6 +621,13 @@ void implementation_generator::visit_constructor_invocation_expression(construct
             "this indicates a compiler bug — the constructed symbol must be a variable");
     }
     const int uncaught = std::uncaught_exceptions();
+    // The base-object constructor relies on the complete-object constructor having
+    // built the shared virtual bases first.
+    if (current_variant() == ctor_variant_mode::base_object
+        && var_def->get_short_name().rfind("__vbase_", 0) == 0) {
+        _value = nullptr;
+        return;
+    }
     auto mark_member_constructed = k::make_scope_exit([&]() {
         if (std::uncaught_exceptions() != uncaught) return;
         auto flag = _constructor_member_dtor_flags.find(var_def);
@@ -927,6 +934,18 @@ void implementation_generator::visit_constructor_invocation_expression(construct
                 "Internal error: LLVM constructor function object is null for type '{}'; "
                 "this indicates a compiler bug in the declaration pass",
                 {st_type->to_string()});
+        }
+        // Base and virtual-base subobjects are built by their base-object constructor.
+        if (st && needs_base_object_variants(*st)
+            && (var_def->get_short_name().rfind("__base_", 0) == 0
+                || var_def->get_short_name().rfind("__vbase_", 0) == 0)) {
+            llvm_func = ensure_base_object_function(*_context, function->shared_as<k::model::function>());
+            if (!llvm_func) {
+                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031), expr.first_lexeme(),
+                    "The base-object constructor of '{}' is not available; "
+                    "rebuild the library that provides it",
+                    {st_type->to_string()});
+            }
         }
         _value = create_constructor_call(*function, llvm_func, args);
 

@@ -194,6 +194,13 @@ public:
  * Really achieve function implementations and global variable initialization.
  * Must be run after declaration_generator.
  */
+/**
+ * Which variant of a constructor or destructor of a class with virtual bases is being emitted.
+ * The complete-object variant (C1/D1) owns the virtual bases of the closure; the base-object
+ * variant (C2/D2) holds the canonical body and treats them as already live.
+ */
+enum class ctor_variant_mode { single, complete, base_object };
+
 class implementation_generator : public default_model_visitor, protected k::log::logger_relay {
 protected:
     k::compiler& _compiler;
@@ -239,6 +246,16 @@ protected:
 
     std::stack<std::shared_ptr<aggregate>> _struct_stack;
     std::shared_ptr<function> _current_function;
+
+    /** Function whose complete-object / base-object variants are being emitted, and the active one. */
+    const function* _variant_target = nullptr;
+    ctor_variant_mode _variant_mode = ctor_variant_mode::single;
+
+    /** Variant being emitted for the function currently generated. */
+    ctor_variant_mode current_variant() const {
+        return _current_function && _variant_target == _current_function.get()
+            ? _variant_mode : ctor_variant_mode::single;
+    }
 
     /** Stack of active cleanup BasicBlocks, one per block with destructible local variables. */
     std::stack<llvm::BasicBlock*> _cleanup_blocks;
@@ -395,6 +412,7 @@ protected:
             llvm::AllocaInst* live;
             std::shared_ptr<type> value_type;
             std::shared_ptr<variable_statement> variable;
+            llvm::Function* static_destructor = nullptr;
         };
         std::vector<entry> _entries;
         cleanup_lpad_context _context{};
@@ -405,7 +423,9 @@ protected:
         call_argument_cleanup_scope(implementation_generator& gen, bool enabled);
         ~call_argument_cleanup_scope() noexcept(false);
         llvm::Value* track(const std::shared_ptr<type>& value_type, llvm::Value* value);
-        void track_storage(const std::shared_ptr<type>& value_type, llvm::Value* storage);
+        /** A non-null @p static_destructor (a base-object destructor) replaces the value cleanup. */
+        void track_storage(const std::shared_ptr<type>& value_type, llvm::Value* storage,
+                           llvm::Function* static_destructor = nullptr);
         void track_variable(const std::shared_ptr<variable_statement>& variable);
         void transfer();
     };
@@ -678,6 +698,21 @@ public:
      */
     void emit_destructor_cleanup(function& function);
     void emit_constructor_unwind_cleanup(function& function);
+
+    /**
+     * Store the address of every live virtual base of @p st into each virtual-base link of
+     * the object, the embedded subobjects and the live virtual bases themselves.
+     */
+    void emit_live_vbptr_wiring(aggregate& st, llvm::Value* this_ptr);
+
+    /** Collect the address of every virtual-base link of the object and of its embedded bases. */
+    void collect_live_vbptr_slots(aggregate& st, llvm::Value* ptr, std::vector<llvm::Value*>& slots);
+
+    /** Body of a complete-object constructor: build the virtual bases, then run the base-object one. */
+    void emit_complete_object_constructor_body(function& function, llvm::Function* func);
+
+    /** Forget the entry-block bindings of @p function so that it can be emitted again. */
+    void forget_function_bindings(function& function);
 
     /**
      * Emit intrinsic body for UniSlot::construct — placement constructor call on _slot.
@@ -992,7 +1027,8 @@ public:
                                  bool allow_move = true,
                                  const std::shared_ptr<constructor>& selected_copy = nullptr,
                                  bool source_const = false,
-                                 bool source_prvalue = false);
+                                 bool source_prvalue = false,
+                                 bool base_object_role = false);
 
     /**
      * Emit union scope-exit cleanup: switch on the discriminant and call the

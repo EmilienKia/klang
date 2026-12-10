@@ -5895,8 +5895,7 @@ void implementation_generator::visit_variable_statement(variable_statement& var)
     set_debug_location(var_lexeme);
 
     // Create the alloca at beginning of the function ...
-    auto var_func = var.get_function();
-    auto func = _context->_functions[var_func];
+    auto* func = _builder->GetInsertBlock()->getParent();
     llvm::IRBuilder<> build(&func->getEntryBlock(),func->getEntryBlock().begin());
 
     // Aliases are pure renamings with no representation of their own: code

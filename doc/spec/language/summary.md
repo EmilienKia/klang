@@ -1138,6 +1138,10 @@ class French : public Greeter {
 
 - **Struct**: two independent copies of the base (no sharing).
 - **Class**: a single shared copy (implicitly virtual bases).
+- Shared-base storage belongs to the most-derived complete object and persists for its lifetime,
+  including standalone intermediate objects. Its constructor selects the shared-base initializer
+  (or default construction); intermediate initializers are ignored in base role. Shared bases are
+  constructed dependency-first, destroyed in reverse order, and rebound to independent storage on copy.
 
 ### 14.3 `final` and `const`
 

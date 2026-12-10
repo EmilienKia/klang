@@ -4970,6 +4970,9 @@ void type_reference_resolver::ensure_generated_copy_inputs(const aggregate& owne
     for (const auto& bs : owner.get_bases()) {
         if (bs.base && bs.base->get_struct_type()) ensure_template_type_ready(bs.base->get_struct_type(), owner);
     }
+    for (const auto& vbase : owner.get_all_virtual_base_structs()) {
+        if (vbase && vbase->get_struct_type()) ensure_template_type_ready(vbase->get_struct_type(), owner);
+    }
     for (const auto& [name, var] : owner.variables()) {
         if (name.rfind("__", 0) == 0 || !var || !var->get_type()) continue;
         if (std::dynamic_pointer_cast<member_variable_definition>(var)) ready_aggregate_of(var->get_type());

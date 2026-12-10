@@ -146,11 +146,10 @@ protected:
     std::map<std::shared_ptr<function>, llvm::AllocaInst*> _function_this_variables;
     std::map<std::shared_ptr<variable_statement>, llvm::AllocaInst*> _variables;
 
-    // Virtual base standalone allocas: for each aggregate that has a direct virtual base,
-    // maps vbase short name → the stack alloca for the standalone virtual base sub-object.
-    // Set during constructor IR generation; used by constructor_invocation_expression to
-    // find where to place the virtual base sub-object.
-    std::map<std::shared_ptr<aggregate>, std::map<std::string, llvm::AllocaInst*>> _vbase_standalone_allocas;
+    // Base-object variants (C2 constructors and D2 destructors) of the lifecycle functions of
+    // classes whose closure contains virtual bases. They share the prototype of the
+    // complete-object entry in _functions and never construct or destroy virtual bases.
+    std::map<std::shared_ptr<function>, llvm::Function*> _base_object_functions;
 
     // LLVM module
     std::unique_ptr<llvm::Module> _module;
@@ -194,6 +193,13 @@ public:
     void add_enum(const std::string& name, std::shared_ptr<enum_type> et);
     void register_function(std::shared_ptr<function> fn, llvm::Function* llvm_fn) {
         _functions[std::move(fn)] = llvm_fn;
+    }
+    void register_base_object_function(std::shared_ptr<function> fn, llvm::Function* llvm_fn) {
+        _base_object_functions[std::move(fn)] = llvm_fn;
+    }
+    llvm::Function* lookup_base_object_function(const std::shared_ptr<function>& fn) const {
+        auto it = _base_object_functions.find(fn);
+        return it == _base_object_functions.end() ? nullptr : it->second;
     }
 
     /**

@@ -27,6 +27,7 @@
 #include "../model/model.hpp"
 #include "../model/context.hpp"
 #include "../model/imported.hpp"
+#include "../model/mangler.hpp"
 #include "../parse/ast.hpp"
 #include "../../../libkdi/src/kdi_aggregates.hpp"
 
@@ -991,12 +992,38 @@ inline std::shared_ptr<union_type_def> find_union_by_struct_type(
 inline std::shared_ptr<aggregate> find_class_without_copy(const std::shared_ptr<type>& t,
                                                           const std::shared_ptr<ns>& root = nullptr);
 
+/**
+ * The virtual bases of the closure of @p agg in construction order: the virtual bases of a base
+ * come before that base, and each one appears once. Destruction runs in the reverse order.
+ */
+inline std::vector<std::shared_ptr<aggregate>> virtual_base_construction_order(const aggregate& agg) {
+    std::vector<std::shared_ptr<aggregate>> order;
+    std::unordered_set<const aggregate*> expanded;
+    std::unordered_set<const aggregate*> listed;
+    std::function<void(const aggregate&)> visit = [&](const aggregate& current) {
+        if (!expanded.insert(&current).second) return;
+        for (const auto& bs : current.get_bases()) {
+            if (!bs.base) continue;
+            visit(*bs.base);
+            if (bs.is_virtual && listed.insert(bs.base.get()).second) order.push_back(bs.base);
+        }
+    };
+    visit(agg);
+    return order;
+}
+
 /** First class without copy constructor among the bases and members of @p st (not @p st itself). */
 inline std::shared_ptr<aggregate> find_subobject_class_without_copy(const aggregate& st,
                                                                     const std::shared_ptr<ns>& root = nullptr) {
     for (auto& bs : st.get_bases()) {
         if (bs.base && bs.base->get_struct_type()) {
             if (auto found = find_class_without_copy(bs.base->get_struct_type(), root)) return found;
+        }
+    }
+    // The shared virtual bases of the closure are copied by the most-derived copy as well.
+    for (const auto& vbase : st.get_all_virtual_base_structs()) {
+        if (vbase && vbase->get_struct_type()) {
+            if (auto found = find_class_without_copy(vbase->get_struct_type(), root)) return found;
         }
     }
     for (auto& entry : st.variables()) {
@@ -1150,7 +1177,7 @@ inline member_copy_kind member_copy_kind_of(const std::shared_ptr<type>& t) {
  * of any other copy overloads. A null copy requests implicit struct synthesis.
  */
 inline bool aggregate_needs_memberwise_copy(const aggregate& st, const std::shared_ptr<constructor>& copy) {
-    if (st.is_imported() || !(st.is_struct() || st.is_class()) || st.has_virtual_bases()) return false;
+    if (st.is_imported() || !(st.is_struct() || st.is_class())) return false;
     // A class is upgraded only when its copy constructor was explicitly requested.
     if (st.is_class() && !copy) return false;
     if (copy) {
@@ -1164,6 +1191,11 @@ inline bool aggregate_needs_memberwise_copy(const aggregate& st, const std::shar
     };
     for (const auto& bs : st.get_bases()) {
         if (bs.base && bs.base->get_struct_type() && !classify(bs.base->get_struct_type())) return false;
+    }
+    // The most-derived copy also copies the shared virtual bases of its closure.
+    for (const auto& vbase : st.get_all_virtual_base_structs()) {
+        if (vbase && vbase->get_struct_type() && !classify(vbase->get_struct_type())) return false;
+        if (vbase && !is_implicit_root_object(*vbase)) constructed = true;
     }
     for (const auto& entry : st.variables()) {
         auto mv = std::dynamic_pointer_cast<member_variable_definition>(entry.second);
@@ -1194,9 +1226,10 @@ inline std::shared_ptr<aggregate> memberwise_copy_leaf(std::shared_ptr<type> val
 }
 
 /**
- * The ordered sub-objects of @p st that a generated memberwise copy constructor handles: bases
- * first, then members in declaration order. Code emission and the exception-contract inference
- * of that constructor both walk this list, so they cannot disagree on what is copied.
+ * The ordered sub-objects of @p st that a generated memberwise copy constructor handles: the
+ * shared virtual bases, then bases, then members in declaration order. Code emission and the
+ * exception-contract inference of that constructor both walk this list, so they cannot
+ * disagree on what is copied.
  */
 inline std::vector<memberwise_copy_step> memberwise_copy_steps(const aggregate& st) {
     std::vector<memberwise_copy_step> steps;
@@ -1214,19 +1247,28 @@ inline std::vector<memberwise_copy_step> memberwise_copy_steps(const aggregate& 
         return readonly;
     };
     auto add_step = [&](const generated_copy_step_key& id, const std::string& field,
-                        const std::shared_ptr<type>& field_type, bool readonly) {
+                        const std::shared_ptr<type>& field_type, bool readonly, bool force_copy = false) {
         if (!st.get_struct_type() || !st.get_struct_type()->get_member(field)) return;
         const auto kind = member_copy_kind_of(field_type);
         const auto bare_type = type::canonical(type::remove_const(field_type));
         // Plain bytes are already copied, but their cleanup must start at the ordered step.
-        if (kind == member_copy_kind::plain && value_type_needs_cleanup(bare_type)) {
+        if (!force_copy && kind == member_copy_kind::plain && value_type_needs_cleanup(bare_type)) {
             steps.push_back({id, field, bare_type, false, false});
             return;
         }
-        if (kind != member_copy_kind::constructed || !memberwise_copy_leaf(field_type)) return;
+        if ((!force_copy && kind != member_copy_kind::constructed) || !memberwise_copy_leaf(field_type)) return;
         steps.push_back({id, field, bare_type, readonly || const_through_arrays(field_type), true});
     };
-    size_t base_ordinal = 0;
+    // The shared virtual bases of the closure are copied once, first and dependencies before
+    // dependents, by the complete-object copy only; the base-object copy leaves them alone.
+    size_t base_ordinal = st.get_bases().size();
+    for (const auto& vbase : virtual_base_construction_order(st)) {
+        const auto id = generated_copy_step_key::of_base(base_ordinal++);
+        if (vbase && vbase->get_struct_type()) {
+            add_step(id, "__vbase_" + vbase->get_short_name() + "__", vbase->get_struct_type(), false, true);
+        }
+    }
+    base_ordinal = 0;
     for (const auto& bs : st.get_bases()) {
         const auto id = generated_copy_step_key::of_base(base_ordinal++);
         if (bs.base && bs.base->get_struct_type()) {
@@ -1241,14 +1283,75 @@ inline std::vector<memberwise_copy_step> memberwise_copy_steps(const aggregate& 
     return steps;
 }
 
+/**
+ * True when the constructors and destructors of @p agg exist in two variants: the
+ * complete-object one (C1/D1), which owns and builds the virtual bases of the closure, and
+ * the base-object one (C2/D2), which treats them as already live because the most-derived
+ * object owns the shared copies.
+ */
+inline bool needs_base_object_variants(const aggregate& agg) {
+    return !agg.get_all_virtual_base_structs().empty();
+}
+
+/**
+ * The base-object (C2/D2) LLVM function of a constructor or destructor of a class that
+ * needs variants. It is declared on first use with the prototype, calling convention and
+ * attributes of the complete-object function. Imported functions only ever use the symbol
+ * published by their provider, so a missing provider entry yields nullptr instead of a
+ * guessed name or a complete-object fallback.
+ */
+inline llvm::Function* ensure_base_object_function(context& ctx, const std::shared_ptr<function>& fn) {
+    if (!fn) return nullptr;
+    if (auto* found = ctx.lookup_base_object_function(fn)) return found;
+    llvm::Function* complete = ctx.lookup_llvm_function(fn);
+    if (!complete) return nullptr;
+
+    std::string symbol;
+    if (auto imported_ctor = std::dynamic_pointer_cast<imported_constructor>(fn)) {
+        symbol = imported_ctor->get_c2_mangled_name();
+    } else if (auto imported_dtor = std::dynamic_pointer_cast<imported_destructor>(fn)) {
+        symbol = imported_dtor->get_d2_mangled_name();
+    } else if (auto model_ctx = fn->get_context()) {
+        if (auto ctor = std::dynamic_pointer_cast<constructor>(fn)) {
+            symbol = mangler(model_ctx).mangle_constructor_c2(*ctor);
+        } else if (auto dtor = std::dynamic_pointer_cast<destructor>(fn)) {
+            symbol = mangler(model_ctx).mangle_destructor_d2(*dtor);
+        }
+    }
+    if (symbol.empty()) return nullptr;
+
+    auto& module = ctx.module();
+    llvm::Function* base_object = nullptr;
+    if (auto* existing = module.getNamedValue(symbol)) {
+        base_object = llvm::dyn_cast<llvm::Function>(existing);
+        if (!base_object || base_object->getFunctionType() != complete->getFunctionType()) return nullptr;
+    } else {
+        base_object = llvm::Function::Create(complete->getFunctionType(), llvm::Function::ExternalLinkage,
+                                             symbol, module);
+        base_object->setCallingConv(complete->getCallingConv());
+        base_object->setAttributes(complete->getAttributes());
+        if (complete->hasComdat()) apply_instantiation_linkage(module, base_object, symbol);
+    }
+    ctx.register_base_object_function(fn, base_object);
+    return base_object;
+}
+
 } // namespace k::model::gen
 
 namespace k::model::gen {
 
 // ── Forward declarations for helpers defined in specific gen_*.cpp files ────
 
+/** Which vptr slots an emitted vptr store covers. */
+enum class vptr_store_scope {
+    complete_object,  ///< the object, its embedded bases and its live virtual bases
+    base_object,      ///< the object and its embedded non-virtual bases only
+    virtual_bases     ///< the live virtual bases only
+};
+
 /** Emit vptr store (defined in gen_class.cpp). */
-void emit_vptr_store(llvm::IRBuilder<>& builder, klass& st, llvm::Value* this_ptr, std::shared_ptr<context> ctx);
+void emit_vptr_store(llvm::IRBuilder<>& builder, klass& st, llvm::Value* this_ptr, std::shared_ptr<context> ctx,
+    vptr_store_scope scope = vptr_store_scope::complete_object);
 
 /** Emit virtual dispatch call (defined in gen_class.cpp). */
 llvm::Value* emit_virtual_dispatch_call(llvm::IRBuilder<>& builder, klass& st, llvm::Value* this_ptr,

@@ -663,44 +663,16 @@ void symbol_resolver::visit_aggregate(aggregate& st) {
             }
         }
 
-        // ── Virtual base sub-objects in the "collector" class only ─────────────
+        // ── Virtual base sub-objects ───────────────────────────────────────────
+        // Every class owns one inline __vbase_X__ for each virtual base X of its
+        // closure. It is live when the class is a complete object and dead when the
+        // class is embedded as a base subobject (the most-derived object owns the
+        // shared copy and wires every __vbptr_X__ to it).
         {
             auto vbases = st.get_all_virtual_base_structs();
             for (auto& vbase : vbases) {
                 std::string vbase_name = "__vbase_" + vbase->get_short_name() + "__";
-                std::string vbptr_name = "__vbptr_" + vbase->get_short_name() + "__";
-
-                std::function<bool(const aggregate&)> has_vbptr_in_vars;
-                has_vbptr_in_vars = [&](const aggregate& base_st) -> bool {
-                    if (base_st._vars.count(vbptr_name)) return true;
-                    for (auto& b : base_st.get_bases()) {
-                        if (!b.base) continue;
-                        if (b.is_virtual) continue;
-                        if (has_vbptr_in_vars(*b.base)) return true;
-                    }
-                    return false;
-                };
-
-                // Collect transitive virtual interfaces even when their vbptrs
-                // are reachable only through another virtual base.
-                bool has_collector_base = vbase->is_interface();
-                for (auto& bs : st.get_bases()) {
-                    if (has_collector_base) break;
-                    if (!bs.base) continue;
-                    if (bs.is_virtual) {
-                        if (bs.base->_vars.count(vbptr_name)) {
-                            has_collector_base = true;
-                            break;
-                        }
-                    } else {
-                        if (has_vbptr_in_vars(*bs.base)) {
-                            has_collector_base = true;
-                            break;
-                        }
-                    }
-                }
-
-                if (has_collector_base && !st._vars.count(vbase_name)) {
+                if (!st._vars.count(vbase_name)) {
                     auto vbase_field = member_variable_definition::make_shared(st.shared_as<aggregate>(), vbase_name);
                     vbase_field->set_type(vbase->get_struct_type());
                     st._vars.insert({vbase_name, vbase_field});
