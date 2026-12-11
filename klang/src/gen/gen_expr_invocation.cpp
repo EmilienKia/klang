@@ -2367,6 +2367,19 @@ void implementation_generator::call_argument_cleanup_scope::track_variable(
     if (_enabled && variable) _entries.push_back({nullptr, nullptr, nullptr, variable});
 }
 
+llvm::AllocaInst* implementation_generator::call_argument_cleanup_scope::track_temporary(
+    const expression_temporary_cleanup& temporary) {
+    if (!_enabled || !temporary.alloca) return nullptr;
+    auto* func = _gen._builder->GetInsertBlock()->getParent();
+    llvm::IRBuilder<> entry_builder(&func->getEntryBlock(), func->getEntryBlock().begin());
+    auto* live = entry_builder.CreateAlloca(entry_builder.getInt1Ty(), nullptr, "temporary_live");
+    entry_builder.CreateStore(entry_builder.getFalse(), live);
+    _gen._builder->CreateStore(temporary.live ? temporary.live : _gen._builder->getTrue(), live);
+    _entries.push_back({temporary.alloca, live, nullptr});
+    _entries.back().temporary = temporary;
+    return live;
+}
+
 void implementation_generator::call_argument_cleanup_scope::transfer() {
     // The callee owns by-value arguments from entry, including when its body throws.
     for (const auto& entry : _entries) {
@@ -2441,8 +2454,14 @@ implementation_generator::call_argument_cleanup_scope::~call_argument_cleanup_sc
         auto* live = _gen._builder->CreateLoad(_gen._builder->getInt1Ty(), it->live);
         _gen._builder->CreateCondBr(live, destroy_bb, next_bb);
         _gen._builder->SetInsertPoint(destroy_bb);
-        _gen._builder->CreateStore(_gen._builder->getFalse(), it->live);
-        if (it->static_destructor) {
+        const bool pending_temporary = it->temporary && it->temporary->array_type;
+        if (!pending_temporary) _gen._builder->CreateStore(_gen._builder->getFalse(), it->live);
+        if (it->temporary) {
+            auto temporary = *it->temporary;
+            temporary.live = nullptr;
+            _gen.emit_expression_temporary_cleanup(temporary);
+            if (pending_temporary) _gen._builder->CreateStore(_gen._builder->getFalse(), it->live);
+        } else if (it->static_destructor) {
             // The destructor of a subobject in base role is selected statically: its vptr may not
             // describe a complete object yet, and the complete destructor would release shared bases.
             _gen.make_virtual_call_emitter()(it->static_destructor->getFunctionType(), it->static_destructor,

@@ -4913,6 +4913,105 @@ TEST_CASE("Exception unwinding: a throwing destructor does not skip the remainin
     }
 }
 
+TEST_CASE("Exception unwinding: a throwing temporary destructor still destroys earlier temporaries",
+          "[gen][exceptions][unwinding][temporaries][destructor-throw][regression]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(R"K(
+        module temporary_destructor_throw;
+        order : int = 0;
+        armed : bool = false;
+        class ProbeError : public Exception {
+        public:
+            ProbeError(code : int) : Exception(code) {}
+        }
+        struct Tracked {
+            id : int;
+            Tracked(v : int) : id(v) {}
+            ~Tracked() { order = order * 10 + id; }
+        }
+        struct Boom {
+            code : int;
+            Boom(c : int) : code(c) {}
+            ~Boom() {
+                order = order * 10 + 9;
+                if (armed) { armed = false; throw ProbeError(code); }
+            }
+        }
+        makeTracked(v : int) : Tracked { return Tracked(v); }
+        makeBoom(c : int) : Boom { return Boom(c); }
+        triple(a : const Tracked&, b : const Tracked&, c : const Boom&) { armed = true; }
+        propagate() { guard : Tracked(7); triple(makeTracked(1), Tracked(2), makeBoom(5)); }
+        local() : int {
+            order = 0; armed = false;
+            code : int = 0;
+            try { triple(makeTracked(1), Tracked(2), makeBoom(5)); }
+            catch (e : ProbeError&) { code = e.getCode(); }
+            return code == 5 && order == 921 && !armed ? 0 : 1;
+        }
+        propagated() : int {
+            order = 0; armed = false;
+            code : int = 0;
+            try { propagate(); }
+            catch (e : ProbeError&) { code = e.getCode(); }
+            return code == 5 && order == 9217 && !armed ? 0 : 1;
+        }
+    )K", false, optimize);
+    REQUIRE(jit);
+    for (const auto* name : {"local", "propagated"}) {
+        INFO(name);
+        auto probe = jit->lookup_symbol<int (*)()>(name);
+        REQUIRE(probe);
+        check_bounded_exception_probe(probe);
+    }
+}
+
+TEST_CASE("Exception unwinding: a throwing array temporary element still destroys its remaining prefix",
+          "[gen][exceptions][unwinding][temporaries][array][destructor-throw][regression]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(R"K(
+        module array_temporary_destructor_throw;
+        order : int = 0;
+        armed : bool = false;
+        class ProbeError : public Exception {
+        public:
+            ProbeError(code : int) : Exception(code) {}
+        }
+        struct Tracked {
+            n : int;
+            Tracked(v : int) : n(v) {}
+            ~Tracked() {
+                order = order * 10 + n;
+                if (armed && n == 2) { armed = false; throw ProbeError(5); }
+            }
+        }
+        consume(a : Tracked[3]&) { armed = true; }
+        consumeBoth(first : const Tracked&, a : Tracked[3]&) { armed = true; }
+        lone() : int {
+            order = 0; armed = false;
+            code : int = 0;
+            try { consume(Tracked[]{Tracked(1), Tracked(2), Tracked(3)}); }
+            catch (e : ProbeError&) { code = e.getCode(); }
+            return code == 5 && order == 321 && !armed ? 0 : 1;
+        }
+        withEarlier() : int {
+            order = 0; armed = false;
+            code : int = 0;
+            try { consumeBoth(Tracked(9), Tracked[]{Tracked(1), Tracked(2), Tracked(3)}); }
+            catch (e : ProbeError&) { code = e.getCode(); }
+            return code == 5 && order == 3219 && !armed ? 0 : 1;
+        }
+    )K", false, optimize);
+    REQUIRE(jit);
+    for (const auto* name : {"lone", "withEarlier"}) {
+        INFO(name);
+        auto probe = jit->lookup_symbol<int (*)()>(name);
+        REQUIRE(probe);
+        check_bounded_exception_probe(probe);
+    }
+}
+
 TEST_CASE("Exception unwinding: sized array elements destroyed on throw",
           "[gen][exceptions][unwinding][array]") {
     auto res = build_and_exec(R"(

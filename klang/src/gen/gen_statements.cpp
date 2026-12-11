@@ -30,6 +30,7 @@
 #include "../errors.hpp"
 
 #include <llvm/ADT/SmallString.h>
+#include <algorithm>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -323,10 +324,27 @@ void implementation_generator::emit_expression_temporaries_cleanup(const lex::op
         set_debug_location(anchor_lexeme);
     }
 
-    // Destroy in reverse creation order
-    for (auto it = _expression_temporaries.rbegin(); it != _expression_temporaries.rend(); ++it)
-        emit_expression_temporary_cleanup(*it);
+    auto temporaries = std::move(_expression_temporaries);
     _expression_temporaries.clear();
+    {
+        // A throwing destructor must still destroy the earlier temporaries, once.
+        const bool protect = temporaries.size() > 1
+            || std::any_of(temporaries.begin(), temporaries.end(),
+                [](const auto& temporary) { return temporary.array_type != nullptr; });
+        call_argument_cleanup_scope pending(*this, protect);
+        std::vector<llvm::AllocaInst*> live;
+        if (protect)
+            for (const auto& temporary : temporaries)
+                live.push_back(pending.track_temporary(temporary));
+        for (size_t i = temporaries.size(); i > 0; --i) {
+            const auto& temporary = temporaries[i - 1];
+            auto* flag = protect ? live[i - 1] : nullptr;
+            const bool pending = temporary.array_type != nullptr;
+            if (flag && !pending) _builder->CreateStore(_builder->getFalse(), flag);
+            emit_expression_temporary_cleanup(temporary);
+            if (flag && pending) _builder->CreateStore(_builder->getFalse(), flag);
+        }
+    }
 
     _builder->SetCurrentDebugLocation(previous_debug_loc);
 }

@@ -413,6 +413,7 @@ protected:
             std::shared_ptr<type> value_type;
             std::shared_ptr<variable_statement> variable;
             llvm::Function* static_destructor = nullptr;
+            std::optional<expression_temporary_cleanup> temporary;
         };
         std::vector<entry> _entries;
         cleanup_lpad_context _context{};
@@ -427,6 +428,7 @@ protected:
         void track_storage(const std::shared_ptr<type>& value_type, llvm::Value* storage,
                            llvm::Function* static_destructor = nullptr);
         void track_variable(const std::shared_ptr<variable_statement>& variable);
+        llvm::AllocaInst* track_temporary(const expression_temporary_cleanup& temporary);
         void transfer();
     };
 
