@@ -10,9 +10,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -85,6 +87,20 @@ extern "C" uint32_t identity(uint32_t value) { return value; }
 extern "C" uint32_t increment(uint32_t value) { return value + 1; }
 extern "C" uint8_t narrow(uint8_t value) { return value ^ 0x80u; }
 extern "C" void* pointer_identity(void* pointer) { return pointer; }
+int destroy_count = 0;
+void* destroy_root = nullptr;
+bool destroy_throws = false;
+// An actual D1 may return its receiver; both shapes go through the same plan engine.
+extern "C" void* view_destroy_pointer(void* root) {
+    ++destroy_count;
+    destroy_root = root;
+    if (destroy_throws) throw std::runtime_error("actual D1 failed");
+    return root;
+}
+extern "C" void view_destroy_void(void* root) {
+    ++destroy_count;
+    destroy_root = root;
+}
 extern "C" void fill_result(void* pointer) { std::memset(pointer, 0x6d, 17); }
 extern "C" void nothing() {}
 __extension__ typedef unsigned __int128 u128;
@@ -371,6 +387,643 @@ TEST_CASE("K invocation native: aligned pointer cells and narrow return canaries
     CHECK(status.code == K_INVOCATION_ALLOCATION);
     CHECK(k_invocation_frame_create(plan, &canary[1], 17, 128, &status) == nullptr);
     CHECK(status.code == K_INVOCATION_FRAME);
+}
+
+TEST_CASE("K invocation native: owner cells are staged, verified and cleared at commit",
+          "[rtti-invocation-native][owner]") {
+    KInvocationStatusValue status{};
+    auto ownerRecipe = [](Recipe& recipe) {
+        recipe.pointer();
+        recipe.argument.flags = 64;
+        recipe.signature.flags = 3;
+    };
+    Recipe owner;
+    ownerRecipe(owner);
+    const auto* plan = owner.prepare(status);
+    REQUIRE(plan);
+    Recipe plain;
+    plain.pointer();
+    CHECK(plain.prepare(status) != plan);
+
+    SECTION("callee-owner flags must agree and stay exclusive") {
+        Recipe missing;
+        missing.pointer();
+        missing.signature.flags = 3;
+        CHECK(missing.prepare(status) == nullptr);
+        CHECK(status.code == K_INVOCATION_METADATA);
+        Recipe unflagged;
+        unflagged.pointer();
+        unflagged.argument.flags = 64;
+        CHECK(unflagged.prepare(status) == nullptr);
+        CHECK(status.code == K_INVOCATION_METADATA);
+        Recipe both;
+        ownerRecipe(both);
+        both.argument.flags = 64 | 128;
+        CHECK(both.prepare(status) == nullptr);
+        CHECK(status.code == K_INVOCATION_METADATA);
+        Recipe scalar;
+        scalar.signature.flags = 3;
+        scalar.argument.flags = 64;
+        CHECK(scalar.prepare(status) == nullptr);
+        CHECK(status.code == K_INVOCATION_METADATA);
+        Recipe receiver;
+        ownerRecipe(receiver);
+        receiver.argument.logical = -2;
+        receiver.signature.receiver_index = 0;
+        CHECK(receiver.prepare(status) == nullptr);
+        CHECK(status.code == K_INVOCATION_METADATA);
+        Recipe indirectResult;
+        ownerRecipe(indirectResult);
+        indirectResult.result = {};
+        indirectResult.result.logical = -3;
+        indirectResult.result.attributes = indirectResult.attributes.get();
+        indirectResult.argument.logical = -1;
+        indirectResult.argument.flags = 1 | 64;
+        indirectResult.argument.pointee_size = indirectResult.signature.result_size = 8;
+        indirectResult.argument.pointee_alignment = indirectResult.signature.result_alignment = 8;
+        indirectResult.signature.result_index = 0;
+        CHECK(indirectResult.prepare(status) == nullptr);
+        CHECK(status.code == K_INVOCATION_METADATA);
+        Recipe flaggedResult;
+        ownerRecipe(flaggedResult);
+        flaggedResult.result.flags = 64;
+        CHECK(flaggedResult.prepare(status) == nullptr);
+        CHECK(status.code == K_INVOCATION_METADATA);
+    }
+
+    SECTION("generic writes cannot forge an owner cell") {
+        int value = 7;
+        auto call = frame(plan, nullptr, 8, 8);
+        CHECK(k_invocation_frame_write_pointer(call.get(), 0, &value) == K_INVOCATION_FRAME);
+        CHECK(k_invocation_frame_write(call.get(), 0, &value, 8) == K_INVOCATION_FRAME);
+        CHECK(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == K_INVOCATION_FRAME);
+    }
+
+    SECTION("commit clears the source immediately before native entry") {
+        int object = 7;
+        void* source = &object;
+        auto call = frame(plan, nullptr, 8, 8);
+        REQUIRE(k_invocation_frame_write_owner(call.get(), 0, &source, &object, &object) == 0);
+        CHECK(k_invocation_frame_write_owner(call.get(), 0, &source, &object, &object) == K_INVOCATION_FRAME);
+        CHECK(source == &object);
+        REQUIRE(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == 0);
+        CHECK(source == nullptr);
+        void* returned;
+        std::memcpy(&returned, k_invocation_frame_result_address(call.get()), sizeof(returned));
+        CHECK(returned == &object);
+        CHECK(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == K_INVOCATION_FRAME);
+    }
+
+    SECTION("a null owner is a valid staged source") {
+        void* source = nullptr;
+        auto call = frame(plan, nullptr, 8, 8);
+        REQUIRE(k_invocation_frame_write_owner(call.get(), 0, &source, nullptr, nullptr) == 0);
+        REQUIRE(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == 0);
+        void* returned = &source;
+        std::memcpy(&returned, k_invocation_frame_result_address(call.get()), sizeof(returned));
+        CHECK(returned == nullptr);
+    }
+
+    SECTION("a changed source is refused with nothing consumed or entered") {
+        int first = 1, second = 2;
+        void* source = &first;
+        auto call = frame(plan, nullptr, 8, 8);
+        REQUIRE(k_invocation_frame_write_owner(call.get(), 0, &source, &first, &first) == 0);
+        source = &second;
+        CHECK(k_invocation_frame_failed_index(call.get()) == -1);
+        CHECK(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == K_INVOCATION_SOURCE_CHANGED);
+        CHECK(k_invocation_frame_failed_index(call.get()) == 0);
+        CHECK(source == &second);
+        source = &first;
+        REQUIRE(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == 0);
+        CHECK(source == nullptr);
+    }
+
+    SECTION("two cells must come from distinct slots and are all verified before any clear") {
+        Recipe pair;
+        ownerRecipe(pair);
+        KInvocationNativeValue second = pair.argument;
+        second.logical = 1;
+        pair.arguments.count = 2;
+        pair.arguments.values[1] = &second;
+        const auto* pair_plan = pair.prepare(status);
+        REQUIRE(pair_plan);
+        int first = 1, other = 2;
+        void* left = &first;
+        void* right = &other;
+        auto call = frame(pair_plan, nullptr, 8, 8);
+        REQUIRE(k_invocation_frame_write_owner(call.get(), 0, &left, &first, &first) == 0);
+        CHECK(k_invocation_frame_write_owner(call.get(), 1, &left, &first, &first) == K_INVOCATION_FRAME);
+        REQUIRE(k_invocation_frame_write_owner(call.get(), 1, &right, &other, &other) == 0);
+        right = nullptr;
+        CHECK(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == K_INVOCATION_SOURCE_CHANGED);
+        CHECK(k_invocation_frame_failed_index(call.get()) == 1);
+        CHECK(left == &first);
+    }
+}
+
+TEST_CASE("K invocation native: projected owner release records are armed at commit and consumed once",
+          "[rtti-invocation-native][owner][view]") {
+    KInvocationStatusValue status{};
+    const uint64_t frames = k_invocation_live_frames();
+    Recipe owner;
+    owner.pointer();
+    owner.argument.flags = 64;
+    owner.signature.flags = 3;
+    const auto* plan = owner.prepare(status);
+    REQUIRE(plan);
+    Recipe returning;
+    returning.pointer();
+    const auto* pointer_destroy = returning.prepare(status);
+    REQUIRE(pointer_destroy);
+    Recipe nothing_returned;
+    nothing_returned.pointer();
+    nothing_returned.result = {};
+    nothing_returned.result.logical = -3;
+    nothing_returned.result.attributes = nothing_returned.attributes.get();
+    nothing_returned.signature.result_size = nothing_returned.signature.result_alignment = 0;
+    const auto* void_destroy = nothing_returned.prepare(status);
+    REQUIRE(void_destroy);
+    destroy_count = 0;
+    destroy_root = nullptr;
+    destroy_throws = false;
+    REQUIRE(k_invocation_view_records() == 0);
+    REQUIRE(k_invocation_view_mask() == 0);
+
+    auto prepared = [&](const KCallPlan* destroy_plan, void* root) {
+        bool value = destroy_plan == pointer_destroy;
+        Frame destroy = frame(destroy_plan, nullptr, value ? 8 : 0, value ? 8 : 1);
+        REQUIRE(k_invocation_frame_write_pointer(destroy.get(), 0, root) == 0);
+        return destroy;
+    };
+    auto bit = [](const void* view) {
+        return UINT64_C(1) << ((reinterpret_cast<uintptr_t>(view) >> 4) & 63);
+    };
+    char* root = static_cast<char*>(std::malloc(64));
+    char* view = root + 4;
+
+    SECTION("staging publishes nothing and a refused call arms nothing") {
+        void* source = root;
+        {
+            auto call = frame(plan, nullptr, 8, 8);
+            auto destroy = prepared(pointer_destroy, root);
+            REQUIRE(k_invocation_frame_write_owner_view(call.get(), 0, &source, root, view,
+                destroy.get(), entry(&view_destroy_pointer), 0) == 0);
+            destroy.release();
+            CHECK(k_invocation_view_records() == 0);
+            CHECK(k_invocation_view_mask() == 0);
+            CHECK(source == root);
+            source = view;
+            CHECK(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == K_INVOCATION_SOURCE_CHANGED);
+            CHECK(k_invocation_view_records() == 0);
+            CHECK(k_invocation_view_mask() == 0);
+        }
+        CHECK(k_invocation_live_frames() == frames);
+        CHECK(destroy_count == 0);
+        std::free(root);
+    }
+
+    SECTION("commit arms the record before the slot is cleared and a native release takes it once") {
+        void* source = root;
+        {
+            auto call = frame(plan, nullptr, 8, 8);
+            auto destroy = prepared(pointer_destroy, root);
+            REQUIRE(k_invocation_frame_write_owner_view(call.get(), 0, &source, root, view,
+                destroy.get(), entry(&view_destroy_pointer), 0) == 0);
+            destroy.release();
+            REQUIRE(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == 0);
+        }
+        CHECK(source == nullptr);
+        CHECK(k_invocation_view_records() == 1);
+        CHECK(k_invocation_view_mask() == bit(view));
+        // The record outlives the frame, so the owner may escape and be released later.
+        CHECK(k_invocation_live_frames() == frames + 1);
+        CHECK(__k_rtti_view_take(view + 1) == nullptr);
+        void* node = __k_rtti_view_take(view);
+        REQUIRE(node);
+        CHECK(__k_rtti_view_take(view) == nullptr);
+        CHECK(k_invocation_view_records() == 0);
+        CHECK(k_invocation_view_mask() == 0);
+        __k_rtti_view_run(node);
+        CHECK(destroy_count == 1);
+        CHECK(destroy_root == root);
+        __k_rtti_view_finish(node);
+        CHECK(k_invocation_live_frames() == frames);
+    }
+
+    SECTION("a throwing actual destructor still consumes the record exactly once") {
+        void* source = root;
+        auto call = frame(plan, nullptr, 8, 8);
+        auto destroy = prepared(void_destroy, root);
+        REQUIRE(k_invocation_frame_write_owner_view(call.get(), 0, &source, root, view,
+            destroy.get(), entry(&view_destroy_void), 0) == 0);
+        destroy.release();
+        REQUIRE(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == 0);
+        void* node = __k_rtti_view_take(view);
+        REQUIRE(node);
+        __k_rtti_view_run(node);
+        CHECK(destroy_count == 1);
+        __k_rtti_view_finish(node);
+        CHECK(k_invocation_view_records() == 0);
+        // The same shape through a throwing pointer-returning D1.
+        char* second = static_cast<char*>(std::malloc(64));
+        void* other = second;
+        auto again = frame(plan, nullptr, 8, 8);
+        auto thrower = prepared(pointer_destroy, second);
+        REQUIRE(k_invocation_frame_write_owner_view(again.get(), 0, &other, second, second + 8,
+            thrower.get(), entry(&view_destroy_pointer), 0) == 0);
+        thrower.release();
+        REQUIRE(k_invocation_frame_execute(again.get(), entry(&pointer_identity)) == 0);
+        node = __k_rtti_view_take(second + 8);
+        REQUIRE(node);
+        destroy_throws = true;
+        CHECK_THROWS_AS(__k_rtti_view_run(node), std::runtime_error);
+        destroy_throws = false;
+        __k_rtti_view_finish(node);
+        CHECK(destroy_count == 2);
+        CHECK(k_invocation_view_records() == 0);
+        CHECK(k_invocation_view_mask() == 0);
+    }
+
+    SECTION("a free-only complete type records only the root") {
+        void* source = root;
+        auto call = frame(plan, nullptr, 8, 8);
+        REQUIRE(k_invocation_frame_write_owner_view(call.get(), 0, &source, root, view,
+            nullptr, nullptr, 0) == 0);
+        REQUIRE(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == 0);
+        void* node = __k_rtti_view_take(view);
+        REQUIRE(node);
+        __k_rtti_view_run(node);
+        __k_rtti_view_finish(node);
+        CHECK(destroy_count == 0);
+    }
+
+    SECTION("allocation failure stages nothing and leaves the destroy frame with the caller") {
+        void* source = root;
+        auto call = frame(plan, nullptr, 8, 8);
+        auto destroy = prepared(pointer_destroy, root);
+        k_invocation_fail_allocation_after(0);
+        const int32_t refused = k_invocation_frame_write_owner_view(call.get(), 0, &source, root,
+            view, destroy.get(), entry(&view_destroy_pointer), 0);
+        k_invocation_fail_allocation_after(-1);
+        CHECK(refused == K_INVOCATION_ALLOCATION);
+        CHECK(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == K_INVOCATION_FRAME);
+        CHECK(source == root);
+        REQUIRE(k_invocation_frame_write_owner(call.get(), 0, &source, root, root) == 0);
+        CHECK(k_invocation_view_records() == 0);
+        std::free(root);
+    }
+
+    SECTION("inconsistent destroy frames and unknown or colliding views are refused") {
+        void* source = root;
+        auto call = frame(plan, nullptr, 8, 8);
+        auto unwritten = frame(pointer_destroy, nullptr, 8, 8);
+        CHECK(k_invocation_frame_write_owner_view(call.get(), 0, &source, root, view,
+            unwritten.get(), entry(&view_destroy_pointer), 0) == K_INVOCATION_FRAME);
+        auto ready = prepared(pointer_destroy, root);
+        CHECK(k_invocation_frame_write_owner_view(call.get(), 0, &source, root, view,
+            ready.get(), nullptr, 0) == K_INVOCATION_FRAME);
+        CHECK(k_invocation_frame_write_owner_view(call.get(), 0, &source, root, view,
+            ready.get(), entry(&view_destroy_pointer), 1) == K_INVOCATION_FRAME);
+        CHECK(k_invocation_frame_write_owner_view(call.get(), 0, &source, root, nullptr,
+            nullptr, nullptr, 0) == K_INVOCATION_FRAME);
+        // No record is keyed by the source, so a chain request is refused.
+        CHECK(k_invocation_frame_write_owner_view(call.get(), 0, &source, root, view,
+            nullptr, nullptr, 1) == K_INVOCATION_FRAME);
+        std::free(root);
+    }
+
+    SECTION("a duplicate view in one frame or an occupied view is refused") {
+        Recipe pair;
+        pair.pointer();
+        pair.argument.flags = 64;
+        pair.signature.flags = 3;
+        KInvocationNativeValue second = pair.argument;
+        second.logical = 1;
+        pair.arguments.count = 2;
+        pair.arguments.values[1] = &second;
+        const auto* pair_plan = pair.prepare(status);
+        REQUIRE(pair_plan);
+        char* other_root = static_cast<char*>(std::malloc(64));
+        void* left = root;
+        void* right = other_root;
+        {
+            auto call = frame(pair_plan, nullptr, 8, 8);
+            REQUIRE(k_invocation_frame_write_owner_view(call.get(), 0, &left, root, view,
+                nullptr, nullptr, 0) == 0);
+            CHECK(k_invocation_frame_write_owner_view(call.get(), 1, &right, other_root, view,
+                nullptr, nullptr, 0) == K_INVOCATION_FRAME);
+            REQUIRE(k_invocation_frame_write_owner_view(call.get(), 1, &right, other_root,
+                other_root + 4, nullptr, nullptr, 0) == 0);
+            REQUIRE(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == 0);
+        }
+        CHECK(k_invocation_view_records() == 2);
+        auto call = frame(plan, nullptr, 8, 8);
+        void* source = other_root;
+        // `view` is occupied by a record that belongs to a different release.
+        CHECK(k_invocation_frame_write_owner_view(call.get(), 0, &source, other_root, view,
+            nullptr, nullptr, 0) == K_INVOCATION_FRAME);
+        CHECK(k_invocation_view_records() == 2);
+        for (void* key : {static_cast<void*>(view), static_cast<void*>(other_root + 4)}) {
+            void* node = __k_rtti_view_take(key);
+            REQUIRE(node);
+            __k_rtti_view_finish(node);
+        }
+        CHECK(k_invocation_view_records() == 0);
+        CHECK(k_invocation_view_mask() == 0);
+    }
+
+    SECTION("a chained projection inherits the root once and a refusal keeps the old record") {
+        void* source = root;
+        {
+            auto call = frame(plan, nullptr, 8, 8);
+            auto destroy = prepared(pointer_destroy, root);
+            REQUIRE(k_invocation_frame_write_owner_view(call.get(), 0, &source, root, view,
+                destroy.get(), entry(&view_destroy_pointer), 0) == 0);
+            destroy.release();
+            REQUIRE(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == 0);
+        }
+        char* deeper = root + 12;
+        void* chained = view;
+        {
+            auto call = frame(plan, nullptr, 8, 8);
+            // The source is a published view, so it must chain, never re-record.
+            auto destroy = prepared(pointer_destroy, view);
+            CHECK(k_invocation_frame_write_owner_view(call.get(), 0, &chained, view, deeper,
+                destroy.get(), entry(&view_destroy_pointer), 0) == K_INVOCATION_FRAME);
+            REQUIRE(k_invocation_frame_write_owner_view(call.get(), 0, &chained, view, deeper,
+                nullptr, nullptr, 1) == 0);
+            chained = deeper;
+            CHECK(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == K_INVOCATION_SOURCE_CHANGED);
+            CHECK(k_invocation_view_records() == 1);
+            chained = view;
+        }
+        CHECK(k_invocation_view_records() == 1);
+        {
+            auto call = frame(plan, nullptr, 8, 8);
+            REQUIRE(k_invocation_frame_write_owner_view(call.get(), 0, &chained, view, deeper,
+                nullptr, nullptr, 1) == 0);
+            REQUIRE(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == 0);
+        }
+        CHECK(k_invocation_view_records() == 1);
+        CHECK(k_invocation_view_mask() == bit(deeper));
+        CHECK(__k_rtti_view_take(view) == nullptr);
+        void* node = __k_rtti_view_take(deeper);
+        REQUIRE(node);
+        __k_rtti_view_run(node);
+        CHECK(destroy_root == root);
+        __k_rtti_view_finish(node);
+        CHECK(k_invocation_live_frames() == frames);
+    }
+
+    // One free-only record published by a throw-away frame; its root is released by finish.
+    auto publish = [&](char* object, char* projected) {
+        void* slot = object;
+        auto call = frame(plan, nullptr, 8, 8);
+        REQUIRE(k_invocation_frame_write_owner_view(call.get(), 0, &slot, object, projected,
+            nullptr, nullptr, 0) == 0);
+        REQUIRE(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == 0);
+    };
+    auto pair_plan = [&](Recipe& pair, KInvocationNativeValue& second) {
+        pair.pointer();
+        pair.argument.flags = 64;
+        pair.signature.flags = 3;
+        second = pair.argument;
+        second.logical = 1;
+        pair.arguments.count = 2;
+        pair.arguments.values[1] = &second;
+        return pair.prepare(status);
+    };
+
+    SECTION("a chained record taken after staging refuses the call and arms nothing") {
+        publish(root, view);
+        char* deeper = root + 12;
+        void* chained = view;
+        {
+            auto call = frame(plan, nullptr, 8, 8);
+            REQUIRE(k_invocation_frame_write_owner_view(call.get(), 0, &chained, view, deeper,
+                nullptr, nullptr, 1) == 0);
+            void* node = __k_rtti_view_take(view);  // released elsewhere after staging
+            REQUIRE(node);
+            CHECK(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == K_INVOCATION_SOURCE_CHANGED);
+            CHECK(k_invocation_frame_failed_index(call.get()) == 0);
+            CHECK(chained == view);
+            CHECK(k_invocation_view_records() == 0);
+            CHECK(k_invocation_view_mask() == 0);
+            __k_rtti_view_finish(node);
+        }
+        CHECK(k_invocation_live_frames() == frames);
+    }
+
+    SECTION("a chained record replaced by an equal key after staging is never inherited") {
+        char* other_root = static_cast<char*>(std::malloc(64));
+        publish(root, view);
+        char* deeper = root + 12;
+        void* chained = view;
+        {
+            auto call = frame(plan, nullptr, 8, 8);
+            REQUIRE(k_invocation_frame_write_owner_view(call.get(), 0, &chained, view, deeper,
+                nullptr, nullptr, 1) == 0);
+            void* old = __k_rtti_view_take(view);
+            REQUIRE(old);
+            // A different release now owns the same key; only its serial differs.
+            publish(other_root, view);
+            CHECK(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == K_INVOCATION_SOURCE_CHANGED);
+            CHECK(k_invocation_frame_failed_index(call.get()) == 0);
+            CHECK(chained == view);
+            CHECK(k_invocation_view_records() == 1);
+            __k_rtti_view_finish(old);
+            void* current = __k_rtti_view_take(view);
+            REQUIRE(current);
+            __k_rtti_view_finish(current);
+        }
+        CHECK(k_invocation_view_records() == 0);
+        CHECK(k_invocation_view_mask() == 0);
+    }
+
+    SECTION("a collision or a record at the source introduced after staging arms nothing") {
+        char* other_root = static_cast<char*>(std::malloc(64));
+        void* first_slot = root;
+        void* second_slot = other_root;
+        {
+            auto first = frame(plan, nullptr, 8, 8);
+            auto second = frame(plan, nullptr, 8, 8);
+            REQUIRE(k_invocation_frame_write_owner_view(first.get(), 0, &first_slot, root, view,
+                nullptr, nullptr, 0) == 0);
+            REQUIRE(k_invocation_frame_write_owner_view(second.get(), 0, &second_slot, other_root, view,
+                nullptr, nullptr, 0) == 0);
+            REQUIRE(k_invocation_frame_execute(first.get(), entry(&pointer_identity)) == 0);
+            CHECK(k_invocation_frame_execute(second.get(), entry(&pointer_identity)) == K_INVOCATION_FRAME);
+            CHECK(k_invocation_frame_failed_index(second.get()) == 0);
+            CHECK(second_slot == other_root);
+            CHECK(k_invocation_view_records() == 1);
+        }
+        void* node = __k_rtti_view_take(view);
+        REQUIRE(node);
+        __k_rtti_view_finish(node);
+        // A record that appears at the staged source address makes it a chained source.
+        void* source = other_root;
+        {
+            auto call = frame(plan, nullptr, 8, 8);
+            REQUIRE(k_invocation_frame_write_owner_view(call.get(), 0, &source, other_root, other_root + 4,
+                nullptr, nullptr, 0) == 0);
+            char* fresh = static_cast<char*>(std::malloc(64));
+            publish(fresh, other_root);
+            CHECK(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == K_INVOCATION_SOURCE_CHANGED);
+            CHECK(k_invocation_frame_failed_index(call.get()) == 0);
+            CHECK(source == other_root);
+            CHECK(k_invocation_view_records() == 1);
+            node = __k_rtti_view_take(other_root);
+            REQUIRE(node);
+            __k_rtti_view_finish(node);
+        }
+        std::free(other_root);
+        CHECK(k_invocation_view_records() == 0);
+        CHECK(k_invocation_view_mask() == 0);
+    }
+
+    SECTION("two sources are armed all or nothing") {
+        Recipe pair;
+        KInvocationNativeValue second;
+        const auto* pair_call = pair_plan(pair, second);
+        REQUIRE(pair_call);
+        char* chain_root = static_cast<char*>(std::malloc(64));
+        char* chain_view = chain_root + 4;
+        publish(chain_root, chain_view);
+        SECTION("a chained second source that vanished") {
+            void* left = root;
+            void* right = chain_view;
+            {
+                auto call = frame(pair_call, nullptr, 8, 8);
+                REQUIRE(k_invocation_frame_write_owner_view(call.get(), 0, &left, root, view,
+                    nullptr, nullptr, 0) == 0);
+                REQUIRE(k_invocation_frame_write_owner_view(call.get(), 1, &right, chain_view, chain_view + 8,
+                    nullptr, nullptr, 1) == 0);
+                void* node = __k_rtti_view_take(chain_view);
+                REQUIRE(node);
+                CHECK(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == K_INVOCATION_SOURCE_CHANGED);
+                CHECK(k_invocation_frame_failed_index(call.get()) == 1);
+                CHECK(left == root);
+                CHECK(right == chain_view);
+                CHECK(k_invocation_view_records() == 0);
+                CHECK(k_invocation_view_mask() == 0);
+                __k_rtti_view_finish(node);
+            }
+            std::free(root);
+        }
+        SECTION("a collision introduced on the second view") {
+            char* contested = root + 40;
+            void* left = root;
+            void* chained = chain_view;
+            {
+                auto call = frame(pair_call, nullptr, 8, 8);
+                REQUIRE(k_invocation_frame_write_owner_view(call.get(), 0, &left, root, view,
+                    nullptr, nullptr, 0) == 0);
+                REQUIRE(k_invocation_frame_write_owner_view(call.get(), 1, &chained, chain_view, contested,
+                    nullptr, nullptr, 1) == 0);
+                // Another release publishes a record at the contested key before the commit.
+                char* intruder = static_cast<char*>(std::malloc(64));
+                publish(intruder, contested);
+                CHECK(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == K_INVOCATION_FRAME);
+                CHECK(k_invocation_frame_failed_index(call.get()) == 1);
+                CHECK(left == root);
+                CHECK(chained == chain_view);
+                CHECK(k_invocation_view_records() == 2);
+                for (void* key : {static_cast<void*>(contested), static_cast<void*>(chain_view)}) {
+                    void* node = __k_rtti_view_take(key);
+                    REQUIRE(node);
+                    __k_rtti_view_finish(node);
+                }
+            }
+            std::free(root);
+        }
+        CHECK(k_invocation_view_records() == 0);
+        CHECK(k_invocation_view_mask() == 0);
+    }
+
+    SECTION("a record armed on one thread is released on another") {
+        void* source = root;
+        {
+            auto call = frame(plan, nullptr, 8, 8);
+            auto destroy = prepared(pointer_destroy, root);
+            REQUIRE(k_invocation_frame_write_owner_view(call.get(), 0, &source, root, view,
+                destroy.get(), entry(&view_destroy_pointer), 0) == 0);
+            destroy.release();
+            REQUIRE(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == 0);
+        }
+        CHECK(k_invocation_view_records() == 1);
+        std::thread releaser([&] {
+            void* node = __k_rtti_view_take(view);
+            if (!node) return;
+            __k_rtti_view_run(node);
+            __k_rtti_view_finish(node);
+        });
+        releaser.join();
+        CHECK(destroy_count == 1);
+        CHECK(destroy_root == root);
+        CHECK(k_invocation_view_records() == 0);
+        CHECK(k_invocation_view_mask() == 0);
+        CHECK(k_invocation_live_frames() == frames);
+    }
+
+    SECTION("a bucket bit survives until its last record is taken") {
+        char* big = static_cast<char*>(std::malloc(2048 + 64));
+        char* first = big + 16;
+        char* second = first + 1024;
+        void* a = big;
+        char* other_root = static_cast<char*>(std::malloc(64));
+        void* b = other_root;
+        REQUIRE(bit(first) == bit(second));
+        std::free(root);
+        {
+            auto call = frame(plan, nullptr, 8, 8);
+            REQUIRE(k_invocation_frame_write_owner_view(call.get(), 0, &a, big, first,
+                nullptr, nullptr, 0) == 0);
+            REQUIRE(k_invocation_frame_execute(call.get(), entry(&pointer_identity)) == 0);
+            auto call2 = frame(plan, nullptr, 8, 8);
+            REQUIRE(k_invocation_frame_write_owner_view(call2.get(), 0, &b, other_root, second,
+                nullptr, nullptr, 0) == 0);
+            REQUIRE(k_invocation_frame_execute(call2.get(), entry(&pointer_identity)) == 0);
+        }
+        CHECK(k_invocation_view_records() == 2);
+        CHECK(k_invocation_view_mask() == bit(first));
+        void* node = __k_rtti_view_take(first);
+        REQUIRE(node);
+        CHECK(k_invocation_view_mask() == bit(first));
+        __k_rtti_view_finish(node);
+        node = __k_rtti_view_take(second);
+        REQUIRE(node);
+        CHECK(k_invocation_view_mask() == 0);
+        __k_rtti_view_finish(node);
+    }
+
+    SECTION("concurrent arm and take keep the table and mask consistent") {
+        std::free(root);
+        std::atomic<int> failures{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t)
+            threads.emplace_back([&] {
+                KInvocationStatusValue local{};
+                for (int i = 0; i < 200; ++i) {
+                    char* object = static_cast<char*>(std::malloc(32));
+                    void* slot = object;
+                    KInvocationFrame* call = k_invocation_frame_create(plan, nullptr, 8, 8, &local);
+                    bool ok = call
+                        && k_invocation_frame_write_owner_view(call, 0, &slot, object, object + 8,
+                               nullptr, nullptr, 0) == 0
+                        && k_invocation_frame_execute(call, entry(&pointer_identity)) == 0;
+                    k_invocation_frame_release(call);
+                    void* node = ok ? __k_rtti_view_take(object + 8) : nullptr;
+                    if (!node) { ++failures; std::free(object); continue; }
+                    __k_rtti_view_finish(node);
+                }
+            });
+        for (auto& thread : threads) thread.join();
+        CHECK(failures == 0);
+        CHECK(k_invocation_view_records() == 0);
+        CHECK(k_invocation_view_mask() == 0);
+        CHECK(k_invocation_live_frames() == frames);
+    }
 }
 
 TEST_CASE("K invocation native: initialization and allocation failures release exactly",

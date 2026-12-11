@@ -440,6 +440,18 @@ base subobject. The original destructor exception continues to propagate.
 
 ---
 
+### Projected struct owners in dynamic invocation
+
+An owner of a non-vtable struct base subobject carries no complete-object
+information in the owner pointer itself. Reflective invocation registers a
+release record for such a projection when the actual source type differs from
+the parameter's referent, and the release of a non-vtable struct owner consults
+it with one cheap atomic read and a branch; with no record the release is the
+unchanged static destructor plus `free`. See
+[Projected struct owner release](../../stdlib/rtti.md#projected-struct-owner-release).
+Ordinary native conversion of a non-vtable struct owner to an interior base is
+not changed by this mechanism.
+
 ## 5. Interaction with other indirection types
 
 ### Observer assignment (owner → non-owner)

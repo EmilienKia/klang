@@ -487,6 +487,102 @@ inline llvm::Function* get_or_create_destroy_and_free_function(
 }
 
 /**
+ * Dynamic RTTI invocation may hand a plain (non-vtable) struct owner to a callee through a
+ * projected base view. libk then keeps a release record keyed by that view; the 64-bit mask
+ * `__k_rtti_view_mask` has one bit per non-empty record bucket. The hook below is emitted
+ * only where a non-vtable struct owner is released: a relaxed mask load, a hash and a
+ * branch, with no table access, lock or call while no record shares the bucket.
+ */
+inline llvm::Function* get_or_create_owner_view_release_function(llvm::Module& mod)
+{
+    constexpr const char* name = "__k_owner_view_release";
+    if (auto* existing = mod.getFunction(name)) return existing;
+    auto& ctx = mod.getContext();
+    auto* ptr_ty = llvm::PointerType::get(ctx, 0);
+    auto* void_ty = llvm::Type::getVoidTy(ctx);
+    auto* fn_ty = llvm::FunctionType::get(void_ty, {ptr_ty}, false);
+    auto run_fn = mod.getOrInsertFunction("__k_rtti_view_run", fn_ty);
+    auto finish_fn = mod.getOrInsertFunction("__k_rtti_view_finish", fn_ty);
+    if (auto* finish = llvm::dyn_cast<llvm::Function>(finish_fn.getCallee())) finish->setDoesNotThrow();
+    auto* fn = llvm::Function::Create(fn_ty, llvm::Function::InternalLinkage, name, mod);
+    auto personality = mod.getOrInsertFunction("__gxx_personality_v0",
+        llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), true));
+    fn->setPersonalityFn(llvm::cast<llvm::Constant>(personality.getCallee()));
+    auto* entry = llvm::BasicBlock::Create(ctx, "entry", fn);
+    auto* normal = llvm::BasicBlock::Create(ctx, "ran", fn);
+    auto* unwind = llvm::BasicBlock::Create(ctx, "run_unwind", fn);
+    llvm::IRBuilder<> builder(entry);
+    auto* node = fn->getArg(0);
+    // The record was already removed from the table: it is released exactly once, even
+    // when the actual destructor throws, and the original exception is preserved.
+    builder.CreateInvoke(run_fn, normal, unwind, {node});
+    builder.SetInsertPoint(normal);
+    builder.CreateCall(finish_fn, {node});
+    builder.CreateRetVoid();
+    builder.SetInsertPoint(unwind);
+    auto* exception = builder.CreateLandingPad(
+        llvm::StructType::get(ctx, {ptr_ty, llvm::Type::getInt32Ty(ctx)}), 0);
+    exception->setCleanup(true);
+    builder.CreateCall(finish_fn, {node});
+    builder.CreateResume(exception);
+    return fn;
+}
+
+/**
+ * Emit the record probe for a non-vtable struct owner release and leave the builder in the
+ * static (unchanged) release path. When a record for `ptr_value` exists it is taken and
+ * released through the actual complete object, then control branches to `done_bb`.
+ */
+inline void emit_owner_view_release_guard(
+    llvm::IRBuilder<>* builder,
+    llvm::Module& mod,
+    llvm::Value* ptr_value,
+    llvm::BasicBlock* done_bb,
+    const virtual_call_emitter& emit_call = {})
+{
+    auto& ctx = builder->getContext();
+    auto* ptr_ty = llvm::PointerType::get(ctx, 0);
+    auto* i64_ty = llvm::Type::getInt64Ty(ctx);
+    auto* fn = builder->GetInsertBlock()->getParent();
+
+    auto* mask_global = mod.getGlobalVariable("__k_rtti_view_mask");
+    if (!mask_global) {
+        mask_global = new llvm::GlobalVariable(mod, i64_ty, false,
+            llvm::GlobalValue::ExternalLinkage, nullptr, "__k_rtti_view_mask");
+    }
+    auto take_fn = mod.getOrInsertFunction("__k_rtti_view_take",
+        llvm::FunctionType::get(ptr_ty, {ptr_ty}, false));
+    if (auto* take = llvm::dyn_cast<llvm::Function>(take_fn.getCallee())) take->setDoesNotThrow();
+    auto* release_fn = get_or_create_owner_view_release_function(mod);
+
+    auto* probe_bb = llvm::BasicBlock::Create(ctx, "owner_view_probe", fn);
+    auto* release_bb = llvm::BasicBlock::Create(ctx, "owner_view_release", fn);
+    auto* static_bb = llvm::BasicBlock::Create(ctx, "owner_static_release", fn);
+
+    auto* mask = builder->CreateAlignedLoad(i64_ty, mask_global, llvm::Align(8), "view_mask");
+    mask->setAtomic(llvm::AtomicOrdering::Monotonic);
+    // Must match the bucket hash of the libk table: (address >> 4) & 63.
+    auto* bucket = builder->CreateAnd(
+        builder->CreateLShr(builder->CreatePtrToInt(ptr_value, i64_ty), 4), 63, "view_bucket");
+    auto* bit = builder->CreateShl(llvm::ConstantInt::get(i64_ty, 1), bucket, "view_bit");
+    auto* hit = builder->CreateICmpNE(builder->CreateAnd(mask, bit),
+        llvm::ConstantInt::get(i64_ty, 0), "view_mask_hit");
+    builder->CreateCondBr(hit, probe_bb, static_bb);
+
+    builder->SetInsertPoint(probe_bb);
+    auto* node = builder->CreateCall(take_fn, {ptr_value}, "view_record");
+    auto* has_record = builder->CreateICmpNE(node, llvm::ConstantPointerNull::get(ptr_ty), "view_has_record");
+    builder->CreateCondBr(has_record, release_bb, static_bb);
+
+    builder->SetInsertPoint(release_bb);
+    if (emit_call) emit_call(release_fn->getFunctionType(), release_fn, {node}, "");
+    else builder->CreateCall(release_fn, {node});
+    builder->CreateBr(done_bb);
+
+    builder->SetInsertPoint(static_bb);
+}
+
+/**
  * Emit the destroy+free sequence for an owner pointer value.
  *
  * For array types (owner<T[N]>), calls destructors on each element in
@@ -524,6 +620,7 @@ inline void emit_owner_object_destroy(
         return;
     }
 
+    llvm::BasicBlock* view_done_bb = nullptr;
     if (auto st_type = std::dynamic_pointer_cast<struct_type>(object_type)) {
         // Call destructor if struct (single object). If the static type has a
         // vtable (class/interface reaching ::k::Object), dispatch virtually so
@@ -539,6 +636,11 @@ inline void emit_owner_object_destroy(
                 return;
             }
         } else {
+            if (st) {
+                view_done_bb = llvm::BasicBlock::Create(llvm_ctx, "owner_view_done",
+                                                        builder->GetInsertBlock()->getParent());
+                emit_owner_view_release_guard(builder, mod, ptr_value, view_done_bb, emit_call);
+            }
             auto dtor = st ? st->get_destructor() : nullptr;
             if (dtor) {
                 auto dtor_it = functions.find(dtor->shared_as<function>());
@@ -548,6 +650,8 @@ inline void emit_owner_object_destroy(
                     auto* destroy_fn = get_or_create_destroy_and_free_function(mod, dtor_it->second);
                     if (emit_call) emit_call(destroy_fn->getFunctionType(), destroy_fn, {ptr_value}, "");
                     else builder->CreateCall(destroy_fn, {ptr_value});
+                    builder->CreateBr(view_done_bb);
+                    builder->SetInsertPoint(view_done_bb);
                     return;
                 }
             }
@@ -563,6 +667,10 @@ inline void emit_owner_object_destroy(
             free_type, llvm::Function::ExternalLinkage, "free", mod);
     }
     builder->CreateCall(free_fn, {complete_ptr});
+    if (view_done_bb) {
+        builder->CreateBr(view_done_bb);
+        builder->SetInsertPoint(view_done_bb);
+    }
 }
 
 /**

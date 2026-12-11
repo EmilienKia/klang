@@ -81,6 +81,27 @@ int32_t k_invocation_frame_write(KInvocationFrame *frame, uint32_t native_index,
                                  const void *bytes, uint64_t count);
 int32_t k_invocation_frame_write_pointer(KInvocationFrame *frame, uint32_t native_index,
                                          const void *pointer);
+/* Stages a callee-owned cell: records the source slot, never clears it. */
+int32_t k_invocation_frame_write_owner(KInvocationFrame *frame, uint32_t native_index,
+                                       void **slot, void *expected, const void *pointer);
+/* Stages a projected plain-struct owner: `view` is the address handed to the callee, `expected`
+ * the source slot value (the complete allocation). Records the dynamic-only release data that
+ * the callee's native release consumes, but publishes it only inside execute's commit.
+ * `destroy` is a prepared, unused actual-D1 frame (receiver = `expected`) adopted on success
+ * only, or NULL when the complete type is free-only. `inherit` chains the record already keyed
+ * by `expected` (it must exist; `destroy`/`entry` must then be NULL); the chained record is
+ * identified by a serial, so execute refuses with K_INVOCATION_SOURCE_CHANGED when it is gone
+ * or was replaced after staging. Execute validates the whole table state of every staged
+ * record under one lock before arming any of them: a changed chain or non-chained source is
+ * K_INVOCATION_SOURCE_CHANGED, a key collision K_INVOCATION_FRAME, and in both cases no
+ * record is armed and no source slot is cleared. */
+int32_t k_invocation_frame_write_owner_view(KInvocationFrame *frame, uint32_t native_index,
+                                            void **slot, void *expected, const void *view,
+                                            KInvocationFrame *destroy, const void *entry,
+                                            int32_t inherit);
+/* Native index that made the last execute refuse (SOURCE_CHANGED, or a release-record
+ * collision), else -1. */
+int32_t k_invocation_frame_failed_index(const KInvocationFrame *frame);
 int32_t k_invocation_frame_execute(KInvocationFrame *frame, const void *entry);
 void *k_invocation_frame_result_address(KInvocationFrame *frame);
 /* Ends a constructed result's lifetime once, before running its destructor. */
@@ -90,8 +111,26 @@ void k_invocation_frame_release(KInvocationFrame *frame);
 /* Private test diagnostics. Published plans are never reset or freed. */
 uint64_t k_invocation_plan_count(void);
 uint64_t k_invocation_live_frames(void);
+/* Release records currently published, and the 64-bit non-empty bucket mask. */
+uint64_t k_invocation_view_records(void);
+uint64_t k_invocation_view_mask(void);
 /* Thread-local, -1 disables; zero fails the next allocation. */
 void k_invocation_fail_allocation_after(int64_t successful_allocations);
+/* Thread-local, one-shot: when armed, the next owner commit with at least two staged
+ * sources first swaps the contents of the first two source slots (source-change probe). */
+void k_invocation_swap_before_commit(int32_t armed);
+
+/* The release-record mask (`__k_rtti_view_mask`, a C11 atomic uint64) is read by native
+ * non-vtable struct owner releases; see k_invocation_view_mask(). Modules whose records
+ * are live must stay loaded: a record keeps the actual D1 entry address of its image. */
+/* Native owner-release hooks, emitted by the compiler; never reflected target calls. */
+void *__k_rtti_view_take(void *view);
+void __k_rtti_view_run(void *node);
+void __k_rtti_view_finish(void *node);
+int32_t __k_invocation_view_known(const void *view);
+int32_t __k_invocation_owner_view(KInvocationFrame *frame, uint32_t index, void **slot,
+                                  void *expected, const void *view, KInvocationFrame *destroy,
+                                  const void *entry, int32_t inherit);
 
 /* Erased binding/metadata helpers, never reflected target calls. */
 void *__k_invocation_load_pointer(const void *slot);

@@ -183,13 +183,15 @@ accept a `const Argument[]&`, plus a separate borrowed receiver for members.
 All reflected parameters remain required: defaults are not evaluated and an
 existing typed-vararg parameter requires one explicit K array. The current
 synchronous slice supports exact non-consuming scalar/addresser inputs,
+explicit owner-take and drain-permission inputs (staged, then committed
+immediately before native entry; the callee owns cleanup from entry),
 metadata-selected actual virtual bodies, and void, scalar, non-owning addresser,
 non-owning callable and supported `sret` results, including structs with accessible
 native destruction. Exact 128-bit values are supported. Result delivery uses
 discard, observer or exact typed storage.
-Ownership/drain consumption, unfinished conversions, owning callable and other
-required result families report explicit incomplete-S4 details; unbound imported
-producer metadata fails closed pending S6. By-value aggregate inputs remain
+Owner/array/union/owning-callable results, unfinished
+conversions (including owner array widening and erasure) and other required families report explicit incomplete-S4 details; unbound
+imported producer metadata fails closed pending S6. By-value aggregate inputs remain
 explicitly deferred. Ordinary calls and language grammar are unchanged.
 
 #### Drain (`T#`)

@@ -18,6 +18,7 @@
 #include <array>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -33,6 +34,9 @@ constexpr std::string_view source = R"K(
     @ffi::Extern("C") private k_invocation_plan_count() : unsigned long;
     @ffi::Extern("C") private k_invocation_live_frames() : unsigned long;
     @ffi::Extern("C") private k_invocation_fail_allocation_after(count : long);
+    @ffi::Extern("C") private k_invocation_swap_before_commit(armed : int);
+    @ffi::Extern("C") private k_invocation_view_records() : unsigned long;
+    @ffi::Extern("C") private k_invocation_view_mask() : unsigned long;
     setUnit(unit : const Unit&) { currentUnit = &unit; }
     lookup(functions : const Function?[]?, name : const char[]&) : const Function& {
         if (functions != null) {
@@ -370,6 +374,92 @@ constexpr std::string_view source = R"K(
         ~Boom() { ++drops; if (boomArmed) { boomArmed = false; throw ProbeError(id); } }
     }
     makeBoom(value : int) : Boom { result : Boom(value); return result; }
+    ownedSeen : int = 0;
+    ownedNulls : int = 0;
+    struct OwnBase { public id : int = 1; ~OwnBase() { ++drops; lastDropped = id; } }
+    struct OwnDerived : public OwnBase { public extra : int = 2; }
+    struct OwnHolder { public inner : Tracked! = null; public tag : int = 6; }
+    class OwnPrimary { public a : int = 11; public OwnPrimary() {} }
+    class OwnSecondary { public b : int = 22; public OwnSecondary() {} }
+    class OwnMulti : public OwnPrimary, public OwnSecondary {
+        public OwnMulti() {}
+        public ~OwnMulti() { ++drops; lastDropped = 900; }
+    }
+    struct ViewDeep { public deep : int = 33; }
+    struct ViewPrimary { public a : int = 11; }
+    struct ViewSecondary : public ViewDeep { public b : int = 22; }
+    struct ViewMulti : public ViewPrimary, public ViewSecondary {
+        public ViewMulti() {}
+        public ~ViewMulti() { ++drops; lastDropped = 900; }
+    }
+    struct ViewZeroBase { public z : int = 44; }
+    struct ViewZero : public ViewZeroBase {
+        public ViewZero() {}
+        public ~ViewZero() { ++drops; lastDropped = 901; }
+    }
+    struct ViewBoom : public ViewPrimary, public ViewSecondary {
+        public ViewBoom() {}
+        public ~ViewBoom() { ++drops; if (boomArmed) { boomArmed = false; throw ProbeError(88); } }
+    }
+    viewHeld : ViewSecondary!;
+    viewBaseDrops : int = 0;
+    consumeView(value : ViewSecondary!) {
+        ++calls;
+        if (value == null) ++ownedNulls; else ownedSeen = value.b;
+    }
+    consumeViewZero(value : ViewZeroBase!) { ++calls; ownedSeen = value.z; }
+    consumeViewDeep(value : ViewDeep!) { ++calls; ownedSeen = value.deep; }
+    consumeViewThrowing(value : ViewSecondary!) { ++calls; ownedSeen = value.b; throw ProbeError(65); }
+    consumeViewBoom(value : ViewSecondary!) throws(ProbeError) { ++calls; boomArmed = true; }
+    holdView(value : ViewSecondary!) { ++calls; viewHeld = value; }
+    consumeSecondary(value : OwnSecondary!) {
+        ++calls;
+        if (value == null) ++ownedNulls; else ownedSeen = value->b;
+    }
+    typedef TrackedOwner : Tracked!;
+    consumeAlias(value : TrackedOwner) { ++calls; ownedSeen = value.id; }
+    consumeConstAlias(value : const TrackedOwner) { ++calls; ownedSeen = value.id; }
+    consumeAliasThrowing(value : TrackedOwner) { ++calls; throw ProbeError(64); }
+    swapA : Tracked!;
+    swapB : Tracked!;
+    consumeTracked(value : Tracked!) {
+        ++calls;
+        if (value == null) ++ownedNulls; else ownedSeen = value.id;
+    }
+    consumeThrowing(value : Tracked!) { ++calls; ownedSeen = value.id; throw ProbeError(63); }
+    consumeBase(value : OwnBase!) { ++calls; ownedSeen = value.id; }
+    consumeArray(value : int[]!) {
+        ++calls;
+        if (value == null) ++ownedNulls; else ownedSeen = (int) value.size;
+    }
+    ownerThenValue(value : Tracked!, other : int) { ++calls; }
+    consumeTwiceTracked(first : Tracked!, second : Tracked!) { ++calls; }
+    borrowThenTake(seen : const Tracked&, taken : Tracked!) : int {
+        ++calls;
+        id : int = seen.id;
+        ownedSeen = taken.id;
+        return id;
+    }
+    takeThenBorrow(taken : Tracked!, seen : const Tracked&) : int {
+        ++calls;
+        ownedSeen = taken.id;
+        return seen.id;
+    }
+    drainTracked(value : Tracked#) { ++calls; ownedSeen = value.id; value.id = 5; }
+    holderDrain(taken : Tracked!, holder : OwnHolder#) : int {
+        ++calls;
+        ownedSeen = taken.id;
+        if (holder.inner != null) return -1;
+        return holder.tag;
+    }
+    consumeConst(value : const Tracked!) { ++calls; ownedSeen = value.id; }
+    consumeBoom(value : Boom!) throws(ProbeError) { ++calls; boomArmed = true; }
+    drainBoth(first : Tracked#, second : Tracked#) : int {
+        ++calls;
+        first.id = first.id + 1;
+        second.id = second.id + 10;
+        return first.id;
+    }
     pairTemporaries(left : const Tracked&, right : const Boom&) : int {
         ++calls; boomArmed = true; return left.id + right.id;
     }
@@ -680,6 +770,402 @@ constexpr std::string_view source = R"K(
         if (find("intIdentity").invokeAs<int>(args) != 81) return 8;
         return 0;
     }
+    testOwnerConsume() : int {
+        before : int = calls; dropsBefore : int = drops;
+        owner : Tracked! = new Tracked(21);
+        args : Argument[1]{Argument::capture(owner)};
+        if (!find("consumeTracked").validateArgs(args).isValid()) return 1;
+        if (owner == null || calls != before || drops != dropsBefore) return 2;
+        find("consumeTracked").invokeArgs(args);
+        if (owner != null || calls != before + 1 || ownedSeen != 21) return 3;
+        if (drops != dropsBefore + 1 || lastDropped != 21) return 4;
+        if (k_invocation_live_frames() != 0uL) return 5;
+        empty : Tracked! = null;
+        nullArgs : Argument[1]{Argument::capture(empty)};
+        nulls : int = ownedNulls;
+        find("consumeTracked").invokeArgs(nullArgs);
+        if (ownedNulls != nulls + 1 || drops != dropsBefore + 1) return 6;
+        derived : OwnDerived! = new OwnDerived();
+        derivedArgs : Argument[1]{Argument::capture(derived)};
+        find("consumeBase").invokeArgs(derivedArgs);
+        if (derived != null || ownedSeen != 1 || drops != dropsBefore + 2 || lastDropped != 1) return 7;
+        scalar : int! = new int(4);
+        scalarArgs : Argument[1]{Argument::capture(scalar)};
+        find("consume").invokeArgs(scalarArgs);
+        if (scalar != null) return 8;
+        return 0;
+    }
+    testOwnerInteriorBase() : int {
+        before : int = calls; dropsBefore : int = drops; nulls : int = ownedNulls;
+        ordinary : OwnMulti! = new OwnMulti();
+        ordinaryTarget : OwnSecondary! = ordinary;
+        if (ordinary != null || ordinaryTarget == null) return 1;
+        consumeSecondary(ordinaryTarget);
+        if (ordinaryTarget != null || ownedSeen != 22 || calls != before + 1) return 2;
+        if (drops != dropsBefore + 1 || lastDropped != 900) return 3;
+        reflected : OwnMulti! = new OwnMulti();
+        args : Argument[1]{Argument::capture(reflected)};
+        if (!find("consumeSecondary").validateArgs(args).isValid()) return 4;
+        ownedSeen = 0;
+        find("consumeSecondary").invokeArgs(args);
+        if (reflected != null || ownedSeen != 22 || calls != before + 2) return 5;
+        if (drops != dropsBefore + 2 || lastDropped != 900) return 6;
+        empty : OwnMulti!;
+        emptyArgs : Argument[1]{Argument::capture(empty)};
+        find("consumeSecondary").invokeArgs(emptyArgs);
+        if (ownedNulls != nulls + 1 || drops != dropsBefore + 2) return 7;
+        if (k_invocation_live_frames() != 0uL) return 8;
+        return 0;
+    }
+    testViewProjection() : int {
+        before : int = calls; dropsBefore : int = drops; nulls : int = ownedNulls;
+        if (k_invocation_view_records() != 0uL || k_invocation_view_mask() != 0uL) return 1;
+        multi : ViewMulti! = new ViewMulti();
+        args : Argument[1]{Argument::capture(multi)};
+        if (!find("consumeView").validateArgs(args).isValid()) return 2;
+        if (multi == null || k_invocation_view_records() != 0uL || k_invocation_live_frames() != 0uL) return 3;
+        ownedSeen = 0;
+        find("consumeView").invokeArgs(args);
+        if (multi != null || ownedSeen != 22 || calls != before + 1) return 4;
+        if (drops != dropsBefore + 1 || lastDropped != 900) return 5;
+        if (k_invocation_view_records() != 0uL || k_invocation_view_mask() != 0uL) return 6;
+        if (k_invocation_live_frames() != 0uL) return 7;
+        zero : ViewZero! = new ViewZero();
+        zeroArgs : Argument[1]{Argument::capture(zero)};
+        ownedSeen = 0;
+        find("consumeViewZero").invokeArgs(zeroArgs);
+        if (zero != null || ownedSeen != 44 || drops != dropsBefore + 2 || lastDropped != 901) return 8;
+        if (k_invocation_view_records() != 0uL || k_invocation_live_frames() != 0uL) return 9;
+        empty : ViewMulti!;
+        emptyArgs : Argument[1]{Argument::capture(empty)};
+        find("consumeView").invokeArgs(emptyArgs);
+        if (ownedNulls != nulls + 1 || drops != dropsBefore + 2 || k_invocation_view_records() != 0uL) return 10;
+        same : ViewSecondary! = new ViewSecondary();
+        sameArgs : Argument[1]{Argument::capture(same)};
+        find("consumeView").invokeArgs(sameArgs);
+        if (same != null || k_invocation_view_records() != 0uL || drops != dropsBefore + 2) return 11;
+        return 0;
+    }
+    testViewThrow() : int {
+        before : int = calls; dropsBefore : int = drops;
+        multi : ViewMulti! = new ViewMulti();
+        args : Argument[1]{Argument::capture(multi)};
+        try { find("consumeViewThrowing").invokeArgs(args); return 1; }
+        catch (error : ProbeError&) { if (error.getCode() != 65) return 2; }
+        if (multi != null || calls != before + 1 || ownedSeen != 22) return 3;
+        if (drops != dropsBefore + 1 || lastDropped != 900) return 4;
+        if (k_invocation_view_records() != 0uL || k_invocation_live_frames() != 0uL) return 5;
+        boom : ViewBoom! = new ViewBoom();
+        boomArgs : Argument[1]{Argument::capture(boom)};
+        try { find("consumeViewBoom").invokeArgs(boomArgs); return 6; }
+        catch (error : ProbeError&) { if (error.getCode() != 88) return 7; }
+        if (boom != null || calls != before + 2 || drops != dropsBefore + 2 || boomArmed) return 8;
+        if (k_invocation_view_records() != 0uL || k_invocation_live_frames() != 0uL) return 9;
+        return 0;
+    }
+    testViewEscape() : int {
+        before : int = calls; dropsBefore : int = drops;
+        multi : ViewMulti! = new ViewMulti();
+        args : Argument[1]{Argument::capture(multi)};
+        find("holdView").invokeArgs(args);
+        if (multi != null || viewHeld == null || calls != before + 1) return 1;
+        if (drops != dropsBefore || k_invocation_view_records() != 1uL || k_invocation_view_mask() == 0uL) return 2;
+        viewHeld = null;
+        if (drops != dropsBefore + 1 || lastDropped != 900) return 3;
+        if (k_invocation_view_records() != 0uL || k_invocation_view_mask() != 0uL) return 4;
+        if (k_invocation_live_frames() != 0uL) return 5;
+        return 0;
+    }
+    stageEscaped() : int {
+        viewBaseDrops = drops;
+        multi : ViewMulti! = new ViewMulti();
+        args : Argument[1]{Argument::capture(multi)};
+        find("holdView").invokeArgs(args);
+        if (multi != null || viewHeld == null) return 1;
+        if (drops != viewBaseDrops || k_invocation_view_records() != 1uL) return 2;
+        return 0;
+    }
+    releaseEscaped() : int { viewHeld = null; return 0; }
+    verifyEscaped() : int {
+        if (viewHeld != null) return 1;
+        if (drops != viewBaseDrops + 1 || lastDropped != 900) return 2;
+        if (k_invocation_view_records() != 0uL || k_invocation_view_mask() != 0uL) return 3;
+        if (k_invocation_live_frames() != 0uL) return 4;
+        return 0;
+    }
+    testViewChain() : int {
+        before : int = calls; dropsBefore : int = drops;
+        multi : ViewMulti! = new ViewMulti();
+        args : Argument[1]{Argument::capture(multi)};
+        find("holdView").invokeArgs(args);
+        if (k_invocation_view_records() != 1uL || viewHeld == null) return 1;
+        chained : Argument[1]{Argument::capture(viewHeld)};
+        ownedSeen = 0;
+        find("consumeViewDeep").invokeArgs(chained);
+        if (viewHeld != null || ownedSeen != 33 || calls != before + 2) return 2;
+        if (drops != dropsBefore + 1 || lastDropped != 900) return 3;
+        if (k_invocation_view_records() != 0uL || k_invocation_view_mask() != 0uL) return 4;
+        if (k_invocation_live_frames() != 0uL) return 5;
+        return 0;
+    }
+    viewSweep() : int {
+        refused : int = 0; n : long = 0L;
+        while (n < 24L) {
+            multi : ViewMulti! = new ViewMulti();
+            args : Argument[1]{Argument::capture(multi)};
+            callsBefore : int = calls; dropsBefore : int = drops;
+            failed : bool = false;
+            k_invocation_fail_allocation_after(n);
+            try { find("consumeView").invokeArgs(args); }
+            catch (error : rtti::InvocationError&) {
+                k_invocation_fail_allocation_after(-1L);
+                if (error.getReason() != rtti::InvocationReason::ALLOCATION_FAILED) return 1;
+                failed = true;
+            }
+            k_invocation_fail_allocation_after(-1L);
+            if (k_invocation_live_frames() != 0uL || k_invocation_view_records() != 0uL) return 2;
+            if (k_invocation_view_mask() != 0uL) return 3;
+            if (failed) {
+                if (multi == null || calls != callsBefore || drops != dropsBefore) return 4;
+                ++refused;
+            } else {
+                if (multi != null || calls != callsBefore + 1 || drops != dropsBefore + 1) return 5;
+                break;
+            }
+            ++n;
+        }
+        if (n >= 24L) return 6;
+        return refused >= 3 ? 0 : 7;
+    }
+    testAliasOwners() : int {
+        before : int = calls; dropsBefore : int = drops;
+        owner : TrackedOwner = new Tracked(81);
+        args : Argument[1]{Argument::capture(owner)};
+        if (!find("consumeAlias").validateArgs(args).isValid()) return 1;
+        find("consumeAlias").invokeArgs(args);
+        if ((Tracked*) owner != null || ownedSeen != 81 || calls != before + 1 || drops != dropsBefore + 1) return 2;
+        other : TrackedOwner = new Tracked(82);
+        otherArgs : Argument[1]{Argument::capture(other)};
+        if (!find("consumeConstAlias").validateArgs(otherArgs).isValid()) return 3;
+        find("consumeConstAlias").invokeArgs(otherArgs);
+        if ((Tracked*) other != null || ownedSeen != 82 || calls != before + 2 || drops != dropsBefore + 2) return 4;
+        failing : TrackedOwner = new Tracked(83);
+        failingArgs : Argument[1]{Argument::capture(failing)};
+        try { find("consumeAliasThrowing").invokeArgs(failingArgs); return 5; }
+        catch (error : ProbeError&) { if (error.getCode() != 64) return 6; }
+        if ((Tracked*) failing != null || calls != before + 3 || drops != dropsBefore + 3 || lastDropped != 83) return 7;
+        if (k_invocation_live_frames() != 0uL) return 8;
+        return 0;
+    }
+    testOwnerThrow() : int {
+        before : int = calls; dropsBefore : int = drops;
+        owner : Tracked! = new Tracked(22);
+        args : Argument[1]{Argument::capture(owner)};
+        try { find("consumeThrowing").invokeArgs(args); return 1; }
+        catch (error : ProbeError&) { if (error.getCode() != 63) return 2; }
+        if (owner != null) return 3;
+        if (calls != before + 1 || ownedSeen != 22) return 4;
+        if (drops != dropsBefore + 1 || lastDropped != 22) return 5;
+        if (k_invocation_live_frames() != 0uL) return 6;
+        return 0;
+    }
+    testOwnerPreflight() : int {
+        before : int = calls; dropsBefore : int = drops;
+        owner : Tracked! = new Tracked(23);
+        number : double = 1.5;
+        wrong : Argument[2]{Argument::capture(owner), Argument::capture(number)};
+        if (find("ownerThenValue").validateArgs(wrong).getIndex() != 1) return 1;
+        try { find("ownerThenValue").invokeArgs(wrong); return 2; }
+        catch (error : rtti::InvocationError&) {
+            if (error.getReason() != rtti::InvocationReason::TYPE_MISMATCH || error.getIndex() != 1) return 3;
+        }
+        borrowed : Argument[1]{Argument::borrow(owner)};
+        if (find("consumeTracked").validateArgs(borrowed).getReason()
+            != rtti::InvocationReason::OWNER_TAKE_FORBIDDEN) return 4;
+        plain : int = 1;
+        plainArgs : Argument[1]{Argument::capture(plain)};
+        if (find("consumeTracked").validateArgs(plainArgs).getReason()
+            != rtti::InvocationReason::OWNER_TAKE_FORBIDDEN) return 5;
+        constOwner : const Tracked! = new Tracked(24);
+        constArgs : Argument[1]{Argument::capture(constOwner)};
+        if (find("consumeTracked").validateArgs(constArgs).getReason()
+            != rtti::InvocationReason::CONST_VIOLATION) return 6;
+        unrelated : OwnBase! = new OwnBase();
+        unrelatedArgs : Argument[1]{Argument::capture(unrelated)};
+        if (find("consumeTracked").validateArgs(unrelatedArgs).getReason()
+            != rtti::InvocationReason::TYPE_MISMATCH) return 7;
+        counts : long[]! = new long[3];
+        countArgs : Argument[1]{Argument::capture(counts)};
+        report : rtti::InvocationValidation = find("consumeArray").validateArgs(countArgs);
+        if (report.getReason() != rtti::InvocationReason::TYPE_MISMATCH
+            || report.getDetail() != rtti::InvocationDetail::INCOMPLETE_S4_CONVERSION) return 8;
+        try { find("consumeArray").invokeArgs(countArgs); return 9; }
+        catch (error : rtti::InvocationError&) { }
+        if (owner == null || owner.id != 23 || constOwner == null || unrelated == null || counts == null) return 10;
+        if (calls != before || drops != dropsBefore || k_invocation_live_frames() != 0uL) return 11;
+        return 0;
+    }
+    testOwnerAliases() : int {
+        before : int = calls; dropsBefore : int = drops;
+        owner : Tracked! = new Tracked(25);
+        holder : Argument = Argument::capture(owner);
+        twice : Argument[2]{holder, holder};
+        report : rtti::InvocationValidation = find("consumeTwiceTracked").validateArgs(twice);
+        if (report.getReason() != rtti::InvocationReason::DUPLICATE_CONSUMPTION || report.getIndex() != 1) return 1;
+        try { find("consumeTwiceTracked").invokeArgs(twice); return 2; }
+        catch (error : rtti::InvocationError&) {
+            if (error.getReason() != rtti::InvocationReason::DUPLICATE_CONSUMPTION) return 3;
+        }
+        if (owner == null || owner.id != 25 || calls != before || drops != dropsBefore) return 4;
+        mixed : Argument[2]{Argument::borrow(owner), Argument::capture(owner)};
+        if (find("borrowThenTake").invokeAs<int>(mixed) != 25) return 5;
+        if (owner != null || ownedSeen != 25 || drops != dropsBefore + 1 || lastDropped != 25) return 6;
+        reverse : Tracked! = new Tracked(26);
+        reverseArgs : Argument[2]{Argument::capture(reverse), Argument::borrow(reverse)};
+        if (find("takeThenBorrow").invokeAs<int>(reverseArgs) != 26) return 7;
+        if (reverse != null || ownedSeen != 26 || drops != dropsBefore + 2 || lastDropped != 26) return 8;
+        if (k_invocation_live_frames() != 0uL) return 9;
+        return 0;
+    }
+    testDrain() : int {
+        before : int = calls; dropsBefore : int = drops;
+        source : Tracked(41);
+        args : Argument[1]{Argument::capture(#source)};
+        if (!find("drainTracked").validateArgs(args).isValid()) return 1;
+        find("drainTracked").invokeArgs(args);
+        if (source.id != 5 || ownedSeen != 41 || calls != before + 1 || drops != dropsBefore) return 2;
+        named : Tracked# = #source;
+        namedArgs : Argument[1]{Argument::capture(named)};
+        find("drainTracked").invokeArgs(namedArgs);
+        if (ownedSeen != 5 || drops != dropsBefore) return 3;
+        owner : Tracked! = new Tracked(42);
+        ownerArgs : Argument[1]{Argument::capture(owner)};
+        if (find("drainTracked").validateArgs(ownerArgs).getReason()
+            != rtti::InvocationReason::DRAIN_FORBIDDEN) return 4;
+        plain : Tracked(43);
+        plainArgs : Argument[1]{Argument::capture(plain)};
+        if (find("drainTracked").validateArgs(plainArgs).getReason()
+            != rtti::InvocationReason::DRAIN_FORBIDDEN) return 5;
+        other : OwnBase;
+        otherArgs : Argument[1]{Argument::capture(#other)};
+        if (find("drainTracked").validateArgs(otherArgs).getReason()
+            != rtti::InvocationReason::TYPE_MISMATCH) return 6;
+        if (owner == null || owner.id != 42 || calls != before + 2) return 7;
+        return 0;
+    }
+    testOwnerInDrained() : int {
+        before : int = calls; dropsBefore : int = drops;
+        ordinary : OwnHolder;
+        ordinary.inner = new Tracked(30);
+        if (holderDrain(ordinary.inner, #ordinary) != 6) return 1;
+        if (ordinary.inner != null || ownedSeen != 30 || drops != dropsBefore + 1) return 2;
+        holder : OwnHolder;
+        holder.inner = new Tracked(31);
+        args : Argument[2]{Argument::capture(holder.inner), Argument::capture(#holder)};
+        if (!find("holderDrain").validateArgs(args).isValid()) return 3;
+        if (find("holderDrain").invokeAs<int>(args) != 6) return 4;
+        if (holder.inner != null || ownedSeen != 31 || calls != before + 2) return 5;
+        if (drops != dropsBefore + 2 || lastDropped != 31) return 6;
+        return 0;
+    }
+    testSharedDrain() : int {
+        before : int = calls;
+        ordinary : Tracked(3);
+        if (drainBoth(#ordinary, #ordinary) != 14 || ordinary.id != 14) return 1;
+        reflected : Tracked(3);
+        args : Argument[2]{Argument::capture(#reflected), Argument::capture(#reflected)};
+        if (!find("drainBoth").validateArgs(args).isValid()) return 2;
+        if (find("drainBoth").invokeAs<int>(args) != 14) return 3;
+        if (reflected.id != ordinary.id || calls != before + 2) return 4;
+        if (k_invocation_live_frames() != 0uL) return 5;
+        return 0;
+    }
+    testArrayOwner() : int {
+        before : int = calls;
+        counts : int[]! = new int[3];
+        args : Argument[1]{Argument::capture(counts)};
+        if (!find("consumeArray").validateArgs(args).isValid()) return 1;
+        find("consumeArray").invokeArgs(args);
+        if (counts != null || ownedSeen != 3 || calls != before + 1) return 2;
+        empty : int[]! = null;
+        emptyArgs : Argument[1]{Argument::capture(empty)};
+        nulls : int = ownedNulls;
+        find("consumeArray").invokeArgs(emptyArgs);
+        if (ownedNulls != nulls + 1 || ownedSeen != 3 || calls != before + 2) return 3;
+        if (k_invocation_live_frames() != 0uL) return 4;
+        return 0;
+    }
+    testConstReferentOwner() : int {
+        before : int = calls; dropsBefore : int = drops;
+        owner : Tracked! = new Tracked(27);
+        args : Argument[1]{Argument::capture(owner)};
+        if (!find("consumeConst").validateArgs(args).isValid()) return 1;
+        find("consumeConst").invokeArgs(args);
+        if (owner != null || ownedSeen != 27 || calls != before + 1) return 2;
+        if (drops != dropsBefore + 1 || lastDropped != 27) return 3;
+        return 0;
+    }
+    testOwnerDestructorThrow() : int {
+        before : int = calls; dropsBefore : int = drops;
+        ordinary : Boom! = new Boom(78);
+        try { consumeBoom(ordinary); return 1; }
+        catch (error : ProbeError&) { if (error.getCode() != 78) return 2; }
+        if (ordinary != null || drops != dropsBefore + 1 || boomArmed) return 3;
+        owner : Boom! = new Boom(79);
+        args : Argument[1]{Argument::capture(owner)};
+        try { find("consumeBoom").invokeArgs(args); return 4; }
+        catch (error : ProbeError&) { if (error.getCode() != 79) return 5; }
+        if (owner != null || calls != before + 2 || drops != dropsBefore + 2 || boomArmed) return 6;
+        if (k_invocation_live_frames() != 0uL) return 7;
+        return 0;
+    }
+    ownerSweep() : int {
+        refused : int = 0; n : long = 0L;
+        while (n < 16L) {
+            owner : Tracked! = new Tracked(71);
+            args : Argument[1]{Argument::capture(owner)};
+            callsBefore : int = calls; dropsBefore : int = drops;
+            failed : bool = false;
+            k_invocation_fail_allocation_after(n);
+            try { find("consumeTracked").invokeArgs(args); }
+            catch (error : rtti::InvocationError&) {
+                k_invocation_fail_allocation_after(-1L);
+                if (error.getReason() != rtti::InvocationReason::ALLOCATION_FAILED) return 1;
+                failed = true;
+            }
+            k_invocation_fail_allocation_after(-1L);
+            if (k_invocation_live_frames() != 0uL) return 2;
+            if (failed) {
+                if (owner == null || calls != callsBefore || drops != dropsBefore) return 3;
+                ++refused;
+            } else {
+                if (owner != null || calls != callsBefore + 1 || drops != dropsBefore + 1) return 4;
+                break;
+            }
+            ++n;
+        }
+        if (n >= 16L) return 5;
+        return refused >= 2 ? 0 : 6;
+    }
+    testSwapRefused() : int {
+        before : int = calls; dropsBefore : int = drops;
+        swapA = new Tracked(51);
+        swapB = new Tracked(52);
+        args : Argument[2]{Argument::capture(swapA), Argument::capture(swapB)};
+        if (!find("consumeTwiceTracked").validateArgs(args).isValid()) return 1;
+        k_invocation_swap_before_commit(1);
+        try { find("consumeTwiceTracked").invokeArgs(args); return 2; }
+        catch (error : rtti::InvocationError&) {
+            if (error.getReason() != rtti::InvocationReason::SOURCE_CHANGED || error.getIndex() != 0) return 3;
+        }
+        k_invocation_swap_before_commit(0);
+        if (swapA == null || swapA.id != 52 || swapB == null || swapB.id != 51) return 4;
+        if (calls != before || drops != dropsBefore || k_invocation_live_frames() != 0uL) return 5;
+        swapA = null;
+        swapB = null;
+        if (drops != dropsBefore + 2) return 6;
+        return 0;
+    }
     testPhases() : int {
         before : int = calls;
         empty : Argument[0]{};
@@ -695,8 +1181,7 @@ constexpr std::string_view source = R"K(
         if (find("aggregateInput").validateArgs(aggregateArgs).getDetail()
             != rtti::InvocationDetail::DEFERRED_BY_VALUE_AGGREGATE_INPUT) return 4;
         owner : int! = new int(4); ownerArgs : Argument[1]{Argument::capture(owner)};
-        if (find("consume").validateArgs(ownerArgs).getDetail()
-            != rtti::InvocationDetail::INCOMPLETE_S4_OWNER) return 5;
+        if (!find("consume").validateArgs(ownerArgs).isValid()) return 5;
         if (calls != before || owner == null) return 6;
         return 0;
     }
@@ -1407,6 +1892,62 @@ TEST_CASE("K invocation: incomplete S4 and deferred inputs fail before entry",
     imported.eligibility(6);
     CHECK(driver(imported.descriptor.data()) == 10); // Producer refused unsupported native attributes.
     CHECK(fixture().run("getCalls") == before);
+}
+TEST_CASE("K invocation: owner arguments are consumed only at native entry",
+          "[rtti-invocation][owner]") {
+    CHECK(fixture().run("testOwnerConsume") == 0);
+    CHECK(fixture().run("testOwnerThrow") == 0);
+    CHECK(fixture().run("testOwnerPreflight") == 0);
+    CHECK(fixture().run("testOwnerAliases") == 0);
+    CHECK(fixture().run("testArrayOwner") == 0);
+    CHECK(fixture().run("testConstReferentOwner") == 0);
+    CHECK(fixture().run("testOwnerDestructorThrow") == 0);
+    CHECK(fixture().run("ownerSweep") == 0);
+}
+TEST_CASE("K invocation: drain permission binds without transferring ownership",
+          "[rtti-invocation][drain]") {
+    CHECK(fixture().run("testDrain") == 0);
+    CHECK(fixture().run("testSharedDrain") == 0);
+    CHECK(fixture().run("testOwnerInDrained") == 0);
+}
+TEST_CASE("K invocation: owner typedef parameters retain callee cleanup",
+          "[rtti-invocation][owner][alias]") {
+    CHECK(fixture().run("testAliasOwners") == 0);
+}
+TEST_CASE("K invocation: secondary class base owners destroy the complete object",
+          "[rtti-invocation][owner][base]") {
+    CHECK(fixture().run("testOwnerInteriorBase") == 0);
+}
+TEST_CASE("K invocation: projected plain struct owners drop the actual complete object",
+          "[rtti-invocation][owner][view]") {
+    CHECK(fixture().run("testViewProjection") == 0);
+    CHECK(fixture().run("testViewThrow") == 0);
+}
+TEST_CASE("K invocation: escaped and chained projected owners keep their release record",
+          "[rtti-invocation][owner][view][escape]") {
+    CHECK(fixture().run("testViewEscape") == 0);
+    CHECK(fixture().run("testViewChain") == 0);
+}
+TEST_CASE("K invocation: an escaped projected owner is released by K code on another thread",
+          "[rtti-invocation][owner][view][escape][thread]") {
+    auto& state = fixture();
+    // Resolved before the worker starts: the JIT lookup is not part of the cross-thread release.
+    auto release = state.jit->lookup_symbol<int(*)()>("releaseEscaped");
+    REQUIRE(release);
+    REQUIRE(state.run("stageEscaped") == 0);
+    int result = -1;
+    std::thread worker([&] { result = release(); });
+    worker.join();
+    CHECK(result == 0);
+    CHECK(state.run("verifyEscaped") == 0);
+}
+TEST_CASE("K invocation: projected owner staging failures arm nothing",
+          "[rtti-invocation][owner][view][allocation]") {
+    CHECK(fixture().run("viewSweep") == 0);
+}
+TEST_CASE("K invocation: an owner slot changed before commit is refused untouched",
+          "[rtti-invocation][owner][source-change]") {
+    CHECK(fixture().run("testSwapRefused") == 0);
 }
 TEST_CASE("K invocation: canonical typed storage rejects forged declarations",
           "[rtti-invocation][intrinsic][negative]") {

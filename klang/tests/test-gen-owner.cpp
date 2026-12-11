@@ -51,6 +51,9 @@
 #include <string>
 #include <utility>
 
+#include <llvm/IR/Module.h>
+#include <llvm/Support/raw_ostream.h>
+
 #include "helpers.hpp"
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1556,6 +1559,93 @@ TEST_CASE("Bare new array expression statement: elements allocated and freed (Wa
     REQUIRE(fn);
     // 3 ctors, 3 dtors (all immediate)
     REQUIRE(fn() == 33);
+}
+
+// =============================================================================
+// Dynamic projected-owner release hook: only non-vtable struct owner releases
+// =============================================================================
+
+namespace {
+std::string owner_ir(std::string_view src) {
+    auto comp = compile_model(src);
+    if (!comp) return {};
+    std::string ir;
+    llvm::raw_string_ostream os(ir);
+    comp->get_context_for_test()->module().print(os, nullptr);
+    return ir;
+}
+}
+
+TEST_CASE("Owner release consults the projected-view table only for non-vtable struct owners",
+          "[gen][owner][view-release][regression]") {
+    const std::string plain = owner_ir(R"SRC(
+        module gen_owner_view_ir_struct;
+        struct Plain { value : int; ~Plain() {} }
+        consume(p : Plain!) {}
+    )SRC");
+    REQUIRE_FALSE(plain.empty());
+    CHECK(plain.find("@__k_rtti_view_mask") != std::string::npos);
+    CHECK(plain.find("@__k_rtti_view_take") != std::string::npos);
+    CHECK(plain.find("@__k_rtti_view_run") != std::string::npos);
+    CHECK(plain.find("@__k_rtti_view_finish") != std::string::npos);
+
+    const std::string others = owner_ir(R"SRC(
+        module gen_owner_view_ir_others;
+        class Base { public id : int = 1; ~Base() {} }
+        consumeClass(p : Base!) {}
+        consumeInt(p : int!) {}
+        consumeArray(p : int[]!) {}
+    )SRC");
+    REQUIRE_FALSE(others.empty());
+    CHECK(others.find("__k_rtti_view_mask") == std::string::npos);
+    CHECK(others.find("__k_rtti_view_take") == std::string::npos);
+    CHECK(others.find("__k_rtti_view_run") == std::string::npos);
+}
+
+TEST_CASE("Ordinary owner release is unchanged while the projected-view table is empty",
+          "[gen][owner][view-release][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(R"SRC(
+        module gen_owner_view_empty;
+        dropped : int = 0;
+        order : int = 0;
+        struct Plain {
+            value : int;
+            Plain(v : int) : value(v) {}
+            ~Plain() { ++dropped; order = order * 10 + value; }
+        }
+        struct Trivial { value : int; Trivial(v : int) : value(v) {} }
+        class Node { public id : int; Node(v : int) : id(v) {} ~Node() { ++dropped; } }
+        consume(p : Plain!) : int { return p.value; }
+        consumeTrivial(p : Trivial!) : int { return p.value; }
+        failing(p : Plain!) : int { throw Exception(77); }
+        run() : int {
+            dropped = 0; order = 0;
+            a : Plain! = new Plain(3);
+            if (consume(a) != 3 || (Plain*)a != null || dropped != 1) return 1;
+            b : Trivial! = new Trivial(4);
+            if (consumeTrivial(b) != 4) return 2;
+            c : Node! = new Node(5);
+            delete c;
+            if (dropped != 2) return 3;
+            d : Plain! = new Plain(6);
+            caught : int = 0;
+            try { failing(d); } catch (e : Throwable&) { caught = e.getCode(); }
+            if (caught != 77 || dropped != 3 || order != 36) return 4;
+            e : Plain! = new Plain(7);
+            delete e;
+            if (dropped != 4 || order != 367) return 5;
+            {
+                f : Plain! = new Plain(8);
+            }
+            return dropped == 5 && order == 3678 ? 0 : 6;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run);
+    CHECK(run() == 0);
 }
 
 // =============================================================================

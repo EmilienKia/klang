@@ -22,12 +22,14 @@ typedef struct KPhysicalSlot {
     /* Native indices and backend lanes are deliberately separate. */
     unsigned backend_index;
     bool pad_before;
+    /* The callee destroys this by-value owner from entry, including on unwind. */
+    bool callee_owner;
 } KPhysicalSlot;
 
 struct KCallPlan {
     struct KCallPlan *next;
     char *target, *layout;
-    uint32_t revision, convention, count, backend_count;
+    uint32_t revision, convention, count, backend_count, owner_count;
     KPhysicalSlot result;
     KPhysicalSlot *slots;
     ffi_cif cif;
@@ -37,10 +39,41 @@ struct KCallPlan {
     size_t slot_bytes, slot_alignment, return_bytes, return_alignment;
 };
 
+/* Dynamic-invocation sidecar for a projected plain-struct owner. The native owner is
+   still one pointer to the projected view; the complete allocation and the actual
+   destructor travel here until the callee's release removes the record. */
+typedef struct KViewNode {
+    struct KViewNode *next;
+    void *view, *root;
+    /* Prepared actual-D1 frame (receiver = root), NULL when the complete type is free-only. */
+    KInvocationFrame *destroy;
+    const void *entry;
+    /* Nonzero once published; a serial identifies one record for ever, so a record that
+       was taken and replaced by an equal key is never mistaken for the one that was staged. */
+    uint64_t serial;
+    /* Chained projection: takes over the record keyed by the source pointer. The serial is
+       the record observed at staging; it is compared, never dereferenced. */
+    bool inherit;
+    uint64_t inherit_serial;
+    /* Resolved and consumed inside one view_commit critical section only. */
+    struct KViewNode *inherited;
+} KViewNode;
+
+typedef struct KOwnerSource {
+    void **slot;
+    void *expected;
+    uint32_t index;
+    KViewNode *node;
+} KOwnerSource;
+
 struct KInvocationFrame {
     const KCallPlan *plan;
     void *raw;
     void **argv;
+    KOwnerSource *owners;
+    uint32_t owner_registered;
+    int32_t failed_index;
+    bool committed;
     unsigned char *initialized;
     unsigned char *slots;
     void *backend_result;
@@ -49,15 +82,31 @@ struct KInvocationFrame {
     enum { FRAME_UNINITIALIZED, FRAME_CONSTRUCTED, FRAME_HANDED_OFF } state;
 };
 
+enum { VIEW_BUCKETS = 64 };
+
 static pthread_mutex_t plan_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* Guards only the record lists. It is never held while allocating, calling K, or throwing. */
+static pthread_mutex_t view_mutex = PTHREAD_MUTEX_INITIALIZER;
+static KViewNode *view_buckets[VIEW_BUCKETS];
+static uint32_t view_counts[VIEW_BUCKETS];
+static atomic_uint_fast64_t view_records;
+static uint64_t view_serial;
+/* Bit i is set while bucket i is non-empty. Native non-vtable struct owner releases load
+   it (relaxed) and consult the table only on a hit; updates happen under view_mutex. */
+_Atomic uint64_t __k_rtti_view_mask;
 /* LLVM shadows R9 when an i128 spills with only that integer register left. */
 static const uint64_t zero_lane;
 static KCallPlan *plans;
 static atomic_uint_fast64_t plan_count, live_frames;
 static _Thread_local int64_t fail_after = -1;
+static _Thread_local int swap_armed;
 
 void k_invocation_fail_allocation_after(int64_t successful_allocations) {
     fail_after = successful_allocations;
+}
+
+void k_invocation_swap_before_commit(int32_t armed) {
+    swap_armed = armed != 0;
 }
 
 static void *allocate(size_t size) {
@@ -141,7 +190,7 @@ static bool host_supported(const KInvocationNativeSignature *signature) {
 typedef struct GraphWalk {
     const KInvocationNativeValue *ancestors[MAX_GRAPH_DEPTH];
     uint32_t nodes;
-    bool incomplete;
+    bool incomplete, callee_owner;
 } GraphWalk;
 
 static bool word_is(const KInvocationText *text, uint32_t start, uint32_t end,
@@ -314,7 +363,10 @@ static int validate_value(const KInvocationNativeValue *value, GraphWalk *walk,
         }
         default: return K_INVOCATION_ABI;
     }
-    if (value->flags & (2u | 64u)) walk->incomplete = true;
+    /* Owner cleanup cannot be combined with a receiver projection of the same cell. */
+    if ((value->flags & 64u) && (value->flags & 128u)) return K_INVOCATION_METADATA;
+    if (value->flags & 2u) walk->incomplete = true;
+    if (value->flags & 64u) walk->callee_owner = true;
     return K_INVOCATION_OK;
 }
 
@@ -380,6 +432,9 @@ static int validate_signature(const KInvocationNativeSignature *signature,
             if ((value->flags & 128u) && value->kind != 3) code = K_INVOCATION_METADATA;
             if ((value->flags & 128u) && value->logical != -2 && value->logical != 0)
                 code = K_INVOCATION_METADATA;
+            /* Only a real logical argument cell can be a callee-owned owner cell. */
+            if ((value->flags & 64u) && (value->logical < 0 || (value->flags & 3u)))
+                code = K_INVOCATION_METADATA;
         }
         if (code) {
             status_set(status, code, i);
@@ -391,14 +446,18 @@ static int validate_signature(const KInvocationNativeSignature *signature,
             || signature->result_alignment != signature->result->alignment) code = K_INVOCATION_METADATA;
     } else if (!alignment_valid(signature->result_alignment)
                || signature->result_size > SIZE_MAX) code = K_INVOCATION_METADATA;
-    if (!code && (walk.incomplete || (signature->flags & 1u))) code = K_INVOCATION_INCOMPLETE_S4;
+    /* The signature summary must agree with the per-argument cleanup flags. */
+    if (!code && ((signature->flags & 1u) != 0) != walk.callee_owner)
+        code = K_INVOCATION_METADATA;
+    if (!code && walk.incomplete) code = K_INVOCATION_INCOMPLETE_S4;
     status_set(status, code, -1);
     return code;
 }
 
 static KPhysicalSlot physical(const KInvocationNativeValue *value) {
     return (KPhysicalSlot){value->kind, value->bits, value->flags & 12u,
-                          value->size, value->alignment, 0, 0, false};
+                          value->size, value->alignment, 0, 0, false,
+                          (value->flags & 64u) != 0};
 }
 
 static ffi_type *ffi_value(KCallPlan *plan, const KPhysicalSlot *value) {
@@ -416,7 +475,8 @@ static ffi_type *ffi_value(KCallPlan *plan, const KPhysicalSlot *value) {
 
 static bool slot_equal(const KPhysicalSlot *a, const KPhysicalSlot *b) {
     return a->kind == b->kind && a->bits == b->bits && a->extension == b->extension
-        && a->size == b->size && a->alignment == b->alignment;
+        && a->size == b->size && a->alignment == b->alignment
+        && a->callee_owner == b->callee_owner;
 }
 
 static bool plan_equal(const KCallPlan *a, const KCallPlan *b) {
@@ -491,6 +551,7 @@ const KCallPlan *k_invocation_prepare_native(const KInvocationNativeSignature *s
         }
         slot.backend_index = backend++;
         candidate->slots[i] = slot;
+        if (slot.callee_owner) ++candidate->owner_count;
         candidate->backend_types[slot.backend_index] = ffi_value(candidate, &slot);
         if (slot.kind == 1 || slot.kind == 3) gpr += wide ? 2 : 1;
         if (gpr > 6) gpr = 6;
@@ -524,6 +585,50 @@ allocation_failure:
     return NULL;
 }
 
+static unsigned view_bucket(const void *view) {
+    return (unsigned)(((uintptr_t)view >> 4) & (VIEW_BUCKETS - 1));
+}
+
+/* Caller holds view_mutex. */
+static KViewNode *view_find(const void *view) {
+    for (KViewNode *node = view_buckets[view_bucket(view)]; node; node = node->next)
+        if (node->view == view) return node;
+    return NULL;
+}
+
+/* Caller holds view_mutex. The bucket bit is raised before it is ever lowered. */
+static void view_insert(KViewNode *node) {
+    unsigned bucket = view_bucket(node->view);
+    node->serial = ++view_serial;
+    node->next = view_buckets[bucket];
+    view_buckets[bucket] = node;
+    if (view_counts[bucket]++ == 0)
+        atomic_fetch_or_explicit(&__k_rtti_view_mask, UINT64_C(1) << bucket,
+                                 memory_order_seq_cst);
+    atomic_fetch_add_explicit(&view_records, 1, memory_order_relaxed);
+}
+
+/* Caller holds view_mutex. Unlinks by identity: a chained record briefly shares its key. */
+static void view_remove(KViewNode *target) {
+    unsigned bucket = view_bucket(target->view);
+    KViewNode **link = &view_buckets[bucket];
+    while (*link && *link != target) link = &(*link)->next;
+    if (!*link) return;
+    *link = target->next;
+    target->next = NULL;
+    if (--view_counts[bucket] == 0)
+        atomic_fetch_and_explicit(&__k_rtti_view_mask, ~(UINT64_C(1) << bucket),
+                                  memory_order_seq_cst);
+    atomic_fetch_sub_explicit(&view_records, 1, memory_order_relaxed);
+}
+
+/* Never frees the root: the complete allocation belongs to the owner, not the sidecar. */
+static void view_discard(KViewNode *node) {
+    if (!node) return;
+    k_invocation_frame_release(node->destroy);
+    free(node);
+}
+
 static unsigned char *align_address(unsigned char *address, size_t alignment) {
     uintptr_t value = (uintptr_t)address;
     return (unsigned char *)((value + alignment - 1) & ~(uintptr_t)(alignment - 1));
@@ -536,9 +641,11 @@ KInvocationFrame *k_invocation_frame_create(const KCallPlan *plan, void *destina
     if (!plan || size > SIZE_MAX || !alignment_valid(alignment)
         || size < plan->result.size || alignment < plan->result.alignment
         || (destination && ((uintptr_t)destination & (alignment - 1)))) return NULL;
-    size_t bytes = 0, argv_size;
+    size_t bytes = 0, argv_size, owners_size;
     if (!multiply(plan->backend_count, sizeof(void *), &argv_size)
-        || !add(argv_size, plan->count, &bytes)
+        || !multiply(plan->owner_count, sizeof(KOwnerSource), &owners_size)
+        || !add(argv_size, owners_size, &bytes)
+        || !add(bytes, plan->count, &bytes)
         || !add(bytes, plan->slot_alignment - 1, &bytes)
         || !add(bytes, plan->slot_bytes, &bytes)
         || !add(bytes, plan->return_alignment - 1, &bytes)
@@ -561,7 +668,10 @@ KInvocationFrame *k_invocation_frame_create(const KCallPlan *plan, void *destina
     }
     frame->plan = plan;
     frame->argv = frame->raw;
-    frame->initialized = (unsigned char *)frame->raw + argv_size;
+    /* Registration slots are sized with the plan so staging never allocates. */
+    frame->owners = (KOwnerSource *)((unsigned char *)frame->raw + argv_size);
+    frame->failed_index = -1;
+    frame->initialized = (unsigned char *)frame->raw + argv_size + owners_size;
     frame->slots = align_address(frame->initialized + plan->count, plan->slot_alignment);
     frame->backend_result = align_address(frame->slots + plan->slot_bytes, plan->return_alignment);
     frame->result = destination ? destination
@@ -580,7 +690,8 @@ KInvocationFrame *k_invocation_frame_create(const KCallPlan *plan, void *destina
 int32_t k_invocation_frame_write(KInvocationFrame *frame, uint32_t index,
                                  const void *bytes, uint64_t count) {
     if (!frame || frame->state != FRAME_UNINITIALIZED || index >= frame->plan->count
-        || !bytes || count != frame->plan->slots[index].size) return K_INVOCATION_FRAME;
+        || !bytes || count != frame->plan->slots[index].size
+        || frame->plan->slots[index].callee_owner) return K_INVOCATION_FRAME;
     memcpy(frame->argv[frame->plan->slots[index].backend_index], bytes, count);
     frame->initialized[index] = 1;
     return K_INVOCATION_OK;
@@ -593,10 +704,174 @@ int32_t k_invocation_frame_write_pointer(KInvocationFrame *frame, uint32_t index
     return k_invocation_frame_write(frame, index, &pointer, sizeof(pointer));
 }
 
+static bool owner_stageable(const KInvocationFrame *frame, uint32_t index, void **slot) {
+    if (!frame || frame->state != FRAME_UNINITIALIZED || frame->committed
+        || index >= frame->plan->count || !frame->plan->slots[index].callee_owner
+        || frame->initialized[index] || !slot
+        || frame->owner_registered >= frame->plan->owner_count) return false;
+    for (uint32_t i = 0; i < frame->owner_registered; ++i)
+        if (frame->owners[i].slot == slot) return false;
+    return true;
+}
+
+static void owner_register(KInvocationFrame *frame, uint32_t index, void **slot,
+                           void *expected, const void *pointer, KViewNode *node) {
+    memcpy(frame->argv[frame->plan->slots[index].backend_index], &pointer, sizeof(pointer));
+    frame->initialized[index] = 1;
+    frame->owners[frame->owner_registered++] = (KOwnerSource){slot, expected, index, node};
+}
+
+/* Stages a by-value owner: only the frame is written, the source slot is untouched. */
+int32_t k_invocation_frame_write_owner(KInvocationFrame *frame, uint32_t index,
+                                       void **slot, void *expected, const void *pointer) {
+    if (!owner_stageable(frame, index, slot)) return K_INVOCATION_FRAME;
+    owner_register(frame, index, slot, expected, pointer, NULL);
+    return K_INVOCATION_OK;
+}
+
+/* A destroy frame is adoptable only when it is fully prepared and unused. */
+static bool destroy_frame_ready(const KInvocationFrame *frame, const KInvocationFrame *owner) {
+    if (!frame || frame == owner || frame->state != FRAME_UNINITIALIZED || frame->committed
+        || frame->plan->owner_count || !frame->plan->count) return false;
+    for (uint32_t i = 0; i < frame->plan->count; ++i)
+        if (!frame->initialized[i]) return false;
+    return true;
+}
+
+/* Stages a projected plain-struct owner and its dynamic-only release record. Nothing is
+   published: the record is armed by execute after every source is verified. All fallible
+   work (allocation, collision and chain checks) happens here, and on any failure the
+   caller keeps ownership of `destroy`. */
+int32_t k_invocation_frame_write_owner_view(KInvocationFrame *frame, uint32_t index,
+                                            void **slot, void *expected, const void *view,
+                                            KInvocationFrame *destroy, const void *entry,
+                                            int32_t inherit) {
+    if (!owner_stageable(frame, index, slot) || !expected || !view) return K_INVOCATION_FRAME;
+    if (inherit ? (destroy || entry)
+                : (!destroy != !entry || (destroy && !destroy_frame_ready(destroy, frame))))
+        return K_INVOCATION_FRAME;
+    for (uint32_t i = 0; i < frame->owner_registered; ++i)
+        if (frame->owners[i].node && frame->owners[i].node->view == view) return K_INVOCATION_FRAME;
+    KViewNode *node = allocate(sizeof(*node));
+    if (!node) return K_INVOCATION_ALLOCATION;
+    node->view = (void *)view;
+    node->root = expected;
+    node->destroy = destroy;
+    node->entry = entry;
+    node->inherit = inherit != 0;
+    pthread_mutex_lock(&view_mutex);
+    KViewNode *known = view_find(expected), *clash = view_find(view);
+    if (known) node->inherit_serial = known->serial;
+    pthread_mutex_unlock(&view_mutex);
+    /* An early diagnostic only: view_commit re-validates everything under the lock. A
+       source that is itself a registered view must chain; any other record at the target
+       address would be released by the wrong owner. */
+    if ((inherit != 0) != (known != NULL) || (clash && clash != known)) {
+        free(node);
+        return K_INVOCATION_FRAME;
+    }
+    owner_register(frame, index, slot, expected, view, node);
+    return K_INVOCATION_OK;
+}
+
+/* Validates and arms every staged record of one frame in a single critical section.
+   Nothing is published unless every record is still consistent with the table: a chained
+   record whose source record is gone or was replaced, a record that appeared for a
+   non-chained source, or any key collision refuses the whole call with the table untouched
+   (the staged nodes stay in the frame and are discarded with it). Once validated, linking
+   and rekeying cannot fail, and the bucket bit of a rekeyed key never drops in between.
+   Old records are only reached under the lock and freed before it is released. */
+static int32_t view_commit(KInvocationFrame *frame) {
+    KOwnerSource *rows = frame->owners;
+    uint32_t count = frame->owner_registered;
+    bool any = false;
+    for (uint32_t i = 0; i < count; ++i) any |= rows[i].node != NULL;
+    if (!any) return K_INVOCATION_OK;
+    int32_t status = K_INVOCATION_OK;
+    uint32_t failed = 0;
+    pthread_mutex_lock(&view_mutex);
+    for (uint32_t i = 0; i < count && status == K_INVOCATION_OK; ++i) {
+        KViewNode *node = rows[i].node;
+        if (!node) continue;
+        KViewNode *known = view_find(rows[i].expected), *clash = view_find(node->view);
+        node->inherited = NULL;
+        if (node->inherit) {
+            if (!known || known->serial != node->inherit_serial) status = K_INVOCATION_SOURCE_CHANGED;
+            else node->inherited = known;
+        } else if (known) {
+            status = K_INVOCATION_SOURCE_CHANGED;
+        }
+        if (status == K_INVOCATION_OK && clash && clash != node->inherited)
+            status = K_INVOCATION_FRAME;
+        for (uint32_t j = 0; j < i && status == K_INVOCATION_OK; ++j) {
+            const KViewNode *other = rows[j].node;
+            if (other && (other->view == node->view || other->view == rows[i].expected
+                          || node->view == rows[j].expected
+                          || rows[j].expected == rows[i].expected))
+                status = K_INVOCATION_FRAME;
+        }
+        failed = rows[i].index;
+    }
+    if (status == K_INVOCATION_OK) {
+        for (uint32_t i = 0; i < count; ++i) {
+            KViewNode *node = rows[i].node, *old;
+            if (!node) continue;
+            if ((old = node->inherited)) {
+                node->root = old->root;
+                node->destroy = old->destroy;
+                node->entry = old->entry;
+                old->destroy = NULL;
+            }
+            view_insert(node);
+            if (old) {
+                view_remove(old);
+                free(old);
+            }
+            node->inherited = NULL;
+            rows[i].node = NULL;
+        }
+    }
+    pthread_mutex_unlock(&view_mutex);
+    if (status != K_INVOCATION_OK) frame->failed_index = (int32_t)failed;
+    return status;
+}
+
+int32_t k_invocation_frame_failed_index(const KInvocationFrame *frame) {
+    return frame ? frame->failed_index : -1;
+}
+
 int32_t k_invocation_frame_execute(KInvocationFrame *frame, const void *entry) {
-    if (!frame || !entry || frame->state != FRAME_UNINITIALIZED) return K_INVOCATION_FRAME;
+    if (!frame || !entry || frame->state != FRAME_UNINITIALIZED || frame->committed)
+        return K_INVOCATION_FRAME;
     for (uint32_t i = 0; i < frame->plan->count; ++i)
         if (!frame->initialized[i]) return K_INVOCATION_FRAME;
+    /* Every owner cell is initialized only through write_owner, so these must agree. */
+    if (frame->owner_registered != frame->plan->owner_count) return K_INVOCATION_FRAME;
+    if (frame->owner_registered) {
+        if (swap_armed) {
+            swap_armed = 0;
+            if (frame->owner_registered >= 2) {
+                void **first = frame->owners[0].slot, **second = frame->owners[1].slot;
+                void *swapped = *first;
+                *first = *second;
+                *second = swapped;
+            }
+        }
+        /* Verify every staged source first so a refusal consumes nothing. */
+        for (uint32_t i = 0; i < frame->owner_registered; ++i) {
+            if (*frame->owners[i].slot != frame->owners[i].expected) {
+                frame->failed_index = (int32_t)frame->owners[i].index;
+                return K_INVOCATION_SOURCE_CHANGED;
+            }
+        }
+        /* Commit: records are validated and published together before any slot is cleared,
+           and stay until a native release takes them. A refusal leaves every slot and the
+           table untouched. Nothing fallible lies between the first slot clear and entry. */
+        int32_t armed = view_commit(frame);
+        if (armed != K_INVOCATION_OK) return armed;
+        for (uint32_t i = 0; i < frame->owner_registered; ++i) *frame->owners[i].slot = NULL;
+        frame->committed = true;
+    }
     /* No mutex, catch, TLS dispatch mutation, or success-shaped fallback here. */
     k_ffi_call_prepared((ffi_cif *)&frame->plan->cif, entry,
                        frame->plan->result.kind ? frame->backend_result : NULL, frame->argv);
@@ -627,6 +902,8 @@ int32_t k_invocation_frame_begin_disposal(KInvocationFrame *frame) {
 void k_invocation_frame_release(KInvocationFrame *frame) {
     if (!frame) return;
     frame->state = FRAME_HANDED_OFF;
+    /* Unarmed records of a refused or failed call; armed ones belong to the table. */
+    for (uint32_t i = 0; i < frame->owner_registered; ++i) view_discard(frame->owners[i].node);
     free(frame->raw);
     free(frame);
     atomic_fetch_sub_explicit(&live_frames, 1, memory_order_relaxed);
@@ -638,6 +915,52 @@ uint64_t k_invocation_plan_count(void) {
 
 uint64_t k_invocation_live_frames(void) {
     return atomic_load_explicit(&live_frames, memory_order_relaxed);
+}
+
+uint64_t k_invocation_view_records(void) {
+    return atomic_load_explicit(&view_records, memory_order_relaxed);
+}
+
+uint64_t k_invocation_view_mask(void) {
+    return atomic_load_explicit(&__k_rtti_view_mask, memory_order_relaxed);
+}
+
+/* Native release hooks. take never allocates; run may throw the actual D1 exception;
+   finish never throws. The generated helper runs finish on both exits. */
+void *__k_rtti_view_take(void *view) {
+    pthread_mutex_lock(&view_mutex);
+    KViewNode *node = view_find(view);
+    if (node) view_remove(node);
+    pthread_mutex_unlock(&view_mutex);
+    return node;
+}
+
+void __k_rtti_view_run(void *record) {
+    KViewNode *node = record;
+    /* The frame was verified at staging, so only the callee itself can leave it by
+       throwing. Any other status is a broken invariant: never free without destruction. */
+    if (node->destroy && k_invocation_frame_execute(node->destroy, node->entry) != K_INVOCATION_OK)
+        abort();
+}
+
+void __k_rtti_view_finish(void *record) {
+    KViewNode *node = record;
+    free(node->root);
+    view_discard(node);
+}
+
+int32_t __k_invocation_view_known(const void *view) {
+    pthread_mutex_lock(&view_mutex);
+    bool known = view_find(view) != NULL;
+    pthread_mutex_unlock(&view_mutex);
+    return known;
+}
+
+int32_t __k_invocation_owner_view(KInvocationFrame *frame, uint32_t index, void **slot,
+                                  void *expected, const void *view, KInvocationFrame *destroy,
+                                  const void *entry, int32_t inherit) {
+    return k_invocation_frame_write_owner_view(frame, index, slot, expected, view, destroy,
+                                               entry, inherit);
 }
 
 /* Primitive-only K bridges keep status writes independent of C struct passing. */
@@ -665,6 +988,15 @@ int32_t __k_invocation_write(KInvocationFrame *frame, uint32_t index,
 
 int32_t __k_invocation_pointer(KInvocationFrame *frame, uint32_t index, const void *pointer) {
     return k_invocation_frame_write_pointer(frame, index, pointer);
+}
+
+int32_t __k_invocation_owner(KInvocationFrame *frame, uint32_t index, void **slot,
+                             void *expected, const void *pointer) {
+    return k_invocation_frame_write_owner(frame, index, slot, expected, pointer);
+}
+
+int32_t __k_invocation_failed_index(KInvocationFrame *frame) {
+    return k_invocation_frame_failed_index(frame);
 }
 
 int32_t __k_invocation_execute(KInvocationFrame *frame, const void *entry) {

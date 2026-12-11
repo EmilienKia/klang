@@ -77,6 +77,15 @@ namespace rtti {
                                                  bytes : const byte*, size : unsigned long) : int;
     @ffi::Extern("C") private __k_invocation_pointer(frame : byte*, index : unsigned int,
                                                    pointer : const byte*) : int;
+    @ffi::Extern("C") private __k_invocation_owner(frame : byte*, index : unsigned int,
+                                                 slot : byte*, expected : byte*,
+                                                 pointer : const byte*) : int;
+    @ffi::Extern("C") private __k_invocation_owner_view(frame : byte*, index : unsigned int,
+                                                      slot : byte*, expected : byte*,
+                                                      view : const byte*, destroy : byte*,
+                                                      entry : const byte*, inherit : int) : int;
+    @ffi::Extern("C") private __k_invocation_view_known(view : const byte*) : int;
+    @ffi::Extern("C") private __k_invocation_failed_index(frame : byte*) : int;
     @ffi::Extern("C") private __k_invocation_execute(frame : byte*, entry : const byte*) : int;
     @ffi::Extern("C") private __k_invocation_result(frame : byte*) : byte*;
     @ffi::Extern("C") private __k_invocation_begin_disposal(frame : byte*) : int;
@@ -109,7 +118,16 @@ namespace rtti {
     private struct InvocationBinding {
         public address : byte* = null;
         public snapshot : byte* = null;
+        public owner : byte* = null;
+        /* Set when the owner is projected to a plain-struct base and needs a release record. */
+        public view : const Type? = null;
         public pointer : bool = false;
+
+        public InvocationBinding() {}
+        public InvocationBinding(addressValue : byte*, snapshotValue : byte*, ownerValue : byte*,
+                                 pointerValue : bool, viewValue : const Type?)
+            : address(addressValue), snapshot(snapshotValue), owner(ownerValue),
+              view(viewValue), pointer(pointerValue) {}
     }
 
     /* Selecting a body replaces this snapshot, not its immutable descriptor bindings. */
@@ -396,6 +414,9 @@ namespace rtti {
             if (code == 3)
                 return InvocationValidation(InvocationReason::UNSUPPORTED_NATIVE_ABI,
                     InvocationDetail::INCOMPLETE_S4_DIRECT_RESULT, index);
+            if (code == 6)
+                return InvocationValidation(InvocationReason::SOURCE_CHANGED,
+                    InvocationDetail::SOURCE_BINDING, index);
             return InvocationValidation(InvocationReason::INVALID_METADATA,
                 InvocationDetail::MALFORMED_MAPPING, index);
         }
@@ -415,19 +436,28 @@ namespace rtti {
             if (representation == null)
                 return InvocationValidation(InvocationReason::INVALID_METADATA, InvocationDetail::UNRESOLVED, index);
             if (representation->getKind() == TypeKind::OWNER) {
-                if (!argument.canTakeOwner())
+                /* Taking needs the original owner slot, never a value copy of it. */
+                if (!argument.canTakeOwner() || !argument._indirect)
                     return InvocationValidation(InvocationReason::OWNER_TAKE_FORBIDDEN,
                         InvocationDetail::CAPABILITY, index);
-                if (!_same(actual, destination))
+                actualOwner : const Type? = _representation(actual);
+                if (actualOwner == null || actualOwner->getKind() != TypeKind::OWNER)
                     return InvocationValidation(InvocationReason::TYPE_MISMATCH, InvocationDetail::NONE, index);
-                return InvocationValidation(InvocationReason::UNSUPPORTED_NATIVE_ABI,
-                    InvocationDetail::INCOMPLETE_S4_OWNER, index);
-            }
-            if (representation->getKind() == TypeKind::DRAIN) {
+                /* Array owners transport the same single owner pointer (to the array header). Their
+                   size/element conversions are later work, so only the exact array type binds. */
+                if ((_array(_unqualified(representation->getElement()))
+                    || _array(_unqualified(actualOwner->getElement())))
+                    && !_same(_unqualified(representation->getElement()),
+                              _unqualified(actualOwner->getElement())))
+                    return InvocationValidation(InvocationReason::TYPE_MISMATCH,
+                        InvocationDetail::INCOMPLETE_S4_CONVERSION, index);
+            } else if (representation->getKind() == TypeKind::DRAIN) {
+                /* A drain is a permission, never an implicit ownership transfer. */
                 if (!argument.canDrain())
                     return InvocationValidation(InvocationReason::DRAIN_FORBIDDEN, InvocationDetail::CAPABILITY, index);
-                return InvocationValidation(InvocationReason::UNSUPPORTED_NATIVE_ABI,
-                    InvocationDetail::INCOMPLETE_S4_DRAIN, index);
+                actualDrain : const Type? = _representation(actual);
+                if (actualDrain == null || actualDrain->getKind() != TypeKind::DRAIN)
+                    return InvocationValidation(InvocationReason::TYPE_MISMATCH, InvocationDetail::NONE, index);
             }
             if (!_addresser(representation)) {
                 if (_aggregate(representation))
@@ -461,7 +491,8 @@ namespace rtti {
             binding.snapshot = address;
             binding.pointer = true;
             if (address == null && (representation->getKind() == TypeKind::REFERENCE
-                || representation->getKind() == TypeKind::LINK))
+                || representation->getKind() == TypeKind::LINK
+                || representation->getKind() == TypeKind::DRAIN))
                 return InvocationValidation(InvocationReason::NULL_NOT_ALLOWED, InvocationDetail::NONE, index);
             if (!_compatibleReferent(sourceReferent, targetReferent)) {
                 if (!_aggregate(_unqualified(sourceReferent))
@@ -479,7 +510,32 @@ namespace rtti {
                 }
             }
             binding.address = address;
+            if (representation->getKind() == TypeKind::OWNER) {
+                binding.owner = argument._slot;
+                /* A plain struct has no virtual destructor, so the callee's native release
+                   would free and destroy through the projected base. A record keeps the
+                   actual complete object for that release (dynamic invocation only). */
+                actualSource : const Type? = _unqualified(sourceReferent);
+                actualTarget : const Type? = _unqualified(targetReferent);
+                if (address != null && actualSource != null && actualTarget != null
+                    && actualTarget->getKind() == TypeKind::STRUCT
+                    && !_same(actualSource, actualTarget)) {
+                    /* The language forbids class <-> struct inheritance (error 0x0605, classes.md
+                       "Enforcement rules"), so only a struct source can project to a struct
+                       target. Forged or imported metadata claiming otherwise fails closed
+                       instead of releasing through a wrong static destructor. */
+                    if (actualSource->getKind() != TypeKind::STRUCT)
+                        return InvocationValidation(InvocationReason::UNSUPPORTED_NATIVE_ABI,
+                            InvocationDetail::INCOMPLETE_S4_OWNER, index);
+                    binding = InvocationBinding(binding.address, binding.snapshot, binding.owner,
+                                                binding.pointer, actualSource);
+                }
+            }
             return InvocationValidation();
+        }
+        private static _array(t : const Type?) : bool {
+            if (t == null) return false;
+            return t->getKind() == TypeKind::ARRAY || t->getKind() == TypeKind::SIZED_ARRAY;
         }
         private static _destructor(value : const Type?) : const Lifecycle? {
             lifecycle : const Lifecycle?[]? = value->getLifecycle();
@@ -518,6 +574,48 @@ namespace rtti {
             if (kind != NativeKind::VOID && kind != NativeKind::POINTER) return null;
             return body;
         }
+        /* The complete type of a projected plain-struct owner must be releasable by its actual D1. */
+        private static _viewDisposal(source : const Type?, index : int) : InvocationValidation {
+            if (source == null || (!source->hasTrivialAggregateDestruction()
+                                   && _destroyer(source) == null))
+                return InvocationValidation(InvocationReason::UNSUPPORTED_NATIVE_ABI,
+                    InvocationDetail::INCOMPLETE_S4_OWNER, index);
+            return InvocationValidation();
+        }
+        /* Stages one projected owner. Every fallible resource is prepared before the
+           record is adopted; the table owns it afterwards, never this frame. */
+        private static _stageView(frame : byte*, index : unsigned int, logical : int,
+                                  binding : InvocationBinding&) : int {
+            holder : InvocationFrameGuard;
+            entry : const byte* = null;
+            inherit : int = __k_invocation_view_known(binding.snapshot);
+            if (inherit == 0 && !binding.view->hasTrivialAggregateDestruction()) {
+                destroy : const Signature? = _destroyer(binding.view);
+                if (destroy == null)
+                    throw InvocationError(_viewDisposal(null, logical));
+                native : const NativeSignature? = destroy->getNative();
+                size : unsigned long = native->getResultSize();
+                alignment : unsigned long = native->getResultAlignment();
+                if (native->getResult()->getSize() > size) size = native->getResult()->getSize();
+                if (native->getResult()->getAlignment() > alignment)
+                    alignment = native->getResult()->getAlignment();
+                if (alignment == 0uL) alignment = 1uL;
+                code : int = 0;
+                index2 : int = -1;
+                plan : const byte* = __k_invocation_prepare(native, &code, &index2);
+                if (code != 0 || plan == null) throw InvocationError(_nativeFailure(code, logical));
+                holder.frame = __k_invocation_frame(plan, null, size, alignment, &code);
+                if (code != 0 || holder.frame == null)
+                    throw InvocationError(_nativeFailure(code, logical));
+                code = __k_invocation_pointer(holder.frame, 0u, binding.snapshot);
+                if (code != 0) throw InvocationError(_nativeFailure(code, logical));
+                entry = destroy->getEntry();
+            }
+            status : int = __k_invocation_owner_view(frame, index, binding.owner, binding.snapshot,
+                                                     binding.address, holder.frame, entry, inherit);
+            if (status == 0) holder.frame = null;
+            return status;
+        }
         private static _disposal(result : const Type?) : const Signature? {
             value : const Type? = _representation(result);
             if (value == null || value->getKind() != TypeKind::STRUCT
@@ -539,8 +637,10 @@ namespace rtti {
             kind : TypeKind = value->getKind();
             detail : InvocationDetail = InvocationDetail::NONE;
             sret : bool = _aggregate(value) && kind != TypeKind::CALLABLE;
-            if (kind == TypeKind::OWNER || kind == TypeKind::DRAIN)
+            if (kind == TypeKind::OWNER)
                 detail = InvocationDetail::INCOMPLETE_S4_OWNER;
+            else if (kind == TypeKind::DRAIN)
+                detail = InvocationDetail::INCOMPLETE_S4_DRAIN;
             else if (kind == TypeKind::ARRAY || kind == TypeKind::SIZED_ARRAY)
                 detail = InvocationDetail::INCOMPLETE_S4_ARRAY_RESULT;
             else if (kind == TypeKind::MEMBER_CALLABLE
@@ -652,18 +752,24 @@ namespace rtti {
                         InvocationDetail::MALFORMED_MAPPING, (int) i);
                 binding : InvocationBinding;
                 report : InvocationValidation = _binding(arguments[i], types[i], (int) i, binding);
+                /* A source that already carries a release record inherits it. */
+                if (report.isValid() && binding.view != null
+                    && __k_invocation_view_known(binding.snapshot) == 0)
+                    report = _viewDisposal(binding.view, (int) i);
                 if (!report.isValid()) {
                     if (report.getReason() != InvocationReason::UNSUPPORTED_NATIVE_ABI) return report;
                     if (phase.isValid()) phase = report;
                 }
                 formal : const Type? = _representation(types[i]);
-                if (formal != null && (formal->getKind() == TypeKind::OWNER
-                    || formal->getKind() == TypeKind::DRAIN)) {
+                if (formal != null && formal->getKind() == TypeKind::OWNER) {
                     j : unsigned int = 0u;
                     while (j < i) {
                         previous : const Type? = _representation(types[j]);
-                        if (previous != null && (previous->getKind() == TypeKind::OWNER
-                            || previous->getKind() == TypeKind::DRAIN)
+                        /* Only owner takes are exclusive. A drain is a plain address plus a permission
+                           (ordinary `f(#x, #x)` is legal), and an owner slot may be the first field
+                           of a drained object without sharing a source slot. */
+                        if (previous != null && previous->getKind() == TypeKind::OWNER
+                            && arguments[j]._indirect == arguments[i]._indirect
                             && arguments[j]._slot == arguments[i]._slot)
                             return InvocationValidation(InvocationReason::DUPLICATE_CONSUMPTION,
                                 InvocationDetail::SOURCE_BINDING, (int) i);
@@ -792,6 +898,16 @@ namespace rtti {
                         return InvocationValidation(InvocationReason::INVALID_METADATA, InvocationDetail::MALFORMED_MAPPING, logical);
                     if (!_nativeMatches(value, value->getType()))
                         return InvocationValidation(InvocationReason::INVALID_METADATA, InvocationDetail::MALFORMED_MAPPING, logical);
+                    nativeFormal : const Type? = _representation(types[(unsigned int) logical]);
+                    ownerFormal : bool = nativeFormal != null && nativeFormal->getKind() == TypeKind::OWNER;
+                    calleeOwned : bool = (value->getFlags() & 64u) != 0u;
+                    /* Only a producer-declared callee-cleanup cell may carry a moved owner. */
+                    if (ownerFormal && (!calleeOwned || value->requiresReceiverProjection()))
+                        return InvocationValidation(InvocationReason::UNSUPPORTED_NATIVE_ABI,
+                            InvocationDetail::INCOMPLETE_S4_OWNER, logical);
+                    if (!ownerFormal && calleeOwned)
+                        return InvocationValidation(InvocationReason::INVALID_METADATA,
+                            InvocationDetail::MALFORMED_MAPPING, logical);
                     if (value->requiresReceiverProjection()) {
                         if (logical != 0)
                             return InvocationValidation(InvocationReason::INVALID_METADATA,
@@ -904,7 +1020,12 @@ namespace rtti {
                     else
                         report = _binding(arguments[ordinal], types[ordinal], logical, bindings[i]);
                     if (!report.isValid()) throw InvocationError(report);
-                    if (bindings[i].pointer)
+                    if (bindings[i].owner != null && bindings[i].view != null)
+                        code = _stageView(guard.frame, i, logical, bindings[i]);
+                    else if (bindings[i].owner != null)
+                        code = __k_invocation_owner(guard.frame, i, bindings[i].owner,
+                                                    bindings[i].snapshot, bindings[i].address);
+                    else if (bindings[i].pointer)
                         code = __k_invocation_pointer(guard.frame, i, bindings[i].address);
                     else
                         code = __k_invocation_write(guard.frame, i, bindings[i].address, value->getSize());
@@ -924,7 +1045,15 @@ namespace rtti {
                         InvocationDetail::SOURCE_BINDING, logical));
                 ++i;
             }
+            /* Owner slots are verified and cleared inside the native commit, right before entry. */
             code = __k_invocation_execute(guard.frame, state.body->getEntry());
+            /* 6: a source slot or release record changed; 5: a release-record key collision. */
+            if (code == 6 || (code == 5 && __k_invocation_failed_index(guard.frame) >= 0)) {
+                failed : int = __k_invocation_failed_index(guard.frame);
+                if (failed >= 0 && (unsigned int) failed < count)
+                    failed = values[(unsigned int) failed]->getLogicalIndex();
+                throw InvocationError(_nativeFailure(code, failed));
+            }
             if (code != 0) throw InvocationError(_nativeFailure(code, -1));
             resultAddress : byte* = __k_invocation_result(guard.frame);
             if (!_same(_unqualified(state.body->getReturnType()), _unqualified(state.result))) {

@@ -2799,6 +2799,15 @@ llvm::Function* implementation_generator::get_or_create_tls_init_function(global
         _builder->CreateCondBr(is_nonnull, t_destroy, t_done);
 
         _builder->SetInsertPoint(t_destroy);
+        // A dynamically projected plain-struct owner releases through its record. The thunk
+        // runs at thread exit with no landing pad, so a throwing D1 ends the thread like the
+        // static path does.
+        llvm::BasicBlock* t_released = nullptr;
+        if (inner_st && inner_st->get_struct() && !inner_st->get_struct()->has_vtable()
+            && !inner_st->get_union()) {
+            t_released = llvm::BasicBlock::Create(**_context, "view_released", thunk_fn);
+            emit_owner_view_release_guard(_builder.get(), get_module(), raw_ptr, t_released);
+        }
         if (inner_dtor) {
             auto dtor_it = _context->_functions.find(inner_dtor->shared_as<function>());
             if (dtor_it != _context->_functions.end()) {
@@ -2813,6 +2822,12 @@ llvm::Function* implementation_generator::get_or_create_tls_init_function(global
         _builder->CreateCall(free_fn_ty, free_fn, {raw_ptr});
         _builder->CreateStore(llvm::ConstantPointerNull::get(ptr_ty), slot_arg);
         _builder->CreateBr(t_done);
+
+        if (t_released) {
+            _builder->SetInsertPoint(t_released);
+            _builder->CreateStore(llvm::ConstantPointerNull::get(ptr_ty), slot_arg);
+            _builder->CreateBr(t_done);
+        }
 
         _builder->SetInsertPoint(t_done);
         _builder->CreateRetVoid();

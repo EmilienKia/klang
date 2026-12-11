@@ -1203,7 +1203,10 @@ Physical flags describe `sret` (1), `byval` (2), sign extension (4), zero
 extension (8), `inreg` (16), `noalias` (32), and transferred-owner callee
 cleanup (64), plus validated receiver projection (128). Native-signature flags describe callee owner cleanup (1),
 caller result cleanup (2), an unverified imported declaration (4), and native
-variadic status (8, also exposed by `isVariadic()`).
+variadic status (8, also exposed by `isVariadic()`). The native engine requires
+signature flag 1 exactly when some native argument carries physical flag 64 (never
+together with 128); any mismatch is invalid metadata, and flag 64 on a non-pointer
+cell is rejected.
 Cleanup metadata does not grant access to private or deleted operations.
 
 ### 17.4. Eligibility and unsupported shapes
@@ -1402,6 +1405,98 @@ a supported non-owning formal without clearing its original slot.
 Reference/view-to-link/pointer conversions outside this slice are explicitly
 incomplete, not guessed from their common pointer representation.
 
+Owner (`T!`) and drain (`T#`) formals bind the capabilities of an explicit
+source holder:
+
+- An owner formal requires an owner source with take permission (`capture`
+  of an owner lvalue, not `borrow`), the exact or an accessible-base referent,
+  and no const-removal. A null owner is a valid source. The callee owns
+  cleanup from entry, including when the target throws.
+- A drain formal requires a drain source (`capture(#x)` or a drain variable).
+  Drain is permission to steal resources of the referenced object; it is never
+  an implicit owner transfer, and the object stays in place and live.
+- An owner of an array (`T[]!`, `T[N]!`) is one pointer to the array header,
+  exactly like any other owner pointer, and binds through the same path when the
+  actual and formal array types are exactly equal (element, qualification and
+  extent). Owner conversions between array shapes, generic erasure and
+  sized-to-unsized widening are later finite conversions and report
+  `TYPE_MISMATCH` with `INCOMPLETE_S4_CONVERSION`. Per-element destruction of the
+  array is the callee's ordinary cleanup, not the reflection layer's.
+- Drain permission is not consumption: the same object may be drained through
+  several formals of one call (`f(#x, #x)` is legal ordinary K) and is bound
+  identically. Only two owner bindings of the same slot conflict.
+- A formal is accepted as a consuming owner only when the producer marks it as
+  cleaned by the callee (native argument flag 64, signature flag 1), which is the
+  case for `T!`, `const T!` (an owner of a const referent), and typedef-owner
+  formals, including a const-qualified typedef name. Owner and drain *results*
+  remain deferred.
+- An owner of an accessible class or interface base subobject, including one at a
+  non-zero offset, binds the projected pointer as ordinary owner initialization
+  does. The callee's virtual destructor identifies the complete object so its
+  allocation is destroyed and freed once.
+- An owner of a plain (non-vtable) struct base projection, such as a secondary
+  base at a non-zero offset or a differently-typed base at offset zero, has no
+  virtual destructor to find the complete object, and the callee releases through
+  the formal's static type. Dynamic invocation therefore keeps a **release
+  record** for the projected pointer that the callee's owner release consults; see
+  "Projected struct owner release".
+
+Owner binding is staged, then committed. Every fallible step (capability, type,
+const, null, duplicate-consumption, native-mapping, plan, frame allocation and
+per-source re-validation) runs first, and the only mutation of a source slot is a
+single commit performed immediately before the native entry call: all staged
+slots are verified to still hold the staged pointer, then cleared, with no
+fallible work in between. If a source changed, `SOURCE_CHANGED` is reported
+with the argument index and no slot is cleared. The reflection frame never owns
+the transferred object, so releasing it cannot destroy or double-free it; the
+callee's by-value cleanup is the only destruction. A borrow and a take of the
+same source in one call share one staged pointer (ordinary K aliasing: the
+borrowed view dangles once the callee has destroyed the owner). An owner slot
+nested inside an object that is also drained is cleared by the commit like any
+other slot, so the callee observes the ordinary left-to-right result. The
+commit is not atomic with respect to other threads, matching K's data-race rules.
+
+#### Projected struct owner release
+
+For a plain-struct owner whose actual source type differs from the formal's
+referent, the library keeps a dynamic-invocation-only *release record* for the
+projected pointer. Class and interface owners do not need one (their virtual
+destructor finds the complete object), and a class can never project to a plain
+struct because class/struct cross-inheritance is rejected by the language.
+
+- The record names the complete allocation and the actual source type's
+  destructor. The destructor call is prepared during staging, before any source
+  slot is cleared, with the same native-call machinery as ordinary targets, so
+  the later release neither plans nor allocates, and honors the destructor's
+  actual signature.
+- A refused call (including `SOURCE_CHANGED` or `ALLOCATION_FAILED`) publishes no
+  record and clears no slot. Whether every record of one call is still consistent
+  (a record inherited from a chained owner is still the one that was staged, no
+  other release claims the same projected address) is verified immediately
+  before the commit, as one step with the source verification: a changed or
+  vanished chained record is `SOURCE_CHANGED`, an address collision is reported
+  as invalid mapping, both with the argument index, and the call enters nothing.
+  After this check the records of all owners are published together and the
+  source slots are then cleared, so the commit is all-or-nothing.
+- The record outlives the invocation: the call frame never owns the consumed
+  object. It stays valid while the callee holds, moves on, stores, or hands the
+  owner to another thread, and is consumed exactly once by the first release of
+  that owner. A later reflective call whose source owner is a still-recorded
+  projected pointer continues the same record.
+- The compiler-emitted release of a plain-struct owner checks, with one cheap
+  atomic read and a predictable branch, whether a record may exist for the
+  pointer. Only then does it consume the record, run the actual destructor and
+  free the complete allocation, even when the destructor throws (the original
+  exception propagates). Releases without a record, and class, interface, array,
+  union and primitive owners, take the ordinary path unchanged; native layout,
+  allocation and calling convention are not changed.
+- Modules with live records must remain loaded: a record keeps the destructor
+  entry of its image (module unloading is not implemented).
+
+The same projection created by ordinary native code (`target : Base! = new
+Derived();` for a non-vtable struct) is not covered: the native release of that
+interior owner is a separately tracked ordinary-code defect.
+
 K array addressers retain the array header, element qualification, and extent
 rules; they are never substituted with an element-data pointer. Public base
 projections must be unambiguous. Virtual dispatch uses the dynamic source
@@ -1483,10 +1578,10 @@ an arity mismatch. Invocation failures throw unchecked
 | `CONST_VIOLATION` | 7 | Const or read/slot/mutation capability would be weakened. |
 | `OWNER_TAKE_FORBIDDEN` | 8 | The source grants no owner take. |
 | `DRAIN_FORBIDDEN` | 9 | The source grants no drain. |
-| `DUPLICATE_CONSUMPTION` | 10 | Two consuming positions alias the same original slot. |
+| `DUPLICATE_CONSUMPTION` | 10 | Two bindings of the same consuming kind (owner/owner) alias the same original slot. Drain bindings never conflict. |
 | `RECEIVER_MISMATCH` | 11 | Receiver presence, type, or projection is invalid. |
 | `RESULT_TYPE_MISMATCH` | 12 | Exact requested result or typed storage does not match. |
-| `SOURCE_CHANGED` | 13 | A checked live pointer binding changed before entry. |
+| `SOURCE_CHANGED` | 13 | A checked live pointer binding, or a staged owner source slot, changed before entry; nothing was consumed. |
 | `INVALID_METADATA` | 14 | A semantic/native mapping or storage contract is malformed. |
 | `ALLOCATION_FAILED` | 15 | Native planner/frame allocation failed. |
 
@@ -1495,7 +1590,8 @@ Indices are parameter ordinals `0..arity-1`, `-1` for the whole call/arity/ABI,
 first failure, not a list. Publication/eligibility, arity and receiver checks
 precede parameter binding. Consuming-source alias checks precede the first
 remaining unsupported-phase failure. All preflight rejection occurs before
-target entry or owner movement.
+target entry or owner movement; the only source mutation is the owner commit
+immediately before entry.
 
 `InvocationDetail` separates missing signature, visibility, deleted/unresolved,
 missing entry, foreign declaration, incompatible provider, malformed native
@@ -1506,7 +1602,8 @@ has the following explicit details:
 | Detail | Current boundary |
 |--------|------------------|
 | `DEFERRED_BY_VALUE_AGGREGATE_INPUT` | By-value aggregate inputs are explicitly deferred. |
-| `INCOMPLETE_S4_OWNER`, `INCOMPLETE_S4_DRAIN` | Consuming formals and owner/drain results are not yet implemented. |
+| `INCOMPLETE_S4_OWNER` | Owner results and owner formals without a supported callee-cleanup contract are not yet implemented. |
+| `INCOMPLETE_S4_DRAIN` | Drain results are not yet implemented. |
 | `INCOMPLETE_S4_NONTRIVIAL_RESULT` | No supported accessible result destructor is available; nontrivial struct results with a published native destructor are supported. |
 | `INCOMPLETE_S4_ARRAY_RESULT` | Array result delivery is not yet implemented. |
 | `INCOMPLETE_S4_CALLABLE_RESULT` | Owning and unbound member callable result delivery is not yet implemented. |
@@ -1516,7 +1613,8 @@ has the following explicit details:
 | `PRODUCER_METADATA_REQUIRED` | S6 producer/import binding is required; names/layout are not identity proof. |
 
 These phase failures are not permanent exclusions of result/scalar families.
-Full ownership/lifecycle, finite conversions, nontrivial union/class and array returns
+Full ownership/lifecycle (owner/array/union results, public observer owner take),
+finite conversions, nontrivial union/class and array returns
 and owning callable returns remain required follow-up work; only by-value aggregate **inputs**
 are explicitly deferred.
 
