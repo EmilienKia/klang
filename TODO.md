@@ -1049,6 +1049,25 @@
       The failing phase and root cause have not been established. This is separate
       from array-owner type adaptation and does not block runtime-built RTTI inputs.
 
+- [ ] **Native non-vtable struct-base owners release an interior allocation address.**
+      At `ce28f3a`, an accepted local initializer
+      `target : PlainBase! = new PlainMulti();`, where `PlainMulti` derives from
+      a prefix struct and `PlainBase`, stores the second base at allocation + 4.
+      Passing `target` to an ordinary `consume(value : PlainBase!)` aborts with
+      `free(): invalid pointer` (exit 134). GDB identifies `__libc_free` on the
+      interior address; emitted IR stores the base GEP and releases through
+      `PlainBaseD1Ev_destroy_and_free`. `emit_owner_object_destroy()` in
+      `klang/src/gen/gen_helpers.hpp` recovers a complete pointer only through
+      virtual destruction. Plain struct allocation in
+      `klang/src/gen/gen_expr_memory.cpp` is raw `malloc(sizeof(T))` with no
+      complete-object allocation/lifecycle record. The equivalent class-secondary
+      base initializer passes, including complete derived destruction.
+      Direct call-site owner upcasts separately report `00510` for both shapes;
+      the reproducer uses the accepted local initialization, not that call form.
+      RTTI-only owner-view metadata does not repair native-created interior owners.
+      Preserve native owner/struct layouts and track this ordinary conversion
+      defect separately from the dynamic invocation implementation.
+
 - [ ] **Abstract base constructors clear the inherited vptr during derived construction.**
       `implementation_generator::emit_constructor_pre_block()` in
       `klang/src/gen/gen_function.cpp` zero-initializes the entire base subobject.
