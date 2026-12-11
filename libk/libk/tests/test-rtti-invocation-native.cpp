@@ -416,6 +416,11 @@ TEST_CASE("K invocation native: initialization and allocation failures release e
     auto call = frame(empty, nullptr, 0, 1);
     CHECK(k_invocation_frame_execute(call.get(), entry(&nothing)) == 0);
     CHECK(k_invocation_frame_execute(call.get(), entry(&nothing)) == K_INVOCATION_FRAME);
+    CHECK(k_invocation_frame_begin_disposal(call.get()) == 1);
+    CHECK(k_invocation_frame_begin_disposal(call.get()) == 0);
+    auto unused = frame(empty, nullptr, 0, 1);
+    CHECK(k_invocation_frame_begin_disposal(unused.get()) == 0);
+    CHECK(k_invocation_frame_begin_disposal(nullptr) == 0);
 }
 
 TEST_CASE("K invocation native: wide lanes preserve production GPR and shadow mappings",

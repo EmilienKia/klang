@@ -32,6 +32,7 @@ constexpr std::string_view source = R"K(
     marker : int = 0;
     @ffi::Extern("C") private k_invocation_plan_count() : unsigned long;
     @ffi::Extern("C") private k_invocation_live_frames() : unsigned long;
+    @ffi::Extern("C") private k_invocation_fail_allocation_after(count : long);
     setUnit(unit : const Unit&) { currentUnit = &unit; }
     lookup(functions : const Function?[]?, name : const char[]&) : const Function& {
         if (functions != null) {
@@ -97,6 +98,15 @@ constexpr std::string_view source = R"K(
         Pair(a : long, b : int) : first(a), second(b) {}
     }
     struct Nontrivial { ~Nontrivial() { ++drops; } }
+    lastDropped : int = 0;
+    drops77 : int = 0;
+    boomArmed : bool = false;
+    struct Tracked {
+        public id : int;
+        Tracked(value : int) : id(value) {}
+        ~Tracked() { ++drops; lastDropped = id; if (id == 77) ++drops77; }
+    }
+    struct Wrapper { public inner : Tracked; Wrapper(value : int) : inner(value) {} }
     aggregateInput(value : Pair) { ++calls; }
     wide(value : long long) { ++calls; }
     wideResult() : long long { ++calls; return 1LL; }
@@ -351,6 +361,36 @@ constexpr std::string_view source = R"K(
     class ProbeError : public FatalError { public ProbeError(code : int) : FatalError(code) {} }
     struct Scope { ~Scope() { ++drops; } }
     throwing(value : int) : int { ++calls; guard : Scope; throw ProbeError(value); }
+    trackedResult(value : int) : Tracked { ++calls; result : Tracked(value); return result; }
+    wrapperResult(value : int) : Wrapper { ++calls; result : Wrapper(value); return result; }
+    trackedThrowing(value : int) : Tracked { ++calls; throw ProbeError(value); }
+    struct Boom {
+        public id : int;
+        Boom(value : int) : id(value) {}
+        ~Boom() { ++drops; if (boomArmed) { boomArmed = false; throw ProbeError(id); } }
+    }
+    makeBoom(value : int) : Boom { result : Boom(value); return result; }
+    pairTemporaries(left : const Tracked&, right : const Boom&) : int {
+        ++calls; boomArmed = true; return left.id + right.id;
+    }
+    struct Hidden {
+        public id : int;
+        Hidden(value : int) : id(value) {}
+        private ~Hidden() { ++drops; }
+    }
+    hiddenResult(value : int) : Hidden { ++calls; result : Hidden(value); return result; }
+    class TrackedObserver : public rtti::InvocationObserver {
+        public seen : bool = false;
+        public fail : bool = false;
+        public dropsDuring : int = -1;
+        public TrackedObserver() {}
+        public override onVoid() { seen = false; }
+        public override onValue(argument : const Argument&) {
+            dropsDuring = drops;
+            seen = argument.isBound() && argument.getLogicalType()->getKind() == rtti::TypeKind::STRUCT;
+            if (fail) throw ProbeError(94);
+        }
+    }
     class Observer : public rtti::InvocationObserver {
         public value : int = 0;
         public fail : bool = false;
@@ -646,8 +686,7 @@ constexpr std::string_view source = R"K(
         if (!find("wideResult").validateArgs(empty).isValid()) return 1;
         if (find("ownerResult").validateArgs(empty).getDetail()
             != rtti::InvocationDetail::INCOMPLETE_S4_OWNER) return 2;
-        if (find("nontrivialResult").validateArgs(empty).getDetail()
-            != rtti::InvocationDetail::INCOMPLETE_S4_NONTRIVIAL_RESULT) return 3;
+        if (!find("nontrivialResult").validateArgs(empty).isValid()) return 3;
         if (find("arrayResult").validateArgs(empty).getDetail()
             != rtti::InvocationDetail::INCOMPLETE_S4_ARRAY_RESULT) return 7;
         if (find("callableResult").validateArgs(empty).getDetail()
@@ -749,6 +788,143 @@ constexpr std::string_view source = R"K(
             != rtti::InvocationDetail::INCOMPLETE_S4_CALLABLE_RESULT) return 6;
         if (k_invocation_live_frames() != 0uL) return 7;
         return 0;
+    }
+    testNontrivial() : int {
+        value : int = 7; args : Argument[1]{Argument::capture(value)};
+        drops = 0;
+        { ordinary : Tracked = trackedResult(7); }
+        scoped : int = drops;
+        drops = 0;
+        ordinaryId : int = trackedResult(7).id;
+        temporary : int = drops;
+        drops = 0;
+        { w : Wrapper = wrapperResult(7); }
+        wrapperScoped : int = drops;
+        if (scoped < 1 || temporary != scoped || wrapperScoped < scoped) return 1;
+        drops = 0;
+        {
+            typed : Tracked = find("trackedResult").invokeAs<Tracked>(args);
+            if (typed.id != 7 || drops != 0) return 2;
+        }
+        if (drops != scoped || lastDropped != 7) return 3;
+        drops = 0;
+        id : int = find("trackedResult").invokeAs<Tracked>(args).id;
+        if (id != 7 || drops != temporary) return 4;
+        drops = 0;
+        find("trackedResult").invokeArgs(args);
+        if (drops != scoped) return 5;
+        drops = 0;
+        observer : TrackedObserver;
+        find("trackedResult").invokeWithResultArgs(observer, args);
+        if (!observer.seen || observer.dropsDuring != 0 || drops != scoped) return 6;
+        drops = 0; observer.fail = true;
+        try { find("trackedResult").invokeWithResultArgs(observer, args); return 7; }
+        catch (error : ProbeError&) { if (error.getCode() != 94) return 8; }
+        if (drops != scoped) return 9;
+        drops = 0;
+        find("wrapperResult").invokeArgs(args);
+        if (drops != wrapperScoped) return 10;
+        drops = 0;
+        try { find("trackedThrowing").invokeAs<Tracked>(args); return 11; }
+        catch (error : ProbeError&) { if (error.getCode() != 7) return 12; }
+        try { find("trackedThrowing").invokeArgs(args); return 13; }
+        catch (error : ProbeError&) { if (error.getCode() != 7) return 14; }
+        if (drops != 0 || k_invocation_live_frames() != 0uL) return 15;
+        return 0;
+    }
+    testNontrivialUnwind() : int {
+        value : int = 77; args : Argument[1]{Argument::capture(value)};
+        drops77 = 0; boomArmed = false;
+        try { pairTemporaries(trackedResult(77), makeBoom(5)); return 1; }
+        catch (error : ProbeError&) { if (error.getCode() != 5) return 2; }
+        ordinary : int = drops77;
+        if (ordinary < 1) return 18;
+        drops77 = 0; boomArmed = false;
+        try { pairTemporaries(find("trackedResult").invokeAs<Tracked>(args), makeBoom(5)); return 3; }
+        catch (error : ProbeError&) { if (error.getCode() != 5) return 4; }
+        if (drops77 != ordinary) return 5;
+        drops77 = 0;
+        try { plain : Tracked = trackedResult(77); throw ProbeError(3); }
+        catch (error : ProbeError&) { if (error.getCode() != 3) return 6; }
+        ordinary = drops77;
+        if (ordinary < 1) return 7;
+        drops77 = 0;
+        try { typed : Tracked = find("trackedResult").invokeAs<Tracked>(args); throw ProbeError(3); }
+        catch (error : ProbeError&) { if (error.getCode() != 3) return 8; }
+        if (drops77 != ordinary) return 9;
+        drops = 0;
+        try { dead : Tracked = find("trackedThrowing").invokeAs<Tracked>(args); return 10; }
+        catch (error : ProbeError&) { if (error.getCode() != 77) return 11; }
+        try { dead : Tracked = trackedThrowing(77); return 12; }
+        catch (error : ProbeError&) { if (error.getCode() != 77) return 13; }
+        if (drops != 0) return 14;
+        drops77 = 0; trackedResult(77); ordinary = drops77;
+        observer : TrackedObserver; observer.fail = true;
+        drops77 = 0;
+        try { find("trackedResult").invokeWithResultArgs(observer, args); return 15; }
+        catch (error : ProbeError&) { if (error.getCode() != 94) return 16; }
+        if (drops77 != ordinary || k_invocation_live_frames() != 0uL) return 17;
+        return 0;
+    }
+    testHiddenDestructor() : int {
+        value : int = 7; args : Argument[1]{Argument::capture(value)};
+        before : int = calls; droppedBefore : int = drops;
+        report : rtti::InvocationValidation = find("hiddenResult").validateArgs(args);
+        if (report.getReason() != rtti::InvocationReason::NOT_INVOKABLE
+            || report.getDetail() != rtti::InvocationDetail::VISIBILITY) return 1;
+        try { find("hiddenResult").invokeArgs(args); return 2; }
+        catch (error : rtti::InvocationError&) {
+            if (error.getReason() != rtti::InvocationReason::NOT_INVOKABLE
+                || error.getDetail() != rtti::InvocationDetail::VISIBILITY) return 3;
+        }
+        if (calls != before || drops != droppedBefore) return 4;
+        returned : const rtti::Type? = find("hiddenResult").getReturnType();
+        lifecycle : const rtti::Lifecycle?[]? = returned->getLifecycle();
+        if (lifecycle == null) return 5;
+        i : unsigned int = 0u;
+        while (i < lifecycle->size) {
+            if (lifecycle[i]->getOperation() == 0u)
+                return (lifecycle[i]->getFlags() & 3u) != 0u ? 0 : 5;
+            ++i;
+        }
+        return 5;
+    }
+    refusalSweep(typed : bool) : int {
+        value : int = 7; args : Argument[1]{Argument::capture(value)};
+        find("trackedResult").invokeArgs(args);
+        refused : int = 0; n : long = 0L;
+        while (n < 16L) {
+            callsBefore : int = calls; dropsBefore : int = drops;
+            failed : bool = false;
+            k_invocation_fail_allocation_after(n);
+            try {
+                if (typed) { held : Tracked = find("trackedResult").invokeAs<Tracked>(args); }
+                else find("trackedResult").invokeArgs(args);
+            } catch (error : rtti::InvocationError&) {
+                k_invocation_fail_allocation_after(-1L);
+                if (error.getReason() != rtti::InvocationReason::ALLOCATION_FAILED) return 1;
+                failed = true;
+            }
+            k_invocation_fail_allocation_after(-1L);
+            if (k_invocation_live_frames() != 0uL) return 2;
+            if (failed) {
+                if (calls != callsBefore || drops != dropsBefore) return 3;
+                ++refused;
+            } else {
+                if (calls != callsBefore + 1 || drops == dropsBefore) return 4;
+                break;
+            }
+            ++n;
+        }
+        if (n >= 16L) return 5;
+        if (typed) return refused >= 2 ? 0 : 6;
+        return refused >= 4 ? 0 : 7;
+    }
+    testPreEntryRefusal() : int {
+        code : int = refusalSweep(false);
+        if (code != 0) return code;
+        code = refusalSweep(true);
+        return code == 0 ? 0 : 10 + code;
     }
     testReuse() : int {
         value : int = 10; args : Argument[1]{Argument::capture(value)};
@@ -1205,6 +1381,14 @@ TEST_CASE("K invocation: observers and exact trivial sret sinks", "[rtti-invocat
     CHECK(fixture().run("testResults") == 0);
     CHECK(fixture().run("testWide") == 0);
     CHECK(fixture().run("testCallables") == 0);
+    CHECK(fixture().run("testNontrivial") == 0);
+    CHECK(fixture().run("testNontrivialUnwind") == 0);
+}
+
+TEST_CASE("K invocation: nontrivial result disposal is prepared before entry",
+          "[rtti-invocation][nontrivial][refusal]") {
+    CHECK(fixture().run("testHiddenDestructor") == 0);
+    CHECK(fixture().run("testPreEntryRefusal") == 0);
 }
 TEST_CASE("K invocation: original target and observer exceptions unwind production frames",
           "[rtti-invocation][unwind]") {

@@ -1426,10 +1426,17 @@ entry but does not make concurrent mutation or invalidated storage safe.
 
 Supported results are void, the supported exact scalar families (including
 128-bit integers), non-owning addressers and callable values, and fixed-layout
-aggregates with **verified trivial destruction**
-returned through the emitted hidden `sret` slot. Discarding a result still
-receives its real native return; a nontrivial result cannot be ignored by
-pretending the function returns void.
+aggregates returned through the emitted hidden `sret` slot. Aggregate destruction
+must be verified trivial, or the result must be a struct with a public, non-deleted
+complete-object destructor available for native invocation.
+
+Discard and observer forms destroy a constructed nontrivial struct result exactly
+once, including when the observer throws. A target that throws has not produced
+a result to destroy. Typed results belong to the caller's variable or
+full-expression temporary. All disposal resources are prepared before target
+entry; unwinding does not first allocate them or discover lifecycle metadata.
+Discarding a result still receives its real native return, rather than pretending
+the function returns void.
 
 ```k
 namespace rtti {
@@ -1500,7 +1507,7 @@ has the following explicit details:
 |--------|------------------|
 | `DEFERRED_BY_VALUE_AGGREGATE_INPUT` | By-value aggregate inputs are explicitly deferred. |
 | `INCOMPLETE_S4_OWNER`, `INCOMPLETE_S4_DRAIN` | Consuming formals and owner/drain results are not yet implemented. |
-| `INCOMPLETE_S4_NONTRIVIAL_RESULT` | Nontrivial result lifecycle is not yet implemented. |
+| `INCOMPLETE_S4_NONTRIVIAL_RESULT` | No supported accessible result destructor is available; nontrivial struct results with a published native destructor are supported. |
 | `INCOMPLETE_S4_ARRAY_RESULT` | Array result delivery is not yet implemented. |
 | `INCOMPLETE_S4_CALLABLE_RESULT` | Owning and unbound member callable result delivery is not yet implemented. |
 | `INCOMPLETE_S4_DIRECT_RESULT` | Direct native aggregate returns other than non-owning callable results are not yet classified. |
@@ -1509,7 +1516,7 @@ has the following explicit details:
 | `PRODUCER_METADATA_REQUIRED` | S6 producer/import binding is required; names/layout are not identity proof. |
 
 These phase failures are not permanent exclusions of result/scalar families.
-Full ownership/lifecycle, finite conversions, nontrivial aggregate/array returns
+Full ownership/lifecycle, finite conversions, nontrivial union/class and array returns
 and owning callable returns remain required follow-up work; only by-value aggregate **inputs**
 are explicitly deferred.
 

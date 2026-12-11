@@ -5,6 +5,7 @@
  */
 #include "gen_invocation.hpp"
 #include "gen_intrinsics.hpp"
+#include "gen_helpers.hpp"
 #include "generators.hpp"
 #include "../model/statements.hpp"
 #include "../model/mangler.hpp"
@@ -153,65 +154,87 @@ bool implementation_generator::emit_invocation_intrinsic(function_invocation_exp
     const bool sret = !is_void && needs_sret_return(result_type);
     auto* destination = sret ? _sret_destination : nullptr;
     _sret_destination = nullptr;
-    call_argument_cleanup_scope cleanup(*this, true, is_void ? nullptr : result_type);
-    auto* pointer = llvm::PointerType::get(**_context, 0);
-    auto* nil = llvm::ConstantPointerNull::get(pointer);
-    member->sub_expr()->accept(*this);
-    llvm::Value* descriptor = _value;
-    auto receiver_type = type::remove_const(member->sub_expr()->get_type());
-    if (type::is_reference(receiver_type)) {
-        auto inner = type::remove_const(receiver_type->get_subtype());
-        if (type::is_owner(inner) || type::is_reference(inner))
-            descriptor = _builder->CreateLoad(pointer, descriptor, "invocation_descriptor");
+    llvm::Value* fresh_destination = nullptr;
+    {
+        call_argument_cleanup_scope cleanup(*this, true, is_void ? nullptr : result_type);
+        auto* pointer = llvm::PointerType::get(**_context, 0);
+        auto* nil = llvm::ConstantPointerNull::get(pointer);
+        member->sub_expr()->accept(*this);
+        llvm::Value* descriptor = _value;
+        auto receiver_type = type::remove_const(member->sub_expr()->get_type());
+        if (type::is_reference(receiver_type)) {
+            auto inner = type::remove_const(receiver_type->get_subtype());
+            if (type::is_owner(inner) || type::is_reference(inner))
+                descriptor = _builder->CreateLoad(pointer, descriptor, "invocation_descriptor");
+        }
+        std::vector<llvm::Value*> values;
+        for (const auto& argument : expr.arguments()) {
+            argument->accept(*this);
+            values.push_back(_value);
+        }
+        uint64_t size = 0, alignment = 1;
+        if (!is_void) {
+            const auto& layout = get_module().getDataLayout();
+            size = layout.getTypeAllocSize(llvm_result).getFixedValue();
+            alignment = layout.getABITypeAlign(llvm_result).value();
+            if (!destination) {
+                auto* current = _builder->GetInsertBlock()->getParent();
+                llvm::IRBuilder<> entry(&current->getEntryBlock(), current->getEntryBlock().begin());
+                auto* storage = entry.CreateAlloca(llvm_result, nullptr, "invocation_result_storage");
+                storage->setAlignment(llvm::Align(alignment));
+                destination = storage;
+                fresh_destination = storage;
+            }
+        }
+        auto owner = function->get_owner();
+        std::vector<llvm::Value*> args{descriptor, on ? values[0] : nil, values.back(),
+            describe_argument_type(is_void ? nullptr : result_type),
+            destination ? destination : nil, _builder->getInt64(size), _builder->getInt64(alignment)};
+        auto helper = owner->get_function("_invokeInto");
+        if (helper) {
+            auto* native = ensure_function_declared(*helper);
+            create_call_or_invoke(native->getFunctionType(), native, args);
+        } else {
+            // KDI omits this private helper. Reconstruct only its fixed mangling
+            // prototype; do not publish a model function, a body, or a target entry.
+            auto prototype = k::model::function::make_shared(owner, "_invokeInto", false);
+            prototype->assign_name(owner->get_name().with_back("_invokeInto"));
+            prototype->set_const_member(true);
+            auto array = function->parameters().back()->get_type();
+            auto array_type = type::remove_const(array->get_subtype());
+            auto holder = type::remove_const(array_type->get_subtype());
+            prototype->append_parameter("receiver", holder->get_const()->get_view());
+            prototype->append_parameter("arguments", array);
+            prototype->append_parameter("expected", owner->get_function("getReturnType")->get_return_type());
+            prototype->append_parameter("destination", _context->from_type(primitive_type::BYTE)->get_pointer());
+            prototype->append_parameter("size", _context->from_type(primitive_type::UNSIGNED_LONG));
+            prototype->append_parameter("alignment", _context->from_type(primitive_type::UNSIGNED_LONG));
+            auto native = get_module().getOrInsertFunction(mangler(_context).mangle_function(*prototype),
+                llvm::FunctionType::get(_builder->getVoidTy(),
+                    {pointer, pointer, pointer, pointer, pointer, _builder->getInt64Ty(), _builder->getInt64Ty()}, false));
+            create_call_or_invoke(native.getFunctionType(), native.getCallee(), args);
+        }
+        _value = is_void ? nullptr : sret ? destination
+            : _builder->CreateLoad(llvm_result, destination, "invocation_result");
     }
-    std::vector<llvm::Value*> values;
-    for (const auto& argument : expr.arguments()) {
-        argument->accept(*this);
-        values.push_back(_value);
-    }
-    uint64_t size = 0, alignment = 1;
-    if (!is_void) {
-        const auto& layout = get_module().getDataLayout();
-        size = layout.getTypeAllocSize(llvm_result).getFixedValue();
-        alignment = layout.getABITypeAlign(llvm_result).value();
-        if (!destination) {
-            auto* current = _builder->GetInsertBlock()->getParent();
-            llvm::IRBuilder<> entry(&current->getEntryBlock(), current->getEntryBlock().begin());
-            auto* storage = entry.CreateAlloca(llvm_result, nullptr, "invocation_result_storage");
-            storage->setAlignment(llvm::Align(alignment));
-            destination = storage;
+    // Retained-source cleanup must release its pending-result guard first.
+    if (fresh_destination && sret) {
+        auto bare = type::remove_const(type::canonical(result_type));
+        auto result_struct = std::dynamic_pointer_cast<struct_type>(bare);
+        auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(fresh_destination);
+        if (result_struct && alloca) {
+            auto aggregate_def = result_struct->get_struct();
+            if (auto un = result_struct->get_union(); un && value_type_needs_cleanup(result_struct)) {
+                _expression_temporaries.push_back({alloca, nullptr, nullptr, un});
+            } else if (aggregate_def) {
+                if (auto dtor = aggregate_def->get_destructor())
+                    _expression_temporaries.push_back({alloca, ensure_function_declared(*dtor), nullptr});
+            } else if (auto un = find_union_by_struct_type(_unit.get_root_namespace(), result_struct);
+                       un && un->has_nontrivial_destructor_alternative()) {
+                _expression_temporaries.push_back({alloca, nullptr, nullptr, un});
+            }
         }
     }
-    auto owner = function->get_owner();
-    std::vector<llvm::Value*> args{descriptor, on ? values[0] : nil, values.back(),
-        describe_argument_type(is_void ? nullptr : result_type),
-        destination ? destination : nil, _builder->getInt64(size), _builder->getInt64(alignment)};
-    auto helper = owner->get_function("_invokeInto");
-    if (helper) {
-        auto* native = ensure_function_declared(*helper);
-        create_call_or_invoke(native->getFunctionType(), native, args);
-    } else {
-        // KDI omits this private helper. Reconstruct only its fixed mangling
-        // prototype; do not publish a model function, a body, or a target entry.
-        auto prototype = k::model::function::make_shared(owner, "_invokeInto", false);
-        prototype->assign_name(owner->get_name().with_back("_invokeInto"));
-        prototype->set_const_member(true);
-        auto array = function->parameters().back()->get_type();
-        auto array_type = type::remove_const(array->get_subtype());
-        auto holder = type::remove_const(array_type->get_subtype());
-        prototype->append_parameter("receiver", holder->get_const()->get_view());
-        prototype->append_parameter("arguments", array);
-        prototype->append_parameter("expected", owner->get_function("getReturnType")->get_return_type());
-        prototype->append_parameter("destination", _context->from_type(primitive_type::BYTE)->get_pointer());
-        prototype->append_parameter("size", _context->from_type(primitive_type::UNSIGNED_LONG));
-        prototype->append_parameter("alignment", _context->from_type(primitive_type::UNSIGNED_LONG));
-        auto native = get_module().getOrInsertFunction(mangler(_context).mangle_function(*prototype),
-            llvm::FunctionType::get(_builder->getVoidTy(),
-                {pointer, pointer, pointer, pointer, pointer, _builder->getInt64Ty(), _builder->getInt64Ty()}, false));
-        create_call_or_invoke(native.getFunctionType(), native.getCallee(), args);
-    }
-    _value = is_void ? nullptr : sret ? destination
-        : _builder->CreateLoad(llvm_result, destination, "invocation_result");
     return true;
 }
 

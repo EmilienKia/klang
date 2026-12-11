@@ -618,6 +618,12 @@ void *k_invocation_frame_result_address(KInvocationFrame *frame) {
     return frame ? frame->result : NULL;
 }
 
+int32_t k_invocation_frame_begin_disposal(KInvocationFrame *frame) {
+    if (!frame || frame->state != FRAME_CONSTRUCTED) return 0;
+    frame->state = FRAME_HANDED_OFF;
+    return 1;
+}
+
 void k_invocation_frame_release(KInvocationFrame *frame) {
     if (!frame) return;
     frame->state = FRAME_HANDED_OFF;
@@ -667,6 +673,10 @@ int32_t __k_invocation_execute(KInvocationFrame *frame, const void *entry) {
 
 void *__k_invocation_result(KInvocationFrame *frame) {
     return k_invocation_frame_result_address(frame);
+}
+
+int32_t __k_invocation_begin_disposal(KInvocationFrame *frame) {
+    return k_invocation_frame_begin_disposal(frame);
 }
 
 void __k_invocation_release(KInvocationFrame *frame) {

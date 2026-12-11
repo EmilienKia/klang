@@ -83,6 +83,8 @@ int32_t k_invocation_frame_write_pointer(KInvocationFrame *frame, uint32_t nativ
                                          const void *pointer);
 int32_t k_invocation_frame_execute(KInvocationFrame *frame, const void *entry);
 void *k_invocation_frame_result_address(KInvocationFrame *frame);
+/* Ends a constructed result's lifetime once, before running its destructor. */
+int32_t k_invocation_frame_begin_disposal(KInvocationFrame *frame);
 void k_invocation_frame_release(KInvocationFrame *frame);
 
 /* Private test diagnostics. Published plans are never reset or freed. */

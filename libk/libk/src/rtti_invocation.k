@@ -79,6 +79,7 @@ namespace rtti {
                                                    pointer : const byte*) : int;
     @ffi::Extern("C") private __k_invocation_execute(frame : byte*, entry : const byte*) : int;
     @ffi::Extern("C") private __k_invocation_result(frame : byte*) : byte*;
+    @ffi::Extern("C") private __k_invocation_begin_disposal(frame : byte*) : int;
     @ffi::Extern("C") private __k_invocation_release(frame : byte*);
     @ffi::Extern("C") private __k_invocation_load_pointer(slot : const byte*) : byte*;
     @ffi::Extern("C") private __k_invocation_store_pointer(slot : byte*, value : const byte*);
@@ -95,6 +96,16 @@ namespace rtti {
         ~InvocationFrameGuard() { __k_invocation_release(frame); }
     }
 
+    private struct InvocationResultGuard {
+        public frame : byte* = null;
+        public destroy : byte* = null;
+        public entry : const byte* = null;
+        ~InvocationResultGuard() {
+            if (destroy != null && __k_invocation_begin_disposal(frame) != 0)
+                __k_invocation_execute(destroy, entry);
+        }
+    }
+
     private struct InvocationBinding {
         public address : byte* = null;
         public snapshot : byte* = null;
@@ -109,13 +120,15 @@ namespace rtti {
         public receiverSnapshot : byte* = null;
         public result : const Type? = null;
         public plan : const byte* = null;
+        public destroy : const Signature? = null;
+        public destroyPlan : const byte* = null;
 
         public InvocationState() {}
         public InvocationState(bodyValue : const Signature?, receiverValue : byte*,
                                receiverTypeValue : const Type?, snapshotValue : byte*,
-                               resultValue : const Type?)
+                               resultValue : const Type?, destroyValue : const Signature? = null)
             : body(bodyValue), receiver(receiverValue), receiverType(receiverTypeValue),
-              receiverSnapshot(snapshotValue), result(resultValue) {}
+              receiverSnapshot(snapshotValue), result(resultValue), destroy(destroyValue) {}
     }
 
     private struct Invocation {
@@ -468,6 +481,49 @@ namespace rtti {
             binding.address = address;
             return InvocationValidation();
         }
+        private static _destructor(value : const Type?) : const Lifecycle? {
+            lifecycle : const Lifecycle?[]? = value->getLifecycle();
+            if (lifecycle == null || lifecycle->size > 65536u) return null;
+            found : int = -1;
+            i : unsigned int = 0u;
+            while (i < lifecycle->size) {
+                entry : const Lifecycle? = lifecycle[i];
+                if (entry != null && entry->getOperation() == 0u) {
+                    if (found >= 0) return null;
+                    found = (int) i;
+                }
+                ++i;
+            }
+            if (found < 0) return null;
+            return lifecycle[(unsigned int) found];
+        }
+        private static _destroyer(value : const Type?) : const Signature? {
+            entry : const Lifecycle? = _destructor(value);
+            if (entry == null || (entry->getFlags() & 7u) != 0u) return null;
+            body : const Signature? = entry->getSignature();
+            if (body == null || body->getEligibility() != Eligibility::DIRECT
+                || body->getEntry() == null || body->getArity() != 0u
+                || body->getReceiver() == null
+                || !_same(_unqualified(body->getReceiver()->getType()), _unqualified(value)))
+                return null;
+            native : const NativeSignature? = body->getNative();
+            if (native == null || native->getResultIndex() >= 0 || native->getReceiverIndex() != 0
+                || native->getResult() == null) return null;
+            arguments : const NativeValue?[]? = native->getArguments();
+            if (arguments == null || arguments->size != 1u || arguments[0] == null
+                || arguments[0]->getLogicalIndex() != -2
+                || arguments[0]->getKind() != NativeKind::POINTER
+                || arguments[0]->requiresReceiverProjection()) return null;
+            kind : NativeKind = native->getResult()->getKind();
+            if (kind != NativeKind::VOID && kind != NativeKind::POINTER) return null;
+            return body;
+        }
+        private static _disposal(result : const Type?) : const Signature? {
+            value : const Type? = _representation(result);
+            if (value == null || value->getKind() != TypeKind::STRUCT
+                || value->hasTrivialAggregateDestruction()) return null;
+            return _destroyer(value);
+        }
         private static _resultCheck(result : const Type?, native : const NativeSignature?,
                                     expected : const Type?, destination : byte*,
                                     size : unsigned long, alignment : unsigned long) : InvocationValidation {
@@ -491,9 +547,18 @@ namespace rtti {
                      || (kind == TypeKind::CALLABLE && value->getDetail() == 5u))
                 detail = InvocationDetail::INCOMPLETE_S4_CALLABLE_RESULT;
             else if (sret) {
-                if (!value->hasTrivialAggregateDestruction())
-                    detail = InvocationDetail::INCOMPLETE_S4_NONTRIVIAL_RESULT;
-                else if (native->getResultIndex() < 0)
+                if (!value->hasTrivialAggregateDestruction()) {
+                    declared : const Lifecycle? = _destructor(value);
+                    if (declared != null && (declared->getFlags() & 4u) != 0u)
+                        return InvocationValidation(InvocationReason::NOT_INVOKABLE,
+                            InvocationDetail::DELETED, -3);
+                    if (declared != null && (declared->getFlags() & 3u) != 0u)
+                        return InvocationValidation(InvocationReason::NOT_INVOKABLE,
+                            InvocationDetail::VISIBILITY, -3);
+                    if (_disposal(result) == null)
+                        detail = InvocationDetail::INCOMPLETE_S4_NONTRIVIAL_RESULT;
+                }
+                if (detail == InvocationDetail::NONE && native->getResultIndex() < 0)
                     detail = InvocationDetail::INCOMPLETE_S4_DIRECT_RESULT;
             }
             if (detail != InvocationDetail::NONE)
@@ -751,6 +816,8 @@ namespace rtti {
             }
             code : int = 0;
             index : int = -1;
+            state = InvocationState(state.body, state.receiver, state.receiverType,
+                state.receiverSnapshot, state.result, _disposal(state.result));
             state.plan = __k_invocation_prepare(native, &code, &index);
             if (code != 0 || state.plan == null) {
                 if (index >= 0 && (unsigned int) index < count) {
@@ -758,6 +825,10 @@ namespace rtti {
                     if (index == -1) index = -3;
                 }
                 return _nativeFailure(code, index);
+            }
+            if (state.destroy != null) {
+                state.destroyPlan = __k_invocation_prepare(state.destroy->getNative(), &code, &index);
+                if (code != 0 || state.destroyPlan == null) return _nativeFailure(code, -3);
             }
             return InvocationValidation();
         }
@@ -789,6 +860,27 @@ namespace rtti {
             guard.frame = __k_invocation_frame(state.plan, destination, native->getResultSize(),
                                               resultAlignment, &code);
             if (code != 0 || guard.frame == null) throw InvocationError(_nativeFailure(code, -1));
+            destroyGuard : InvocationFrameGuard;
+            disposal : InvocationResultGuard;
+            if (state.destroy != null && destination == null) {
+                destroyNative : const NativeSignature? = state.destroy->getNative();
+                destroySize : unsigned long = destroyNative->getResultSize();
+                destroyAlignment : unsigned long = destroyNative->getResultAlignment();
+                if (destroyNative->getResult()->getSize() > destroySize)
+                    destroySize = destroyNative->getResult()->getSize();
+                if (destroyNative->getResult()->getAlignment() > destroyAlignment)
+                    destroyAlignment = destroyNative->getResult()->getAlignment();
+                if (destroyAlignment == 0uL) destroyAlignment = 1uL;
+                destroyGuard.frame = __k_invocation_frame(state.destroyPlan, null, destroySize,
+                                                         destroyAlignment, &code);
+                if (code != 0 || destroyGuard.frame == null)
+                    throw InvocationError(_nativeFailure(code, -3));
+                code = __k_invocation_pointer(destroyGuard.frame, 0u, __k_invocation_result(guard.frame));
+                if (code != 0) throw InvocationError(_nativeFailure(code, -3));
+                disposal.frame = guard.frame;
+                disposal.destroy = destroyGuard.frame;
+                disposal.entry = state.destroy->getEntry();
+            }
             i : unsigned int = 0u;
             while (i < count) {
                 value : const NativeValue? = values[i];

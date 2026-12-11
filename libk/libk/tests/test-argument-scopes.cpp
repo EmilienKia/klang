@@ -41,7 +41,8 @@ enum class scoped_case {
     take_owner, pending_owner, callable, callable_unwind, return_callable, pending_callable,
     borrowed_owner, borrowed_owner_unwind, union_normal, union_unwind,
     union_cleanup_throw, union_array_normal, union_array_unwind,
-    union_array_cleanup_throw, return_union, pending_union, return_array, pending_array
+    union_array_cleanup_throw, return_union, pending_union, return_array, pending_array,
+    fresh_result, fresh_result_cleanup_throw
 };
 
 class argument_scope_generator : public k::model::gen::implementation_generator {
@@ -108,9 +109,12 @@ public:
         auto* destructor = ensure_function_declared(*resource->get_destructor());
         const std::map<std::shared_ptr<function>, llvm::Function*> cleanup_functions{
             {resource->get_destructor(), destructor}};
+        const bool fresh = mode == scoped_case::fresh_result || mode == scoped_case::fresh_result_cleanup_throw;
         auto result_type = mode == scoped_case::return_array
-            ? model_function("makeOwnerArray")->get_return_type() : model->get_return_type();
+            ? model_function("makeOwnerArray")->get_return_type()
+            : fresh ? model_function("makeValue")->get_return_type() : model->get_return_type();
         llvm::Value* callable_storage = nullptr;
+        llvm::AllocaInst* fresh_storage = nullptr;
         {
             call_argument_cleanup_scope frame(*this, true, result_type);
             const bool array = mode == scoped_case::array_normal || mode == scoped_case::array_unwind
@@ -177,6 +181,16 @@ public:
                 callable_storage = storage;
                 _builder->CreateStore(callable(), storage);
                 CHECK(frame.materialize_borrowed(callable_type, storage) == storage);
+            } else if (fresh) {
+                auto* storage = allocate(resource_native, "original_resource");
+                call("makeValue", {storage, _builder->getInt32(1)});
+                _expression_temporaries.push_back({storage, destructor, nullptr});
+                CHECK(frame.materialize_borrowed(resource_type, storage) == storage);
+                CHECK_FALSE(is_expression_temporary(storage));
+                fresh_storage = allocate(resource_native, "fresh_result");
+                call("makeValue", {fresh_storage, _builder->getInt32(9)});
+                _value = fresh_storage;
+                if (mode == scoped_case::fresh_result_cleanup_throw) call("arm", {_builder->getInt32(1)});
             } else {
                 auto* storage = allocate(resource_native, "original_resource");
                 call("makeValue", {storage, _builder->getInt32(1)});
@@ -237,11 +251,17 @@ public:
                 frame.transfer();
                 _value = callable();
                 if (mode == scoped_case::pending_callable) call("arm", {_builder->getInt32(1)});
+            } else if (fresh) {
+                // Keep the result pending until retained-source cleanup finishes.
             } else {
                 frame.transfer();
                 call("observeLive");
                 _value = _builder->getInt32(0);
             }
+        }
+        if (fresh_storage) {
+            _expression_temporaries.push_back({fresh_storage, destructor, nullptr});
+            _value = _builder->getInt32(0);
         }
         if (mode == scoped_case::return_array) {
             call("observeArray", {_value});
@@ -338,6 +358,19 @@ TEST_CASE("Argument: actual scoped materialization retains sources and guards pe
         unionResultFailureProbe() : Bundle { result : Bundle; return result; }
         arrayResultFailureProbe() result : Resource![2] {}
         arrayDeliveryProbe() : int { return 0; }
+        freshResultProbe() : int { return 0; }
+        freshResultCleanupProbe() : int { return 0; }
+        freshResult() : int {
+            reset(); freshResultProbe();
+            return made == 2 && copies == 0 && dropped == 2 && order == 19 ? 0 : 1;
+        }
+        freshResultCleanupThrows() : int {
+            reset();
+            try { freshResultCleanupProbe(); } catch (e : Stop&) {
+                return made == 2 && copies == 0 && dropped == 2 && order == 19 ? 0 : 1;
+            }
+            return 2;
+        }
         normal() : int {
             reset(); normalProbe();
             return made == 1 && copies == 0 && dropped == 1 && observedLive ? 0 : 1;
@@ -500,7 +533,9 @@ TEST_CASE("Argument: actual scoped materialization retains sources and guards pe
         std::pair{"unionResultProbe", scoped_case::return_union},
         std::pair{"unionResultFailureProbe", scoped_case::pending_union},
         std::pair{"arrayDeliveryProbe", scoped_case::return_array},
-        std::pair{"arrayResultFailureProbe", scoped_case::pending_array}}) {
+        std::pair{"arrayResultFailureProbe", scoped_case::pending_array},
+        std::pair{"freshResultProbe", scoped_case::fresh_result},
+        std::pair{"freshResultCleanupProbe", scoped_case::fresh_result_cleanup_throw}}) {
         generator.generate(name, mode);
     }
     REQUIRE_FALSE(llvm::verifyModule(compiler->get_context_for_test()->module(), &llvm::errs()));
@@ -511,7 +546,7 @@ TEST_CASE("Argument: actual scoped materialization retains sources and guards pe
                              "borrowedOwner", "borrowedOwnerUnwind", "unionNormal", "unionUnwind",
                              "unionCleanupThrows", "unionArrayNormal", "unionArrayUnwind",
                              "unionArrayCleanupThrows", "unionResult", "unionResultFailure", "arrayResultFailure",
-                             "arrayDelivery"}) {
+                             "arrayDelivery", "freshResult", "freshResultCleanupThrows"}) {
         CAPTURE(name);
         environments_created = 0;
         environments_dropped = 0;

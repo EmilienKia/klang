@@ -844,7 +844,7 @@ public:
                     if ((flags & 2) != 0) {
                         operations = lifecycle(agg);
                         base_projections = projections(agg);
-                        if (!agg->get_destructor()) flags |= 4;
+                        if (!agg->get_destructor() && !value_type_needs_cleanup(st)) flags |= 4;
                         if (agg->is_imported() && agg->has_vtable()) flags |= 8;
                     }
                 } else if (auto un = union_for(st)) {

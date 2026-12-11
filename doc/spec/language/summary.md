@@ -183,8 +183,9 @@ accept a `const Argument[]&`, plus a separate borrowed receiver for members.
 All reflected parameters remain required: defaults are not evaluated and an
 existing typed-vararg parameter requires one explicit K array. The current
 synchronous slice supports exact non-consuming scalar/addresser inputs,
-metadata-selected actual virtual bodies, and void/scalar/non-owning/trivial
-`sret` results, exact 128-bit values and non-owning callable results through
+metadata-selected actual virtual bodies, and void, scalar, non-owning addresser,
+non-owning callable and supported `sret` results, including structs with accessible
+native destruction. Exact 128-bit values are supported. Result delivery uses
 discard, observer or exact typed storage.
 Ownership/drain consumption, unfinished conversions, owning callable and other
 required result families report explicit incomplete-S4 details; unbound imported
