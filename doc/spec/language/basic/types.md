@@ -1468,6 +1468,17 @@ d2 : Dog!;                  // Warning 0x0922
 d2 = a2;                    // RTTI fail: Cat deleted; a2 ← null; d2 ← null
 ```
 
+An explicit owner-to-observer downcast or supported class/interface cross-cast
+borrows the object and performs the usual checked RTTI lookup. It must not
+consume, clear or destroy the source owner, whether the cast succeeds or fails.
+A mismatch yields null for `T*`/`T?` and throws `NullCastError` for `T+`/`T&`.
+
+```k
+a : Animal! = new Dog();
+d : Dog* = (Dog*) a;  // adjusted observer; a still owns the Dog
+c : Cat* = (Cat*) a;  // null; a is unchanged
+```
+
 ---
 
 ### 13.6 Explicit cast

@@ -1796,3 +1796,82 @@ TEST_CASE("Owner assignment into a typedef slot still requires the same typedef"
         }
     )SRC"), k::log::compiler_error);
 }
+
+TEST_CASE("Explicit owner-to-observer casts are checked downcasts that only borrow the owner",
+          "[gen][owner][cast][dyncast][owner-observer-downcast][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(R"SRC(
+        module owner_observer_downcast;
+        dropped : int = 0;
+        class Primary {
+        public:
+            a : int;
+            Primary() : a(11) {}
+        }
+        class Secondary {
+        public:
+            b : int;
+            Secondary() : b(22) {}
+        }
+        class Derived : public Primary, public Secondary {
+            Derived() {}
+            ~Derived() { ++dropped; }
+        }
+        class Sibling : public Secondary {
+            Sibling() {}
+        }
+
+        run(kind : int) : int {
+            dropped = 0;
+            status : int = 0;
+            {
+                original : Derived! = new Derived();
+                root : Derived* = original;
+                o : Secondary! = original;
+                if (kind == 0) {
+                    p : Derived* = (Derived*) o;
+                    if (p != root || p->a != 11 || p->b != 22) status = -1;
+                } else if (kind == 1) {
+                    v : Derived? = (Derived?) o;
+                    if (v != root || v->a != 11) status = -1;
+                } else if (kind == 2) {
+                    l : Derived+ = (Derived+) o;
+                    if (l != root || l->a != 11) status = -1;
+                } else if (kind == 3) {
+                    p : Sibling* = (Sibling*) o;
+                    if (p != null) status = -1;
+                } else if (kind == 4) {
+                    if (l : Sibling+ = (Sibling+) o) status = -1;
+                    else status = 0;
+                } else if (kind == 5) {
+                    if (l : Derived+ = (Derived+) o) {
+                        if (l != root || l->a != 11) status = -1;
+                    } else {
+                        status = -1;
+                    }
+                } else {
+                    try {
+                        l : Sibling+ = (Sibling+) o;
+                        status = -7;
+                    } catch (error : k::NullCastError&) {}
+                }
+                if (original != null || o == null || dropped != 0)
+                    status = status != 0 ? status : -2;
+                if (o->b != 22) status = status != 0 ? status : -3;
+            }
+            if (status != 0) return status;
+            e : Secondary!;
+            if ((Derived*) e != null) return -4;
+            if (l : Derived+ = (Derived+) e) return -5;
+            return dropped == 1 ? 0 : -6;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)(int)>("run");
+    REQUIRE(run);
+    for (int kind = 0; kind != 7; ++kind) {
+        CAPTURE(kind);
+        CHECK(run(kind) == 0);
+    }
+}
