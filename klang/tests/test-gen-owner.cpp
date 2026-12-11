@@ -1706,6 +1706,166 @@ TEST_CASE("Virtual class owner release frees the complete allocation once when t
     CHECK(ledger.live.empty());
 }
 
+TEST_CASE("delete of an owner prvalue destroys the pointed object",
+          "[gen][owner][delete-prvalue][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    // A null first word makes the old slot/value confusion a no-op rather than a bad free.
+    auto jit = gen_jit(R"SRC(
+        module delete_owner_prvalue;
+        dropped : int = 0;
+        order : int = 0;
+        struct Box {
+            guard : byte* = null;
+            value : int = 0;
+            Box(v : int) { value = v; }
+            ~Box() { ++dropped; order = order * 10 + value; }
+        }
+        makeBox(v : int) : Box! { return new Box(v); }
+        run() : int {
+            dropped = 0;
+            order = 0;
+            delete makeBox(1);
+            if (dropped != 1 || order != 1) return 1;
+            delete new Box(2);
+            if (dropped != 2 || order != 12) return 2;
+            return 0;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run);
+    CHECK(run() == 0);
+}
+
+TEST_CASE("delete handles null, conditional, aliased and lvalue owners once",
+          "[gen][owner][delete-prvalue][typedef][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(R"SRC(
+        module delete_owner_values;
+        dropped : int = 0;
+        order : int = 0;
+        struct Box {
+            guard : byte* = null;
+            value : int = 0;
+            Box(v : int) { value = v; }
+            ~Box() { ++dropped; order = order * 10 + value; }
+        }
+        struct Holder { public item : Box!; Holder(v : int) : item(new Box(v)) {} }
+        typedef Handle : Box!;
+        makeBox(v : int) : Box! { return new Box(v); }
+        makeNull() : Box! { return null; }
+        makeHandle(v : int) : Handle { return new Box(v); }
+        run(kind : int) : int {
+            dropped = 0;
+            order = 0;
+            c : bool = kind == 1 || kind == 4;
+            if (kind == 0) {
+                delete makeNull();
+            } else if (kind == 1 || kind == 2) {
+                delete (c ? makeBox(1) : makeBox(2));
+            } else if (kind == 3 || kind == 4) {
+                delete (c ? makeBox(3) : makeNull());
+            } else if (kind == 5) {
+                delete makeHandle(4);
+            } else if (kind == 6) {
+                h : Handle = makeHandle(5);
+                delete h;
+                if ((Box*) h != null) return -1;
+            } else if (kind == 7) {
+                b : Box! = new Box(6);
+                delete b;
+                if (b != null) return -1;
+                delete b;
+            } else if (kind == 8) {
+                holder : Holder(7);
+                delete holder.item;
+                if (holder.item != null) return -1;
+            } else if (kind == 9) {
+                values : Box![2]{new Box(8), null};
+                delete values[0];
+                if (values[0] != null) return -1;
+            }
+            return dropped * 100 + order;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)(int)>("run");
+    REQUIRE(run);
+    const int expected[] = {0, 101, 102, 0, 103, 104, 105, 106, 107, 108};
+    for (int kind = 0; kind != 10; ++kind) {
+        CAPTURE(kind);
+        CHECK(run(kind) == expected[kind]);
+    }
+}
+
+TEST_CASE("delete of a class owner prvalue frees the complete allocation once when the destructor throws",
+          "[gen][owner][delete-prvalue][class][exceptions][regression][jit]") {
+    const std::string scenario = GENERATE(as<std::string>{},
+        "primaryNormal", "primaryThrow", "secondaryNormal", "secondaryThrow");
+    CAPTURE(scenario);
+    auto jit = gen_jit_with_allocation_ledger(R"SRC(
+        module gen_owner_delete_prvalue_class;
+        failing : bool = false;
+        class ReleaseError : public FatalError {
+        public:
+            ReleaseError() : FatalError(731) {}
+        }
+        class Primary {
+        public:
+            ~Primary() { if (failing) throw ReleaseError(); }
+            probe() : int { return 1; }
+        }
+        class First { public: first() : int { return 1; } }
+        class Second { public: second() : int { return 2; } }
+        class Complete : public First, public Second {
+        public:
+            ~Complete() { if (failing) throw ReleaseError(); }
+        }
+        makePrimary() : Primary! { return new Primary(); }
+        makeSecondary() : Second! { return new Complete(); }
+        primaryNormal() : int {
+            failing = false;
+            try { delete makePrimary(); } catch (e : Throwable&) { return -2; }
+            return 0;
+        }
+        primaryThrow() : int {
+            failing = true;
+            try { delete makePrimary(); }
+            catch (e : ReleaseError&) { return e.getCode(); }
+            return 0;
+        }
+        secondaryNormal() : int {
+            failing = false;
+            try { delete makeSecondary(); } catch (e : Throwable&) { return -2; }
+            return 0;
+        }
+        secondaryThrow() : int {
+            failing = true;
+            try { delete makeSecondary(); }
+            catch (e : ReleaseError&) { return e.getCode(); }
+            return 0;
+        }
+    )SRC", "gen_owner_delete_prvalue_class.k");
+    REQUIRE(jit);
+    const std::string module_name = "gen_owner_delete_prvalue_class";
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN" + std::to_string(module_name.size()) + module_name
+                                           + std::to_string(scenario.size()) + scenario + "Ev");
+    REQUIRE(fn);
+
+    ledger = {};
+    ledger.armed = true;
+    const int result = fn();
+    ledger.armed = false;
+    const bool throws = scenario.find("Throw") != std::string::npos;
+    CHECK(result == (throws ? 731 : 0));
+    CHECK(ledger.allocations == 1);
+    CHECK(ledger.releases == 1);
+    CHECK(ledger.invalid_releases == 0);
+    CHECK(ledger.live.empty());
+}
+
 TEST_CASE("Owner assignment accepts a typedef owner source and keeps ownership accounting",
           "[gen][owner][typedef][alias-owner-assignment][regression][jit]") {
     const bool optimize = GENERATE(false, true);

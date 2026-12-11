@@ -40,6 +40,11 @@
 namespace k::model::gen {
 // new, delete, owner_move, array_init, designated_struct_init
 
+static std::shared_ptr<owner_type> delete_owner_type(const std::shared_ptr<type>& value_type) {
+    if (!value_type) return nullptr;
+    return std::dynamic_pointer_cast<owner_type>(type::remove_const(type::canonical(value_type)));
+}
+
 void symbol_resolver::visit_delete_expression(delete_expression& expr) {
     if (expr.sub_expr()) expr.sub_expr()->accept(*this);
 }
@@ -59,7 +64,7 @@ void type_reference_resolver::visit_delete_expression(delete_expression& expr) {
         auto ref = std::dynamic_pointer_cast<reference_type>(sub_type);
         sub_type = ref->get_subtype();
     }
-    if (!type::is_owner(sub_type)) {
+    if (!delete_owner_type(sub_type)) {
         throw_error(static_cast<unsigned int>(k::diag::type_diag::ERR_DELETE_NOT_OWNER), expr.first_lexeme(),
             "'delete' can only be applied to an owner ('!') type, got '{}'",
             {sub->get_type() ? sub->get_type()->to_string() : "<null>"});
@@ -1818,22 +1823,34 @@ void implementation_generator::visit_delete_expression(delete_expression& expr) 
     bool is_ref_to_owner = false;
     if (type::is_reference(sub_type)) {
         auto ref = std::dynamic_pointer_cast<reference_type>(sub_type);
-        own_type = std::dynamic_pointer_cast<owner_type>(ref->get_subtype());
+        own_type = delete_owner_type(ref->get_subtype());
         is_ref_to_owner = (own_type != nullptr);
     } else {
-        own_type = std::dynamic_pointer_cast<owner_type>(sub_type);
+        own_type = delete_owner_type(sub_type);
     }
 
     if (!own_type) { _value = nullptr; return; }
     auto alloc_type = own_type->get_owned_type();
 
-    // Get the alloca (address of the owner slot)
     _value = nullptr;
-    // We need the address (reference), not the value — so we evaluate the sub_expr
-    // as an lvalue (address). For a symbol_expression this gives us the alloca directly.
-    // Note: for both direct owner and reference-to-owner, accept() on a
-    // symbol_expression produces the alloca (address of the owner slot).
     sub->accept(*this);
+
+    if (!is_ref_to_owner) {
+        if (!_value) return;
+        auto& llvm_ctx = _builder->getContext();
+        auto* current = _builder->GetInsertBlock()->getParent();
+        auto* nonnull_bb = llvm::BasicBlock::Create(llvm_ctx, "delete_value_nonnull", current);
+        auto* done_bb = llvm::BasicBlock::Create(llvm_ctx, "delete_value_done", current);
+        _builder->CreateCondBr(_builder->CreateIsNotNull(_value, "delete_value_present"), nonnull_bb, done_bb);
+        _builder->SetInsertPoint(nonnull_bb);
+        emit_owner_object_destroy(_builder.get(), get_module(), _context->_functions,
+            _value, alloc_type, make_virtual_call_emitter());
+        _builder->CreateBr(done_bb);
+        _builder->SetInsertPoint(done_bb);
+        _value = nullptr;
+        return;
+    }
+
     owner_alloca = _value;
 
     if (!owner_alloca) { _value = nullptr; return; }
