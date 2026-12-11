@@ -1034,6 +1034,21 @@
       base-subobject adjustment when repairing array adaptation. This differs
       from the array default-initialization/construction-prefix issue above.
 
+- [ ] **JIT execution fails for namespace owner allocations initialized at declaration.**
+      Reproduced at `2451b23` with `cmake-build-debug/klang/klangc --jit-exec`
+      on a module declaring `source : int[]! = new int[]{11,22,33};`.
+      Its `main` passes `source` by value to `consume(array : int[]!)`,
+      which reads `.size` and the three elements and returns their sum.
+      The JIT process exits 139. A separate `source : Boom! = new Boom(5);`
+      fixture, with a throwing destructor and a typed catch around the consuming
+      call in `main`, warns `00E05` that the initializer is immediately discarded,
+      then reports `Cannot finalize JIT module before initialization` (exit 255).
+      Declaring either owner without an initializer and assigning the allocation
+      in `main` makes the corresponding ownership/cleanup checks pass, including
+      source clearing at callee entry and exactly-once throwing destruction.
+      The failing phase and root cause have not been established. This is separate
+      from array-owner type adaptation and does not block runtime-built RTTI inputs.
+
 - [ ] **Abstract base constructors clear the inherited vptr during derived construction.**
       `implementation_generator::emit_constructor_pre_block()` in
       `klang/src/gen/gen_function.cpp` zero-initializes the entire base subobject.
