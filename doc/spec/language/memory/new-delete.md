@@ -434,6 +434,9 @@ test() {
 If the implicit deletion happens because an exception unwinds past the caller's
 scope, the same RAII semantics apply: the returned owner is destroyed before its
 storage is freed, and array owners still destroy their elements in reverse order.
+For class/interface owners, cleanup releases the complete allocation even when
+the virtual destructor throws, including when the owner addresses a secondary
+base subobject. The original destructor exception continues to propagate.
 
 ---
 

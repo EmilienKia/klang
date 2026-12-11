@@ -46,6 +46,9 @@
 
 #include <catch2/catch_all.hpp>
 
+#include <cstdlib>
+#include <set>
+#include <string>
 #include <utility>
 
 #include "helpers.hpp"
@@ -1585,4 +1588,120 @@ TEST_CASE("new abstract class — error 0x0114", "[gen][owner][error]") {
             return s->area();
         }
     )SRC"));
+}
+
+namespace {
+
+// Allocation ledger bound over the JIT module's malloc/free: it records every pointer
+// allocated while armed and rejects any release that is not the exact live allocation.
+struct allocation_ledger {
+    bool armed = false;
+    std::set<void*> live;
+    int allocations = 0;
+    int releases = 0;
+    int invalid_releases = 0;
+};
+allocation_ledger ledger;
+
+void* ledger_malloc(std::size_t size) {
+    void* pointer = std::malloc(size);
+    if (ledger.armed && pointer) {
+        ledger.live.insert(pointer);
+        ++ledger.allocations;
+    }
+    return pointer;
+}
+
+void ledger_free(void* pointer) {
+    if (!ledger.armed || !pointer) {
+        std::free(pointer);
+    } else if (ledger.live.erase(pointer)) {
+        ++ledger.releases;
+        std::free(pointer);
+    } else {
+        // Never forward an interior or repeated address to the real allocator.
+        ++ledger.invalid_releases;
+    }
+}
+
+std::unique_ptr<k::model::gen::jit> gen_jit_with_allocation_ledger(std::string_view src, const char* file) {
+    if (!ensure_libk_loaded()) return nullptr;
+    auto comp = k::compiler::create();
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+    comp->set_file_resolver(resolver);
+    comp->parse_source(file, src, false, false);
+    auto& llvm_module = comp->get_context_for_test()->module();
+    auto* malloc_fn = llvm_module.getFunction("malloc");
+    auto* free_fn = llvm_module.getFunction("free");
+    if (!malloc_fn || !free_fn) return nullptr;
+    if (!bind_jit_fixture(malloc_fn, reinterpret_cast<void*>(&ledger_malloc))
+        || !bind_jit_fixture(free_fn, reinterpret_cast<void*>(&ledger_free))) return nullptr;
+    return comp->to_jit();
+}
+
+} // namespace
+
+TEST_CASE("Virtual class owner release frees the complete allocation once when the destructor throws",
+          "[gen][owner][class][exceptions][regression][jit]") {
+    const std::string scenario = GENERATE(as<std::string>{},
+        "primaryNormal", "primaryThrow", "secondaryNormal", "secondaryThrow");
+    CAPTURE(scenario);
+    auto jit = gen_jit_with_allocation_ledger(R"SRC(
+        module gen_owner_class_release;
+        failing : bool = false;
+        class ReleaseError : public FatalError {
+        public:
+            ReleaseError() : FatalError(731) {}
+        }
+        class Primary {
+        public:
+            ~Primary() { if (failing) throw ReleaseError(); }
+            probe() : int { return 1; }
+        }
+        class First { public: first() : int { return 1; } }
+        class Second { public: second() : int { return 2; } }
+        class Complete : public First, public Second {
+        public:
+            ~Complete() { if (failing) throw ReleaseError(); }
+        }
+        primaryNormal() : int {
+            failing = false;
+            try { p : Primary! = new Primary(); } catch (e : Throwable&) { return -2; }
+            return 0;
+        }
+        primaryThrow() : int {
+            failing = true;
+            try { p : Primary! = new Primary(); }
+            catch (e : ReleaseError&) { return e.getCode(); }
+            return 0;
+        }
+        secondaryNormal() : int {
+            failing = false;
+            try { s : Second! = new Complete(); } catch (e : Throwable&) { return -2; }
+            return 0;
+        }
+        secondaryThrow() : int {
+            failing = true;
+            try { s : Second! = new Complete(); }
+            catch (e : ReleaseError&) { return e.getCode(); }
+            return 0;
+        }
+    )SRC", "gen_owner_class_release.k");
+    REQUIRE(jit);
+    const std::string module_name = "gen_owner_class_release";
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN" + std::to_string(module_name.size()) + module_name
+                                           + std::to_string(scenario.size()) + scenario + "Ev");
+    REQUIRE(fn);
+
+    ledger = {};
+    ledger.armed = true;
+    const int result = fn();
+    ledger.armed = false;
+    const bool throws = scenario.find("Throw") != std::string::npos;
+    CHECK(result == (throws ? 731 : 0));
+    CHECK(ledger.allocations == 1);
+    CHECK(ledger.releases == 1);
+    CHECK(ledger.invalid_releases == 0);
+    CHECK(ledger.live.empty());
 }

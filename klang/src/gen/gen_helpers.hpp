@@ -313,6 +313,39 @@ inline bool should_merge_aggregate_symbols(const k::model::aggregate& agg)
     return agg.is_instantiation() || agg.is_template();
 }
 
+inline llvm::Value* emit_load_dispatch_vptr(
+    llvm::IRBuilder<>* builder,
+    aggregate& st,
+    llvm::Value* this_ptr)
+{
+    llvm::LLVMContext& llvm_ctx = builder->getContext();
+    llvm::Type* ptr_ty = llvm::PointerType::get(llvm_ctx, 0);
+
+    auto struct_type = st.get_struct_type();
+    auto* struct_llvm_type = struct_type ? struct_type->get_llvm_type() : nullptr;
+    if (!struct_llvm_type) return nullptr;
+
+    // Determine the vptr field index. Locally-declared aggregates always put
+    // the (primary) vptr at field 0. Imported aggregates carry the actual
+    // index in their KDI layout metadata (still field 0 in every case seen so
+    // far, but resolved properly rather than assumed).
+    uint32_t vptr_field_index = 0;
+    if (auto* imp_agg = dynamic_cast<imported_aggregate*>(&st)) {
+        if (const auto* kdi_agg = imp_agg->get_kdi_aggregate()) {
+            for (const auto& lf : kdi_agg->layout) {
+                if (auto* vp = std::get_if<kdi::kdi_layout_vptr>(&lf)) {
+                    vptr_field_index = vp->llvm_field_index;
+                    break;
+                }
+            }
+        }
+    }
+
+    llvm::Value* vptr_addr = builder->CreateStructGEP(
+        struct_llvm_type, this_ptr, vptr_field_index, "dtor_vptr_addr");
+    return builder->CreateLoad(ptr_ty, vptr_addr, "dtor_vptr");
+}
+
 /**
  * Emit a virtual (vtable-dispatched) call to the destructor of the object
  * pointed to by `this_ptr`, whose static type is `st`.
@@ -354,29 +387,8 @@ inline llvm::Value* emit_virtual_destructor_call(
     llvm::LLVMContext& llvm_ctx = builder->getContext();
     llvm::Type* ptr_ty = llvm::PointerType::get(llvm_ctx, 0);
 
-    auto struct_type = st.get_struct_type();
-    auto* struct_llvm_type = struct_type ? struct_type->get_llvm_type() : nullptr;
-    if (!struct_llvm_type) return this_ptr;
-
-    // Determine the vptr field index. Locally-declared aggregates always put
-    // the (primary) vptr at field 0. Imported aggregates carry the actual
-    // index in their KDI layout metadata (still field 0 in every case seen so
-    // far, but resolved properly rather than assumed).
-    uint32_t vptr_field_index = 0;
-    if (auto* imp_agg = dynamic_cast<imported_aggregate*>(&st)) {
-        if (const auto* kdi_agg = imp_agg->get_kdi_aggregate()) {
-            for (const auto& lf : kdi_agg->layout) {
-                if (auto* vp = std::get_if<kdi::kdi_layout_vptr>(&lf)) {
-                    vptr_field_index = vp->llvm_field_index;
-                    break;
-                }
-            }
-        }
-    }
-
-    llvm::Value* vptr_addr = builder->CreateStructGEP(
-        struct_llvm_type, this_ptr, vptr_field_index, "dtor_vptr_addr");
-    llvm::Value* vptr = builder->CreateLoad(ptr_ty, vptr_addr, "dtor_vptr");
+    llvm::Value* vptr = emit_load_dispatch_vptr(builder, st, this_ptr);
+    if (!vptr) return this_ptr;
 
     // Vtable layout is { RTTI ptr, slot0 (dtor) fn ptr, slot1 fn ptr, … }:
     // the destructor is always at byte offset `ptr_size` (one pointer past RTTI).
@@ -390,6 +402,56 @@ inline llvm::Value* emit_virtual_destructor_call(
     auto* fn_type = llvm::FunctionType::get(ptr_ty, {ptr_ty}, false);
     if (emit_call) return emit_call(fn_type, fn_ptr, {this_ptr}, "");
     return builder->CreateCall(fn_type, fn_ptr, {this_ptr});
+}
+
+/**
+ * Shared release of a virtual-destructor owner: `void(object, vptr_before_D1)`.
+ *
+ * The destructor entry returns the complete allocation on normal exit, and that root is
+ * freed. When it throws, the object may already be partially destroyed and the caller may
+ * only hold a secondary subobject, so the complete root is resolved from the vtable captured
+ * before the call (cold path, no allocation), freed exactly once, and the original
+ * exception is resumed. The hot path is one invoke and one free.
+ */
+inline llvm::Function* get_or_create_virtual_owner_destroy_function(llvm::Module& mod)
+{
+    constexpr const char* name = "__k_owner_destroy_virtual";
+    if (auto* existing = mod.getFunction(name)) return existing;
+    auto& ctx = mod.getContext();
+    auto* ptr_ty = llvm::PointerType::get(ctx, 0);
+    auto* i8_ty = llvm::Type::getInt8Ty(ctx);
+    auto* void_ty = llvm::Type::getVoidTy(ctx);
+    auto* fn_ty = llvm::FunctionType::get(void_ty, {ptr_ty, ptr_ty}, false);
+    auto* fn = llvm::Function::Create(fn_ty, llvm::Function::InternalLinkage, name, mod);
+    auto personality = mod.getOrInsertFunction("__gxx_personality_v0",
+        llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), true));
+    fn->setPersonalityFn(llvm::cast<llvm::Constant>(personality.getCallee()));
+    auto free_fn = mod.getOrInsertFunction("free", llvm::FunctionType::get(void_ty, {ptr_ty}, false));
+    auto root_fn = mod.getOrInsertFunction("__k_owner_complete_root",
+        llvm::FunctionType::get(ptr_ty, {ptr_ty, ptr_ty}, false));
+    if (auto* root = llvm::dyn_cast<llvm::Function>(root_fn.getCallee())) root->setDoesNotThrow();
+
+    auto* entry = llvm::BasicBlock::Create(ctx, "entry", fn);
+    auto* normal = llvm::BasicBlock::Create(ctx, "destroyed", fn);
+    auto* unwind = llvm::BasicBlock::Create(ctx, "destroy_unwind", fn);
+    llvm::IRBuilder<> builder(entry);
+    auto* object = fn->getArg(0);
+    auto* vptr = fn->getArg(1);
+    auto* slot = builder.CreateInBoundsGEP(i8_ty, vptr, builder.getInt64(8), "dtor_slot_addr");
+    auto* dtor = builder.CreateLoad(ptr_ty, slot, "dtor_fn_ptr");
+    auto* dtor_ty = llvm::FunctionType::get(ptr_ty, {ptr_ty}, false);
+    auto* root = builder.CreateInvoke(dtor_ty, dtor, normal, unwind, {object}, "complete_root");
+    builder.SetInsertPoint(normal);
+    builder.CreateCall(free_fn, {root});
+    builder.CreateRetVoid();
+    builder.SetInsertPoint(unwind);
+    auto* exception = builder.CreateLandingPad(
+        llvm::StructType::get(ctx, {ptr_ty, llvm::Type::getInt32Ty(ctx)}), 0);
+    exception->setCleanup(true);
+    auto* unwound_root = builder.CreateCall(root_fn, {object, vptr}, "unwound_root");
+    builder.CreateCall(free_fn, {unwound_root});
+    builder.CreateResume(exception);
+    return fn;
 }
 
 inline llvm::Function* get_or_create_destroy_and_free_function(
@@ -468,7 +530,13 @@ inline void emit_owner_object_destroy(
         // typed as a base (e.g. deleting/releasing through an interface owner).
         auto st = st_type->get_struct();
         if (st && st->has_vtable()) {
-            complete_ptr = emit_virtual_destructor_call(builder, *st, ptr_value, emit_call);
+            if (auto* vptr = emit_load_dispatch_vptr(builder, *st, ptr_value)) {
+                // The shared helper frees the complete allocation on both exits.
+                auto* release = get_or_create_virtual_owner_destroy_function(mod);
+                if (emit_call) emit_call(release->getFunctionType(), release, {ptr_value, vptr}, "");
+                else builder->CreateCall(release, {ptr_value, vptr});
+                return;
+            }
         } else {
             auto dtor = st ? st->get_destructor() : nullptr;
             if (dtor) {
