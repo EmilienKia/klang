@@ -1016,6 +1016,24 @@
       for both before extending the plain stack/member/global default-array fix.
       These paths were not runtime-validated during the fluent FFI investigation.
 
+- [ ] **Owner initialization rejects constructor-initialized heap struct arrays.**
+      Eight existing positive cases in `klang/tests/test-gen-uniform-array-init.cpp`
+      and `klang/tests/test-gen-new-array.cpp` fail with `00D17` during Pass D,
+      before code generation. Examples are `pts : Point[2]! = new Point(5,6)[2];`
+      and `arr : Item[3]! = new Item[3]{Item(10),Item(20),Item(30)};`.
+      Reproduce with `cmake-build-debug/klang/klang-tests-gen-arrays
+      "*Uniform array heap static*" --success`, or the existing `new struct array`
+      cases covering constructors, inferred sizes, empty slots, reverse
+      destruction and scope cleanup. The rejection is the `adapt_type` check in
+      `type_reference_resolver::validate_owner_variable()`,
+      `klang/src/gen/gen_variable_definition.cpp`, added by commit `05252c1`
+      ("fix: adjust base subobjects in owner initializers").
+      All eight failures reproduce after a coherent clean-HEAD compiler/stdlib
+      rebuild at `ac7a81c`; they are independent of RTTI struct-result handling
+      and full-expression temporary-unwind cleanup. Preserve the intended
+      base-subobject adjustment when repairing array adaptation. This differs
+      from the array default-initialization/construction-prefix issue above.
+
 - [ ] **Abstract base constructors clear the inherited vptr during derived construction.**
       `implementation_generator::emit_constructor_pre_block()` in
       `klang/src/gen/gen_function.cpp` zero-initializes the entire base subobject.
