@@ -1226,12 +1226,13 @@ Cleanup metadata does not grant access to private or deleted operations.
 
 The currently verified native recipe is Linux x86-64, little-endian,
 64-bit pointers and the ordinary LLVM C calling convention, with scalar and
-pointer physical arguments and `sret` aggregate results. This does **not**
+pointer physical arguments, exact 128-bit integers, `sret` aggregate results,
+and direct non-owning callable results. This does **not**
 defer semantic aggregate returns or aggregate references, views, links,
 pointers, owners, or drains. By-value aggregate inputs, including existing
-fat callable values, remain explicitly ineligible. Existing unverified native
-shapes, such as 128-bit integer values and direct LLVM aggregate callable
-returns, retain their exact native descriptors and an unsupported reason;
+fat callable values, remain explicitly ineligible. Other unverified native
+shapes, such as arbitrary direct LLVM aggregate returns, retain their exact
+native descriptors and an unsupported reason;
 they must not be silently reclassified as pointer/scalar calls.
 This unsupported status describes provisional native-backend coverage, not a
 semantic exclusion. Direct invocation support must cover all primitive values,
@@ -1423,8 +1424,9 @@ entry but does not make concurrent mutation or invalidated storage safe.
 
 ### 18.2. Results and observers
 
-Supported results are void, the supported exact scalar families, non-owning
-addressers, and fixed-layout aggregates with **verified trivial destruction**
+Supported results are void, the supported exact scalar families (including
+128-bit integers), non-owning addressers and callable values, and fixed-layout
+aggregates with **verified trivial destruction**
 returned through the emitted hidden `sret` slot. Discarding a result still
 receives its real native return; a nontrivial result cannot be ignored by
 pretending the function returns void.
@@ -1500,15 +1502,15 @@ has the following explicit details:
 | `INCOMPLETE_S4_OWNER`, `INCOMPLETE_S4_DRAIN` | Consuming formals and owner/drain results are not yet implemented. |
 | `INCOMPLETE_S4_NONTRIVIAL_RESULT` | Nontrivial result lifecycle is not yet implemented. |
 | `INCOMPLETE_S4_ARRAY_RESULT` | Array result delivery is not yet implemented. |
-| `INCOMPLETE_S4_CALLABLE_RESULT` | Callable result delivery is not yet implemented. |
-| `INCOMPLETE_S4_DIRECT_RESULT` | Direct native aggregate return classification is not yet implemented. |
-| `INCOMPLETE_S4_I128` | The required 128-bit scalar backend recipe remains unverified. |
+| `INCOMPLETE_S4_CALLABLE_RESULT` | Owning and unbound member callable result delivery is not yet implemented. |
+| `INCOMPLETE_S4_DIRECT_RESULT` | Direct native aggregate returns other than non-owning callable results are not yet classified. |
+| `INCOMPLETE_S4_I128` | Reserved; exact 128-bit inputs and results no longer report this detail. |
 | `INCOMPLETE_S4_CONVERSION` | A finite conversion is outside the current exact slice. |
 | `PRODUCER_METADATA_REQUIRED` | S6 producer/import binding is required; names/layout are not identity proof. |
 
 These phase failures are not permanent exclusions of result/scalar families.
-Full ownership/lifecycle, finite conversions, aggregate/array/callable returns
-and i128 remain required follow-up work; only by-value aggregate **inputs**
+Full ownership/lifecycle, finite conversions, nontrivial aggregate/array returns
+and owning callable returns remain required follow-up work; only by-value aggregate **inputs**
 are explicitly deferred.
 
 ### 18.4. Native boundary, exceptions, and image lifetime

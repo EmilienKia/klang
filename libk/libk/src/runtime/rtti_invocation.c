@@ -21,6 +21,7 @@ typedef struct KPhysicalSlot {
     size_t size, alignment, offset;
     /* Native indices and backend lanes are deliberately separate. */
     unsigned backend_index;
+    bool pad_before;
 } KPhysicalSlot;
 
 struct KCallPlan {
@@ -31,6 +32,8 @@ struct KCallPlan {
     KPhysicalSlot *slots;
     ffi_cif cif;
     ffi_type **backend_types;
+    ffi_type wide_type, pair_type;
+    ffi_type *wide_elements[3], *pair_elements[3];
     size_t slot_bytes, slot_alignment, return_bytes, return_alignment;
 };
 
@@ -47,6 +50,8 @@ struct KInvocationFrame {
 };
 
 static pthread_mutex_t plan_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* LLVM shadows R9 when an i128 spills with only that integer register left. */
+static const uint64_t zero_lane;
 static KCallPlan *plans;
 static atomic_uint_fast64_t plan_count, live_frames;
 static _Thread_local int64_t fail_after = -1;
@@ -218,6 +223,17 @@ static bool attributes_supported(const KInvocationNativeValue *value) {
     return true;
 }
 
+static bool pointer_pair(const KInvocationNativeValue *value) {
+    if (value->bits || value->size != 16 || value->alignment != 8 || value->extent
+        || value->flags || !value->fields || value->fields->count != 2) return false;
+    for (uint32_t i = 0; i < 2; ++i) {
+        const KInvocationNativeValue *child = value->fields->values[i];
+        if (child->kind != 3 || child->bits != 64 || child->size != 8
+            || child->alignment != 8 || child->offset != 8u * i || child->flags) return false;
+    }
+    return true;
+}
+
 static int validate_value(const KInvocationNativeValue *value, GraphWalk *walk,
                           unsigned depth, bool result, bool field) {
     if (!value || depth == MAX_GRAPH_DEPTH || ++walk->nodes > MAX_GRAPH_NODES)
@@ -258,8 +274,7 @@ static int validate_value(const KInvocationNativeValue *value, GraphWalk *walk,
             if (!value->bits || value->size != ((uint64_t)value->bits + 7u) / 8u)
                 return K_INVOCATION_METADATA;
             if (value->bits == 128) {
-                if (value->alignment != 8 && value->alignment != 16) return K_INVOCATION_METADATA;
-                walk->incomplete = true;
+                if ((value->flags & 12u) || value->alignment != 16) return K_INVOCATION_ABI;
             } else {
                 if (value->bits != 1 && value->bits != 8 && value->bits != 16
                     && value->bits != 32 && value->bits != 64) return K_INVOCATION_ABI;
@@ -294,7 +309,7 @@ static int validate_value(const KInvocationNativeValue *value, GraphWalk *walk,
                 if (!multiply(child->size, value->extent, &total) || total != value->size)
                     return K_INVOCATION_METADATA;
             }
-            walk->incomplete = true;
+            if (!(result && !field && pointer_pair(value))) walk->incomplete = true;
             break;
         }
         default: return K_INVOCATION_ABI;
@@ -383,15 +398,18 @@ static int validate_signature(const KInvocationNativeSignature *signature,
 
 static KPhysicalSlot physical(const KInvocationNativeValue *value) {
     return (KPhysicalSlot){value->kind, value->bits, value->flags & 12u,
-                          value->size, value->alignment, 0, 0};
+                          value->size, value->alignment, 0, 0, false};
 }
 
-static ffi_type *ffi_value(const KPhysicalSlot *value) {
+static ffi_type *ffi_value(KCallPlan *plan, const KPhysicalSlot *value) {
     switch (value->kind) {
         case 0: return &ffi_type_void;
-        case 1: return k_ffi_integer_type(value->bits, (value->extension & 4u) != 0);
+        case 1:
+            if (value->bits == 128) return &plan->wide_type;
+            return k_ffi_integer_type(value->bits, (value->extension & 4u) != 0);
         case 2: return k_ffi_float_type(value->bits);
         case 3: return k_ffi_pointer_type();
+        case 4: return &plan->pair_type;
         default: return NULL;
     }
 }
@@ -408,6 +426,14 @@ static bool plan_equal(const KCallPlan *a, const KCallPlan *b) {
     for (uint32_t i = 0; i < a->count; ++i)
         if (!slot_equal(&a->slots[i], &b->slots[i])) return false;
     return true;
+}
+
+static void init_backend_types(KCallPlan *plan) {
+    ffi_type *lane = k_ffi_integer_type(64, false), *pointer = k_ffi_pointer_type();
+    plan->wide_elements[0] = plan->wide_elements[1] = lane;
+    plan->pair_elements[0] = plan->pair_elements[1] = pointer;
+    plan->wide_type = (ffi_type){16, 16, FFI_TYPE_STRUCT, plan->wide_elements};
+    plan->pair_type = (ffi_type){16, 8, FFI_TYPE_STRUCT, plan->pair_elements};
 }
 
 static void destroy_candidate(KCallPlan *plan) {
@@ -430,6 +456,7 @@ const KCallPlan *k_invocation_prepare_native(const KInvocationNativeSignature *s
     candidate->convention = signature->convention;
     candidate->count = signature->arguments ? signature->arguments->count : 0;
     candidate->backend_count = candidate->count;
+    init_backend_types(candidate);
     candidate->result = physical(signature->result);
     candidate->slot_alignment = 1;
     candidate->return_alignment = candidate->result.alignment;
@@ -439,24 +466,38 @@ const KCallPlan *k_invocation_prepare_native(const KInvocationNativeSignature *s
     if (candidate->return_bytes < sizeof(ffi_arg)) candidate->return_bytes = sizeof(ffi_arg);
     if (!candidate->target || !candidate->layout) goto candidate_failure;
     if (candidate->count) {
-        size_t slots_size, types_size;
+        size_t slots_size, types_size, lanes = candidate->count;
+        for (uint32_t i = 0; i < candidate->count; ++i) {
+            const KInvocationNativeValue *value = signature->arguments->values[i];
+            if (value->kind == 1 && value->bits == 128) ++lanes;
+        }
         if (!multiply(candidate->count, sizeof(*candidate->slots), &slots_size)
-            || !multiply(candidate->backend_count, sizeof(*candidate->backend_types), &types_size))
+            || !multiply(lanes, sizeof(*candidate->backend_types), &types_size))
             goto candidate_failure;
         candidate->slots = allocate(slots_size);
         candidate->backend_types = allocate(types_size);
         if (!candidate->slots || !candidate->backend_types) goto candidate_failure;
     }
+    unsigned gpr = 0, backend = 0;
     for (uint32_t i = 0; i < candidate->count; ++i) {
         KPhysicalSlot slot = physical(signature->arguments->values[i]);
         if (!align_up(candidate->slot_bytes, slot.alignment, &slot.offset)
             || !add(slot.offset, slot.size, &candidate->slot_bytes)) goto candidate_failure;
         if (slot.alignment > candidate->slot_alignment) candidate->slot_alignment = slot.alignment;
-        slot.backend_index = i;
+        const bool wide = slot.kind == 1 && slot.bits == 128;
+        if (wide && gpr == 5) {
+            slot.pad_before = true;
+            candidate->backend_types[backend++] = k_ffi_integer_type(64, false);
+        }
+        slot.backend_index = backend++;
         candidate->slots[i] = slot;
-        candidate->backend_types[slot.backend_index] = ffi_value(&slot);
+        candidate->backend_types[slot.backend_index] = ffi_value(candidate, &slot);
+        if (slot.kind == 1 || slot.kind == 3) gpr += wide ? 2 : 1;
+        if (gpr > 6) gpr = 6;
     }
-    if (k_ffi_prepare_fixed(&candidate->cif, candidate->backend_count, ffi_value(&candidate->result),
+    candidate->backend_count = backend;
+    if (k_ffi_prepare_fixed(&candidate->cif, candidate->backend_count,
+                            ffi_value(candidate, &candidate->result),
                             candidate->backend_types) != FFI_OK) {
         destroy_candidate(candidate);
         status_set(status, K_INVOCATION_ABI, -1);
@@ -526,8 +567,11 @@ KInvocationFrame *k_invocation_frame_create(const KCallPlan *plan, void *destina
     frame->result = destination ? destination
         : align_address((unsigned char *)frame->backend_result + plan->return_bytes, alignment);
     frame->result_size = size;
-    for (uint32_t i = 0; i < plan->count; ++i)
+    for (uint32_t i = 0; i < plan->count; ++i) {
         frame->argv[plan->slots[i].backend_index] = frame->slots + plan->slots[i].offset;
+        if (plan->slots[i].pad_before)
+            frame->argv[plan->slots[i].backend_index - 1] = (void *)&zero_lane;
+    }
     atomic_fetch_add_explicit(&live_frames, 1, memory_order_relaxed);
     status_set(status, K_INVOCATION_OK, -1);
     return frame;

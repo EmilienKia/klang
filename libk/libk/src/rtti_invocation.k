@@ -122,8 +122,33 @@ namespace rtti {
         private static _unqualified(t : const Type?) : const Type? {
             return Argument::_unqualified(t);
         }
-        private static _same(a : const Type?, b : const Type?) : bool {
-            return Argument::_sameType(a, b);
+        private static _same(a : const Type?, b : const Type?, depth : unsigned int = 0u) : bool {
+            if (Argument::_sameType(a, b)) return true;
+            if (a == null || b == null || depth >= 64u) return false;
+            kind : TypeKind = a->getKind();
+            if (kind != b->getKind()) return false;
+            if (kind == TypeKind::CONST || _addresser(a)
+                || kind == TypeKind::ARRAY || kind == TypeKind::SIZED_ARRAY)
+                return a->getExtent() == b->getExtent()
+                    && _same(a->getElement(), b->getElement(), depth + 1u);
+            if (kind != TypeKind::CALLABLE) return false;
+            return a->getDetail() == b->getDetail()
+                && _same(a->getReturnType(), b->getReturnType(), depth + 1u)
+                && _sameList(a->getParameterTypes(), b->getParameterTypes(), depth + 1u)
+                && _sameList(a->getThrowsTypes(), b->getThrowsTypes(), depth + 1u);
+        }
+        private static _sameList(a : const Type?[]?, b : const Type?[]?, depth : unsigned int) : bool {
+            an : unsigned int = 0u;
+            bn : unsigned int = 0u;
+            if (a != null) an = a->size;
+            if (b != null) bn = b->size;
+            if (an != bn || an > 65536u) return false;
+            i : unsigned int = 0u;
+            while (i < an) {
+                if (!_same(a[i], b[i], depth)) return false;
+                ++i;
+            }
+            return true;
         }
         private static _trusted(t : const Type?, depth : unsigned int = 0u) : bool {
             if (t == null || !t->isResolved() || depth >= 64u) return false;
@@ -179,11 +204,21 @@ namespace rtti {
                 || kind == TypeKind::LINK || kind == TypeKind::POINTER
                 || kind == TypeKind::OWNER || kind == TypeKind::DRAIN;
         }
-        private static _wide(input : const Type?) : bool {
-            t : const Type? = _scalarRepresentation(input);
-            return t != null && t->getKind() == TypeKind::PRIMITIVE
-                && (t->getPrimitiveKind() == PrimitiveKind::LONG_LONG
-                    || t->getPrimitiveKind() == PrimitiveKind::UNSIGNED_LONG_LONG);
+        private static _pointerPair(value : const NativeValue?) : bool {
+            if (value == null || value->getKind() != NativeKind::AGGREGATE
+                || value->getSize() != 16uL || value->getAlignment() != 8uL
+                || value->getExtent() != 0uL) return false;
+            fields : const NativeValue?[]? = value->getFields();
+            if (fields == null || fields->size != 2u) return false;
+            i : unsigned int = 0u;
+            while (i < 2u) {
+                field : const NativeValue? = fields[i];
+                if (field == null || field->getKind() != NativeKind::POINTER
+                    || field->getBitWidth() != 64u
+                    || field->getOffset() != (unsigned long) i * 8uL) return false;
+                ++i;
+            }
+            return true;
         }
         private static _aggregate(t : const Type?) : bool {
             if (t == null) return false;
@@ -226,6 +261,7 @@ namespace rtti {
                 || value->getAlignment() != semantic->getAlignment()) return false;
             if (_addresser(semantic)) return value->getKind() == NativeKind::POINTER
                 && value->getBitWidth() == 64u;
+            if (semantic->getKind() == TypeKind::CALLABLE) return _pointerPair(value);
             if (semantic->getKind() != TypeKind::PRIMITIVE) return false;
             primitive : PrimitiveKind = semantic->getPrimitiveKind();
             if (primitive == PrimitiveKind::FLOAT || primitive == PrimitiveKind::DOUBLE)
@@ -387,9 +423,6 @@ namespace rtti {
                 if (!_same(actual, destination))
                     return InvocationValidation(InvocationReason::TYPE_MISMATCH,
                         InvocationDetail::INCOMPLETE_S4_CONVERSION, index);
-                if (_wide(representation))
-                    return InvocationValidation(InvocationReason::UNSUPPORTED_NATIVE_ABI,
-                        InvocationDetail::INCOMPLETE_S4_I128, index);
                 binding.address = argument._slot;
                 binding.snapshot = _address(argument);
                 return InvocationValidation();
@@ -449,15 +482,15 @@ namespace rtti {
                 return InvocationValidation(InvocationReason::INVALID_METADATA, InvocationDetail::UNRESOLVED, -3);
             kind : TypeKind = value->getKind();
             detail : InvocationDetail = InvocationDetail::NONE;
+            sret : bool = _aggregate(value) && kind != TypeKind::CALLABLE;
             if (kind == TypeKind::OWNER || kind == TypeKind::DRAIN)
                 detail = InvocationDetail::INCOMPLETE_S4_OWNER;
             else if (kind == TypeKind::ARRAY || kind == TypeKind::SIZED_ARRAY)
                 detail = InvocationDetail::INCOMPLETE_S4_ARRAY_RESULT;
-            else if (kind == TypeKind::CALLABLE || kind == TypeKind::MEMBER_CALLABLE)
+            else if (kind == TypeKind::MEMBER_CALLABLE
+                     || (kind == TypeKind::CALLABLE && value->getDetail() == 5u))
                 detail = InvocationDetail::INCOMPLETE_S4_CALLABLE_RESULT;
-            else if (_wide(value))
-                detail = InvocationDetail::INCOMPLETE_S4_I128;
-            else if (_aggregate(value)) {
+            else if (sret) {
                 if (!value->hasTrivialAggregateDestruction())
                     detail = InvocationDetail::INCOMPLETE_S4_NONTRIVIAL_RESULT;
                 else if (native->getResultIndex() < 0)
@@ -465,7 +498,7 @@ namespace rtti {
             }
             if (detail != InvocationDetail::NONE)
                 return InvocationValidation(InvocationReason::UNSUPPORTED_NATIVE_ABI, detail, -3);
-            if ((native->getResultIndex() >= 0) != _aggregate(value)
+            if ((native->getResultIndex() >= 0) != sret
                 || native->getResult() == null
                 || (kind == TypeKind::VOID && native->getResult()->getKind() != NativeKind::VOID))
                 return InvocationValidation(InvocationReason::INVALID_METADATA, InvocationDetail::RESULT_STORAGE, -3);

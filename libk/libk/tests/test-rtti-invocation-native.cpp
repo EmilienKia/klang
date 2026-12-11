@@ -87,6 +87,99 @@ extern "C" uint8_t narrow(uint8_t value) { return value ^ 0x80u; }
 extern "C" void* pointer_identity(void* pointer) { return pointer; }
 extern "C" void fill_result(void* pointer) { std::memset(pointer, 0x6d, 17); }
 extern "C" void nothing() {}
+__extension__ typedef unsigned __int128 u128;
+
+uint64_t mix64(uint64_t h, uint64_t v) {
+    v ^= h;
+    return ((v << 7) | (v >> 57)) + 0x9e3779b97f4a7c15ull;
+}
+uint64_t mix128(uint64_t h, u128 w) {
+    return mix64(mix64(h, static_cast<uint64_t>(w)), static_cast<uint64_t>(w >> 64));
+}
+extern "C" uint64_t pad0(u128 w, uint64_t t) { return mix64(mix128(1, w), t); }
+extern "C" uint64_t pad4(uint64_t a, uint64_t b, uint64_t c, uint64_t d, u128 w, uint64_t t) {
+    return mix64(mix128(mix64(mix64(mix64(mix64(1, a), b), c), d), w), t);
+}
+// Explicit padding makes these native fixtures match the proved LLVM K lowering.
+extern "C" uint64_t pad5(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e,
+                         uint64_t shadow, u128 w, uint64_t t) {
+    uint64_t h = mix64(mix64(mix64(mix64(mix64(1, a), b), c), d), e);
+    return mix64(mix128(mix64(h, shadow), w), t);
+}
+extern "C" uint64_t pad6(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e,
+                         uint64_t f, u128 w, uint64_t t) {
+    uint64_t h = mix64(mix64(mix64(mix64(mix64(1, a), b), c), d), e);
+    return mix64(mix128(mix64(h, f), w), t);
+}
+extern "C" uint64_t pad_two(uint64_t a, uint64_t b, uint64_t c, u128 w1, uint64_t shadow,
+                            u128 w2, uint64_t t) {
+    return mix64(mix128(mix64(mix128(mix64(mix64(mix64(1, a), b), c), w1), shadow), w2), t);
+}
+extern "C" uint64_t pad_sse(double x, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e,
+                            uint64_t shadow, u128 w, uint64_t t) {
+    uint64_t bits;
+    std::memcpy(&bits, &x, sizeof bits);
+    uint64_t h = mix64(mix64(mix64(mix64(mix64(mix64(1, bits), a), b), c), d), e);
+    return mix64(mix128(mix64(h, shadow), w), t);
+}
+extern "C" u128 wide_return(uint64_t a, u128 w) { return w + a; }
+struct Pair16 { void* first; void* second; };
+extern "C" Pair16 pair_return(void* a, uint64_t b) { return {a, reinterpret_cast<void*>(b)}; }
+
+struct Lanes {
+    Text target{"x86_64-pc-linux-gnu"};
+    Text layout{"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"};
+    Text attributes{""};
+    std::array<KInvocationNativeValue, 8> values{};
+    KInvocationNativeValue result{};
+    Pointers arguments;
+    KInvocationNativeSignature signature{};
+
+    KInvocationNativeValue make(char kind, int logical) {
+        KInvocationNativeValue value{};
+        value.kind = kind == 'd' ? 2 : 1;
+        value.bits = kind == 'w' ? 128 : 64;
+        value.size = value.alignment = value.bits / 8;
+        value.logical = logical;
+        value.attributes = attributes.get();
+        return value;
+    }
+    Lanes(const std::string& kinds, char returned) {
+        REQUIRE(kinds.size() <= values.size());
+        for (size_t i = 0; i < kinds.size(); ++i) {
+            values[i] = make(kinds[i], static_cast<int>(i));
+            arguments.values[i] = &values[i];
+        }
+        arguments.count = static_cast<uint32_t>(kinds.size());
+        result = make(returned, -3);
+        signature = {1, 0, target.get(), layout.get(), &result, arguments.get(),
+                     -1, -1, result.size, result.alignment, 2, -1};
+    }
+    Lanes(const Lanes&) = delete;
+    const KCallPlan* prepare(KInvocationStatusValue& status) {
+        return k_invocation_prepare_native(&signature, &status);
+    }
+};
+
+struct Value { char kind; uint64_t integer; double real; u128 wide; };
+
+uint64_t call_row(const char* kinds, const void* callee, const std::vector<Value>& values) {
+    KInvocationStatusValue status{};
+    Lanes lanes(kinds, 'p');
+    const auto* plan = lanes.prepare(status);
+    REQUIRE(plan);
+    auto call = frame(plan, nullptr, 8, 8);
+    for (uint32_t i = 0; i < values.size(); ++i) {
+        const void* bytes = values[i].kind == 'w' ? static_cast<const void*>(&values[i].wide)
+            : values[i].kind == 'd' ? static_cast<const void*>(&values[i].real)
+            : static_cast<const void*>(&values[i].integer);
+        REQUIRE(k_invocation_frame_write(call.get(), i, bytes, values[i].kind == 'w' ? 16 : 8) == 0);
+    }
+    REQUIRE(k_invocation_frame_execute(call.get(), callee) == 0);
+    uint64_t result;
+    std::memcpy(&result, k_invocation_frame_result_address(call.get()), sizeof result);
+    return result;
+}
 const KCallPlan* nested_plan;
 std::atomic<bool> nested_ok{true};
 extern "C" uint32_t reenter(uint32_t value) {
@@ -195,7 +288,12 @@ TEST_CASE("K invocation native: malformed graphs and mappings fail closed",
         Recipe wide(128);
         wide.argument.alignment = wide.result.alignment = 16;
         wide.signature.result_alignment = 16;
-        rejects(wide, K_INVOCATION_INCOMPLETE_S4);
+        CHECK(wide.prepare(status) != nullptr);
+        wide.argument.alignment = 8;
+        rejects(wide, K_INVOCATION_ABI);
+        wide.argument.alignment = 16;
+        wide.argument.flags = 4;
+        rejects(wide, K_INVOCATION_ABI);
     }
     SECTION("unknown attributes never become a successful numeric recipe") {
         Recipe recipe;
@@ -318,6 +416,129 @@ TEST_CASE("K invocation native: initialization and allocation failures release e
     auto call = frame(empty, nullptr, 0, 1);
     CHECK(k_invocation_frame_execute(call.get(), entry(&nothing)) == 0);
     CHECK(k_invocation_frame_execute(call.get(), entry(&nothing)) == K_INVOCATION_FRAME);
+}
+
+TEST_CASE("K invocation native: wide lanes preserve production GPR and shadow mappings",
+          "[rtti-invocation-native][wide][lanes]") {
+    const u128 wides[] = {(u128(0xfffffffffffffffbull) << 64) | 1000003ull,
+                          u128(0x8000000000000000ull) << 64,
+                          (u128(0x7fffffffffffffffull) << 64) | ~0ull, ~u128(0) - 1};
+    using V = std::vector<Value>;
+    auto p = [](uint64_t v) { return Value{'p', v, 0, 0}; };
+    auto w = [](u128 v) { return Value{'w', 0, 0, v}; };
+    for (u128 first : wides) {
+        for (u128 second : wides) {
+            CHECK(call_row("wp", entry(&pad0), V{w(first), p(7)}) == pad0(first, 7));
+            CHECK(call_row("ppppwp", entry(&pad4), V{p(1), p(2), p(3), p(4), w(first), p(7)})
+                  == pad4(1, 2, 3, 4, first, 7));
+            CHECK(call_row("pppppwp", entry(&pad5), V{p(1), p(2), p(3), p(4), p(5), w(first), p(7)})
+                  == pad5(1, 2, 3, 4, 5, 0, first, 7));
+            CHECK(call_row("ppppppwp", entry(&pad6),
+                           V{p(1), p(2), p(3), p(4), p(5), p(6), w(first), p(7)})
+                  == pad6(1, 2, 3, 4, 5, 6, first, 7));
+            CHECK(call_row("pppwwp", entry(&pad_two), V{p(1), p(2), p(3), w(first), w(second), p(7)})
+                  == pad_two(1, 2, 3, first, 0, second, 7));
+            CHECK(call_row("dpppppwp", entry(&pad_sse),
+                           V{Value{'d', 0, 2.5, 0}, p(1), p(2), p(3), p(4), p(5), w(first), p(7)})
+                  == pad_sse(2.5, 1, 2, 3, 4, 5, 0, first, 7));
+        }
+    }
+}
+
+TEST_CASE("K invocation native: padded plans own their carriers and fail allocation cleanly",
+          "[rtti-invocation-native][wide][cache][allocation]") {
+    KInvocationStatusValue status{};
+    const KCallPlan* plan;
+    {
+        Lanes lanes("pppppwp", 'p');
+        plan = lanes.prepare(status);
+        REQUIRE(plan);
+        const uint64_t frames = k_invocation_live_frames();
+        for (int64_t allocation = 0; allocation < 5; ++allocation) {
+            k_invocation_fail_allocation_after(allocation);
+            const auto* refused = lanes.prepare(status);
+            k_invocation_fail_allocation_after(-1);
+            CHECK(refused == nullptr);
+            CHECK(status.code == K_INVOCATION_ALLOCATION);
+            CHECK(k_invocation_live_frames() == frames);
+        }
+        k_invocation_fail_allocation_after(5);
+        const auto* prepared = lanes.prepare(status);
+        k_invocation_fail_allocation_after(-1);
+        CHECK(prepared == plan);
+    }
+    Lanes same("pppppwp", 'p');
+    const uint64_t plans = k_invocation_plan_count();
+    CHECK(same.prepare(status) == plan);
+    CHECK(k_invocation_plan_count() == plans);
+    Lanes other("ppppwp", 'p');
+    CHECK(other.prepare(status) != plan);
+    const u128 value = (u128(0x8000000000000000ull) << 64) | 13;
+    CHECK(call_row("pppppwp", entry(&pad5),
+                   {{'p', 1, 0, 0}, {'p', 2, 0, 0}, {'p', 3, 0, 0}, {'p', 4, 0, 0},
+                    {'p', 5, 0, 0}, {'w', 0, 0, value}, {'p', 7, 0, 0}})
+          == pad5(1, 2, 3, 4, 5, 0, value, 7));
+}
+
+TEST_CASE("K invocation native: wide and callable-pair results preserve canaries",
+          "[rtti-invocation-native][wide][result][callable]") {
+    KInvocationStatusValue status{};
+    Lanes wide("pw", 'w');
+    const auto* plan = wide.prepare(status);
+    REQUIRE(plan);
+    alignas(16) std::array<u128, 3> cells{~u128(0), 0, ~u128(0)};
+    auto call = frame(plan, &cells[1], 16, 16);
+    const uint64_t a = 5;
+    const u128 w = (u128(0x8000000000000000ull) << 64) | 9;
+    REQUIRE(k_invocation_frame_write(call.get(), 0, &a, 8) == 0);
+    REQUIRE(k_invocation_frame_write(call.get(), 1, &w, 16) == 0);
+    REQUIRE(k_invocation_frame_execute(call.get(), entry(&wide_return)) == 0);
+    CHECK(cells[1] == w + a);
+    CHECK(cells[0] == ~u128(0));
+    CHECK(cells[2] == ~u128(0));
+
+    Lanes pair("pp", 'p');
+    pair.values[0].kind = 3;
+    KInvocationNativeValue first = pair.make('p', -4), second = pair.make('p', -4);
+    first.kind = second.kind = 3;
+    second.offset = 8;
+    Pointers fields;
+    fields.count = 2;
+    fields.values[0] = &first;
+    fields.values[1] = &second;
+    pair.result = {};
+    pair.result.kind = 4;
+    pair.result.size = 16;
+    pair.result.alignment = 8;
+    pair.result.logical = -3;
+    pair.result.attributes = pair.attributes.get();
+    pair.result.fields = fields.get();
+    pair.signature.result_size = 16;
+    pair.signature.result_alignment = 8;
+    plan = pair.prepare(status);
+    REQUIRE(plan);
+    auto pair_call = frame(plan, nullptr, 16, 8);
+    int marker = 0;
+    const uint64_t b = 0x1234;
+    REQUIRE(k_invocation_frame_write_pointer(pair_call.get(), 0, &marker) == 0);
+    REQUIRE(k_invocation_frame_write(pair_call.get(), 1, &b, 8) == 0);
+    REQUIRE(k_invocation_frame_execute(pair_call.get(), entry(&pair_return)) == 0);
+    Pair16 returned;
+    std::memcpy(&returned, k_invocation_frame_result_address(pair_call.get()), sizeof returned);
+    CHECK(returned.first == &marker);
+    CHECK(reinterpret_cast<uintptr_t>(returned.second) == b);
+
+    auto rejects = [&](int code) { CHECK(pair.prepare(status) == nullptr); CHECK(status.code == code); };
+    second.offset = 4; rejects(K_INVOCATION_METADATA);
+    second.offset = 8; second.kind = 1; rejects(K_INVOCATION_INCOMPLETE_S4);
+    second.kind = 3; fields.count = 1; rejects(K_INVOCATION_INCOMPLETE_S4);
+    fields.count = 2;
+    pair.result.alignment = pair.signature.result_alignment = 16;
+    rejects(K_INVOCATION_INCOMPLETE_S4);
+    pair.result.alignment = pair.signature.result_alignment = 8;
+    pair.values[0] = pair.result;
+    pair.values[0].logical = 0;
+    rejects(K_INVOCATION_INCOMPLETE_S4);
 }
 
 TEST_CASE("K invocation native: concurrent publication and reentrant execution",

@@ -184,9 +184,10 @@ All reflected parameters remain required: defaults are not evaluated and an
 existing typed-vararg parameter requires one explicit K array. The current
 synchronous slice supports exact non-consuming scalar/addresser inputs,
 metadata-selected actual virtual bodies, and void/scalar/non-owning/trivial
-`sret` results through discard, observer or exact typed storage.
-Ownership/drain consumption, unfinished conversions, i128 and other required
-result families report explicit incomplete-S4 details; unbound imported
+`sret` results, exact 128-bit values and non-owning callable results through
+discard, observer or exact typed storage.
+Ownership/drain consumption, unfinished conversions, owning callable and other
+required result families report explicit incomplete-S4 details; unbound imported
 producer metadata fails closed pending S6. By-value aggregate inputs remain
 explicitly deferred. Ordinary calls and language grammar are unchanged.
 

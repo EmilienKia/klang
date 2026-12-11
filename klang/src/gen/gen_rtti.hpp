@@ -562,15 +562,33 @@ class rtti_emitter {
         return result;
     }
 
+    static bool fat_pointer_pair(llvm::Type* value) {
+        auto* pair = llvm::dyn_cast<llvm::StructType>(value);
+        return pair && !pair->isOpaque() && !pair->isPacked() && pair->getNumElements() == 2
+            && pair->getElementType(0)->isPointerTy() && pair->getElementType(1)->isPointerTy()
+            && pair->getElementType(0)->getPointerAddressSpace() == 0
+            && pair->getElementType(1)->getPointerAddressSpace() == 0;
+    }
+
+    static bool direct_callable_result(const std::shared_ptr<type>& semantic) {
+        auto value = semantic ? type::remove_const(type::canonical(semantic)) : nullptr;
+        auto callable = std::dynamic_pointer_cast<callable_type>(value);
+        return callable && !callable->is_unbound_member()
+            && callable->get_addresser() != callable_type::addresser::none
+            && callable->get_addresser() != callable_type::addresser::owner;
+    }
+
     llvm::Constant* native_value(llvm::Type* native, const std::shared_ptr<type>& semantic,
                                 int logical, llvm::AttributeSet attributes,
-                                uint32_t extra_flags, bool& supported, uint64_t offset = 0) {
+                                uint32_t extra_flags, bool& supported, uint64_t offset = 0,
+                                bool direct_pair = false) {
         uint32_t kind = 5, width = 0, flags = extra_flags;
         if (native->isVoidTy()) kind = 0;
         else if (native->isIntegerTy()) {
             kind = 1;
             width = native->getIntegerBitWidth();
-            if (width != 1 && width != 8 && width != 16 && width != 32 && width != 64)
+            if (width != 1 && width != 8 && width != 16 && width != 32 && width != 64
+                && !(width == 128 && layout(native).second == 16))
                 supported = false;
         } else if (native->isFloatTy() || native->isDoubleTy()) {
             kind = 2;
@@ -581,7 +599,7 @@ class rtti_emitter {
             if (native->getPointerAddressSpace() != 0) supported = false;
         } else {
             if (native->isAggregateType()) kind = 4;
-            supported = false;
+            if (!(direct_pair && fat_pointer_pair(native))) supported = false;
         }
         llvm::Type* pointee = nullptr;
         if (attributes.hasAttribute(llvm::Attribute::StructRet)) {
@@ -595,6 +613,7 @@ class rtti_emitter {
         }
         if (attributes.hasAttribute(llvm::Attribute::SExt)) flags |= 4;
         if (attributes.hasAttribute(llvm::Attribute::ZExt)) flags |= 8;
+        if (width == 128 && (flags & 12)) supported = false;
         if (attributes.hasAttribute(llvm::Attribute::InReg)) { flags |= 16; supported = false; }
         if (attributes.hasAttribute(llvm::Attribute::NoAlias)) flags |= 32;
         // Keep the exact attribute set as introspection, but refuse unfamiliar
@@ -1067,7 +1086,8 @@ public:
                     body->getAttributes().getParamAttrs(n), cleanup | binding_flags, supported));
             }
             auto* result = native_value(body->getReturnType(), provider_return, -3,
-                body->getAttributes().getRetAttrs(), 0, supported);
+                body->getAttributes().getRetAttrs(), 0, supported, 0,
+                direct_callable_result(provider_return));
             llvm::Type* result_storage = native_type(provider_return);
             if (result_index >= 0) {
                 if (static_cast<unsigned>(result_index) < body->arg_size()

@@ -102,6 +102,70 @@ constexpr std::string_view source = R"K(
     wideResult() : long long { ++calls; return 1LL; }
     arrayResult() : int[2] { ++calls; result : int[2]{3, 4}; return result; }
     callableResult() : !():int { ++calls; return null; }
+    alias Fn : *(int):int;
+    alias NominalParameterFn : *(Strong):int;
+    alias NominalResultFn : *(int):Strong;
+    plusThree(value : int) : int { ++calls; return value + 3; }
+    freeCallable() : Fn { ++calls; return plusThree; }
+    boundCallable() : Fn { ++calls; return service.compute; }
+    nullCallable() : Fn { ++calls; return null; }
+    fpStep(h : unsigned long, v : unsigned long) : unsigned long {
+        x : unsigned long = h ^ v;
+        return (x << 7) | (x >> 57);
+    }
+    fpLane(h : unsigned long, v : long) : unsigned long { return fpStep(h, (unsigned long) v); }
+    fpReal(h : unsigned long, v : double) : unsigned long { return fpStep(h, (unsigned long) (long) v); }
+    fpWide(h : unsigned long, w : unsigned long long) : unsigned long {
+        return fpStep(fpStep(h, (unsigned long) w), (unsigned long) (w >> 64));
+    }
+    makeWide(hi : long, lo : long) : unsigned long long {
+        high : unsigned long long = (unsigned long long) (unsigned long) hi;
+        low : unsigned long long = (unsigned long long) (unsigned long) lo;
+        return (high << 64) | low;
+    }
+    wideValue(index : int) : unsigned long long {
+        if (index == 0) return makeWide(-5L, 1000003L);
+        if (index == 1) return makeWide(-9223372036854775807L - 1L, 0L);
+        if (index == 2) return makeWide(9223372036854775807L, -1L);
+        return makeWide(-1L, -2L);
+    }
+    wlane0(w : unsigned long long, t : int) : unsigned long {
+        return fpLane(fpWide((unsigned long) 40503, w), (long) t);
+    }
+    wlane4(a : long, b : long, c : long, d : long, w : unsigned long long, t : int) : unsigned long {
+        h : unsigned long = fpLane(fpLane(fpLane(fpLane((unsigned long) 40503, a), b), c), d);
+        return fpLane(fpWide(h, w), (long) t);
+    }
+    wlane5(a : long, b : long, c : long, d : long, e : long,
+           w : unsigned long long, t : int) : unsigned long {
+        h : unsigned long = fpLane(fpLane(fpLane(fpLane(fpLane((unsigned long) 40503, a), b), c), d), e);
+        return fpLane(fpWide(h, w), (long) t);
+    }
+    wlaneSigned5(a : long, b : long, c : long, d : long, e : long,
+                 s : long long, t : int) : unsigned long {
+        return wlane5(a, b, c, d, e, (unsigned long long) s, t);
+    }
+    wlane6(a : long, b : long, c : long, d : long, e : long, f : long,
+           w : unsigned long long, t : int) : unsigned long {
+        h : unsigned long = fpLane(fpLane(fpLane(fpLane(fpLane(fpLane((unsigned long) 40503, a), b), c), d), e), f);
+        return fpLane(fpWide(h, w), (long) t);
+    }
+    wlaneTwo(a : long, b : long, c : long, w1 : unsigned long long,
+             w2 : unsigned long long, t : int) : unsigned long {
+        h : unsigned long = fpLane(fpLane(fpLane((unsigned long) 40503, a), b), c);
+        return fpLane(fpWide(fpWide(h, w1), w2), (long) t);
+    }
+    wlaneSse(x : double, a : long, b : long, c : long, d : long, e : long,
+             w : unsigned long long, t : int) : unsigned long {
+        h : unsigned long = fpReal((unsigned long) 40503, x);
+        h = fpLane(fpLane(fpLane(fpLane(fpLane(h, a), b), c), d), e);
+        return fpLane(fpWide(h, w), (long) t);
+    }
+    wlaneSret(a : long, b : long, c : long, d : long, w : unsigned long long, t : int) : Pair {
+        return Pair((long) wlane4(a, b, c, d, w, t), t);
+    }
+    wideEcho(a : long, w : unsigned long long) : unsigned long long { return w + (unsigned long long) a; }
+    wideNegate(s : long long) : long long { return -s; }
     ownerResult() : int! { ++calls; return new int(1); }
     nontrivialResult() : Nontrivial { ++calls; result : Nontrivial; return result; }
     pairResult(seed : int) : Pair { ++calls; return Pair(1000L + seed, seed + 2); }
@@ -112,6 +176,10 @@ constexpr std::string_view source = R"K(
         public compute(value : int) : int { ++calls; marker = 1; return bias + value; }
         public final nonvirtual(value : int) : int { ++calls; marker = 7; return bias + value + 200; }
         public makePair(value : int) : Pair { ++calls; return Pair((long) bias, value); }
+        public wlaneMember(a : long, b : long, c : long, d : long,
+                           w : unsigned long long, t : int) : unsigned long {
+            return wlane5((long) bias, a, b, c, d, w, t);
+        }
         public forwarded(value : int) : int -> serviceProvider;
     }
     serviceProvider(self : Service&, value : int) : int {
@@ -299,6 +367,21 @@ constexpr std::string_view source = R"K(
         public override onVoid() { seen = false; }
         public override onValue(argument : const Argument&) {
             seen = argument.isBound() && argument.isNull() && argument.get<int>() == null;
+        }
+    }
+    class WideObserver : public rtti::InvocationObserver {
+        public value : unsigned long long = 0uLL;
+        public WideObserver() {}
+        public override onVoid() { value = 0uLL; }
+        public override onValue(argument : const Argument&) { value = argument.read<unsigned long long>(); }
+    }
+    class CallableObserver : public rtti::InvocationObserver {
+        public seen : bool = false;
+        public CallableObserver() {}
+        public override onVoid() { seen = false; }
+        public override onValue(argument : const Argument&) {
+            seen = argument.isBound()
+                && argument.getLogicalType()->getKind() == rtti::TypeKind::CALLABLE;
         }
     }
     testScalars() : int {
@@ -560,8 +643,7 @@ constexpr std::string_view source = R"K(
     testPhases() : int {
         before : int = calls;
         empty : Argument[0]{};
-        if (find("wideResult").validateArgs(empty).getDetail()
-            != rtti::InvocationDetail::INCOMPLETE_S4_I128) return 1;
+        if (!find("wideResult").validateArgs(empty).isValid()) return 1;
         if (find("ownerResult").validateArgs(empty).getDetail()
             != rtti::InvocationDetail::INCOMPLETE_S4_OWNER) return 2;
         if (find("nontrivialResult").validateArgs(empty).getDetail()
@@ -577,6 +659,95 @@ constexpr std::string_view source = R"K(
         if (find("consume").validateArgs(ownerArgs).getDetail()
             != rtti::InvocationDetail::INCOMPLETE_S4_OWNER) return 5;
         if (calls != before || owner == null) return 6;
+        return 0;
+    }
+    testWide() : int {
+        index : int = 0;
+        while (index < 4) {
+            w : unsigned long long = wideValue(index);
+            other : unsigned long long = wideValue(3 - index);
+            s : long long = (long long) w;
+            a : long = 11L; b : long = 22L; c : long = 33L; d : long = 44L; e : long = 55L; f : long = 66L;
+            t : int = 12345 + index; x : double = 1.5;
+            a0 : Argument[2]{Argument::capture(w), Argument::capture(t)};
+            if (find("wlane0").invokeAs<unsigned long>(a0) != wlane0(w, t)) return 1;
+            a4 : Argument[6]{Argument::capture(a), Argument::capture(b), Argument::capture(c),
+                             Argument::capture(d), Argument::capture(w), Argument::capture(t)};
+            if (find("wlane4").invokeAs<unsigned long>(a4) != wlane4(a, b, c, d, w, t)) return 2;
+            a5 : Argument[7]{Argument::capture(a), Argument::capture(b), Argument::capture(c),
+                             Argument::capture(d), Argument::capture(e), Argument::capture(w),
+                             Argument::capture(t)};
+            if (find("wlane5").invokeAs<unsigned long>(a5) != wlane5(a, b, c, d, e, w, t)) return 3;
+            s5 : Argument[7]{Argument::capture(a), Argument::capture(b), Argument::capture(c),
+                             Argument::capture(d), Argument::capture(e), Argument::capture(s),
+                             Argument::capture(t)};
+            if (find("wlaneSigned5").invokeAs<unsigned long>(s5) != wlaneSigned5(a, b, c, d, e, s, t))
+                return 4;
+            a6 : Argument[8]{Argument::capture(a), Argument::capture(b), Argument::capture(c),
+                             Argument::capture(d), Argument::capture(e), Argument::capture(f),
+                             Argument::capture(w), Argument::capture(t)};
+            if (find("wlane6").invokeAs<unsigned long>(a6) != wlane6(a, b, c, d, e, f, w, t)) return 5;
+            two : Argument[6]{Argument::capture(a), Argument::capture(b), Argument::capture(c),
+                              Argument::capture(w), Argument::capture(other), Argument::capture(t)};
+            if (find("wlaneTwo").invokeAs<unsigned long>(two) != wlaneTwo(a, b, c, w, other, t))
+                return 6;
+            sse : Argument[8]{Argument::capture(x), Argument::capture(a), Argument::capture(b),
+                              Argument::capture(c), Argument::capture(d), Argument::capture(e),
+                              Argument::capture(w), Argument::capture(t)};
+            if (find("wlaneSse").invokeAs<unsigned long>(sse) != wlaneSse(x, a, b, c, d, e, w, t))
+                return 7;
+            pair : Pair = find("wlaneSret").invokeAs<Pair>(a4);
+            ordinaryPair : Pair = wlaneSret(a, b, c, d, w, t);
+            if (pair.first != ordinaryPair.first || pair.second != ordinaryPair.second) return 8;
+            receiver : Argument = Argument::capture(service);
+            member : const Function& = lookup(service.getClass().getFunctions(), "wlaneMember");
+            mArgs : Argument[6]{Argument::capture(a), Argument::capture(b), Argument::capture(c),
+                                Argument::capture(d), Argument::capture(w), Argument::capture(t)};
+            if (member.invokeOnAs<unsigned long>(receiver, mArgs) != service.wlaneMember(a, b, c, d, w, t))
+                return 9;
+            echo : Argument[2]{Argument::capture(a), Argument::capture(w)};
+            if (find("wideEcho").invokeAs<unsigned long long>(echo) != wideEcho(a, w)) return 10;
+            negate : Argument[1]{Argument::capture(s)};
+            if (find("wideNegate").invokeAs<long long>(negate) != wideNegate(s)) return 11;
+            observer : WideObserver;
+            find("wideEcho").invokeWithResultArgs(observer, echo);
+            if (observer.value != wideEcho(a, w)) return 12;
+            find("wideEcho").invokeArgs(echo);
+            unsignedValue : unsigned long long = w; bad : Argument[1]{Argument::capture(unsignedValue)};
+            if (find("wideNegate").validateArgs(bad).getDetail()
+                != rtti::InvocationDetail::INCOMPLETE_S4_CONVERSION) return 13;
+            ++index;
+        }
+        if (k_invocation_live_frames() != 0uL) return 14;
+        return 0;
+    }
+    testCallables() : int {
+        empty : Argument[0]{};
+        before : int = calls;
+        freeResult : Fn = find("freeCallable").invokeAs<Fn>(empty);
+        if (freeResult == null || freeResult(4) != 7) return 1;
+        bound : Fn = find("boundCallable").invokeAs<Fn>(empty);
+        ordinary : Fn = service.compute;
+        if (bound == null || bound(3) != ordinary(3)) return 2;
+        absent : Fn = find("nullCallable").invokeAs<Fn>(empty);
+        if (absent != null) return 3;
+        observer : CallableObserver;
+        find("boundCallable").invokeWithResultArgs(observer, empty);
+        if (!observer.seen) return 4;
+        find("freeCallable").invokeArgs(empty);
+        if (calls - before != 8) return 5;
+        try { find("freeCallable").invokeAs<NominalParameterFn>(empty); return 8; }
+        catch (error : rtti::InvocationError&) {
+            if (error.getReason() != rtti::InvocationReason::RESULT_TYPE_MISMATCH) return 9;
+        }
+        try { find("freeCallable").invokeAs<NominalResultFn>(empty); return 10; }
+        catch (error : rtti::InvocationError&) {
+            if (error.getReason() != rtti::InvocationReason::RESULT_TYPE_MISMATCH) return 11;
+        }
+        if (calls - before != 8) return 12;
+        if (find("callableResult").validateArgs(empty).getDetail()
+            != rtti::InvocationDetail::INCOMPLETE_S4_CALLABLE_RESULT) return 6;
+        if (k_invocation_live_frames() != 0uL) return 7;
         return 0;
     }
     testReuse() : int {
@@ -1032,6 +1203,8 @@ TEST_CASE("K invocation: cached plans bind only fresh borrowed storage",
 }
 TEST_CASE("K invocation: observers and exact trivial sret sinks", "[rtti-invocation][result]") {
     CHECK(fixture().run("testResults") == 0);
+    CHECK(fixture().run("testWide") == 0);
+    CHECK(fixture().run("testCallables") == 0);
 }
 TEST_CASE("K invocation: original target and observer exceptions unwind production frames",
           "[rtti-invocation][unwind]") {

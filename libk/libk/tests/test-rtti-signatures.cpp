@@ -1046,10 +1046,10 @@ TEST_CASE("RTTI exact enum alias union and callable graphs do not collapse to LL
     CHECK(array(field(callable, 8)).size() == 1);
     CHECK(number(field(record(field(callable, 7)), 1)) == k::model::primitive_type::INT);
     auto* wide = signature(compiler, "wide");
-    CHECK(number(field(wide, 6)) == 6);
+    CHECK(number(field(wide, 6)) == 0);
     CHECK(number(field(record(array(field(record(field(wide, 3)), 5))[0]), 1)) == 128);
     auto* factory = signature(compiler, "factory");
-    CHECK(number(field(factory, 6)) == 6); // existing direct native aggregate return: explicitly unproved
+    CHECK(number(field(factory, 6)) == 0);
     auto* physical_result = record(field(record(field(factory, 3)), 4));
     CHECK(number(field(physical_result, 0)) == 4);
     CHECK(array(field(physical_result, 11)).size() == 2);
