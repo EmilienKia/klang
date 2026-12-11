@@ -1705,3 +1705,94 @@ TEST_CASE("Virtual class owner release frees the complete allocation once when t
     CHECK(ledger.invalid_releases == 0);
     CHECK(ledger.live.empty());
 }
+
+TEST_CASE("Owner assignment accepts a typedef owner source and keeps ownership accounting",
+          "[gen][owner][typedef][alias-owner-assignment][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(R"SRC(
+        module alias_owner_assignment;
+        dropped : int = 0;
+        order : int = 0;
+        held : Resource!;
+        struct Resource {
+            value : int;
+            Resource(v : int) : value(v) {}
+            ~Resource() { ++dropped; order = order * 10 + value; }
+        }
+        typedef Handle : Resource!;
+        makeHandle(v : int) : Handle { return new Resource(v); }
+        keepConst(p : const Handle) { held = p; }
+        run(kind : int) : int {
+            dropped = 0;
+            order = 0;
+            status : int = 0;
+            {
+                if (kind == 0) {
+                    h : Handle = null;
+                    h = makeHandle(1);
+                    if (dropped != 0) status = -1;
+                } else if (kind == 1) {
+                    h : Handle = makeHandle(1);
+                    h = makeHandle(2);
+                    if (dropped != 1 || order != 1) status = -1000 - dropped * 100 - order;
+                } else if (kind == 2) {
+                    src : Handle = makeHandle(3);
+                    dst : Handle = null;
+                    dst = src;
+                    if ((Resource*)src != null || dropped != 0) status = -1;
+                } else if (kind == 3) {
+                    src : Handle = makeHandle(3);
+                    dst : Resource! = null;
+                    dst = src;
+                    if ((Resource*)src != null || dropped != 0) status = -1;
+                } else if (kind == 4) {
+                    src : Handle = makeHandle(2);
+                    dst : Resource! = new Resource(1);
+                    dst = src;
+                    if ((Resource*)src != null || dropped != 1 || order != 1) status = -1;
+                } else if (kind == 5) {
+                    h : Handle = makeHandle(4);
+                    keepConst(h);
+                    if ((Resource*)h != null || dropped != 0 || held == null) status = -1;
+                    delete held;
+                }
+            }
+            if (status != 0) return status;
+            if (kind == 0) return dropped == 1 && order == 1 ? 0 : -2;
+            if (kind == 1) return dropped == 2 && order == 12 ? 0 : -2;
+            if (kind == 2 || kind == 3) return dropped == 1 && order == 3 ? 0 : -2;
+            if (kind == 4) return dropped == 2 && order == 12 ? 0 : -2;
+            return dropped == 1 && order == 4 ? 0 : -2;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)(int)>("run");
+    REQUIRE(run);
+    for (int kind = 0; kind != 6; ++kind) {
+        CAPTURE(kind);
+        CHECK(run(kind) == 0);
+    }
+}
+
+TEST_CASE("Owner assignment into a typedef slot still requires the same typedef",
+          "[gen][owner][typedef][alias-owner-assignment][error][regression]") {
+    const std::string source = GENERATE(as<std::string>{},
+        "p : Resource! = new Resource(1); h : Handle = makeHandle(2); h = p;",
+        "o : Other = makeOther(1); h : Handle = makeHandle(2); h = o;");
+    CAPTURE(source);
+    REQUIRE_THROWS_AS(gen_jit_throws(R"SRC(
+        module alias_owner_assignment_nominal;
+        struct Resource {
+            value : int;
+            Resource(v : int) : value(v) {}
+        }
+        typedef Handle : Resource!;
+        typedef Other : Resource!;
+        makeHandle(v : int) : Handle { return new Resource(v); }
+        makeOther(v : int) : Other { return new Resource(v); }
+        test() {
+            )SRC" + source + R"SRC(
+        }
+    )SRC"), k::log::compiler_error);
+}

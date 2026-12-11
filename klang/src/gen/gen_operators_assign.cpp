@@ -1225,8 +1225,10 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
             return;
         }
 
-        if (type::is_reference(source_type)) {
-            auto inner = std::dynamic_pointer_cast<reference_type>(source_type)->get_subtype();
+        // Nominal compatibility was checked above; inspect the owner representation here.
+        auto owner_source_type = type::canonical(source_type);
+        if (type::is_reference(owner_source_type)) {
+            auto inner = std::dynamic_pointer_cast<reference_type>(owner_source_type)->get_subtype();
             // The referenced owner may be const-qualified (e.g. a `const T&` parameter
             // where T is an owner, as produced by the const Collection API for
             // `LinkedList<Object!>`).  Strip the const for the owner-kind check: the
@@ -1259,9 +1261,9 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
                 return;
             }
         }
-        if (type::is_owner(source_type)) {
+        if (type::is_owner(owner_source_type)) {
             // Direct owner value (e.g. from new_expression or already an owner_move_expression)
-            auto src_own_nc = type::remove_const(source_type->get_subtype());
+            auto src_own_nc = type::remove_const(owner_source_type->get_subtype());
             auto tgt_own_nc = type::remove_const(target_type->get_subtype());
             if (!same_conversion_type(src_own_nc, tgt_own_nc)) {
                 auto src_st = std::dynamic_pointer_cast<struct_type>(src_own_nc);
@@ -2074,16 +2076,17 @@ void implementation_generator::visit_simple_assignation_expression(simple_assign
     // ------------------------------------------------------------------
     // Owner assignment: delete old object (if any), store new pointer
     // ------------------------------------------------------------------
-    if (target_type && type::is_owner(target_type)) {
+    auto owner_target_type = target_type ? type::canonical(target_type) : nullptr;
+    if (owner_target_type && type::is_owner(owner_target_type)) {
         auto& llvm_ctx = _builder->getContext();
         auto* ptr_ty = llvm::PointerType::get(llvm_ctx, 0);
 
         call_argument_cleanup_scope incoming(*this, true);
-        right = incoming.track(target_type, right);
+        right = incoming.track(owner_target_type, right);
 
         // Step 3: For owner assignment: emit owner_move + null the source
         // Disarm the old owner before destruction, which can throw.
-        auto own_type = std::dynamic_pointer_cast<owner_type>(target_type);
+        auto own_type = std::dynamic_pointer_cast<owner_type>(owner_target_type);
         emit_owner_cleanup_if_nonnull(_builder.get(), get_module(), _context->_functions,
             left, own_type->get_owned_type(), "owner_asgn", make_virtual_call_emitter());
 

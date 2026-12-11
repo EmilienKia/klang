@@ -744,7 +744,13 @@
       The new FFI guide/how-to use that byte-oriented pattern; this older
       reference discrepancy does not block them.
 
-- [ ] **Owner assignment rejects a strong-alias owner on the right-hand side.**
+- [x] **Owner assignment rejects a strong-alias owner on the right-hand side.**
+      Fixed by canonicalizing the source owner representation after nominal
+      validation and using the canonical target in owner replacement codegen.
+      The `[alias-owner-assignment]` regressions cover fresh/live destinations,
+      source clearing, const parameters and destruction order with optimization
+      enabled and disabled; incompatible nominal destinations remain rejected.
+      The following records the original defect and its earlier workaround.
       Observed in the prior S2 fixture with diagnostic `00C1D` when assigning a
       value explicitly cast to `Handle` into an ordinary owner. Independent
       minimal reproducer derived from that fixture (not yet executed alone):
