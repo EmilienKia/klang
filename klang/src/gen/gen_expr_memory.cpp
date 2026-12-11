@@ -1102,6 +1102,7 @@ void implementation_generator::visit_array_init_expression(array_init_expression
             if (type::is_primitive(elem_type) || type::is_any_indirection(elem_type) || type::is_callable(type::canonical(elem_type))) {
                 _value = nullptr;
                 elem_expr->accept(*this);
+                if (!owner_value_type(elem_type)) adopt_invocation_owner_result(*elem_expr);
                 if (_value) {
                     _builder->CreateStore(_value, elem_ptr);
                 }
@@ -1404,6 +1405,7 @@ void implementation_generator::visit_designated_struct_init_expression(designate
                 } else {
                     _value = nullptr;
                     m.value->accept(*this);
+                    if (!owner_value_type(mem_type)) adopt_invocation_owner_result(*m.value);
                     if (_value) _builder->CreateStore(_value, mem_ptr);
                 }
             }
@@ -1922,6 +1924,7 @@ void implementation_generator::visit_delete_expression(delete_expression& expr) 
     sub->accept(*this);
 
     if (!is_ref_to_owner) {
+        _invocation_owner_results.erase(sub.get());
         if (!_value) return;
         auto& llvm_ctx = _builder->getContext();
         auto* current = _builder->GetInsertBlock()->getParent();

@@ -108,6 +108,8 @@ constexpr std::string_view source = R"K(
     struct Tracked {
         public id : int;
         Tracked(value : int) : id(value) {}
+        public const readId() : int { return id; }
+        public const failRead() : int { throw ProbeError(97); }
         ~Tracked() { ++drops; lastDropped = id; if (id == 77) ++drops77; }
     }
     struct Wrapper { public inner : Tracked; Wrapper(value : int) : inner(value) {} }
@@ -469,6 +471,106 @@ constexpr std::string_view source = R"K(
         private ~Hidden() { ++drops; }
     }
     hiddenResult(value : int) : Hidden { ++calls; result : Hidden(value); return result; }
+    ownedTrackedResult(value : int) : Tracked! { ++calls; return new Tracked(value); }
+    nullTrackedResult() : Tracked! { ++calls; return null; }
+    ownedAliasResult(value : int) : TrackedOwner {
+        ++calls; result : TrackedOwner = new Tracked(value); return result;
+    }
+    ownedConstResult(value : int) : const Tracked! { ++calls; return new Tracked(value); }
+    ownedThrowingResult(value : int) : Tracked! { ++calls; throw ProbeError(value); }
+    ownedBoomResult(value : int) : Boom! { ++calls; return new Boom(value); }
+    ownedResultNoCleanupAllocation(value : int) : Tracked! {
+        ++calls;
+        result : Tracked! = new Tracked(value);
+        k_invocation_fail_allocation_after(0L);
+        return result;
+    }
+    hiddenOwnerResult(value : int) : Hidden! { ++calls; return new Hidden(value); }
+    ownedSecondaryResult() : OwnSecondary! {
+        ++calls; result : OwnSecondary! = new OwnMulti(); return result;
+    }
+    ownedMultiResult() : OwnMulti! { ++calls; return new OwnMulti(); }
+    struct LinkHolder {
+        public next : Tracked*;
+        LinkHolder(value : Tracked*) : next(value) {}
+        ~LinkHolder() { ++drops; }
+    }
+    ownedLinkHolder(value : Tracked*) : LinkHolder! {
+        ++calls; return new LinkHolder(value);
+    }
+    class OtherSecondary : public OwnSecondary {
+        public OtherSecondary() {}
+    }
+    class ThrowingMulti : public OwnPrimary, public OwnSecondary {
+        public ThrowingMulti() {}
+        public ~ThrowingMulti() { ++drops; throw ProbeError(89); }
+    }
+    ownedClassThrowResult() : OwnSecondary! {
+        ++calls; result : OwnSecondary! = new ThrowingMulti(); return result;
+    }
+    returnedView() : ViewSecondary! { ++calls; return viewHeld; }
+    class OwnerResultObserver : public rtti::InvocationObserver {
+        public mode : int = 0;
+        public seen : bool = false;
+        public nullSeen : bool = false;
+        public held : Tracked! = null;
+        public OwnerResultObserver() {}
+        public override onVoid() {}
+        public override onValue(argument : const Argument&) {
+            seen = argument.canTakeOwner() && argument.isSlotWritable()
+                && argument.canReadSlot() && argument.canMutate();
+            nullSeen = argument.isNull();
+            if (!nullSeen && argument.read<Tracked>().id != 81) seen = false;
+            if (mode == 1 || mode == 3) {
+                copy : Argument = argument;
+                held = copy.takeOwner<Tracked>();
+                if (!argument.isNull()) seen = false;
+                again : Tracked! = argument.takeOwner<Tracked>();
+                if (again != null) seen = false;
+            }
+            if (mode == 2 || mode == 3) throw ProbeError(95);
+        }
+    }
+    class AliasResultObserver : public rtti::InvocationObserver {
+        public held : TrackedOwner;
+        public seen : bool = false;
+        public AliasResultObserver() {}
+        public override onVoid() {}
+        public override onValue(argument : const Argument&) {
+            try { wrong : Tracked! = argument.takeOwner<Tracked>(); return; }
+            catch (error : ArgumentError&) {
+                if (error.getReason() != ArgumentErrorReason::TYPE_MISMATCH) return;
+            }
+            held = argument.take<TrackedOwner>();
+            seen = argument.isNull() && ((Tracked*) held) != null && held.id == 81;
+        }
+    }
+    class ConstOwnerResultObserver : public rtti::InvocationObserver {
+        public held : const Tracked! = null;
+        public seen : bool = false;
+        public ConstOwnerResultObserver() {}
+        public override onVoid() {}
+        public override onValue(argument : const Argument&) {
+            if (argument.canMutate() || !argument.canTakeOwner() || !argument.isSlotWritable()) return;
+            try { wrong : Tracked! = argument.takeOwner<Tracked>(); return; }
+            catch (error : ArgumentError&) {
+                if (error.getReason() != ArgumentErrorReason::CONST_VIOLATION) return;
+            }
+            held = argument.takeOwner<const Tracked>();
+            seen = argument.isNull() && held != null && held.id == 81;
+        }
+    }
+    class SecondaryResultObserver : public rtti::InvocationObserver {
+        public held : OwnSecondary! = null;
+        public take : bool = false;
+        public seen : bool = false;
+        public SecondaryResultObserver() {}
+        public override onVoid() {}
+        public override onValue(argument : const Argument&) {
+            seen = argument.read<OwnSecondary>().b == 22 && argument.canTakeOwner();
+            if (take) held = argument.takeOwner<OwnSecondary>();
+        }
+    }
     class TrackedObserver : public rtti::InvocationObserver {
         public seen : bool = false;
         public fail : bool = false;
@@ -1170,8 +1272,7 @@ constexpr std::string_view source = R"K(
         before : int = calls;
         empty : Argument[0]{};
         if (!find("wideResult").validateArgs(empty).isValid()) return 1;
-        if (find("ownerResult").validateArgs(empty).getDetail()
-            != rtti::InvocationDetail::INCOMPLETE_S4_OWNER) return 2;
+        if (!find("ownerResult").validateArgs(empty).isValid()) return 2;
         if (!find("nontrivialResult").validateArgs(empty).isValid()) return 3;
         if (find("arrayResult").validateArgs(empty).getDetail()
             != rtti::InvocationDetail::INCOMPLETE_S4_ARRAY_RESULT) return 7;
@@ -1316,6 +1417,460 @@ constexpr std::string_view source = R"K(
         catch (error : ProbeError&) { if (error.getCode() != 7) return 14; }
         if (drops != 0 || k_invocation_live_frames() != 0uL) return 15;
         return 0;
+    }
+    testOwnedResults() : int {
+        value : int = 81; args : Argument[1]{Argument::capture(value)};
+        empty : Argument[0]{};
+        drops = 0;
+        { ordinary : Tracked! = ownedTrackedResult(value); if (ordinary.id != 81) return 1; }
+        if (drops != 1) return 2;
+        drops = 0;
+        {
+            typed : Tracked! = find("ownedTrackedResult").invokeAs<Tracked!>(args);
+            if (typed == null || typed.id != 81 || drops != 0) return 3;
+        }
+        if (drops != 1) return 4;
+        drops = 0;
+        id : int = find("ownedTrackedResult").invokeAs<Tracked!>(args).id;
+        if (id != 81 || drops != 1) return 5;
+        drops = 0;
+        find("ownedTrackedResult").invokeAs<Tracked!>(args);
+        if (drops != 1) return 6;
+        drops = 0;
+        find("ownedTrackedResult").invokeArgs(args);
+        if (drops != 1) return 7;
+        drops = 0;
+        observer : OwnerResultObserver;
+        find("ownedTrackedResult").invokeWithResultArgs(observer, args);
+        if (!observer.seen || observer.nullSeen || observer.held != null || drops != 1) return 8;
+        drops = 0; observer.mode = 2;
+        try { find("ownedTrackedResult").invokeWithResultArgs(observer, args); return 9; }
+        catch (error : ProbeError&) { if (error.getCode() != 95) return 10; }
+        if (drops != 1) return 11;
+        drops = 0; observer.mode = 1;
+        find("ownedTrackedResult").invokeWithResultArgs(observer, args);
+        if (!observer.seen || observer.held == null || observer.held.id != 81 || drops != 0) return 12;
+        observer.held = null;
+        if (drops != 1) return 13;
+        drops = 0; observer.mode = 3;
+        try { find("ownedTrackedResult").invokeWithResultArgs(observer, args); return 14; }
+        catch (error : ProbeError&) { if (error.getCode() != 95) return 15; }
+        if (!observer.seen || observer.held == null || drops != 0) return 16;
+        observer.held = null;
+        if (drops != 1) return 17;
+        drops = 0; observer.mode = 1;
+        find("nullTrackedResult").invokeWithResultArgs(observer, empty);
+        if (!observer.seen || !observer.nullSeen || observer.held != null || drops != 0) return 18;
+        find("nullTrackedResult").invokeArgs(empty);
+        find("nullTrackedResult").invokeAs<Tracked!>(empty);
+        { absent : Tracked! = find("nullTrackedResult").invokeAs<Tracked!>(empty); if (absent != null) return 19; }
+        primitive : int! = find("ownerResult").invokeAs<int!>(empty);
+        if (primitive == null || *primitive != 1 || drops != 0) return 20;
+        find("ownerResult").invokeArgs(empty);
+        find("ownerResult").invokeAs<int!>(empty);
+        if (k_invocation_live_frames() != 0uL) return 21;
+        return 0;
+    }
+    testOwnedAliases() : int {
+        value : int = 81; args : Argument[1]{Argument::capture(value)};
+        drops = 0;
+        { held : TrackedOwner = find("ownedAliasResult").invokeAs<TrackedOwner>(args);
+          if (((Tracked*) held) == null || held.id != 81) return 1; }
+        if (drops != 1) return 2;
+        drops = 0;
+        aliasObserver : AliasResultObserver;
+        find("ownedAliasResult").invokeWithResultArgs(aliasObserver, args);
+        if (!aliasObserver.seen || drops != 0) return 3;
+        aliasObserver.held = null;
+        if (drops != 1) return 4;
+        drops = 0;
+        constObserver : ConstOwnerResultObserver;
+        find("ownedConstResult").invokeWithResultArgs(constObserver, args);
+        if (!constObserver.seen || drops != 0) return 5;
+        constObserver.held = null;
+        if (drops != 1) return 6;
+        drops = 0;
+        find("ownedAliasResult").invokeArgs(args);
+        find("ownedConstResult").invokeArgs(args);
+        if (drops != 2 || k_invocation_live_frames() != 0uL) return 7;
+        before : int = calls;
+        try { wrong : Tracked! = find("ownedAliasResult").invokeAs<Tracked!>(args); return 8; }
+        catch (error : rtti::InvocationError&) {
+            if (error.getReason() != rtti::InvocationReason::RESULT_TYPE_MISMATCH) return 9;
+        }
+        if (calls != before || drops != 2) return 10;
+        return 0;
+    }
+    testOwnedResultUnwind() : int {
+        value : int = 81; args : Argument[1]{Argument::capture(value)};
+        drops = 0;
+        try { find("ownedThrowingResult").invokeArgs(args); return 1; }
+        catch (error : ProbeError&) { if (error.getCode() != 81) return 2; }
+        try { dead : Tracked! = find("ownedThrowingResult").invokeAs<Tracked!>(args); return 3; }
+        catch (error : ProbeError&) { if (error.getCode() != 81) return 4; }
+        if (drops != 0) return 5;
+        boomArmed = true;
+        try { find("ownedBoomResult").invokeArgs(args); return 6; }
+        catch (error : ProbeError&) { if (error.getCode() != 81) return 7; }
+        if (drops != 1 || boomArmed) return 8;
+        before : int = calls;
+        report : rtti::InvocationValidation = find("hiddenOwnerResult").validateArgs(args);
+        if (report.getDetail() != rtti::InvocationDetail::VISIBILITY) return 9;
+        try { find("hiddenOwnerResult").invokeArgs(args); return 10; }
+        catch (error : rtti::InvocationError&) {
+            if (error.getDetail() != rtti::InvocationDetail::VISIBILITY) return 11;
+        }
+        if (calls != before || drops != 1 || k_invocation_live_frames() != 0uL) return 12;
+        find("ownedResultNoCleanupAllocation").invokeArgs(args);
+        k_invocation_fail_allocation_after(-1L);
+        if (drops != 2 || k_invocation_live_frames() != 0uL) return 13;
+        return 0;
+    }
+    forwardOwnedResult(arguments : const Argument[]&) : Tracked! {
+        return find("ownedTrackedResult").invokeAs<Tracked!>(arguments);
+    }
+    laterOwnerArgument() : int { throw ProbeError(96); }
+    ownedPair(value : Tracked!, later : int) { ++calls; ownedSeen = value.id + later; }
+    scalarPair(value : int, later : int) { ++calls; ownedSeen = value + later; }
+    testOwnedTypedTransfers() : int {
+        value : int = 81; args : Argument[1]{Argument::capture(value)};
+        drops = 0;
+        { forwarded : Tracked! = forwardOwnedResult(args); if (forwarded.id != 81 || drops != 0) return 1; }
+        if (drops != 1) return 2;
+        drops = 0;
+        target : Tracked! = null;
+        target = find("ownedTrackedResult").invokeAs<Tracked!>(args);
+        if (target == null || target.id != 81 || drops != 0) return 3;
+        target = null;
+        if (drops != 1) return 4;
+        drops = 0;
+        consumeTracked(find("ownedTrackedResult").invokeAs<Tracked!>(args));
+        if (drops != 1 || ownedSeen != 81) return 5;
+        drops = 0;
+        try { ownedPair(find("ownedTrackedResult").invokeAs<Tracked!>(args), laterOwnerArgument()); return 6; }
+        catch (error : ProbeError&) { if (error.getCode() != 96) return 7; }
+        if (drops != 1) return 8;
+        drops = 0;
+        try { scalarPair(find("ownedTrackedResult").invokeAs<Tracked!>(args).id, laterOwnerArgument()); return 9; }
+        catch (error : ProbeError&) { if (error.getCode() != 96) return 10; }
+        if (drops != 1) return 11;
+        drops = 0;
+        find("ownedAliasResult").invokeAs<TrackedOwner>(args);
+        if (drops != 1 || k_invocation_live_frames() != 0uL) return 12;
+        return 0;
+    }
+    testOwnedExpressionBoundaries() : int {
+        value : int = 81; args : Argument[1]{Argument::capture(value)};
+        empty : Argument[0]{};
+        report : rtti::InvocationValidation = find("ownedMultiResult").validateArgs(empty);
+        if (!report.isValid()) return 1000 + (int) report.getReason() * 100 + (int) report.getDetail();
+        drops = 0;
+        id : int = ((const Tracked*) find("ownedTrackedResult").invokeAs<Tracked!>(args))->id;
+        if (id != 81 || drops != 1) return 1;
+        drops = 0;
+        try { ignored : int = find("ownedTrackedResult").invokeAs<Tracked!>(args).id + laterOwnerArgument(); return 2; }
+        catch (error : ProbeError&) { if (error.getCode() != 96) return 3; }
+        if (drops != 1) return 4;
+        drops = 0;
+        if (find("ownedTrackedResult").invokeAs<Tracked!>(args) == null) return 5;
+        if (drops != 1) return 6;
+        drops = 0;
+        i : int = 0;
+        for (; i < 3; find("ownedTrackedResult").invokeAs<Tracked!>(args)) {
+            if (drops != i) return 7;
+            ++i;
+        }
+        if (drops != 3) return 8;
+        drops = 0;
+        baseValue : int = ((OwnSecondary!) find("ownedMultiResult").invokeAs<OwnMulti!>(empty)).b;
+        if (baseValue != 22 || drops != 1 || lastDropped != 900) return 9;
+        primitive : int = *find("ownerResult").invokeAs<int!>(empty);
+        if (primitive != 1 || k_invocation_live_frames() != 0uL) return 10;
+        return 0;
+    }
+    struct OwnerInitializedField {
+        public id : int;
+        OwnerInitializedField(arguments : const Argument[]&)
+            : id(find("ownedTrackedResult").invokeAs<Tracked!>(arguments).id) {}
+    }
+    struct ThrowingOwnerInitializedField {
+        public id : int;
+        public later : int;
+        ThrowingOwnerInitializedField(arguments : const Argument[]&)
+            : id(find("ownedTrackedResult").invokeAs<Tracked!>(arguments).id),
+              later(laterOwnerArgument()) {}
+    }
+    testOwnedInitializerAndBranches() : int {
+        value : int = 81; args : Argument[1]{Argument::capture(value)};
+        empty : Argument[0]{};
+        drops = 0;
+        { field : OwnerInitializedField(args); if (field.id != 81 || drops != 1) return 1; }
+        drops = 0;
+        try { field : ThrowingOwnerInitializedField(args); return 2; }
+        catch (error : ProbeError&) { if (error.getCode() != 96) return 3; }
+        if (drops != 1) return 4;
+        drops = 0;
+        if (held : Tracked+ = find("ownedTrackedResult").invokeAs<Tracked!>(args)) {
+            if (drops != 1) return 5;
+        } else return 6;
+        if (held : Tracked+ = find("nullTrackedResult").invokeAs<Tracked!>(empty)) return 7;
+        else if (drops != 1) return 8;
+        drops = 0;
+        i : int = 0;
+        while (i < 4) {
+            select : bool = (i % 2) == 0;
+            id : int = (select ? find("ownedTrackedResult").invokeAs<Tracked!>(args)
+                             : find("ownedTrackedResult").invokeAs<Tracked!>(args)).id;
+            if (id != 81 || drops != i + 1) return 9;
+            ++i;
+        }
+        drops = 0;
+        i = 0;
+        while (i < 2) {
+            select : bool = i == 0;
+            { held : Tracked! = (select ? find("ownedTrackedResult").invokeAs<Tracked!>(args)
+                                       : find("ownedTrackedResult").invokeAs<Tracked!>(args));
+              if (held.id != 81 || drops != i) return 10; }
+            if (drops != i + 1) return 11;
+            ++i;
+        }
+        drops = 0;
+        id : int = find("ownedTrackedResult").invokeAs<Tracked!>(args).readId();
+        if (id != 81 || drops != 1) return 12;
+        drops = 0;
+        try { find("ownedTrackedResult").invokeAs<Tracked!>(args).failRead(); return 13; }
+        catch (error : ProbeError&) { if (error.getCode() != 97) return 14; }
+        if (drops != 1 || k_invocation_live_frames() != 0uL) return 15;
+        return 0;
+    }
+    testOwnedSoftFail() : int {
+        empty : Argument[0]{};
+        report : rtti::InvocationValidation = find("ownedSecondaryResult").validateArgs(empty);
+        if (!report.isValid()) return 1000 + (int) report.getReason() * 100 + (int) report.getDetail();
+        item : Tracked(82);
+        next : Tracked* = null;
+        args : Argument[1]{Argument::capture(next)};
+        i : int = 0;
+        while (i < 2) {
+            drops = 0;
+            if (link : Tracked+ = find("ownedLinkHolder").invokeAs<LinkHolder!>(args).next) {
+                if (next == null || link->id != 82 || drops != 1) return 1;
+            } else if (next != null || drops != 1) return 2;
+            next = &item;
+            ++i;
+        }
+        drops = 0;
+        if (link : OtherSecondary+ = (OtherSecondary+) find("ownedSecondaryResult").invokeAs<OwnSecondary!>(empty))
+            return 3;
+        else if (drops != 1 || lastDropped != 900) return 4;
+        drops = 0;
+        try {
+            if (link : OtherSecondary+ = (OtherSecondary+) find("ownedClassThrowResult").invokeAs<OwnSecondary!>(empty))
+                return 5;
+            return 6;
+        } catch (error : ProbeError&) { if (error.getCode() != 89) return 7; }
+        if (drops != 1 || k_invocation_live_frames() != 0uL) return 8;
+        return 0;
+    }
+    struct ObserverHolder { public p : Tracked*; }
+    observedPointer(arguments : const Argument[]&) : Tracked* {
+        return find("ownedTrackedResult").invokeAs<Tracked!>(arguments);
+    }
+    observedView(arguments : const Argument[]&) : Tracked? {
+        return find("ownedTrackedResult").invokeAs<Tracked!>(arguments);
+    }
+    observedNamed(arguments : const Argument[]&) result : Tracked* = null {
+        result = find("ownedTrackedResult").invokeAs<Tracked!>(arguments);
+    }
+    observedNamedReturn(arguments : const Argument[]&) result : Tracked* = null {
+        return find("ownedTrackedResult").invokeAs<Tracked!>(arguments);
+    }
+    struct PointerInitializedField {
+        public p : Tracked*;
+        PointerInitializedField(arguments : const Argument[]&)
+            : p(find("ownedTrackedResult").invokeAs<Tracked!>(arguments)) {}
+    }
+    throwFromBranch(flag : bool, arguments : const Argument[]&) : int {
+        if (flag) throw ProbeError(find("ownedTrackedResult").invokeAs<Tracked!>(arguments).id);
+        return find("ownedTrackedResult").invokeAs<Tracked!>(arguments).id;
+    }
+    testOwnedObserverDestinations() : int {
+        value : int = 81;
+        args : Argument[1]{Argument::capture(value)};
+        empty : Argument[0]{};
+        item : Tracked(82);
+        drops = 0;
+        p : Tracked* = find("ownedTrackedResult").invokeAs<Tracked!>(args);
+        if (p == null || drops != 1) return 1;
+        drops = 0;
+        v : Tracked? = find("ownedTrackedResult").invokeAs<Tracked!>(args);
+        if (v == null || drops != 1) return 2;
+        drops = 0;
+        l : Tracked+ = find("ownedTrackedResult").invokeAs<Tracked!>(args);
+        if (drops != 1) return 3;
+        drops = 0;
+        p = &item;
+        p = find("ownedTrackedResult").invokeAs<Tracked!>(args);
+        if (p == null || p == &item || drops != 1) return 4;
+        drops = 0;
+        p = find("nullTrackedResult").invokeAs<Tracked!>(empty);
+        if (p != null || drops != 0) return 6;
+        drops = 0;
+        p = observedPointer(args);
+        if (p == null || drops != 1) return 7;
+        drops = 0;
+        returnedView : Tracked? = observedView(args);
+        if (returnedView == null || drops != 1) return 8;
+        drops = 0;
+        p = observedNamed(args);
+        if (p == null || drops != 1) return 9;
+        drops = 0;
+        p = observedNamedReturn(args);
+        if (p == null || drops != 1) return 10;
+        if (k_invocation_live_frames() != 0uL) return 11;
+        return 0;
+    }
+    testOwnedStructuredDestinations() : int {
+        value : int = 81;
+        args : Argument[1]{Argument::capture(value)};
+        drops = 0;
+        assigned : ObserverHolder { .p = find("ownedTrackedResult").invokeAs<Tracked!>(args) };
+        if (assigned.p == null || drops != 1) return 1;
+        drops = 0;
+        initialized : PointerInitializedField(args);
+        if (initialized.p == null || drops != 1) return 2;
+        drops = 0;
+        pointers : Tracked*[2]{find("ownedTrackedResult").invokeAs<Tracked!>(args), null};
+        if (pointers[0] == null || pointers[1] != null || drops != 1) return 3;
+        drops = 0;
+        {
+            owners : Tracked![2]{find("ownedTrackedResult").invokeAs<Tracked!>(args),
+                                 find("ownedTrackedResult").invokeAs<Tracked!>(args)};
+            if (drops != 0 || owners[0] == null || owners[1] == null) return 4;
+        }
+        if (drops != 2) return 5;
+        drops = 0;
+        if (throwFromBranch(false, args) != 81 || drops != 1) return 6;
+        drops = 0;
+        try { throwFromBranch(true, args); return 7; }
+        catch (error : ProbeError&) { if (error.getCode() != 81) return 8; }
+        if (drops != 1) return 9;
+        drops = 0;
+        try { throw ProbeError(find("ownedTrackedResult").invokeAs<Tracked!>(args).id); }
+        catch (error : ProbeError&) { if (error.getCode() != 81) return 10; }
+        if (drops != 1) return 11;
+        if (k_invocation_live_frames() != 0uL) return 12;
+        return 0;
+    }
+    testOwnedDeleteResults() : int {
+        value : int = 81;
+        args : Argument[1]{Argument::capture(value)};
+        empty : Argument[0]{};
+        drops = 0;
+        delete find("ownedTrackedResult").invokeAs<Tracked!>(args);
+        if (drops != 1 || lastDropped != 81) return 1;
+        drops = 0;
+        flag : bool = true;
+        delete (flag ? find("ownedTrackedResult").invokeAs<Tracked!>(args)
+                     : find("ownedTrackedResult").invokeAs<Tracked!>(args));
+        if (drops != 1) return 2;
+        drops = 0;
+        flag = false;
+        delete (flag ? find("ownedTrackedResult").invokeAs<Tracked!>(args)
+                     : find("ownedTrackedResult").invokeAs<Tracked!>(args));
+        if (drops != 1) return 3;
+        drops = 0;
+        delete (flag ? find("ownedTrackedResult").invokeAs<Tracked!>(args)
+                     : find("nullTrackedResult").invokeAs<Tracked!>(empty));
+        if (drops != 0) return 4;
+        flag = true;
+        delete (flag ? find("ownedTrackedResult").invokeAs<Tracked!>(args)
+                     : find("nullTrackedResult").invokeAs<Tracked!>(empty));
+        if (drops != 1) return 5;
+        drops = 0;
+        delete find("nullTrackedResult").invokeAs<Tracked!>(empty);
+        if (drops != 0) return 6;
+        delete find("ownedAliasResult").invokeAs<TrackedOwner>(args);
+        if (drops != 1) return 7;
+        drops = 0;
+        try { delete find("ownedMultiResult").invokeAs<OwnMulti!>(empty); }
+        catch (error : ProbeError&) { return 8; }
+        if (drops != 1 || lastDropped != 900) return 9;
+        if (k_invocation_live_frames() != 0uL) return 10;
+        return 0;
+    }
+    testOwnedArrayPrefix() : int {
+        value : int = 81;
+        args : Argument[1]{Argument::capture(value)};
+        drops = 0;
+        try {
+            owners : Tracked![2]{find("ownedTrackedResult").invokeAs<Tracked!>(args), ownedThrowingResult(5)};
+            return 1;
+        } catch (error : ProbeError&) {
+            if (error.getCode() != 5) return 2;
+        }
+        return drops == 1 ? 0 : 3;
+    }
+    testOwnedClassResults() : int {
+        empty : Argument[0]{};
+        report : rtti::InvocationValidation = find("ownedSecondaryResult").validateArgs(empty);
+        if (!report.isValid()) return 1000 + (int) report.getReason() * 100 + (int) report.getDetail();
+        drops = 0;
+        find("ownedSecondaryResult").invokeArgs(empty);
+        if (drops != 1 || lastDropped != 900) return 1;
+        drops = 0;
+        { held : OwnSecondary! = find("ownedSecondaryResult").invokeAs<OwnSecondary!>(empty);
+          if (held == null || held.b != 22 || drops != 0) return 2; }
+        if (drops != 1 || lastDropped != 900) return 3;
+        drops = 0;
+        observer : SecondaryResultObserver;
+        find("ownedSecondaryResult").invokeWithResultArgs(observer, empty);
+        if (!observer.seen || drops != 1) return 4;
+        drops = 0; observer.take = true;
+        find("ownedSecondaryResult").invokeWithResultArgs(observer, empty);
+        if (!observer.seen || observer.held == null || drops != 0) return 5;
+        observer.held = null;
+        if (drops != 1 || lastDropped != 900) return 6;
+        drops = 0;
+        try { find("ownedClassThrowResult").invokeArgs(empty); return 7; }
+        catch (error : ProbeError&) { if (error.getCode() != 89) return 8; }
+        if (drops != 1 || k_invocation_live_frames() != 0uL) return 9;
+        drops = 0;
+        root : ViewMulti! = new ViewMulti();
+        args : Argument[1]{Argument::capture(root)};
+        find("holdView").invokeArgs(args);
+        if (root != null || viewHeld == null || k_invocation_view_records() != 1uL) return 10;
+        find("returnedView").invokeArgs(empty);
+        if (viewHeld != null || drops != 1 || lastDropped != 900
+            || k_invocation_view_records() != 0uL || k_invocation_live_frames() != 0uL) return 11;
+        return 0;
+    }
+    testOwnedResultRefusal() : int {
+        value : int = 81; args : Argument[1]{Argument::capture(value)};
+        find("ownedTrackedResult").invokeArgs(args);
+        refused : int = 0; n : long = 0L;
+        while (n < 20L) {
+            before : int = calls; dropped : int = drops;
+            failed : bool = false;
+            k_invocation_fail_allocation_after(n);
+            try { find("ownedTrackedResult").invokeArgs(args); }
+            catch (error : rtti::InvocationError&) {
+                k_invocation_fail_allocation_after(-1L);
+                if (error.getReason() != rtti::InvocationReason::ALLOCATION_FAILED) return 1;
+                failed = true;
+            }
+            k_invocation_fail_allocation_after(-1L);
+            if (k_invocation_live_frames() != 0uL) return 2;
+            if (failed) {
+                if (calls != before || drops != dropped) return 3;
+                ++refused;
+            } else {
+                if (calls != before + 1 || drops != dropped + 1) return 4;
+                return refused >= 4 ? 0 : 5;
+            }
+            ++n;
+        }
+        return 6;
     }
     testNontrivialUnwind() : int {
         value : int = 77; args : Argument[1]{Argument::capture(value)};
@@ -1874,6 +2429,31 @@ TEST_CASE("K invocation: nontrivial result disposal is prepared before entry",
           "[rtti-invocation][nontrivial][refusal]") {
     CHECK(fixture().run("testHiddenDestructor") == 0);
     CHECK(fixture().run("testPreEntryRefusal") == 0);
+}
+TEST_CASE("K invocation: owned results support discard observation and explicit take",
+          "[rtti-invocation][owned-result]") {
+    CHECK(fixture().run("testOwnedResults") == 0);
+    CHECK(fixture().run("testOwnedAliases") == 0);
+    CHECK(fixture().run("testOwnedTypedTransfers") == 0);
+    CHECK(fixture().run("testOwnedExpressionBoundaries") == 0);
+    CHECK(fixture().run("testOwnedInitializerAndBranches") == 0);
+    CHECK(fixture().run("testOwnedSoftFail") == 0);
+    CHECK(fixture().run("testOwnedObserverDestinations") == 0);
+    CHECK(fixture().run("testOwnedStructuredDestinations") == 0);
+    CHECK(fixture().run("testOwnedArrayPrefix") == 0);
+}
+TEST_CASE("K invocation: deleting an owner result destroys it exactly once",
+          "[rtti-invocation][owned-result][delete-prvalue]") {
+    CHECK(fixture().run("testOwnedDeleteResults") == 0);
+}
+TEST_CASE("K invocation: owner result lifecycle preserves target and destructor exceptions",
+          "[rtti-invocation][owned-result][unwind]") {
+    CHECK(fixture().run("testOwnedResultUnwind") == 0);
+    CHECK(fixture().run("testOwnedClassResults") == 0);
+}
+TEST_CASE("K invocation: owned result release resources precede target entry",
+          "[rtti-invocation][owned-result][allocation]") {
+    CHECK(fixture().run("testOwnedResultRefusal") == 0);
 }
 TEST_CASE("K invocation: original target and observer exceptions unwind production frames",
           "[rtti-invocation][unwind]") {

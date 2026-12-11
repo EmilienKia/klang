@@ -168,6 +168,13 @@ void *__k_owner_complete_root(const void *object, const void *saved_vtable) {
     return (char *)object - source->offset;
 }
 
+const void *__k_invocation_destructor(const void *object, void **root) {
+    const void *const *vtable = __k_invocation_load_pointer(object);
+    if (!vtable || !vtable[1] || !root) abort();
+    *root = __k_owner_complete_root(object, vtable);
+    return vtable[1];
+}
+
 /**
  * Find a compatible target subobject using the dynamic type's compiler-emitted
  * cast map. Each entry records the RTTI identity, object offset, and concrete

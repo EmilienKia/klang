@@ -303,6 +303,10 @@ void implementation_generator::emit_expression_temporary_cleanup(
             emit_sized_array_elements_cleanup(_builder.get(), get_module(), _context->_functions,
                 temporary.alloca, temporary.array_type, make_virtual_call_emitter());
         }
+    } else if (temporary.owner_referent) {
+        emit_owner_cleanup_if_nonnull(_builder.get(), get_module(), _context->_functions,
+            temporary.alloca, temporary.owner_referent, "temporary_owner_cleanup",
+            direct_call ? virtual_call_emitter{} : make_virtual_call_emitter());
     } else if (temporary.union_type) {
         emit_union_cleanup(temporary.alloca, *temporary.union_type);
     } else if (temporary.destructor) {
@@ -317,6 +321,12 @@ void implementation_generator::emit_expression_temporary_cleanup(
 }
 
 void implementation_generator::emit_expression_temporaries_cleanup(const lex::opt_any_lexeme& anchor_lexeme) {
+    emit_expression_temporaries_cleanup_now(anchor_lexeme);
+    finish_full_expression_guard();
+    _invocation_owner_results.clear();
+}
+
+void implementation_generator::emit_expression_temporaries_cleanup_now(const lex::opt_any_lexeme& anchor_lexeme) {
     if (_expression_temporaries.empty()) return;
 
     const auto previous_debug_loc = _builder->getCurrentDebugLocation();
@@ -759,6 +769,8 @@ void declaration_generator::visit_block(block& block) {
  *   6. Pop cleanup stacks.
  */
 void implementation_generator::visit_block(block& blk) {
+    // Initializers evaluated before the body have no statement boundary of their own.
+    finish_full_expression_guard();
     llvm::DIScope* previous_debug_scope = _current_debug_scope;
     llvm::DebugLoc previous_debug_loc = _builder->getCurrentDebugLocation();
     if (_debug_info && _current_debug_scope && !blk.get_direct_function() && !blk.get_statements().empty()) {
@@ -892,6 +904,8 @@ void implementation_generator::visit_block(block& blk) {
     // Generate statements normally
     for (auto& stmt : blk.get_statements()) {
         stmt->accept(*this);
+        // A statement without a temporaries boundary (e.g. throw) must not leave its guard open.
+        finish_full_expression_guard();
     }
 
     if (needs_cleanup) {
@@ -1227,6 +1241,7 @@ void implementation_generator::visit_return_statement(return_statement& stmt) {
             expr->accept(*this);
             ret_value = _value;
             _value = nullptr;
+            if (!owner_value_type(func->get_return_type())) adopt_invocation_owner_result(*expr);
 
             // Store into named return variable
             if (ret_value && !stmt.is_named_result_assignment()) {
@@ -1323,6 +1338,7 @@ void implementation_generator::visit_return_statement(return_statement& stmt) {
                 expr->accept(*this);
                 ret_value = _value;
                 _value = nullptr;
+                if (func && !owner_value_type(func->get_return_type())) adopt_invocation_owner_result(*expr);
 
                 // Reset destination (may have been consumed by a function call)
                 _sret_destination = nullptr;
@@ -1343,7 +1359,7 @@ void implementation_generator::visit_return_statement(return_statement& stmt) {
                             // Raw aggregate value
                             _builder->CreateStore(ret_value, _sret_ptr);
                         }
-                        // Disarm the cleanup of the transferred temporary.
+                        // Disarm both ordinary and adopted cleanup of the transferred temporary.
                         if (result_array && cancel_temporary_cleanup(ret_value))
                             _builder->CreateStore(_builder->getInt32(0), _builder->CreateStructGEP(
                                 result_array->get_llvm_struct_type(), ret_value, sized_array_type::FIELD_SIZE));
@@ -1370,8 +1386,10 @@ void implementation_generator::visit_return_statement(return_statement& stmt) {
             {
                 call_argument_cleanup_scope published(*this, true);
                 published.track_storage(result_array, _sret_ptr);
-                emit_expression_temporaries_cleanup(return_lexeme);
+                emit_expression_temporaries_cleanup_now(return_lexeme);
             }
+            finish_full_expression_guard();
+            _invocation_owner_results.clear();
         } else {
             emit_expression_temporaries_cleanup(return_lexeme);
         }
@@ -2193,6 +2211,8 @@ void implementation_generator::visit_throw_statement(throw_statement& stmt) {
         auto* after_throw = llvm::BasicBlock::Create(llvm_ctx, "after_throw", current_func);
         _builder->SetInsertPoint(after_throw);
     }
+    // Non-block statement bodies also need to close the adopted-result unwind scope.
+    finish_full_expression_guard();
 }
 
 //
@@ -3479,6 +3499,7 @@ void implementation_generator::visit_if_else_statement(if_else_statement& stmt) 
             stmt.get_test_expr()->accept(*this);
             auto test_value = _value;
             _value = nullptr;
+            adopt_invocation_owner_result(*stmt.get_test_expr());
 
             emit_expression_temporaries_cleanup(get_statement_debug_lexeme(stmt));
 
@@ -3606,6 +3627,7 @@ void implementation_generator::visit_if_else_statement(if_else_statement& stmt) 
         stmt.get_test_expr()->accept(*this);
         auto test_value = _value;
         _value = nullptr;
+        adopt_invocation_owner_result(*stmt.get_test_expr());
 
         _null_failure_bb = saved_null_failure_bb;
         _union_failure_bb = saved_union_failure_bb;
@@ -5098,6 +5120,7 @@ void implementation_generator::visit_while_statement(while_statement& stmt) {
     stmt.get_test_expr()->accept(*this);
     auto test_value = _value;
     _value = nullptr;
+    adopt_invocation_owner_result(*stmt.get_test_expr());
 
     // Step 2: Evaluate condition, branch to body or after
     // Destroy any struct temporaries created during condition evaluation
@@ -5781,6 +5804,7 @@ void implementation_generator::visit_for_statement(for_statement& stmt) {
         stmt.get_test_expr()->accept(*this);
         auto test_value = _value;
         _value = nullptr;
+        adopt_invocation_owner_result(*test_expr);
 
         // Destroy any struct temporaries created during condition evaluation
         emit_expression_temporaries_cleanup(get_statement_debug_lexeme(stmt));
@@ -5837,6 +5861,7 @@ void implementation_generator::visit_for_statement(for_statement& stmt) {
     if(auto step = stmt.get_step_expr()) {
         _value = nullptr;
         step->accept(*this);
+        discard_owner_value(*step);
         _value = nullptr;
 
         // Destroy any struct temporaries created during step evaluation
@@ -5891,6 +5916,16 @@ void declaration_generator::visit_expression_statement(expression_statement& stm
     // Nothing to do here (nothing in expressions)
 }
 
+void implementation_generator::discard_owner_value(expression& expr) {
+    if (!_value || type::is_reference(expr.get_type())) return;
+    if (auto own_type = owner_value_type(expr.get_type())) {
+        emit_owner_value_cleanup_if_nonnull(_builder.get(), get_module(),
+            _context->_functions, _value, own_type->get_owned_type(),
+            "discarded_owner", make_virtual_call_emitter());
+        _value = nullptr;
+    }
+}
+
 void implementation_generator::visit_expression_statement(expression_statement& stmt) {
     if(auto expr = stmt.get_expression()) {
         expr->accept(*this);
@@ -5898,15 +5933,7 @@ void implementation_generator::visit_expression_statement(expression_statement& 
         // If the expression produces an owner type (e.g. bare 'new Foo();' or a function
         // call returning T!), the result is unassigned.  Immediately destroy and free
         // the allocated object so it does not leak.
-        if (_value && type::is_owner(expr->get_type())) {
-            auto own_type = std::dynamic_pointer_cast<owner_type>(expr->get_type());
-            if (own_type) {
-                auto alloc_type = own_type->get_owned_type();
-                emit_owner_object_destroy(_builder.get(), get_module(),
-                    _context->_functions, _value, alloc_type, make_virtual_call_emitter());
-                _value = nullptr;
-            }
-        }
+        discard_owner_value(*expr);
 
         // Destroy any struct temporaries created during expression evaluation
         emit_expression_temporaries_cleanup(get_statement_debug_lexeme(stmt));
@@ -6078,6 +6105,7 @@ void implementation_generator::visit_variable_statement(variable_statement& var)
         if (init != nullptr) {
             _value = nullptr;
             init->accept(*this);
+            if (!k::model::type::is_owner(var_type)) adopt_invocation_owner_result(*init);
             if (_value) {
                 auto init_type = k::model::type::canonical(init->get_type());
                 llvm::Value* addr_val = _value;
@@ -6103,7 +6131,7 @@ void implementation_generator::visit_variable_statement(variable_statement& var)
                         addr_val,
                         llvm::ConstantPointerNull::get(ptr_ty),
                         "link_init_null_check");
-                    _builder->CreateCondBr(is_null, _null_failure_bb, ok_bb);
+                    _builder->CreateCondBr(is_null, soft_fail_destination(_null_failure_bb), ok_bb);
                     _builder->SetInsertPoint(ok_bb);
                 }
                 _builder->CreateStore(addr_val, alloca);

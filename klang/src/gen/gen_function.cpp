@@ -1887,6 +1887,10 @@ void implementation_generator::visit_function(function &function) {
     _nrvo_candidate = nullptr;
     _sret_destination = nullptr;
     _expression_temporaries.clear();
+    _invocation_owner_results.clear();
+    _call_scopes.clear();
+    _full_expression_guard.reset();
+    _cast_source = nullptr;
     _exc_ptr_slot = nullptr;
     _exc_sel_slot = nullptr;
     _dtor_flags.clear();

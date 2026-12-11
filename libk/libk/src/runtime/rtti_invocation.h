@@ -112,6 +112,14 @@ void k_invocation_frame_release(KInvocationFrame *frame);
  * the object's dispatch state; no invocation frame or allocation is involved. */
 void *__k_owner_complete_root(const void *object, const void *saved_vtable);
 
+/* Non-allocating owner-result disposal primitives. An already prepared cleanup
+ * frame cannot refuse execution; a violation must not silently skip destruction. */
+void __k_invocation_free(void *pointer);
+void __k_invocation_require(int32_t code);
+/* Resolve both before D1 can replace vptrs or throw. The entry uses the universal
+ * virtual destructor ABI; root identifies the complete allocation even on unwind. */
+const void *__k_invocation_destructor(const void *object, void **root);
+
 /* Private test diagnostics. Published plans are never reset or freed. */
 uint64_t k_invocation_plan_count(void);
 uint64_t k_invocation_live_frames(void);

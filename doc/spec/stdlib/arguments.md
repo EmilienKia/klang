@@ -124,6 +124,12 @@ metadata. Replacing an array element does not rebind the external slot to which
 the old element referred. A take does not permanently consume the holder:
 later source-owner reassignment is visible and can be taken again.
 
+A supported owner result delivered by an
+[`InvocationObserver`](rtti.md#182-results-and-observers) grants the same explicit
+take operations on its call-scoped result slot. Taking clears that slot before
+the observer returns or throws; invocation cleanup destroys only an untaken
+result. The holder itself must still not escape the callback.
+
 ## Errors and provenance
 
 `ArgumentError : FatalError` is unchecked and catchable. `getReason()` returns

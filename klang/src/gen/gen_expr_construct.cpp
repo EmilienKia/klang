@@ -989,6 +989,7 @@ void implementation_generator::visit_constructor_invocation_expression(construct
         if (!expr.empty()) {
             _value = nullptr;
             expr.argument(0)->accept(*this);
+            adopt_invocation_owner_result(*expr.argument(0));
             if (_value) {
                 auto arg_type = type::canonical(expr.argument(0)->get_type());
                 if (arg_type && type::is_reference(arg_type)) {
@@ -1008,6 +1009,7 @@ void implementation_generator::visit_constructor_invocation_expression(construct
         if (!expr.empty()) {
             _value = nullptr;
             expr.argument(0)->accept(*this);
+            adopt_invocation_owner_result(*expr.argument(0));
             if (_value) {
                 // If the argument type is ref<link/pin/ptr<T>>, load the stored indirection value.
                 // If the argument type is ref<struct_T> (a direct object reference), the alloca

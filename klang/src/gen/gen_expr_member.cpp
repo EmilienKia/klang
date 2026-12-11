@@ -685,6 +685,8 @@ void implementation_generator::visit_member_of_object_expression(member_of_objec
         return;
     }
 
+    // A discarded owner prvalue (e.g. an invocation result) is released with the full expression.
+    adopt_invocation_owner_result(*expr.sub_expr());
     auto object = type::is_reference(type) || type::is_drain(type)
         ? require_place(operand, *expr.sub_expr())
         : dereference_address(require_value(operand, *expr.sub_expr()));
@@ -791,7 +793,7 @@ void implementation_generator::visit_member_of_object_expression(member_of_objec
                 auto* cur_fn = _builder->GetInsertBlock()->getParent();
                 auto* ok_bb = llvm::BasicBlock::Create(_builder->getContext(), "union_access_ok", cur_fn);
                 if (_union_failure_bb) {
-                    _builder->CreateCondBr(cmp, _union_failure_bb, ok_bb);
+                    _builder->CreateCondBr(cmp, soft_fail_destination(_union_failure_bb), ok_bb);
                 } else {
                     auto* fail_bb = llvm::BasicBlock::Create(_builder->getContext(), "union_access_fail", cur_fn);
                     _builder->CreateCondBr(cmp, fail_bb, ok_bb);
@@ -1086,6 +1088,7 @@ void implementation_generator::visit_member_of_pointer_expression(member_of_poin
     } else {
         inner_type = sub_type;
         pointer = require_value(operand, *expr.sub_expr());
+        adopt_invocation_owner_result(*expr.sub_expr());
     }
 
     // Null-check for nullable indirections (pointer, pin, owner)

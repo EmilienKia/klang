@@ -1520,16 +1520,24 @@ entry but does not make concurrent mutation or invalidated storage safe.
 ### 18.2. Results and observers
 
 Supported results are void, the supported exact scalar families (including
-128-bit integers), non-owning addressers and callable values, and fixed-layout
+128-bit integers), non-owning addressers and callable values, supported owner
+addressers, and fixed-layout
 aggregates returned through the emitted hidden `sret` slot. Aggregate destruction
 must be verified trivial, or the result must be a struct with a public, non-deleted
 complete-object destructor available for native invocation.
 
-Discard and observer forms destroy a constructed nontrivial struct result exactly
+Owner results may refer to primitives/enums, plain structs with supported native
+destruction, or classes/interfaces with the native virtual destructor contract.
+Strong owner aliases and const referents retain their exact identity and access
+constraints. Null owner results are valid and require no destruction.
+
+Discard and observer forms destroy a constructed nontrivial struct or owner result exactly
 once, including when the observer throws. A target that throws has not produced
 a result to destroy. Typed results belong to the caller's variable or
 full-expression temporary. All disposal resources are prepared before target
 entry; unwinding does not first allocate them or discover lifecycle metadata.
+A non-owning projection of a typed owner-result temporary does not extend its
+lifetime: the observer must not access the object after that full expression.
 Discarding a result still receives its real native return, rather than pretending
 the function returns void.
 
@@ -1545,8 +1553,35 @@ namespace rtti {
 An observer receives `onVoid()` for void, or a borrowed holder for the exact
 result. A null pointer result is bound-null, not unbound or void. The holder and
 any address into call-result storage **must not escape the callback's dynamic
-extent**. Observation does not grant ownership transfer. A pointer/reference
-result does not extend the lifetime of its pointee.
+extent**. A supported owner result grants a writable owner slot and explicit
+`takeOwner<T>()` or exact-alias `take<Alias>()`. Taking clears the original result
+slot; holder copies observe null, and taking again returns null. A take followed
+by an observer exception must not destroy the transferred object a second time.
+Const referents do not prevent an explicit owner take, but prohibit mutable access.
+Other result kinds grant no owner transfer. A pointer/reference result does not
+extend the lifetime of its pointee.
+
+```k
+class IntegerOwnerObserver : public rtti::InvocationObserver {
+public:
+    result : int! = null;
+    IntegerOwnerObserver() {}
+    override onVoid() {}
+    override onValue(value : const Argument&) {
+        result = value.takeOwner<int>(); // Valid only for an exact int! result.
+        // value.isNull() is now true; result owns the integer.
+    }
+}
+```
+
+Calling `takeOwner<int>()` for an `int*` result throws `ArgumentError` rather
+than creating an owner. Taking a strong owner alias as its underlying owner
+also fails; use `take<Alias>()` instead.
+
+Untaken plain-struct owner results honor existing projected-owner release records.
+Virtual owner disposal selects the actual object's destructor and records its
+complete allocation before destruction, including for nonzero secondary bases.
+Destruction releases the allocation even if that destructor throws.
 
 `invokeAs<R>` and `invokeOnAs<R>` are canonical bodyless
 `@annotations::Intrinsic("invocation.result_storage.v1")` declarations.
@@ -1602,7 +1637,7 @@ has the following explicit details:
 | Detail | Current boundary |
 |--------|------------------|
 | `DEFERRED_BY_VALUE_AGGREGATE_INPUT` | By-value aggregate inputs are explicitly deferred. |
-| `INCOMPLETE_S4_OWNER` | Owner results and owner formals without a supported callee-cleanup contract are not yet implemented. |
+| `INCOMPLETE_S4_OWNER` | An owner referent has no supported release contract, or an owner formal lacks the supported callee-cleanup contract. |
 | `INCOMPLETE_S4_DRAIN` | Drain results are not yet implemented. |
 | `INCOMPLETE_S4_NONTRIVIAL_RESULT` | No supported accessible result destructor is available; nontrivial struct results with a published native destructor are supported. |
 | `INCOMPLETE_S4_ARRAY_RESULT` | Array result delivery is not yet implemented. |
@@ -1613,8 +1648,8 @@ has the following explicit details:
 | `PRODUCER_METADATA_REQUIRED` | S6 producer/import binding is required; names/layout are not identity proof. |
 
 These phase failures are not permanent exclusions of result/scalar families.
-Full ownership/lifecycle (owner/array/union results, public observer owner take),
-finite conversions, nontrivial union/class and array returns
+Remaining ownership/lifecycle families (array and union results),
+finite conversions, nontrivial union/class and array value returns
 and owning callable returns remain required follow-up work; only by-value aggregate **inputs**
 are explicitly deferred.
 

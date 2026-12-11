@@ -2694,6 +2694,10 @@ llvm::Function* implementation_generator::get_or_create_tls_init_function(global
     auto* previous_exc_sel_slot = std::exchange(_exc_sel_slot, nullptr);
     auto* previous_sret_destination = std::exchange(_sret_destination, nullptr);
     auto previous_temporaries = std::exchange(_expression_temporaries, {});
+    auto previous_owner_results = std::exchange(_invocation_owner_results, {});
+    auto previous_call_scopes = std::exchange(_call_scopes, {});
+    auto previous_expression_guard = std::move(_full_expression_guard);
+    auto* previous_cast_source = std::exchange(_cast_source, nullptr);
     auto* previous_null_failure = std::exchange(_null_failure_bb, nullptr);
     auto* previous_union_failure = std::exchange(_union_failure_bb, nullptr);
     auto* previous_debug_scope = std::exchange(_current_debug_scope, nullptr);
@@ -2707,6 +2711,10 @@ llvm::Function* implementation_generator::get_or_create_tls_init_function(global
         _exc_sel_slot = previous_exc_sel_slot;
         _sret_destination = previous_sret_destination;
         _expression_temporaries = std::move(previous_temporaries);
+        _invocation_owner_results = std::move(previous_owner_results);
+        _call_scopes = std::move(previous_call_scopes);
+        _full_expression_guard = std::move(previous_expression_guard);
+        _cast_source = previous_cast_source;
         _null_failure_bb = previous_null_failure;
         _union_failure_bb = previous_union_failure;
         _current_debug_scope = previous_debug_scope;

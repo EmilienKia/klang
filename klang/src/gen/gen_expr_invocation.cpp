@@ -2307,7 +2307,12 @@ implementation_generator::call_argument_cleanup_scope::call_argument_cleanup_sco
     implementation_generator& gen, bool enabled, std::shared_ptr<type> result_type)
     : _gen(gen), _enabled(enabled), _uncaught_exceptions(std::uncaught_exceptions()),
       _result_type(std::move(result_type)), _borrowed_result_contract(true) {
-    if (!_enabled) return;
+    gen._call_scopes.push_back(this);
+    if (_enabled) activate();
+}
+
+void implementation_generator::call_argument_cleanup_scope::activate() {
+    auto& gen = _gen;
     auto& llvm_ctx = gen._context->llvm_context();
     auto* func = gen._builder->GetInsertBlock()->getParent();
     auto* ptr_ty = llvm::PointerType::get(llvm_ctx, 0);
@@ -2408,10 +2413,22 @@ llvm::AllocaInst* implementation_generator::call_argument_cleanup_scope::track_t
     return live;
 }
 
+void implementation_generator::call_argument_cleanup_scope::track_adopted_owner(
+    const expression_temporary_cleanup& temporary) {
+    if (!temporary.alloca) return;
+    if (!_enabled) {
+        // A scope disabled for lack of by-value cleanup must still guard an owner it did not hand off.
+        _enabled = true;
+        activate();
+    }
+    if (track_temporary(temporary)) _entries.back().adopted_owner = true;
+}
+
 void implementation_generator::call_argument_cleanup_scope::transfer() {
     // The callee owns by-value arguments from entry, including when its body throws.
+    // An adopted owner temporary stays with the caller until the full expression ends.
     for (const auto& entry : _entries) {
-        if (!entry.live || entry.borrowed || entry.result) continue;
+        if (!entry.live || entry.borrowed || entry.result || entry.adopted_owner) continue;
         _gen._builder->CreateStore(_gen._builder->getFalse(), entry.live);
     }
 }
@@ -2524,6 +2541,15 @@ void implementation_generator::cleanup_fault_guard::close() {
 }
 
 implementation_generator::call_argument_cleanup_scope::~call_argument_cleanup_scope() noexcept(false) {
+    if (!_manual_finish) finish();
+}
+
+void implementation_generator::call_argument_cleanup_scope::finish() {
+    if (_finished) return;
+    _finished = true;
+    if (_manual_finish && (_gen._call_scopes.empty() || _gen._call_scopes.back() != this))
+        throw std::logic_error("Full-expression unwind guard must close after every nested call scope");
+    _gen._call_scopes.pop_back();
     if (!_enabled) return;
     if (std::uncaught_exceptions() > _uncaught_exceptions) {
         _gen._cleanup_lpad_stack.pop();
@@ -2601,6 +2627,15 @@ implementation_generator::call_argument_cleanup_scope::~call_argument_cleanup_sc
         if (entry.result) _gen._builder->CreateStore(_gen._builder->getFalse(), entry.live);
     if (has_borrowed) _gen._cleanup_lpad_stack.pop();
     _gen._value = result;
+    // Adopted owner temporaries outlive this call: keep guarding them for the rest of the full expression.
+    if (!_manual_finish) {
+        for (const auto& entry : _entries) {
+            if (!entry.adopted_owner || !entry.temporary) continue;
+            auto temporary = *entry.temporary;
+            temporary.live = nullptr;
+            _gen.adoption_scope().track_adopted_owner(temporary);
+        }
+    }
 }
 
 /**
@@ -2677,6 +2712,7 @@ void implementation_generator::visit_function_invocation_expression(function_inv
                 if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(sret_ptr_val)) {
                     expression_temporary_cleanup temporary{alloca, nullptr, array};
                     _expression_temporaries.push_back(temporary);
+                    adoption_scope().track_adopted_owner(temporary);
                 }
             return;
         }
@@ -2926,6 +2962,7 @@ void implementation_generator::visit_function_invocation_expression(function_inv
         // If the object is an owner (ref<owner<T>>), load the owned pointer
         // so we pass the actual object address (not the alloca of the owner slot).
         auto sub_type = member_callee->sub_expr()->get_type();
+        adopt_invocation_owner_result(*member_callee->sub_expr());
         if (type::is_reference(sub_type)) {
             auto inner = std::dynamic_pointer_cast<reference_type>(sub_type)->get_subtype();
             // Reference-typed fields (`m : T&`) are observed here as ref<ref<T>>

@@ -155,6 +155,7 @@ llvm::Value* implementation_generator::process_unary_expression(unary_expression
     expr.sub_expr()->accept(*this);
     res = _value;
     _value = nullptr;
+    adopt_invocation_owner_result(*expr.sub_expr());
     return res;
 }
 
@@ -222,9 +223,11 @@ std::pair<llvm::Value*,llvm::Value*> implementation_generator::process_binary_ex
     expr.left()->accept(*this);
     res.first = _value;
     _value = nullptr;
+    adopt_invocation_owner_result(*expr.left());
     expr.right()->accept(*this);
     res.second = _value;
     _value = nullptr;
+    adopt_invocation_owner_result(*expr.right());
     return res;
 }
 
@@ -567,6 +570,7 @@ void type_reference_resolver::visit_dereference_expression(dereference_expressio
 void implementation_generator::visit_dereference_expression(dereference_expression& expr) {
     set_debug_location(expr.first_lexeme());
     auto operand = evaluate_expression(*expr.sub_expr());
+    adopt_invocation_owner_result(*expr.sub_expr());
 
     auto sub_type = expr.sub_expr()->get_type();
 

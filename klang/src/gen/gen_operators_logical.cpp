@@ -169,6 +169,7 @@ void implementation_generator::visit_logical_and_expression(logical_and_expressi
     _value = nullptr;
     expr.left()->accept(*this);
     llvm::Value* left = _value;
+    adopt_invocation_owner_result(*expr.left());
     if (!left) {
         _value = nullptr;
         return;
@@ -195,6 +196,7 @@ void implementation_generator::visit_logical_and_expression(logical_and_expressi
     _value = nullptr;
     expr.right()->accept(*this);
     llvm::Value* right = _value;
+    adopt_invocation_owner_result(*expr.right());
     if (!right) {
         _value = nullptr;
         return;
@@ -237,6 +239,7 @@ void implementation_generator::visit_logical_or_expression(logical_or_expression
     _value = nullptr;
     expr.left()->accept(*this);
     llvm::Value* left = _value;
+    adopt_invocation_owner_result(*expr.left());
     if (!left) {
         _value = nullptr;
         return;
@@ -263,6 +266,7 @@ void implementation_generator::visit_logical_or_expression(logical_or_expression
     _value = nullptr;
     expr.right()->accept(*this);
     llvm::Value* right = _value;
+    adopt_invocation_owner_result(*expr.right());
     if (!right) {
         _value = nullptr;
         return;
@@ -600,6 +604,7 @@ void type_reference_resolver::visit_conditional_expression(conditional_expressio
 
 void implementation_generator::visit_conditional_expression(conditional_expression& expr)
 {
+    _invocation_owner_results.erase(&expr);
     set_debug_location(expr.first_lexeme());
 
     if (expr.is_constant()) {
@@ -657,6 +662,7 @@ void implementation_generator::visit_conditional_expression(conditional_expressi
     _value = nullptr;
     cond_expr->accept(*this);
     llvm::Value* cond_value = _value;
+    adopt_invocation_owner_result(*cond_expr);
     if (!cond_value) {
         _sret_destination = saved_sret_destination;
         throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F006), expr.first_lexeme(),
@@ -777,6 +783,15 @@ void implementation_generator::visit_conditional_expression(conditional_expressi
                 "Internal error: ternary expression phi node setup failed; "
                 "this indicates a compiler bug");
         }
+    }
+
+    // The branch not taken leaves its owner slot null, so both slots travel with the result.
+    if (owner_value_type(result_type) && !result_is_reference_like) {
+        forward_invocation_owner_results(*then_expr, expr);
+        forward_invocation_owner_results(*else_expr, expr);
+    } else {
+        adopt_invocation_owner_result(*then_expr);
+        adopt_invocation_owner_result(*else_expr);
     }
 }
 
@@ -1263,12 +1278,14 @@ bool implementation_generator::generate_comparison_operator(comparison_expressio
     // expression trees, so operand side effects only ever happen once.
     expr.left()->accept(*this);
     llvm::Value* left_val = _value;
+    adopt_invocation_owner_result(*expr.left());
     if (!left_val) {
         throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F055), expr.first_lexeme(),
             "Internal error: left operand for comparison operator overload produced no LLVM value");
     }
     expr.right()->accept(*this);
     llvm::Value* right_val = _value;
+    adopt_invocation_owner_result(*expr.right());
     if (!right_val) {
         throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F056), expr.first_lexeme(),
             "Internal error: right operand for comparison operator overload produced no LLVM value");

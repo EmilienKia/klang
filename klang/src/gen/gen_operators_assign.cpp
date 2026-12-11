@@ -1991,6 +1991,9 @@ void implementation_generator::visit_simple_assignation_expression(simple_assign
         target_type = std::dynamic_pointer_cast<reference_type>(target_type)->get_subtype();
     }
 
+    if (!expr.has_operator_overload() && !owner_value_type(target_type))
+        adopt_invocation_owner_result(*expr.right());
+
     // ------------------------------------------------------------------
     // Array assignment: element-wise copy (spec: partial copy, no resize)
     // ------------------------------------------------------------------

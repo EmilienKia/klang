@@ -122,6 +122,13 @@ inline std::shared_ptr<type> by_value_parameter_type(std::shared_ptr<type> param
     return parameter_type;
 }
 
+/** The owner type behind const and typedef layers, or null when the value is not an owner. */
+inline std::shared_ptr<owner_type> owner_value_type(std::shared_ptr<type> value_type) {
+    if (!value_type) return nullptr;
+    return std::dynamic_pointer_cast<owner_type>(
+        type::remove_const(by_value_parameter_type(std::move(value_type))));
+}
+
 /** The callee owns an owner parameter from entry, whether it is spelled directly or through a typedef. */
 inline bool callee_cleans_owner_parameter(const std::shared_ptr<type>& parameter_type) {
     auto owned = by_value_parameter_type(parameter_type);
@@ -708,6 +715,27 @@ inline void emit_owner_cleanup_if_nonnull(
     builder->SetInsertPoint(nonnull_bb);
     builder->CreateStore(llvm::ConstantPointerNull::get(ptr_ty), owner_alloca);
     emit_owner_object_destroy(builder, mod, functions, cur_ptr, alloc_type, emit_call);
+    builder->CreateBr(done_bb);
+    builder->SetInsertPoint(done_bb);
+}
+
+/** Destroy an owner prvalue that no slot holds; a null owner is left untouched. */
+inline void emit_owner_value_cleanup_if_nonnull(
+    llvm::IRBuilder<>* builder,
+    llvm::Module& mod,
+    const std::map<std::shared_ptr<function>, llvm::Function*>& functions,
+    llvm::Value* ptr_value,
+    const std::shared_ptr<type>& alloc_type,
+    const std::string& label_prefix = "owner_value_cleanup",
+    const virtual_call_emitter& emit_call = {})
+{
+    auto& llvm_ctx = builder->getContext();
+    auto* fn = builder->GetInsertBlock()->getParent();
+    auto* nonnull_bb = llvm::BasicBlock::Create(llvm_ctx, label_prefix + "_nonnull", fn);
+    auto* done_bb = llvm::BasicBlock::Create(llvm_ctx, label_prefix + "_done", fn);
+    builder->CreateCondBr(builder->CreateIsNotNull(ptr_value, label_prefix + "_present"), nonnull_bb, done_bb);
+    builder->SetInsertPoint(nonnull_bb);
+    emit_owner_object_destroy(builder, mod, functions, ptr_value, alloc_type, emit_call);
     builder->CreateBr(done_bb);
     builder->SetInsertPoint(done_bb);
 }

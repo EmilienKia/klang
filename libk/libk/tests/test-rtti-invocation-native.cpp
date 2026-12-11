@@ -1026,6 +1026,45 @@ TEST_CASE("K invocation native: projected owner release records are armed at com
     }
 }
 
+TEST_CASE("K invocation native: virtual owner disposal resolves complete allocation before D1",
+          "[rtti-invocation-native][owned-result]") {
+    struct Subobject {
+        const void* type;
+        intptr_t offset;
+        const void* vtable;
+    };
+    struct CastMap {
+        uint64_t count;
+        Subobject entries[3];
+    };
+    struct Object {
+        const void* primary;
+        uint64_t padding;
+        const void* secondary;
+    } object{};
+    KInvocationNominal nominal{};
+    const void* primary[]{&nominal, entry(&view_destroy_void)};
+    const void* secondary[]{&nominal, entry(&view_destroy_pointer)};
+    CastMap map{3, {{&nominal, 0, primary},
+                   {&nominal, offsetof(Object, secondary), secondary},
+                   {nullptr, offsetof(Object, secondary), secondary}}};
+    nominal.cast_map = &map;
+    object.primary = primary;
+    object.secondary = secondary;
+    void* root = nullptr;
+    CHECK(__k_invocation_destructor(&object, &root) == entry(&view_destroy_void));
+    CHECK(root == &object);
+    root = nullptr;
+    const void* destructor = __k_invocation_destructor(&object.secondary, &root);
+    CHECK(destructor == entry(&view_destroy_pointer));
+    CHECK(root == &object);
+    // Both are snapshots: D1 may replace the object's vptr before throwing.
+    object.secondary = nullptr;
+    CHECK(destructor == entry(&view_destroy_pointer));
+    CHECK(root == &object);
+    CHECK(__k_owner_complete_root(&object.secondary, secondary) == &object);
+}
+
 TEST_CASE("K invocation native: initialization and allocation failures release exactly",
           "[rtti-invocation-native][allocation]") {
     KInvocationStatusValue status{};

@@ -1014,3 +1014,11 @@ int32_t __k_invocation_begin_disposal(KInvocationFrame *frame) {
 void __k_invocation_release(KInvocationFrame *frame) {
     k_invocation_frame_release(frame);
 }
+
+void __k_invocation_free(void *pointer) {
+    free(pointer);
+}
+
+void __k_invocation_require(int32_t code) {
+    if (code != K_INVOCATION_OK) abort();
+}

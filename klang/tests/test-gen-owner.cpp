@@ -1537,6 +1537,38 @@ TEST_CASE("Function returning owner, result discarded: ctor+dtor (Warning 0x5010
     REQUIRE(fn() == 11);
 }
 
+TEST_CASE("Discarded owner results through typedefs and null are released once",
+          "[gen][owner][typedef][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(R"SRC(
+        module gen_owner_discard;
+        dtors : int = 0;
+        struct Item {
+            ~Item() { ++dtors; }
+        }
+        typedef Handle : Item!;
+        makeHandle() : Handle { return new Item(); }
+        makeNull() : Item! { return null; }
+        makeNullHandle() : Handle { return null; }
+
+        test() : int {
+            dtors = 0;
+            makeHandle();
+            if (dtors != 1) return -1;
+            makeNull();
+            makeNullHandle();
+            if (dtors != 1) return -2;
+            makeHandle();
+            return dtors;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN17gen_owner_discard4testEv");
+    REQUIRE(fn);
+    REQUIRE(fn() == 2);
+}
+
 TEST_CASE("Bare new array expression statement: elements allocated and freed (Warning 0x5010 semantics)", "[gen][owner][w5010][jit]") {
     auto jit = gen_jit(R"SRC(
         module gen_owner_29;
@@ -1651,6 +1683,38 @@ TEST_CASE("Ordinary owner release is unchanged while the projected-view table is
 // =============================================================================
 // Error tests: delete on non-owner, new abstract class
 // =============================================================================
+
+TEST_CASE("Owner array initializer destroys the constructed prefix when a later element throws",
+          "[gen][owner][array][exceptions][oracle][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(R"SRC(
+        module owner_array_prefix;
+        dropped : int = 0;
+        class PrefixError : public FatalError {
+        public:
+            PrefixError() : FatalError(5) {}
+        }
+        struct Box {
+            value : int = 0;
+            Box(v : int) { value = v; }
+            ~Box() { ++dropped; }
+        }
+        failing() : Box! { throw PrefixError(); }
+        run() : int {
+            dropped = 0;
+            try {
+                values : Box![2]{new Box(1), failing()};
+                return 1;
+            } catch (e : PrefixError&) {}
+            return dropped == 1 ? 0 : 2;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run);
+    CHECK(run() == 0);
+}
 
 TEST_CASE("delete on non-owner type — error 0x0117", "[gen][owner][error]") {
     REQUIRE_THROWS(gen_jit_throws(R"SRC(

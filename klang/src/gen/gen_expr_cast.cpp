@@ -574,6 +574,24 @@ void type_reference_resolver::visit_cast_expression(cast_expression& expr) {
  *   7. Enum ↔ underlying: emit zext/trunc as needed.
  */
 void implementation_generator::visit_cast_expression(cast_expression& expr) {
+    // A node evaluated again (e.g. a default argument) must not inherit a previous evaluation's slots.
+    auto& source = *expr.sub_expr();
+    _invocation_owner_results.erase(&expr);
+    _invocation_owner_results.erase(&source);
+    {
+        auto* previous_source = std::exchange(_cast_source, &source);
+        auto restore_source = k::make_scope_exit([&]() { _cast_source = previous_source; });
+        emit_cast_expression(expr);
+    }
+    // An owner result either stays owner-typed (forwarded to the consuming parent) or is
+    // only observed through the cast (adopted as a full-expression temporary).
+    const bool owner_to_owner = owner_value_type(expr.get_type()) && owner_value_type(source.get_type())
+        && !type::is_reference(expr.get_type()) && !type::is_reference(source.get_type());
+    if (owner_to_owner) forward_invocation_owner_results(source, expr);
+    else adopt_invocation_owner_result(source);
+}
+
+void implementation_generator::emit_cast_expression(cast_expression& expr) {
     if (expr.is_constant()) {
         auto t = type::remove_const(expr.get_type());
         if (t && (type::is_primitive(t) || type::is_enum(t) || type::is_null(t))) {
@@ -757,7 +775,7 @@ void implementation_generator::visit_cast_expression(cast_expression& expr) {
                     if (_null_failure_bb) {
                         auto* ok_bb = llvm::BasicBlock::Create(_builder->getContext(), "enum_obj_cast_ok", cur_fn);
                         auto* should_fail = _builder->CreateNot(found, "enum_obj_cast_fail");
-                        _builder->CreateCondBr(should_fail, _null_failure_bb, ok_bb);
+                        _builder->CreateCondBr(should_fail, soft_fail_destination(_null_failure_bb), ok_bb);
                         _builder->SetInsertPoint(ok_bb);
                     } else {
                         auto* ok_bb = llvm::BasicBlock::Create(_builder->getContext(), "enum_obj_cast_ok", cur_fn);
@@ -991,7 +1009,7 @@ void implementation_generator::visit_cast_expression(cast_expression& expr) {
 
                     auto* ok_bb = llvm::BasicBlock::Create(llvm_ctx, "union_cast_ok", cur_fn);
                     if (failure_bb) {
-                        _builder->CreateCondBr(cmp, ok_bb, failure_bb);
+                        _builder->CreateCondBr(cmp, ok_bb, soft_fail_destination(failure_bb));
                     } else {
                         auto* fail_bb = llvm::BasicBlock::Create(llvm_ctx, "union_cast_fail", cur_fn);
                         _builder->CreateCondBr(cmp, ok_bb, fail_bb);
@@ -1933,7 +1951,7 @@ void implementation_generator::emit_dynamic_cast(
                     base_raw,
                     llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptr_ty)),
                     "dyncast_src_null");
-                _builder->CreateCondBr(is_null, _null_failure_bb, ok_bb);
+                _builder->CreateCondBr(is_null, soft_fail_destination(_null_failure_bb), ok_bb);
                 _builder->SetInsertPoint(ok_bb);
                 set_debug_location(expr.first_lexeme());
             } else if (expr.null_is_fatal()) {
@@ -2002,7 +2020,7 @@ void implementation_generator::emit_null_check(llvm::Value* ptr_value, llvm::Fun
     if (soft_fail_bb) {
         // Soft-fail mode: branch to the provided block (e.g. if-else or if-continue)
         // instead of trapping. Used for link assignments in if-conditions.
-        _builder->CreateCondBr(is_null, soft_fail_bb, ok_bb);
+        _builder->CreateCondBr(is_null, soft_fail_destination(soft_fail_bb), ok_bb);
     } else {
         // Normal mode: throw a FatalError-derived exception on null.
         auto* null_bb = llvm::BasicBlock::Create(ctx, label + "_null", fn);

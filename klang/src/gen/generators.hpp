@@ -311,7 +311,18 @@ protected:
         std::shared_ptr<sized_array_type> array_type;
         std::shared_ptr<union_type_def> union_type;
         llvm::Value* live = nullptr;
+        /** Owned referent: @ref alloca is then an owner slot, nulled when released. */
+        std::shared_ptr<type> owner_referent;
     };
+
+    /** Fresh owner slot of an invocation result. The result expression node keys it, so casts and
+     * conditionals forward it structurally instead of tracking SSA values.
+     */
+    struct invocation_owner_result {
+        llvm::AllocaInst* slot = nullptr;
+        std::shared_ptr<type> referent;
+    };
+    std::map<const expression*, std::vector<invocation_owner_result>> _invocation_owner_results;
 
     /**
      * Temporary expression objects created during expression evaluation.
@@ -422,6 +433,7 @@ protected:
             llvm::AllocaInst* address = nullptr;
             llvm::Function* static_destructor = nullptr;
             std::optional<expression_temporary_cleanup> temporary;
+            bool adopted_owner = false;
         };
         std::vector<entry> _entries;
         cleanup_lpad_context _context{};
@@ -430,6 +442,10 @@ protected:
         int _uncaught_exceptions;
         std::shared_ptr<type> _result_type;
         bool _borrowed_result_contract = false;
+        bool _manual_finish = false;
+        bool _finished = false;
+        void activate();
+        void finish();
         llvm::Value* retain(const std::shared_ptr<type>& value_type, llvm::Value* value,
                             bool borrowed, bool result = false);
         void destroy(const entry& value);
@@ -447,12 +463,27 @@ protected:
                            llvm::Function* static_destructor = nullptr);
         void track_variable(const std::shared_ptr<variable_statement>& variable);
         llvm::AllocaInst* track_temporary(const expression_temporary_cleanup& temporary);
+        /** Guard an adopted owner temporary through this call, activating a disabled scope late.
+         * On normal exit the guard moves to the enclosing call scope, if any.
+         */
+        void track_adopted_owner(const expression_temporary_cleanup& temporary);
+        /** The owner closes the scope with close(); the destructor then emits nothing. */
+        void finish_manually() { _manual_finish = true; }
+        void close() { finish(); }
         /** S5 packaging hook: storage stays live through the call, including unwind.
          * This is not explicit/storable capture; the surrounding call owns the scope.
          */
         llvm::Value* materialize_borrowed(const std::shared_ptr<type>& value_type, llvm::Value* value);
         void transfer();
     };
+
+    /** Live call scopes, innermost last; adopted owner temporaries bind to the innermost. */
+    std::vector<call_argument_cleanup_scope*> _call_scopes;
+
+    /** Unwind guard for adopted owner temporaries that no enclosing call scope covers. It is opened
+     * lazily, closed explicitly at the full-expression boundary, and never emits from a destructor.
+     */
+    std::unique_ptr<call_argument_cleanup_scope> _full_expression_guard;
 
     class cleanup_fault_guard {
         implementation_generator& _gen;
@@ -1027,6 +1058,40 @@ public:
      * destructor must not run.  Returns true if an entry was removed.
      */
     bool cancel_temporary_cleanup(llvm::Value* ptr);
+
+    /** Remember the fresh slot behind an invocation's owner result expression. Consumers keep the
+     * ordinary owner transfer; only non-consuming parents adopt the result.
+     */
+    void register_invocation_owner_result(const expression& source, llvm::AllocaInst* slot,
+                                          std::shared_ptr<type> referent);
+
+    /** An owner-to-owner conversion or conditional hands the pending results of @p from to @p to. */
+    void forward_invocation_owner_results(const expression& from, const expression& to);
+
+    /** A non-consuming parent (member access, receiver, observer cast, comparison, condition)
+     * makes the pending owner results of @p source full-expression temporaries, released at the
+     * boundary and on unwind. False when @p source has none.
+     */
+    bool adopt_invocation_owner_result(const expression& source);
+
+    void emit_cast_expression(cast_expression& expr);
+
+    /** Release an owner prvalue whose result is discarded (expression statement, loop step). */
+    void discard_owner_value(expression& expr);
+
+    const expression* _cast_source = nullptr;
+
+    /** Release live owner temporaries before taking a conditional soft-failure edge. */
+    llvm::BasicBlock* soft_fail_destination(llvm::BasicBlock* target);
+
+    /** The innermost live call scope, or the lazily opened full-expression guard when none is live. */
+    call_argument_cleanup_scope& adoption_scope();
+
+    /** Close the lazily opened full-expression unwind guard, if any. */
+    void finish_full_expression_guard();
+
+    /** The statement-level cleanup of expression temporaries, without closing the guard. */
+    void emit_expression_temporaries_cleanup_now(const lex::opt_any_lexeme& anchor_lexeme);
 
     /**
      * Return true when `ptr` is currently registered as a tracked expression

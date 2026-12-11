@@ -90,6 +90,12 @@ namespace rtti {
     @ffi::Extern("C") private __k_invocation_result(frame : byte*) : byte*;
     @ffi::Extern("C") private __k_invocation_begin_disposal(frame : byte*) : int;
     @ffi::Extern("C") private __k_invocation_release(frame : byte*);
+    @ffi::Extern("C") private __k_invocation_free(pointer : byte*);
+    @ffi::Extern("C") private __k_invocation_require(code : int);
+    @ffi::Extern("C") private __k_invocation_destructor(object : const byte*, root : byte*) : const byte*;
+    @ffi::Extern("C") private __k_rtti_view_take(view : byte*) : byte*;
+    @ffi::Extern("C") private __k_rtti_view_run(record : byte*);
+    @ffi::Extern("C") private __k_rtti_view_finish(record : byte*);
     @ffi::Extern("C") private __k_invocation_load_pointer(slot : const byte*) : byte*;
     @ffi::Extern("C") private __k_invocation_store_pointer(slot : byte*, value : const byte*);
     @ffi::Extern("C") private __k_invocation_vtable(object : const byte*) : const byte*;
@@ -112,6 +118,57 @@ namespace rtti {
         ~InvocationResultGuard() {
             if (destroy != null && __k_invocation_begin_disposal(frame) != 0)
                 __k_invocation_execute(destroy, entry);
+        }
+    }
+
+    private struct InvocationFreeGuard {
+        public pointer : byte* = null;
+        ~InvocationFreeGuard() { __k_invocation_free(pointer); }
+    }
+
+    private struct InvocationViewGuard {
+        public record : byte* = null;
+        ~InvocationViewGuard() { if (record != null) __k_rtti_view_finish(record); }
+    }
+
+    /* A public observer take clears this same slot. Prepare every destroy frame before entry;
+       disposal only fills the known receiver cell and calls the existing native D1. */
+    private struct InvocationOwnerGuard {
+        public frame : byte* = null;
+        public destroy : byte* = null;
+        public entry : const byte* = null;
+        public mode : unsigned int = 0u;
+        ~InvocationOwnerGuard() {
+            if (mode == 0u || __k_invocation_begin_disposal(frame) == 0) return;
+            slot : byte* = __k_invocation_result(frame);
+            object : byte* = __k_invocation_load_pointer(slot);
+            if (object == null) return;
+            __k_invocation_store_pointer(slot, null);
+            if (mode == 1u) {
+                __k_invocation_free(object);
+                return;
+            }
+            if (mode == 2u) {
+                taken : InvocationViewGuard;
+                taken.record = __k_rtti_view_take(object);
+                if (taken.record != null) {
+                    __k_rtti_view_run(taken.record);
+                    return;
+                }
+                released : InvocationFreeGuard;
+                released.pointer = object;
+                if (destroy != null) {
+                    __k_invocation_require(__k_invocation_pointer(destroy, 0u, object));
+                    __k_invocation_require(__k_invocation_execute(destroy, entry));
+                }
+                return;
+            }
+            root : byte* = null;
+            dynamicEntry : const byte* = __k_invocation_destructor(object, (byte*) &root);
+            released : InvocationFreeGuard;
+            released.pointer = root;
+            __k_invocation_require(__k_invocation_pointer(destroy, 0u, object));
+            __k_invocation_require(__k_invocation_execute(destroy, dynamicEntry));
         }
     }
 
@@ -140,13 +197,17 @@ namespace rtti {
         public plan : const byte* = null;
         public destroy : const Signature? = null;
         public destroyPlan : const byte* = null;
+        /* 0 value, 1 free-only owner, 2 plain-struct owner, 3 virtual owner. */
+        public release : unsigned int = 0u;
 
         public InvocationState() {}
         public InvocationState(bodyValue : const Signature?, receiverValue : byte*,
                                receiverTypeValue : const Type?, snapshotValue : byte*,
-                               resultValue : const Type?, destroyValue : const Signature? = null)
+                               resultValue : const Type?, destroyValue : const Signature? = null,
+                               releaseValue : unsigned int = 0u)
             : body(bodyValue), receiver(receiverValue), receiverType(receiverTypeValue),
-              receiverSnapshot(snapshotValue), result(resultValue), destroy(destroyValue) {}
+              receiverSnapshot(snapshotValue), result(resultValue), destroy(destroyValue),
+              release(releaseValue) {}
     }
 
     private struct Invocation {
@@ -618,9 +679,63 @@ namespace rtti {
         }
         private static _disposal(result : const Type?) : const Signature? {
             value : const Type? = _representation(result);
-            if (value == null || value->getKind() != TypeKind::STRUCT
+            if (value == null) return null;
+            if (value->getKind() == TypeKind::OWNER)
+                return _ownerDestroyer(value, _ownerMode(value));
+            if (value->getKind() != TypeKind::STRUCT
                 || value->hasTrivialAggregateDestruction()) return null;
             return _destroyer(value);
+        }
+        private static _ownerMode(owner : const Type?) : unsigned int {
+            referent : const Type? = _scalarRepresentation(owner->getElement());
+            if (referent == null) return 0u;
+            kind : TypeKind = referent->getKind();
+            if (kind == TypeKind::PRIMITIVE) return 1u;
+            if (kind == TypeKind::STRUCT) {
+                if (referent->hasTrivialAggregateDestruction() || _destroyer(referent) != null)
+                    return 2u;
+                return 0u;
+            }
+            if (kind == TypeKind::CLASS || kind == TypeKind::INTERFACE
+                || kind == TypeKind::ANNOTATION) {
+                destroy : const Signature? = _destroyer(referent);
+                if (destroy != null && destroy->getNative()->getResult()->getKind() == NativeKind::POINTER)
+                    return 3u;
+            }
+            return 0u;
+        }
+        private static _ownerDestroyer(owner : const Type?, mode : unsigned int) : const Signature? {
+            referent : const Type? = _representation(owner->getElement());
+            if (mode == 3u) return _destroyer(referent);
+            if (mode == 2u && !referent->hasTrivialAggregateDestruction()) return _destroyer(referent);
+            return null;
+        }
+        private static _ownerResult(owner : const Type?) : InvocationValidation {
+            referent : const Type? = _scalarRepresentation(owner->getElement());
+            if (referent == null)
+                return InvocationValidation(InvocationReason::INVALID_METADATA, InvocationDetail::UNRESOLVED, -3);
+            kind : TypeKind = referent->getKind();
+            if (kind == TypeKind::ARRAY || kind == TypeKind::SIZED_ARRAY)
+                return InvocationValidation(InvocationReason::UNSUPPORTED_NATIVE_ABI,
+                    InvocationDetail::INCOMPLETE_S4_ARRAY_RESULT, -3);
+            if (kind == TypeKind::CALLABLE || kind == TypeKind::MEMBER_CALLABLE)
+                return InvocationValidation(InvocationReason::UNSUPPORTED_NATIVE_ABI,
+                    InvocationDetail::INCOMPLETE_S4_CALLABLE_RESULT, -3);
+            if ((kind == TypeKind::STRUCT && !referent->hasTrivialAggregateDestruction())
+                || kind == TypeKind::CLASS || kind == TypeKind::INTERFACE
+                || kind == TypeKind::ANNOTATION) {
+                declared : const Lifecycle? = _destructor(referent);
+                if (declared != null && (declared->getFlags() & 4u) != 0u)
+                    return InvocationValidation(InvocationReason::NOT_INVOKABLE,
+                        InvocationDetail::DELETED, -3);
+                if (declared != null && (declared->getFlags() & 3u) != 0u)
+                    return InvocationValidation(InvocationReason::NOT_INVOKABLE,
+                        InvocationDetail::VISIBILITY, -3);
+            }
+            if (_ownerMode(owner) == 0u)
+                return InvocationValidation(InvocationReason::UNSUPPORTED_NATIVE_ABI,
+                    InvocationDetail::INCOMPLETE_S4_OWNER, -3);
+            return InvocationValidation();
         }
         private static _resultCheck(result : const Type?, native : const NativeSignature?,
                                     expected : const Type?, destination : byte*,
@@ -637,9 +752,10 @@ namespace rtti {
             kind : TypeKind = value->getKind();
             detail : InvocationDetail = InvocationDetail::NONE;
             sret : bool = _aggregate(value) && kind != TypeKind::CALLABLE;
-            if (kind == TypeKind::OWNER)
-                detail = InvocationDetail::INCOMPLETE_S4_OWNER;
-            else if (kind == TypeKind::DRAIN)
+            if (kind == TypeKind::OWNER) {
+                ownerReport : InvocationValidation = _ownerResult(value);
+                if (!ownerReport.isValid()) return ownerReport;
+            } else if (kind == TypeKind::DRAIN)
                 detail = InvocationDetail::INCOMPLETE_S4_DRAIN;
             else if (kind == TypeKind::ARRAY || kind == TypeKind::SIZED_ARRAY)
                 detail = InvocationDetail::INCOMPLETE_S4_ARRAY_RESULT;
@@ -932,8 +1048,12 @@ namespace rtti {
             }
             code : int = 0;
             index : int = -1;
+            ownerType : const Type? = _representation(state.result);
+            releaseMode : unsigned int = 0u;
+            if (ownerType != null && ownerType->getKind() == TypeKind::OWNER)
+                releaseMode = _ownerMode(ownerType);
             state = InvocationState(state.body, state.receiver, state.receiverType,
-                state.receiverSnapshot, state.result, _disposal(state.result));
+                state.receiverSnapshot, state.result, _disposal(state.result), releaseMode);
             state.plan = __k_invocation_prepare(native, &code, &index);
             if (code != 0 || state.plan == null) {
                 if (index >= 0 && (unsigned int) index < count) {
@@ -978,6 +1098,7 @@ namespace rtti {
             if (code != 0 || guard.frame == null) throw InvocationError(_nativeFailure(code, -1));
             destroyGuard : InvocationFrameGuard;
             disposal : InvocationResultGuard;
+            ownerDisposal : InvocationOwnerGuard;
             if (state.destroy != null && destination == null) {
                 destroyNative : const NativeSignature? = state.destroy->getNative();
                 destroySize : unsigned long = destroyNative->getResultSize();
@@ -991,11 +1112,22 @@ namespace rtti {
                                                          destroyAlignment, &code);
                 if (code != 0 || destroyGuard.frame == null)
                     throw InvocationError(_nativeFailure(code, -3));
-                code = __k_invocation_pointer(destroyGuard.frame, 0u, __k_invocation_result(guard.frame));
+                destroyReceiver : byte* = null;
+                if (state.release == 0u) destroyReceiver = __k_invocation_result(guard.frame);
+                code = __k_invocation_pointer(destroyGuard.frame, 0u, destroyReceiver);
                 if (code != 0) throw InvocationError(_nativeFailure(code, -3));
-                disposal.frame = guard.frame;
-                disposal.destroy = destroyGuard.frame;
-                disposal.entry = state.destroy->getEntry();
+                if (state.release == 0u) {
+                    disposal.frame = guard.frame;
+                    disposal.destroy = destroyGuard.frame;
+                    disposal.entry = state.destroy->getEntry();
+                } else {
+                    ownerDisposal.destroy = destroyGuard.frame;
+                    ownerDisposal.entry = state.destroy->getEntry();
+                }
+            }
+            if (state.release != 0u && destination == null) {
+                ownerDisposal.frame = guard.frame;
+                ownerDisposal.mode = state.release;
             }
             i : unsigned int = 0u;
             while (i < count) {
@@ -1075,8 +1207,10 @@ namespace rtti {
                     if (_addresser(representation)) {
                         referent : const Type? = representation->getElement();
                         capabilities : unsigned int = 5u;
+                        if (representation->getKind() == TypeKind::OWNER)
+                            capabilities = 45u;
                         if (referent->getKind() != TypeKind::CONST)
-                            capabilities = 7u;
+                            capabilities = capabilities | 2u;
                         holder : Argument(resultAddress, state.result, referent, 2u, capabilities, true);
                         observer->onValue(holder);
                     } else {

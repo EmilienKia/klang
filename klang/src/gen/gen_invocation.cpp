@@ -155,6 +155,8 @@ bool implementation_generator::emit_invocation_intrinsic(function_invocation_exp
     auto* destination = sret ? _sret_destination : nullptr;
     _sret_destination = nullptr;
     llvm::Value* fresh_destination = nullptr;
+    // An owner result is a null slot until the target stores into it: a throwing target leaves nothing to destroy.
+    const auto owner_result = is_void ? nullptr : owner_value_type(result_type);
     {
         call_argument_cleanup_scope cleanup(*this, true, is_void ? nullptr : result_type);
         auto* pointer = llvm::PointerType::get(**_context, 0);
@@ -184,8 +186,10 @@ bool implementation_generator::emit_invocation_intrinsic(function_invocation_exp
                 storage->setAlignment(llvm::Align(alignment));
                 destination = storage;
                 fresh_destination = storage;
+                if (owner_result) entry.CreateStore(llvm::ConstantPointerNull::get(pointer), storage);
             }
         }
+        if (owner_result && destination) _builder->CreateStore(nil, destination);
         auto owner = function->get_owner();
         std::vector<llvm::Value*> args{descriptor, on ? values[0] : nil, values.back(),
             describe_argument_type(is_void ? nullptr : result_type),
@@ -218,6 +222,10 @@ bool implementation_generator::emit_invocation_intrinsic(function_invocation_exp
             : _builder->CreateLoad(llvm_result, destination, "invocation_result");
     }
     // Retained-source cleanup must release its pending-result guard first.
+    if (owner_result && _value && fresh_destination) {
+        if (auto* slot = llvm::dyn_cast<llvm::AllocaInst>(fresh_destination))
+            register_invocation_owner_result(expr, slot, owner_result->get_owned_type());
+    }
     if (fresh_destination && sret) {
         auto bare = type::remove_const(type::canonical(result_type));
         auto result_struct = std::dynamic_pointer_cast<struct_type>(bare);
@@ -236,6 +244,76 @@ bool implementation_generator::emit_invocation_intrinsic(function_invocation_exp
         }
     }
     return true;
+}
+
+void implementation_generator::register_invocation_owner_result(
+    const expression& source, llvm::AllocaInst* slot, std::shared_ptr<type> referent) {
+    if (slot && referent)
+        _invocation_owner_results[&source] = {invocation_owner_result{slot, std::move(referent)}};
+}
+
+void implementation_generator::forward_invocation_owner_results(const expression& from, const expression& to) {
+    if (&from == &to) return;
+    auto found = _invocation_owner_results.find(&from);
+    if (found == _invocation_owner_results.end()) return;
+    auto results = std::move(found->second);
+    _invocation_owner_results.erase(found);
+    auto& target = _invocation_owner_results[&to];
+    target.insert(target.end(), results.begin(), results.end());
+}
+
+implementation_generator::call_argument_cleanup_scope& implementation_generator::adoption_scope() {
+    if (!_call_scopes.empty()) return *_call_scopes.back();
+    _full_expression_guard = std::make_unique<call_argument_cleanup_scope>(*this, true);
+    _full_expression_guard->finish_manually();
+    return *_full_expression_guard;
+}
+
+bool implementation_generator::adopt_invocation_owner_result(const expression& source) {
+    auto found = _invocation_owner_results.find(&source);
+    if (found == _invocation_owner_results.end()) return false;
+    auto results = std::move(found->second);
+    _invocation_owner_results.erase(found);
+    for (const auto& result : results) {
+        expression_temporary_cleanup temporary{result.slot, nullptr, nullptr, nullptr, nullptr, result.referent};
+        _expression_temporaries.push_back(temporary);
+        adoption_scope().track_adopted_owner(temporary);
+    }
+    return !results.empty();
+}
+
+llvm::BasicBlock* implementation_generator::soft_fail_destination(llvm::BasicBlock* target) {
+    if (!target) return target;
+    std::vector<invocation_owner_result> owners;
+    for (const auto& temporary : _expression_temporaries)
+        if (temporary.owner_referent && temporary.alloca)
+            owners.push_back({temporary.alloca, temporary.owner_referent});
+    if (_cast_source) {
+        auto pending = _invocation_owner_results.find(_cast_source);
+        if (pending != _invocation_owner_results.end())
+            owners.insert(owners.end(), pending->second.begin(), pending->second.end());
+    }
+    if (owners.empty()) return target;
+
+    auto* block = _builder->GetInsertBlock();
+    const auto point = _builder->GetInsertPoint();
+    const auto debug_loc = _builder->getCurrentDebugLocation();
+    auto* cleanup = llvm::BasicBlock::Create(**_context, "softfail.owner.cleanup", block->getParent());
+    _builder->SetInsertPoint(cleanup);
+    // Clearing each slot first also makes the enclosing unwind guards safe.
+    for (auto it = owners.rbegin(); it != owners.rend(); ++it)
+        emit_owner_cleanup_if_nonnull(_builder.get(), get_module(), _context->_functions, it->slot,
+                                      it->referent, "softfail_owner_cleanup", make_virtual_call_emitter());
+    _builder->CreateBr(target);
+    _builder->SetInsertPoint(block, point);
+    _builder->SetCurrentDebugLocation(debug_loc);
+    return cleanup;
+}
+
+void implementation_generator::finish_full_expression_guard() {
+    if (!_full_expression_guard) return;
+    auto guard = std::move(_full_expression_guard);
+    guard->close();
 }
 
 }
