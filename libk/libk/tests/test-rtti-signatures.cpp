@@ -908,6 +908,67 @@ TEST_CASE("RTTI native sret and receiver slots agree with the actual LLVM declar
     CHECK(producer_required);
 }
 
+TEST_CASE("RTTI native result summary follows the actual non-sret LLVM return type",
+          "[libk][rtti][signature][native][destructor]") {
+    auto compiler = compile_model_with_stdlib(R"SRC(
+        module rtti_signature_result_summary;
+        class Single {
+            public Single() {}
+            public ~Single() {}
+        }
+        class Left { public Left() {} }
+        class Right { public Right() {} }
+        class Multiple : public Left, public Right {
+            public Multiple() {}
+            public ~Multiple() {}
+        }
+        nothing() {}
+        answer() : int { return 7; }
+    )SRC");
+    REQUIRE(compiler != nullptr);
+    auto context = compiler->get_context_for_test();
+    auto check_summary = [&](llvm::Constant* sig, const llvm::Function* body) {
+        auto* native = record(field(sig, 3));
+        const auto& layout = body->getParent()->getDataLayout();
+        auto* actual = body->getReturnType();
+        const uint64_t size = actual->isVoidTy() ? 0 : layout.getTypeAllocSize(actual).getFixedValue();
+        const uint64_t align = actual->isVoidTy() ? 0 : layout.getABITypeAlign(actual).value();
+        auto* cell = record(field(native, 4));
+        CHECK(number(field(cell, 2)) == size);
+        CHECK(number(field(cell, 3)) == align);
+        CHECK(number(field(native, 8)) == number(field(cell, 2)));
+        CHECK(number(field(native, 9)) == number(field(cell, 3)));
+        CHECK(signed_number(field(native, 6)) == -1);
+    };
+
+    auto* nothing_sig = signature(compiler, "nothing");
+    auto* nothing_body = context->lookup_body_llvm_function(
+        compiler->get_unit()->get_root_namespace()->get_function("nothing"));
+    REQUIRE(nothing_body != nullptr);
+    check_summary(nothing_sig, nothing_body);
+    const auto void_kind = number(field(record(field(nothing_sig, 0)), 0));
+    auto* answer_sig = signature(compiler, "answer");
+    auto* answer_body = context->lookup_body_llvm_function(
+        compiler->get_unit()->get_root_namespace()->get_function("answer"));
+    REQUIRE(answer_body != nullptr);
+    check_summary(answer_sig, answer_body);
+
+    for (const char* name : {"Single", "Multiple"}) {
+        INFO(name);
+        auto klass = find_klass(compiler, name);
+        REQUIRE(klass != nullptr);
+        auto destructor = klass->get_destructor();
+        REQUIRE(destructor != nullptr);
+        auto* body = context->lookup_body_llvm_function(destructor);
+        REQUIRE(body != nullptr);
+        REQUIRE(body->getReturnType()->isPointerTy());
+        auto* sig = signature(compiler, destructor);
+        CHECK(actual_entry(sig) == body);
+        CHECK(number(field(record(field(sig, 0)), 0)) == void_kind);
+        check_summary(sig, body);
+    }
+}
+
 TEST_CASE("RTTI fixed allocation layout follows value qualifiers and aliases, not array headers",
           "[libk][rtti][signature][type][layout]") {
     auto compiler = compile_model_with_stdlib(R"SRC(

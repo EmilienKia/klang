@@ -1088,7 +1088,8 @@ public:
             auto* result = native_value(body->getReturnType(), provider_return, -3,
                 body->getAttributes().getRetAttrs(), 0, supported, 0,
                 direct_callable_result(provider_return));
-            llvm::Type* result_storage = native_type(provider_return);
+            // A destructor is semantically void but its native body returns the allocation.
+            llvm::Type* result_storage = body->getReturnType();
             if (result_index >= 0) {
                 if (static_cast<unsigned>(result_index) < body->arg_size()
                     && body->hasParamAttribute(result_index, llvm::Attribute::StructRet))
