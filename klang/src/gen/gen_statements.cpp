@@ -639,10 +639,11 @@ void implementation_generator::emit_active_parameter_cleanup(const std::string& 
             auto& param = *it;
             auto param_it = _context->_parameter_variables.find(param);
             if (param_it == _context->_parameter_variables.end()) continue;
-            if (auto own_type = std::dynamic_pointer_cast<owner_type>(param->get_type())) {
+            auto owned_type = by_value_parameter_type(param->get_type());
+            if (auto own_type = std::dynamic_pointer_cast<owner_type>(owned_type)) {
                 emit_owner_cleanup_if_nonnull(_builder.get(), get_module(), _context->_functions,
                     param_it->second, own_type->get_owned_type(), owner_cleanup_name, make_virtual_call_emitter());
-            } else if (auto call_type = std::dynamic_pointer_cast<callable_type>(param->get_type())) {
+            } else if (auto call_type = std::dynamic_pointer_cast<callable_type>(owned_type)) {
                 if (call_type->is_owner()) {
                     emit_owned_callable_cleanup_if_nonnull(_builder.get(), get_module(),
                         param_it->second, _context->get_or_create_callable_llvm_type(),

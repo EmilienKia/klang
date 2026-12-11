@@ -99,9 +99,34 @@ inline bool same_union_declaration(const std::shared_ptr<type>& left,
         && left_union->get_union() == right_union->get_union();
 }
 
+/**
+ * Peel the layers a caller ignores when it transfers a by-value argument: one outer
+ * const, then typedef and resolved-type layers. The wrapper kind and its nominal
+ * subtype stay intact.
+ */
+inline std::shared_ptr<type> by_value_parameter_type(std::shared_ptr<type> parameter_type) {
+    parameter_type = type::remove_const(parameter_type);
+    for (unsigned depth = 0; parameter_type && depth < 64; ++depth) {
+        if (auto alias = std::dynamic_pointer_cast<alias_type>(parameter_type)) {
+            parameter_type = alias->get_underlying();
+        } else if (auto resolved_type = std::dynamic_pointer_cast<unresolved_type>(parameter_type);
+                   resolved_type && resolved_type->is_resolved()) {
+            parameter_type = resolved_type->get_resolved();
+        } else if (auto resolved_callable = std::dynamic_pointer_cast<unresolved_callable_type>(parameter_type);
+                   resolved_callable && resolved_callable->is_resolved()) {
+            parameter_type = resolved_callable->get_resolved();
+        } else {
+            break;
+        }
+    }
+    return parameter_type;
+}
+
+/** The callee owns an owner parameter from entry, whether it is spelled directly or through a typedef. */
 inline bool callee_cleans_owner_parameter(const std::shared_ptr<type>& parameter_type) {
-    if (type::is_owner(parameter_type)) return true;
-    auto callable = std::dynamic_pointer_cast<callable_type>(parameter_type);
+    auto owned = by_value_parameter_type(parameter_type);
+    if (type::is_owner(owned)) return true;
+    auto callable = std::dynamic_pointer_cast<callable_type>(owned);
     return callable && callable->is_owner();
 }
 

@@ -942,6 +942,133 @@ TEST_CASE("Owner as function parameter: ownership transferred", "[gen][owner][mo
     REQUIRE(fn() == 1);
 }
 
+TEST_CASE("Typedef owner parameters are owned and destroyed by the callee",
+          "[gen][owner][typedef][const][exceptions][alias-owner-parameter][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(R"SRC(
+        module alias_owner_parameter;
+        dropped : int = 0;
+        order : int = 0;
+        insideDropped : int = -1;
+        held : Resource!;
+        struct Resource {
+            value : int;
+            Resource(v : int) : value(v) {}
+            ~Resource() { ++dropped; order = order * 10 + value; }
+        }
+        typedef Handle : Resource!;
+
+        resetCounters() { dropped = 0; order = 0; insideDropped = -1; }
+        consumePlain(p : Resource!) : int { insideDropped = dropped; return p.value; }
+        consumeHandle(p : Handle) : int { insideDropped = dropped; return p.value; }
+        consumeConstHandle(p : const Handle) : int { insideDropped = dropped; return p.value; }
+        failHandle(p : Handle) : int {
+            if (p.value > 0) throw Exception(891);
+            return 0;
+        }
+        failConstHandle(p : const Handle) : int {
+            if (p.value > 0) throw Exception(891);
+            return 0;
+        }
+        keepHandle(p : Handle) { held = (Resource!)p; }
+
+        run(kind : int) : int {
+            resetCounters();
+            result : int = 0;
+            caught : int = 0;
+            status : int = 0;
+            try {
+                if (kind == 0) {
+                    p : Resource! = new Resource(7);
+                    result = consumePlain(p);
+                    if ((Resource*)p != null) status = -1;
+                } else if (kind == 1) {
+                    h : Handle = new Resource(7);
+                    result = consumeHandle(h);
+                    if ((Resource*)h != null) status = -1;
+                } else if (kind == 2) {
+                    h : Handle = new Resource(7);
+                    result = consumeConstHandle(h);
+                    if ((Resource*)h != null) status = -1;
+                } else if (kind == 3) {
+                    h : Handle = new Resource(7);
+                    result = failHandle(h);
+                } else if (kind == 4) {
+                    h : Handle = new Resource(7);
+                    result = failConstHandle(h);
+                } else {
+                    h : Handle = new Resource(7);
+                    keepHandle(h);
+                    if ((Resource*)h != null) status = -1;
+                }
+            } catch (e : Throwable&) {
+                caught = e.getCode();
+            }
+            if (status != 0) return status;
+            if (caught != (kind == 3 || kind == 4 ? 891 : 0)) return -2;
+            if (kind <= 2 && (result != 7 || insideDropped != 0)) return -3;
+            if (kind == 5) {
+                if (dropped != 0 || held == null) return -4;
+                delete held;
+            }
+            return dropped == 1 && order == 7 ? 0 : -5;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)(int)>("run");
+    REQUIRE(run);
+    // 0: plain control, 1: typedef, 2: const typedef, 3/4: body throws, 5: callee moves the parameter on.
+    for (int kind = 0; kind != 6; ++kind) {
+        CAPTURE(kind);
+        CHECK(run(kind) == 0);
+    }
+}
+
+TEST_CASE("Typedef owner parameter destruction failure reaches the caller's handler",
+          "[gen][owner][typedef][const][exceptions][destructor-throw][alias-owner-parameter][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(R"SRC(
+        module alias_owner_parameter_throwing_destructor;
+        drops : int = 0;
+        struct Probe {
+            ~Probe() { ++drops; throw Exception(918); }
+        }
+        typedef ProbeHandle : Probe!;
+        consumePlain(p : Probe!) {}
+        consumeHandle(p : ProbeHandle) {}
+        consumeConstHandle(p : const ProbeHandle) {}
+
+        run(kind : int) : int {
+            drops = 0;
+            code : int = 0;
+            try {
+                if (kind == 0) {
+                    p : Probe! = new Probe();
+                    consumePlain(p);
+                } else if (kind == 1) {
+                    h : ProbeHandle = new Probe();
+                    consumeHandle(h);
+                } else {
+                    h : ProbeHandle = new Probe();
+                    consumeConstHandle(h);
+                }
+            } catch (e : Throwable&) {
+                code = e.getCode();
+            }
+            return code == 918 && drops == 1 ? 42 : -1;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)(int)>("run");
+    REQUIRE(run);
+    for (int kind = 0; kind != 3; ++kind) {
+        CAPTURE(kind);
+        CHECK(run(kind) == 42);
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Chain: make → pass → consume: dtor called exactly once.
 // -----------------------------------------------------------------------------

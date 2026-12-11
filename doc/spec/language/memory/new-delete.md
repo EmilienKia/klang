@@ -489,6 +489,17 @@ test() {
 }
 ```
 
+The callee owns an owner parameter from entry, whether its type is written directly or
+through a `typedef` of an owner, and with or without `const` on the typedef name. The
+object is destroyed exactly once when the callee returns or unwinds unless ownership
+is transferred onward; the caller's slot is null:
+
+```k
+typedef FooHandle : Foo!;
+
+consume(f : const FooHandle) { /* f owns Foo; deleted when consume returns or throws */ }
+```
+
 ---
 
 ## 6. Grammar
