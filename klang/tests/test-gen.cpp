@@ -20,6 +20,9 @@
 
 #include "helpers.hpp"
 
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Module.h>
+
 TEST_CASE( "Simple method", "[gen]" ) {
 
     SECTION("Simple int() method") {
@@ -1815,6 +1818,140 @@ TEST_CASE("Array assignment: partial copy (dest < src), unchanged tail", "[gen][
     auto test = jit->lookup_symbol<int(*)()>("test");
     REQUIRE(test != nullptr);
     REQUIRE(test() == 6);
+}
+
+namespace {
+
+// Loading a pointer from { i32 count, [N x T] } reinterprets the header as an address.
+bool loads_pointer_from_array_storage(llvm::Module& module) {
+    for (auto& function : module) {
+        for (auto& block : function) {
+            for (auto& instruction : block) {
+                auto* load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+                if (!load || !load->getType()->isPointerTy()) continue;
+                auto* slot = llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()->stripPointerCasts());
+                auto* layout = slot ? llvm::dyn_cast<llvm::StructType>(slot->getAllocatedType()) : nullptr;
+                if (layout && layout->getNumElements() == 2
+                    && layout->getElementType(0)->isIntegerTy(32) && layout->getElementType(1)->isArrayTy())
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::unique_ptr<k::model::gen::jit> gen_jit_array_call_assignment(std::string_view src, const char* file,
+                                                              bool optimize) {
+    if (!ensure_libk_loaded()) return nullptr;
+    auto comp = k::compiler::create();
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+    comp->set_file_resolver(resolver);
+    comp->parse_source(file, src, optimize, false);
+    if (loads_pointer_from_array_storage(comp->get_context_for_test()->module())) {
+        UNSCOPED_INFO("a sized-array result slot is loaded as a pointer");
+        return nullptr;
+    }
+    return comp->to_jit();
+}
+
+} // namespace
+
+TEST_CASE("Array assignment: a returned primitive array copies its header-bounded payload",
+          "[gen][array][assign][call][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_call_assign_primitive;
+
+        calls : int = 0;
+
+        pair(a : int, b : int) : int[2] {
+            calls += 1;
+            result : int[2]{a, b};
+            return result;
+        }
+
+        test() : int {
+            exact : int[2];
+            exact = pair(3, 4);
+            wide : int[3]{9, 9, 9};
+            wide = pair(5, 6);
+            narrow : int[1]{7};
+            narrow = pair(8, 9);
+            outer : int[2];
+            inner : int[2];
+            outer = inner = pair(1, 2);
+            if (exact.size != 2u || exact[0] != 3 || exact[1] != 4) return 1;
+            if (wide.size != 3u || wide[0] != 5 || wide[1] != 6 || wide[2] != 9) return 2;
+            if (narrow.size != 1u || narrow[0] != 8) return 3;
+            if (inner[0] != 1 || inner[1] != 2 || outer[0] != 1 || outer[1] != 2) return 4;
+            if (calls != 4) return 5;
+            return 0;
+        }
+    )SRC", "gen_array_call_assign_primitive.k", optimize);
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test != nullptr);
+    REQUIRE(test() == 0);
+}
+
+TEST_CASE("Array assignment: a returned pointer-bearing struct array keeps its elements intact",
+          "[gen][array][assign][call][struct][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_call_assign_struct_pointer;
+
+        struct Slot {
+            target : int* = null;
+            tag : int = 0;
+        }
+
+        struct Box {
+            slots : Slot[2];
+        }
+
+        makeSlots(first : int&, second : int&) : Slot[2] {
+            result : Slot[2];
+            result[0].target = &first;
+            result[0].tag = 10;
+            result[1].target = &second;
+            result[1].tag = 20;
+            return result;
+        }
+
+        refill(target : Slot[2]&, first : int&, second : int&) {
+            target = makeSlots(first, second);
+        }
+
+        test() : int {
+            a : int = 100;
+            b : int = 200;
+            local : Slot[2];
+            local = makeSlots(a, b);
+            *local[0].target += 1;
+            *local[1].target += 2;
+            if (a != 101 || b != 202 || local[0].tag != 10 || local[1].tag != 20) return 1;
+
+            box : Box();
+            box.slots = makeSlots(b, a);
+            *box.slots[0].target += 10;
+            *box.slots[1].target += 20;
+            if (a != 121 || b != 212 || box.slots[0].tag != 10 || box.slots[1].tag != 20) return 2;
+
+            viaRef : Slot[2];
+            refill(viaRef, a, b);
+            *viaRef[0].target += 100;
+            *viaRef[1].target += 200;
+            if (a != 221 || b != 412 || viaRef[0].tag != 10 || viaRef[1].tag != 20) return 3;
+            return 0;
+        }
+    )SRC", "gen_array_call_assign_struct_pointer.k", optimize);
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test != nullptr);
+    REQUIRE(test() == 0);
 }
 
 TEST_CASE("Array ref variable: unbound (no init) must be rejected", "[gen][array][ref][error]") {

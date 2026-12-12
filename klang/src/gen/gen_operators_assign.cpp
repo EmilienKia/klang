@@ -1085,7 +1085,7 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
         return;
     } else if (type::is_sized_array(target_type)) {
         // Array = array : element-wise copy (see spec).
-        // Source must be a reference to a sized array of the same element type.
+        // Source must be a sized array of the same element type.
         auto dest_arr = std::dynamic_pointer_cast<sized_array_type>(target_type);
         std::shared_ptr<type> src_inner_type = source_type;
         if (type::is_reference(source_type) || type::is_drain(source_type)) {
@@ -1129,12 +1129,7 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
         }
         // Type of the assignment expression is ref<dest array>
         expr.set_type(ref_target_type);
-        // Ensure the source is referenced (if it isn't already)
-        if (!type::is_reference(source_type) && !type::is_drain(source_type)) {
-            right = load_value_expression::make_shared(right);
-            right->set_type(source_type->get_reference());
-            expr.assign_right(right);
-        }
+        // A by-value array already yields its result storage address.
         return; // code generation handled in visit_simple_assignation_expression
     } else if (type::is_callable(target_type)) {
         // Assigning a function address (or another frt variable) to a function-pointer variable.
