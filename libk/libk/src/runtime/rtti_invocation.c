@@ -704,6 +704,19 @@ int32_t k_invocation_frame_write_pointer(KInvocationFrame *frame, uint32_t index
     return k_invocation_frame_write(frame, index, &pointer, sizeof(pointer));
 }
 
+/* Private callers reuse these frames sequentially and supply actual destruction entries. */
+int32_t k_invocation_frame_rearm_pointer(KInvocationFrame *frame, const void *pointer) {
+    if (!frame || !pointer || frame->state == FRAME_HANDED_OFF || frame->committed
+        || frame->owner_registered || frame->plan->owner_count || frame->plan->count != 1
+        || frame->plan->slots[0].kind != 3 || frame->plan->slots[0].callee_owner
+        || (frame->plan->result.kind != 0 && frame->plan->result.kind != 3))
+        return K_INVOCATION_FRAME;
+    memcpy(frame->argv[frame->plan->slots[0].backend_index], &pointer, sizeof(pointer));
+    frame->initialized[0] = 1;
+    frame->state = FRAME_UNINITIALIZED;
+    return K_INVOCATION_OK;
+}
+
 static bool owner_stageable(const KInvocationFrame *frame, uint32_t index, void **slot) {
     if (!frame || frame->state != FRAME_UNINITIALIZED || frame->committed
         || index >= frame->plan->count || !frame->plan->slots[index].callee_owner
@@ -988,6 +1001,10 @@ int32_t __k_invocation_write(KInvocationFrame *frame, uint32_t index,
 
 int32_t __k_invocation_pointer(KInvocationFrame *frame, uint32_t index, const void *pointer) {
     return k_invocation_frame_write_pointer(frame, index, pointer);
+}
+
+int32_t __k_invocation_rearm_pointer(KInvocationFrame *frame, const void *pointer) {
+    return k_invocation_frame_rearm_pointer(frame, pointer);
 }
 
 int32_t __k_invocation_owner(KInvocationFrame *frame, uint32_t index, void **slot,

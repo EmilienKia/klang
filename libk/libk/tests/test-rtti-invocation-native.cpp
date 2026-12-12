@@ -1115,6 +1115,147 @@ TEST_CASE("K invocation native: initialization and allocation failures release e
     CHECK(k_invocation_frame_begin_disposal(nullptr) == 0);
 }
 
+TEST_CASE("K invocation native: destroy frames are re-pointed without allocation",
+          "[rtti-invocation-native][rearm]") {
+    KInvocationStatusValue status{};
+    const uint64_t frames = k_invocation_live_frames();
+    Recipe returning;
+    returning.pointer();
+    const auto* pointer_plan = returning.prepare(status);
+    REQUIRE(pointer_plan);
+    Recipe nothing_returned;
+    nothing_returned.pointer();
+    nothing_returned.result = {};
+    nothing_returned.result.logical = -3;
+    nothing_returned.result.attributes = nothing_returned.attributes.get();
+    nothing_returned.signature.result_size = nothing_returned.signature.result_alignment = 0;
+    const auto* void_plan = nothing_returned.prepare(status);
+    REQUIRE(void_plan);
+    destroy_count = 0;
+    destroy_root = nullptr;
+    destroy_throws = false;
+    char cells[4];
+    auto returned = [](Frame& call) {
+        void* value;
+        std::memcpy(&value, k_invocation_frame_result_address(call.get()), sizeof(value));
+        return value;
+    };
+
+    SECTION("one frame serves successive receivers for either result shape") {
+        auto value = frame(pointer_plan, nullptr, 8, 8);
+        auto none = frame(void_plan, nullptr, 0, 1);
+        REQUIRE(k_invocation_frame_write_pointer(value.get(), 0, &cells[0]) == 0);
+        REQUIRE(k_invocation_frame_write_pointer(none.get(), 0, &cells[0]) == 0);
+        const uint64_t plans = k_invocation_plan_count();
+        CHECK(k_invocation_live_frames() == frames + 2);
+        k_invocation_fail_allocation_after(0);
+        for (size_t i = 0; i < sizeof(cells); ++i) {
+            if (i) {
+                CHECK(k_invocation_frame_rearm_pointer(value.get(), &cells[i]) == K_INVOCATION_OK);
+                CHECK(k_invocation_frame_rearm_pointer(none.get(), &cells[i]) == K_INVOCATION_OK);
+            }
+            CHECK(k_invocation_frame_execute(value.get(), entry(&view_destroy_pointer)) == 0);
+            CHECK(destroy_root == &cells[i]);
+            CHECK(returned(value) == &cells[i]);
+            destroy_root = nullptr;
+            CHECK(k_invocation_frame_execute(none.get(), entry(&view_destroy_void)) == 0);
+            CHECK(destroy_root == &cells[i]);
+        }
+        k_invocation_fail_allocation_after(-1);
+        CHECK(destroy_count == 8);
+        CHECK(k_invocation_frame_execute(value.get(), entry(&view_destroy_pointer))
+              == K_INVOCATION_FRAME);
+        CHECK(k_invocation_live_frames() == frames + 2);
+        CHECK(k_invocation_plan_count() == plans);
+    }
+
+    SECTION("a throwing D1 leaves the frame ready and a rearm continues") {
+        auto call = frame(pointer_plan, nullptr, 8, 8);
+        REQUIRE(k_invocation_frame_write_pointer(call.get(), 0, &cells[0]) == 0);
+        destroy_throws = true;
+        CHECK_THROWS_AS(k_invocation_frame_execute(call.get(), entry(&view_destroy_pointer)),
+                        std::runtime_error);
+        destroy_throws = false;
+        CHECK(destroy_count == 1);
+        CHECK(destroy_root == &cells[0]);
+        k_invocation_fail_allocation_after(0);
+        CHECK(k_invocation_frame_rearm_pointer(call.get(), &cells[1]) == K_INVOCATION_OK);
+        CHECK(k_invocation_frame_execute(call.get(), entry(&view_destroy_pointer)) == 0);
+        CHECK(k_invocation_frame_rearm_pointer(call.get(), &cells[2]) == K_INVOCATION_OK);
+        destroy_throws = true;
+        CHECK_THROWS_AS(k_invocation_frame_execute(call.get(), entry(&view_destroy_pointer)),
+                        std::runtime_error);
+        destroy_throws = false;
+        CHECK(k_invocation_frame_rearm_pointer(call.get(), &cells[3]) == K_INVOCATION_OK);
+        CHECK(k_invocation_frame_execute(call.get(), entry(&view_destroy_pointer)) == 0);
+        k_invocation_fail_allocation_after(-1);
+        CHECK(destroy_count == 4);
+        CHECK(destroy_root == &cells[3]);
+        CHECK(k_invocation_live_frames() == frames + 1);
+    }
+
+    SECTION("refusals leave a live frame unchanged") {
+        auto call = frame(pointer_plan, nullptr, 8, 8);
+        CHECK(k_invocation_frame_rearm_pointer(nullptr, &cells[0]) == K_INVOCATION_FRAME);
+        CHECK(k_invocation_frame_rearm_pointer(call.get(), nullptr) == K_INVOCATION_FRAME);
+        CHECK(k_invocation_frame_execute(call.get(), entry(&view_destroy_pointer))
+              == K_INVOCATION_FRAME);
+        REQUIRE(__k_invocation_rearm_pointer(call.get(), &cells[0]) == K_INVOCATION_OK);
+        REQUIRE(k_invocation_frame_execute(call.get(), entry(&view_destroy_pointer)) == 0);
+        CHECK(k_invocation_frame_rearm_pointer(call.get(), nullptr) == K_INVOCATION_FRAME);
+        CHECK(k_invocation_frame_execute(call.get(), entry(&view_destroy_pointer))
+              == K_INVOCATION_FRAME);
+        REQUIRE(k_invocation_frame_begin_disposal(call.get()) == 1);
+        CHECK(k_invocation_frame_rearm_pointer(call.get(), &cells[1]) == K_INVOCATION_FRAME);
+        CHECK(k_invocation_frame_execute(call.get(), entry(&view_destroy_pointer))
+              == K_INVOCATION_FRAME);
+        CHECK(destroy_count == 1);
+    }
+
+    SECTION("only the one-pointer destroy shape is accepted") {
+        Recipe scalar;
+        const auto* scalar_plan = scalar.prepare(status);
+        REQUIRE(scalar_plan);
+        auto integer = frame(scalar_plan, nullptr, 4, 4);
+        CHECK(k_invocation_frame_rearm_pointer(integer.get(), &cells[0]) == K_INVOCATION_FRAME);
+        Recipe widened;
+        widened.pointer();
+        widened.result.kind = 1;
+        widened.result.bits = 32;
+        widened.result.size = widened.result.alignment = 4;
+        widened.signature.result_size = widened.signature.result_alignment = 4;
+        const auto* widened_plan = widened.prepare(status);
+        REQUIRE(widened_plan);
+        auto numeric = frame(widened_plan, nullptr, 4, 4);
+        CHECK(k_invocation_frame_rearm_pointer(numeric.get(), &cells[0]) == K_INVOCATION_FRAME);
+        Recipe pair;
+        pair.pointer();
+        KInvocationNativeValue second = pair.argument;
+        second.logical = 1;
+        pair.arguments.count = 2;
+        pair.arguments.values[1] = &second;
+        const auto* pair_plan = pair.prepare(status);
+        REQUIRE(pair_plan);
+        auto two = frame(pair_plan, nullptr, 8, 8);
+        CHECK(k_invocation_frame_rearm_pointer(two.get(), &cells[0]) == K_INVOCATION_FRAME);
+        Recipe owner;
+        owner.pointer();
+        owner.argument.flags = 64;
+        owner.signature.flags = 3;
+        const auto* owner_plan = owner.prepare(status);
+        REQUIRE(owner_plan);
+        auto staged = frame(owner_plan, nullptr, 8, 8);
+        void* source = &cells[0];
+        REQUIRE(k_invocation_frame_write_owner(staged.get(), 0, &source, &cells[0], &cells[0])
+                == 0);
+        CHECK(k_invocation_frame_rearm_pointer(staged.get(), &cells[1]) == K_INVOCATION_FRAME);
+        REQUIRE(k_invocation_frame_execute(staged.get(), entry(&pointer_identity)) == 0);
+        CHECK(source == nullptr);
+        CHECK(k_invocation_frame_rearm_pointer(staged.get(), &cells[1]) == K_INVOCATION_FRAME);
+    }
+    CHECK(k_invocation_live_frames() == frames);
+}
+
 TEST_CASE("K invocation native: wide lanes preserve production GPR and shadow mappings",
           "[rtti-invocation-native][wide][lanes]") {
     const u128 wides[] = {(u128(0xfffffffffffffffbull) << 64) | 1000003ull,

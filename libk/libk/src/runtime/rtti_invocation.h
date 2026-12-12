@@ -81,6 +81,11 @@ int32_t k_invocation_frame_write(KInvocationFrame *frame, uint32_t native_index,
                                  const void *bytes, uint64_t count);
 int32_t k_invocation_frame_write_pointer(KInvocationFrame *frame, uint32_t native_index,
                                          const void *pointer);
+/* Reuses a live, sequentially held one-pointer frame after return or throw, without allocation.
+ * Requires no owner cells, a void/pointer result and a non-null receiver. A handed-off
+ * frame is refused unchanged. The caller supplies actual destruction entries; the physical
+ * plan cannot distinguish a destructor from another function with the same shape. */
+int32_t k_invocation_frame_rearm_pointer(KInvocationFrame *frame, const void *pointer);
 /* Stages a callee-owned cell: records the source slot, never clears it. */
 int32_t k_invocation_frame_write_owner(KInvocationFrame *frame, uint32_t native_index,
                                        void **slot, void *expected, const void *pointer);
@@ -143,6 +148,7 @@ int32_t __k_invocation_view_known(const void *view);
 int32_t __k_invocation_owner_view(KInvocationFrame *frame, uint32_t index, void **slot,
                                   void *expected, const void *view, KInvocationFrame *destroy,
                                   const void *entry, int32_t inherit);
+int32_t __k_invocation_rearm_pointer(KInvocationFrame *frame, const void *pointer);
 
 /* Erased binding/metadata helpers, never reflected target calls. */
 void *__k_invocation_load_pointer(const void *slot);
