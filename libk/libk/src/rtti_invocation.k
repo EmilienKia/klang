@@ -682,6 +682,7 @@ namespace rtti {
             if (value == null) return null;
             if (value->getKind() == TypeKind::OWNER)
                 return _ownerDestroyer(value, _ownerMode(value));
+            // Sized arrays and unions accepted by _plainValue own nothing to destroy.
             if (value->getKind() != TypeKind::STRUCT
                 || value->hasTrivialAggregateDestruction()) return null;
             return _destroyer(value);
@@ -737,6 +738,40 @@ namespace rtti {
                     InvocationDetail::INCOMPLETE_S4_OWNER, -3);
             return InvocationValidation();
         }
+        // Eligible trivial structs remain opaque leaves.
+        private static _plainValue(input : const Type?, depth : unsigned int = 0u) : InvocationValidation {
+            if (depth >= 64u)
+                return InvocationValidation(InvocationReason::INVALID_METADATA, InvocationDetail::UNRESOLVED, -3);
+            if (!_trusted(input))
+                return InvocationValidation(InvocationReason::NOT_INVOKABLE,
+                    InvocationDetail::PRODUCER_METADATA_REQUIRED, -3);
+            value : const Type? = _scalarRepresentation(input);
+            if (value == null)
+                return InvocationValidation(InvocationReason::INVALID_METADATA, InvocationDetail::UNRESOLVED, -3);
+            kind : TypeKind = value->getKind();
+            if (kind == TypeKind::PRIMITIVE
+                || (kind == TypeKind::STRUCT && value->hasTrivialAggregateDestruction()))
+                return InvocationValidation();
+            if (kind == TypeKind::SIZED_ARRAY) return _plainValue(value->getElement(), depth + 1u);
+            if (kind == TypeKind::UNION) {
+                alternatives : const UnionAlternative?[]? = value->getAlternatives();
+                if (alternatives == null)
+                    return InvocationValidation(InvocationReason::INVALID_METADATA, InvocationDetail::UNRESOLVED, -3);
+                i : unsigned int = 0u;
+                while (i < alternatives->size) {
+                    alternative : const UnionAlternative? = alternatives[i];
+                    if (alternative == null)
+                        return InvocationValidation(InvocationReason::INVALID_METADATA,
+                            InvocationDetail::UNRESOLVED, -3);
+                    report : InvocationValidation = _plainValue(alternative->getType(), depth + 1u);
+                    if (!report.isValid()) return report;
+                    ++i;
+                }
+                return InvocationValidation();
+            }
+            return InvocationValidation(InvocationReason::UNSUPPORTED_NATIVE_ABI,
+                InvocationDetail::INCOMPLETE_S4_NONTRIVIAL_RESULT, -3);
+        }
         private static _resultCheck(result : const Type?, native : const NativeSignature?,
                                     expected : const Type?, destination : byte*,
                                     size : unsigned long, alignment : unsigned long) : InvocationValidation {
@@ -757,13 +792,22 @@ namespace rtti {
                 if (!ownerReport.isValid()) return ownerReport;
             } else if (kind == TypeKind::DRAIN)
                 detail = InvocationDetail::INCOMPLETE_S4_DRAIN;
-            else if (kind == TypeKind::ARRAY || kind == TypeKind::SIZED_ARRAY)
+            else if (kind == TypeKind::ARRAY)
                 detail = InvocationDetail::INCOMPLETE_S4_ARRAY_RESULT;
             else if (kind == TypeKind::MEMBER_CALLABLE
                      || (kind == TypeKind::CALLABLE && value->getDetail() == 5u))
                 detail = InvocationDetail::INCOMPLETE_S4_CALLABLE_RESULT;
             else if (sret) {
-                if (!value->hasTrivialAggregateDestruction()) {
+                if (kind == TypeKind::SIZED_ARRAY || kind == TypeKind::UNION) {
+                    plain : InvocationValidation = _plainValue(value);
+                    if (!plain.isValid()) {
+                        if (plain.getDetail() != InvocationDetail::INCOMPLETE_S4_NONTRIVIAL_RESULT)
+                            return plain;
+                        detail = InvocationDetail::INCOMPLETE_S4_NONTRIVIAL_RESULT;
+                        if (kind == TypeKind::SIZED_ARRAY)
+                            detail = InvocationDetail::INCOMPLETE_S4_ARRAY_RESULT;
+                    }
+                } else if (!value->hasTrivialAggregateDestruction()) {
                     declared : const Lifecycle? = _destructor(value);
                     if (declared != null && (declared->getFlags() & 4u) != 0u)
                         return InvocationValidation(InvocationReason::NOT_INVOKABLE,

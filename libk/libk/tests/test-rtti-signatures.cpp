@@ -969,6 +969,85 @@ TEST_CASE("RTTI native result summary follows the actual non-sret LLVM return ty
     }
 }
 
+TEST_CASE("RTTI plain array and union results use the actual native sret storage",
+          "[libk][rtti][signature][native][sret][plain-result]") {
+    auto compiler = compile_model_with_stdlib(R"SRC(
+        module rtti_signature_plain_results;
+        struct PlainPoint { public x : int; public y : long; public observed : int*; }
+        union PlainNumber { i : int; d : double; }
+        union PlainMixed { n : int; p : PlainPoint; a : int[2]; }
+        longs() : long[3] { result : long[3]{1L, 2L, 3L}; return result; }
+        points() : PlainPoint[2] { result : PlainPoint[2]; return result; }
+        grid() : int[2][2] { result : int[2][2]; return result; }
+        number() : PlainNumber { result : PlainNumber; result.i = 1; return result; }
+        mixed() : PlainMixed { result : PlainMixed; result.n = 1; return result; }
+    )SRC");
+    REQUIRE(compiler != nullptr);
+    auto context = compiler->get_context_for_test();
+    auto root = compiler->get_unit()->get_root_namespace();
+    const auto& layout = context->module().getDataLayout();
+    auto check_sret = [&](const char* name, uint64_t kind) {
+        auto function = root->get_function(name);
+        REQUIRE(function != nullptr);
+        auto* body = context->lookup_llvm_function(function);
+        REQUIRE(body != nullptr);
+        REQUIRE(body->hasParamAttribute(0, llvm::Attribute::StructRet));
+        CHECK(body->getReturnType()->isVoidTy());
+        auto* storage = body->getParamAttribute(0, llvm::Attribute::StructRet).getValueAsType();
+        auto* sig = signature(compiler, function);
+        auto* native = record(field(sig, 3));
+        CHECK(actual_entry(sig) == body);
+        CHECK(signed_number(field(native, 6)) == 0);
+        CHECK(number(field(native, 8)) == layout.getTypeAllocSize(storage).getFixedValue());
+        CHECK(number(field(native, 9)) == layout.getABITypeAlign(storage).value());
+        auto args = array(field(native, 5));
+        REQUIRE(args.size() == 1);
+        CHECK(signed_number(field(record(args[0]), 5)) == -1);
+        auto* result = record(field(sig, 0));
+        CHECK(number(field(result, 0)) == kind);
+        CHECK(number(field(result, 3)) == layout.getTypeAllocSize(storage).getFixedValue());
+        CHECK(number(field(result, 4)) <= layout.getABITypeAlign(storage).value());
+        CHECK((number(field(result, 2)) & 4) == 0);
+        auto* aggregate = llvm::dyn_cast<llvm::StructType>(storage);
+        REQUIRE(aggregate != nullptr);
+        REQUIRE(aggregate->getNumElements() >= 2);
+        return std::make_pair(result, aggregate);
+    };
+    auto check_array = [&](const char* name, uint64_t extent, uint64_t element_kind) {
+        auto [result, storage] = check_sret(name, 10);
+        const auto* offsets = layout.getStructLayout(storage);
+        CHECK(number(field(result, 5)) == extent);
+        CHECK(number(field(result, 16)) == offsets->getElementOffset(1));
+        CHECK(number(field(result, 22)) == offsets->getElementOffset(0));
+        CHECK(storage->getElementType(0)->isIntegerTy());
+        auto* data = llvm::dyn_cast<llvm::ArrayType>(storage->getElementType(1));
+        REQUIRE(data != nullptr);
+        CHECK(data->getNumElements() == extent);
+        auto* element = record(field(result, 6));
+        CHECK(number(field(element, 0)) == element_kind);
+        CHECK(number(field(element, 3)) == layout.getTypeAllocSize(data->getElementType()).getFixedValue());
+        if (element_kind == 13) CHECK((number(field(element, 2)) & 4) != 0);
+    };
+    auto check_union = [&](const char* name, std::initializer_list<uint64_t> kinds) {
+        auto [result, storage] = check_sret(name, 18);
+        const auto* offsets = layout.getStructLayout(storage);
+        CHECK(number(field(result, 20)) == offsets->getElementOffset(0));
+        CHECK(number(field(result, 21)) == offsets->getElementOffset(1));
+        auto alternatives = array(field(result, 19));
+        REQUIRE(alternatives.size() == kinds.size());
+        size_t index = 0;
+        for (auto expected : kinds)
+            CHECK(number(field(record(field(record(alternatives[index++]), 1)), 0)) == expected);
+        return alternatives;
+    };
+    check_array("longs", 3, 1);
+    check_array("points", 2, 13);
+    check_array("grid", 2, 10);
+    check_union("number", {1, 1});
+    auto mixed = check_union("mixed", {1, 13, 10});
+    CHECK((number(field(record(field(record(mixed[1]), 1)), 2)) & 4) != 0);
+}
+
 TEST_CASE("RTTI fixed allocation layout follows value qualifiers and aliases, not array headers",
           "[libk][rtti][signature][type][layout]") {
     auto compiler = compile_model_with_stdlib(R"SRC(

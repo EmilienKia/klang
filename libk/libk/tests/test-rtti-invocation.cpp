@@ -1274,8 +1274,7 @@ constexpr std::string_view source = R"K(
         if (!find("wideResult").validateArgs(empty).isValid()) return 1;
         if (!find("ownerResult").validateArgs(empty).isValid()) return 2;
         if (!find("nontrivialResult").validateArgs(empty).isValid()) return 3;
-        if (find("arrayResult").validateArgs(empty).getDetail()
-            != rtti::InvocationDetail::INCOMPLETE_S4_ARRAY_RESULT) return 7;
+        if (!find("arrayResult").validateArgs(empty).isValid()) return 7;
         if (find("callableResult").validateArgs(empty).getDetail()
             != rtti::InvocationDetail::INCOMPLETE_S4_CALLABLE_RESULT) return 8;
         pair : Pair(1L, 2); aggregateArgs : Argument[1]{Argument::capture(pair)};
@@ -2142,6 +2141,258 @@ constexpr std::string_view source = R"K(
             || logMidDtor.ownOrdinary != 3505) return 11;
         return 0;
     }
+    struct TrivPoint {
+        public x : int;
+        public y : long;
+        public observed : int*;
+        TrivPoint() : x(0), y(0L), observed(&calls) {}
+        TrivPoint(a : int, b : long) : x(a), y(b), observed(&calls) {}
+        TrivPoint(other : const TrivPoint&) : x(other.x), y(other.y), observed(other.observed) {}
+    }
+    union TrivMixed { n : int; p : TrivPoint; a : int[2]; }
+    union TrivResource { n : int; t : Nontrivial; }
+    union TrivPointer { n : int; p : int*; }
+    union TrivCallable { n : int; f : *():int; }
+    colorsResult() : Color[2] { ++calls; result : Color[2]{Color::BLUE, Color::RED}; return result; }
+    pointsResult() : TrivPoint[2] {
+        ++calls;
+        result : TrivPoint[2]{TrivPoint(1, 10L), TrivPoint(2, 20L)};
+        return result;
+    }
+    gridResult() : int[2][2] {
+        ++calls;
+        result : int[2][2];
+        result[0][0] = 1; result[0][1] = 2; result[1][0] = 3; result[1][1] = 4;
+        return result;
+    }
+    mixedResult() : TrivMixed { ++calls; result : TrivMixed; result.p = TrivPoint(5, 50L); return result; }
+    mixedArrayResult() : TrivMixed {
+        ++calls;
+        payload : int[2]{8, 9};
+        result : TrivMixed;
+        result.a = payload;
+        return result;
+    }
+    mixedsResult() : TrivMixed[2] {
+        ++calls;
+        result : TrivMixed[2];
+        result[0].n = 7;
+        result[1].p = TrivPoint(6, 60L);
+        return result;
+    }
+    resourceArrayResult() : Nontrivial[2] { ++calls; result : Nontrivial[2]; return result; }
+    resourceUnionResult() : TrivResource { ++calls; result : TrivResource; result.n = 1; return result; }
+    pointerUnionResult() : TrivPointer { ++calls; result : TrivPointer; result.n = 1; return result; }
+    callableUnionResult() : TrivCallable { ++calls; result : TrivCallable; result.n = 1; return result; }
+    arrayThrowing(code : int) : int[2] { ++calls; guard : Scope; throw ProbeError(code); }
+    unionThrowing(code : int) : TrivMixed { ++calls; guard : Scope; throw ProbeError(code); }
+    class PlainObserver : public rtti::InvocationObserver {
+        public mode : int = 0;
+        public entered : bool = false;
+        public ok : bool = false;
+        public fail : bool = false;
+        public PlainObserver() {}
+        public override onVoid() { entered = true; ok = false; }
+        public override onValue(argument : const Argument&) {
+            entered = true;
+            ok = argument.isBound() && argument.canRead() && !argument.canMutate()
+                && !argument.canTakeOwner();
+            kind : rtti::TypeKind = argument.getLogicalType()->getKind();
+            if (mode == 1)
+                ok = ok && kind == rtti::TypeKind::SIZED_ARRAY
+                    && argument.read<int[2]>().size == 2u
+                    && argument.read<int[2]>()[0] == 3 && argument.read<int[2]>()[1] == 4;
+            else if (mode == 2)
+                ok = ok && kind == rtti::TypeKind::SIZED_ARRAY
+                    && argument.read<Color[2]>().size == 2u
+                    && argument.read<Color[2]>()[0] == Color::BLUE
+                    && argument.read<Color[2]>()[1] == Color::RED;
+            else if (mode == 3)
+                ok = ok && kind == rtti::TypeKind::SIZED_ARRAY
+                    && argument.read<TrivPoint[2]>().size == 2u
+                    && argument.read<TrivPoint[2]>()[0].x == 1 && argument.read<TrivPoint[2]>()[0].y == 10L
+                    && argument.read<TrivPoint[2]>()[1].x == 2 && argument.read<TrivPoint[2]>()[1].y == 20L
+                    && argument.read<TrivPoint[2]>()[0].observed == &calls
+                    && argument.read<TrivPoint[2]>()[1].observed == &calls;
+            else if (mode == 4)
+                ok = ok && kind == rtti::TypeKind::SIZED_ARRAY
+                    && argument.read<int[2][2]>().size == 2u && argument.read<int[2][2]>()[0].size == 2u
+                    && argument.read<int[2][2]>()[1].size == 2u
+                    && argument.read<int[2][2]>()[0][0] == 1 && argument.read<int[2][2]>()[0][1] == 2
+                    && argument.read<int[2][2]>()[1][0] == 3 && argument.read<int[2][2]>()[1][1] == 4;
+            else if (mode == 5)
+                ok = ok && kind == rtti::TypeKind::UNION
+                    && argument.read<TrivMixed>().p.x == 5 && argument.read<TrivMixed>().p.y == 50L
+                    && argument.read<TrivMixed>().p.observed == &calls;
+            else if (mode == 6)
+                ok = ok && kind == rtti::TypeKind::SIZED_ARRAY
+                    && argument.read<TrivMixed[2]>().size == 2u
+                    && argument.read<TrivMixed[2]>()[0].n == 7 && argument.read<TrivMixed[2]>()[1].p.y == 60L
+                    && argument.read<TrivMixed[2]>()[1].p.observed == &calls;
+            else if (mode == 7)
+                ok = ok && kind == rtti::TypeKind::UNION
+                    && argument.read<TrivMixed>().a.size == 2u
+                    && argument.read<TrivMixed>().a[0] == 8 && argument.read<TrivMixed>().a[1] == 9;
+            if (fail) throw ProbeError(3101);
+        }
+    }
+    observePlain(function : const Function&, mode : int) : bool {
+        empty : Argument[0]{};
+        observer : PlainObserver;
+        observer.mode = mode;
+        function.invokeWithResultArgs(observer, empty);
+        return observer.entered && observer.ok;
+    }
+    testPlainResults() : int {
+        empty : Argument[0]{};
+        before : int = calls;
+        if (!find("arrayResult").validateArgs(empty).isValid()) return 1;
+        if (!find("colorsResult").validateArgs(empty).isValid()) return 2;
+        if (!find("pointsResult").validateArgs(empty).isValid()) return 3;
+        if (!find("gridResult").validateArgs(empty).isValid()) return 4;
+        if (!find("mixedResult").validateArgs(empty).isValid()) return 5;
+        if (!find("mixedsResult").validateArgs(empty).isValid()) return 6;
+        if (!find("mixedArrayResult").validateArgs(empty).isValid()) return 23;
+        if (calls != before) return 7;
+        ints : int[2];
+        ints = arrayResult();
+        typedInts : int[2];
+        typedInts = find("arrayResult").invokeAs<int[2]>(empty);
+        if (ints.size != 2u || typedInts.size != 2u
+            || typedInts[0] != ints[0] || typedInts[1] != ints[1] || ints[1] != 4) return 8;
+        colors : Color[2];
+        colors = colorsResult();
+        typedColors : Color[2];
+        typedColors = find("colorsResult").invokeAs<Color[2]>(empty);
+        if (colors.size != 2u || typedColors.size != 2u
+            || typedColors[0] != colors[0] || typedColors[1] != colors[1] || colors[0] != Color::BLUE) return 9;
+        points : TrivPoint[2];
+        points = pointsResult();
+        typedPoints : TrivPoint[2];
+        typedPoints = find("pointsResult").invokeAs<TrivPoint[2]>(empty);
+        if (points.size != 2u || typedPoints.size != 2u
+            || typedPoints[0].x != points[0].x || typedPoints[0].y != points[0].y
+            || typedPoints[1].x != points[1].x || typedPoints[1].y != points[1].y
+            || points[1].y != 20L || points[0].observed != &calls
+            || typedPoints[0].observed != &calls || typedPoints[1].observed != &calls) return 10;
+        grid : int[2][2];
+        grid = gridResult();
+        typedGrid : int[2][2];
+        typedGrid = find("gridResult").invokeAs<int[2][2]>(empty);
+        if (grid.size != 2u || grid[0].size != 2u || grid[1].size != 2u
+            || typedGrid.size != 2u || typedGrid[0].size != 2u || typedGrid[1].size != 2u
+            || typedGrid[0][0] != grid[0][0] || typedGrid[0][1] != grid[0][1]
+            || typedGrid[1][0] != grid[1][0] || typedGrid[1][1] != grid[1][1]
+            || grid[0][1] != 2 || grid[1][0] != 3) return 11;
+        mixed : TrivMixed = mixedResult();
+        typedMixed : TrivMixed = find("mixedResult").invokeAs<TrivMixed>(empty);
+        if (typedMixed.index() != mixed.index() || typedMixed.p.x != mixed.p.x
+            || typedMixed.p.y != mixed.p.y || mixed.p.y != 50L
+            || mixed.p.observed != &calls || typedMixed.p.observed != &calls) return 12;
+        mixeds : TrivMixed[2];
+        mixeds = mixedsResult();
+        typedMixeds : TrivMixed[2];
+        typedMixeds = find("mixedsResult").invokeAs<TrivMixed[2]>(empty);
+        if (mixeds.size != 2u || typedMixeds.size != 2u
+            || typedMixeds[0].index() != mixeds[0].index() || typedMixeds[1].index() != mixeds[1].index()
+            || typedMixeds[0].n != mixeds[0].n || typedMixeds[1].p.y != mixeds[1].p.y
+            || mixeds[0].n != 7 || mixeds[1].p.y != 60L
+            || mixeds[1].p.observed != &calls || typedMixeds[1].p.observed != &calls) return 13;
+        mixedArray : TrivMixed = mixedArrayResult();
+        typedMixedArray : TrivMixed = find("mixedArrayResult").invokeAs<TrivMixed>(empty);
+        if (mixedArray.index() != typedMixedArray.index() || (int) mixedArray.index() != 2
+            || mixedArray.a.size != 2u || typedMixedArray.a.size != 2u
+            || mixedArray.a[0] != 8 || mixedArray.a[1] != 9
+            || typedMixedArray.a[0] != 8 || typedMixedArray.a[1] != 9) return 25;
+        if (calls != before + 14) return 14;
+        find("arrayResult").invokeArgs(empty);
+        find("colorsResult").invokeArgs(empty);
+        find("pointsResult").invokeArgs(empty);
+        find("gridResult").invokeArgs(empty);
+        find("mixedResult").invokeArgs(empty);
+        find("mixedsResult").invokeArgs(empty);
+        find("mixedArrayResult").invokeArgs(empty);
+        if (calls != before + 21) return 15;
+        if (!observePlain(find("arrayResult"), 1)) return 16;
+        if (!observePlain(find("colorsResult"), 2)) return 17;
+        if (!observePlain(find("pointsResult"), 3)) return 18;
+        if (!observePlain(find("gridResult"), 4)) return 19;
+        if (!observePlain(find("mixedResult"), 5)) return 20;
+        if (!observePlain(find("mixedsResult"), 6)) return 21;
+        if (!observePlain(find("mixedArrayResult"), 7)) return 24;
+        if (calls != before + 28 || k_invocation_live_frames() != 0uL) return 22;
+        return 0;
+    }
+    testPlainThrows() : int {
+        code : int = 41;
+        args : Argument[1]{Argument::capture(code)}; empty : Argument[0]{};
+        before : int = calls;
+        drops = 0;
+        try { ordinary : int[2]; ordinary = arrayThrowing(41); return 1; }
+        catch (error : ProbeError&) { if (error.getCode() != 41) return 2; }
+        ordinaryDrops : int = drops;
+        if (ordinaryDrops < 1) return 3;
+        drops = 0;
+        try { typed : int[2]; typed = find("arrayThrowing").invokeAs<int[2]>(args); return 4; }
+        catch (error : ProbeError&) { if (error.getCode() != 41) return 5; }
+        if (drops != ordinaryDrops) return 6;
+        drops = 0;
+        try { find("arrayThrowing").invokeArgs(args); return 7; }
+        catch (error : ProbeError&) { if (error.getCode() != 41) return 8; }
+        if (drops != ordinaryDrops) return 9;
+        arrayObserver : PlainObserver;
+        arrayObserver.mode = 1;
+        drops = 0;
+        try { find("arrayThrowing").invokeWithResultArgs(arrayObserver, args); return 10; }
+        catch (error : ProbeError&) { if (error.getCode() != 41) return 11; }
+        if (drops != ordinaryDrops || arrayObserver.entered) return 12;
+        drops = 0;
+        try { ordinaryUnion : TrivMixed = unionThrowing(41); return 13; }
+        catch (error : ProbeError&) { if (error.getCode() != 41) return 14; }
+        if (drops != ordinaryDrops) return 15;
+        drops = 0;
+        try { typedUnion : TrivMixed = find("unionThrowing").invokeAs<TrivMixed>(args); return 16; }
+        catch (error : ProbeError&) { if (error.getCode() != 41) return 17; }
+        if (drops != ordinaryDrops) return 18;
+        unionObserver : PlainObserver;
+        unionObserver.mode = 5;
+        drops = 0;
+        try { find("unionThrowing").invokeWithResultArgs(unionObserver, args); return 19; }
+        catch (error : ProbeError&) { if (error.getCode() != 41) return 20; }
+        if (drops != ordinaryDrops || unionObserver.entered) return 21;
+        if (calls != before + 7 || k_invocation_live_frames() != 0uL) return 22;
+        observer : PlainObserver;
+        observer.mode = 1;
+        observer.fail = true;
+        try { find("arrayResult").invokeWithResultArgs(observer, empty); return 23; }
+        catch (error : ProbeError&) { if (error.getCode() != 3101) return 24; }
+        observer.mode = 5;
+        try { find("mixedResult").invokeWithResultArgs(observer, empty); return 25; }
+        catch (error : ProbeError&) { if (error.getCode() != 3101) return 26; }
+        if (!observer.entered || k_invocation_live_frames() != 0uL) return 27;
+        return 0;
+    }
+    testPlainRefusals() : int {
+        empty : Argument[0]{};
+        before : int = calls;
+        dropsBefore : int = drops;
+        if (find("resourceArrayResult").validateArgs(empty).getDetail()
+            != rtti::InvocationDetail::INCOMPLETE_S4_ARRAY_RESULT) return 1;
+        if (find("resourceUnionResult").validateArgs(empty).getDetail()
+            != rtti::InvocationDetail::INCOMPLETE_S4_NONTRIVIAL_RESULT) return 2;
+        if (find("pointerUnionResult").validateArgs(empty).getDetail()
+            != rtti::InvocationDetail::INCOMPLETE_S4_NONTRIVIAL_RESULT) return 3;
+        if (find("callableUnionResult").validateArgs(empty).getDetail()
+            != rtti::InvocationDetail::INCOMPLETE_S4_NONTRIVIAL_RESULT) return 4;
+        try { find("resourceArrayResult").invokeArgs(empty); return 5; }
+        catch (error : rtti::InvocationError&) { }
+        try { find("resourceUnionResult").invokeArgs(empty); return 6; }
+        catch (error : rtti::InvocationError&) { }
+        if (find("callableResult").validateArgs(empty).getDetail()
+            != rtti::InvocationDetail::INCOMPLETE_S4_CALLABLE_RESULT) return 7;
+        if (calls != before || drops != dropsBefore || k_invocation_live_frames() != 0uL) return 8;
+        return 0;
+    }
     phaseDescriptor(function : const Function&) : int {
         empty : Argument[0]{};
         report : rtti::InvocationValidation = function.validateArgs(empty);
@@ -2423,6 +2674,13 @@ TEST_CASE("K invocation: observers and exact trivial sret sinks", "[rtti-invocat
     CHECK(fixture().run("testCallables") == 0);
     CHECK(fixture().run("testNontrivial") == 0);
     CHECK(fixture().run("testNontrivialUnwind") == 0);
+}
+
+TEST_CASE("K invocation: plain array and union results use the actual native body",
+          "[rtti-invocation][plain-result]") {
+    CHECK(fixture().run("testPlainResults") == 0);
+    CHECK(fixture().run("testPlainThrows") == 0);
+    CHECK(fixture().run("testPlainRefusals") == 0);
 }
 
 TEST_CASE("K invocation: nontrivial result disposal is prepared before entry",

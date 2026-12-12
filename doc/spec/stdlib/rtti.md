@@ -1526,6 +1526,19 @@ aggregates returned through the emitted hidden `sret` slot. Aggregate destructio
 must be verified trivial, or the result must be a struct with a public, non-deleted
 complete-object destructor available for native invocation.
 
+Sized-array and union results are supported when every recursive leaf is a plain
+value. Delivery descends through sized-array elements and union alternatives to
+primitives, enums and structs whose descriptor already reports trivial aggregate
+destruction. Such an existing eligible struct is an opaque leaf: its fields are not
+inspected again, so a non-owning pointer field does not disqualify it. Delivery uses
+the same discard, observer and exact typed-storage paths as other results. There is
+no invocation-specific element-count or extent limit; ordinary representability and
+allocation bounds of the value still apply. The observer receives a read-only borrowed
+`Argument` that exposes no copy, move or take, because an array or union value is not
+an owner. An array or union whose own element or alternative is directly an owner,
+drain, class or interface, struct with destruction, pointer, reference, view, link,
+callable or unsized array stays incomplete.
+
 Owner results may refer to primitives/enums, plain structs with supported native
 destruction, or classes/interfaces with the native virtual destructor contract.
 Strong owner aliases and const referents retain their exact identity and access
@@ -1639,8 +1652,8 @@ has the following explicit details:
 | `DEFERRED_BY_VALUE_AGGREGATE_INPUT` | By-value aggregate inputs are explicitly deferred. |
 | `INCOMPLETE_S4_OWNER` | An owner referent has no supported release contract, or an owner formal lacks the supported callee-cleanup contract. |
 | `INCOMPLETE_S4_DRAIN` | Drain results are not yet implemented. |
-| `INCOMPLETE_S4_NONTRIVIAL_RESULT` | No supported accessible result destructor is available; nontrivial struct results with a published native destructor are supported. |
-| `INCOMPLETE_S4_ARRAY_RESULT` | Array result delivery is not yet implemented. |
+| `INCOMPLETE_S4_NONTRIVIAL_RESULT` | No supported accessible result destructor is available, or a union result has an alternative whose leaf is not a plain value; nontrivial struct results with a published native destructor and plain-value unions are supported. |
+| `INCOMPLETE_S4_ARRAY_RESULT` | An unsized array result, or a sized array result with a leaf that is not a plain value, has no supported delivery yet; plain-value sized arrays are supported. |
 | `INCOMPLETE_S4_CALLABLE_RESULT` | Owning and unbound member callable result delivery is not yet implemented. |
 | `INCOMPLETE_S4_DIRECT_RESULT` | Direct native aggregate returns other than non-owning callable results are not yet classified. |
 | `INCOMPLETE_S4_I128` | Reserved; exact 128-bit inputs and results no longer report this detail. |
@@ -1648,8 +1661,8 @@ has the following explicit details:
 | `PRODUCER_METADATA_REQUIRED` | S6 producer/import binding is required; names/layout are not identity proof. |
 
 These phase failures are not permanent exclusions of result/scalar families.
-Remaining ownership/lifecycle families (array and union results),
-finite conversions, nontrivial union/class and array value returns
+Remaining ownership/lifecycle families (array and union results with direct owner,
+destructor, pointer or callable leaves), finite conversions, nontrivial class value returns
 and owning callable returns remain required follow-up work; only by-value aggregate **inputs**
 are explicitly deferred.
 

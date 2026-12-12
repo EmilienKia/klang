@@ -193,7 +193,10 @@ An observer may explicitly take such an owner, clearing the original result slot
 untaken results are destroyed once, including observer unwind. Typed owner results
 follow ordinary transfer and full-expression cleanup. Exact 128-bit values are
 supported. Result delivery uses discard, observer or exact typed storage.
-Array/union/owning-callable results, unfinished
+Sized-array and union results whose leaves are primitives, enums or existing eligible
+structs without destruction (opaque; a non-owning pointer field is allowed) use the
+same delivery; the borrowed observer view is read-only. Array/union results with any
+other direct leaf (owner, destructor, pointer, callable), owning-callable results, unfinished
 conversions (including owner array widening and erasure) and other required families report explicit incomplete-S4 details; unbound
 imported producer metadata fails closed pending S6. By-value aggregate inputs remain
 explicitly deferred. Ordinary calls and language grammar are unchanged.
