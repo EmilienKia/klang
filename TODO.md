@@ -139,6 +139,41 @@
       Found while adding `switch` support; a template body with a `foreach` loop
       should be used to reproduce.
 
+- [ ] **Confirmed gap: union-array copy behavior depends on inactive alternatives.**
+      An array assignment copies a pointer-bearing struct payload bytewise when
+      its union has only primitive/struct alternatives, but throws
+      `k::FatalError(0x55434f50)` (UCOP) if an unused sized-array alternative is
+      added. Ordinary standalone executions confirmed success without `a` and
+      abort with `a`; gdb confirmed the UCOP code. Minimal reproduction:
+      ```k
+      g : int = 0;
+      struct Pt {
+          public x : int;
+          public y : long;
+          public r : int*;
+          Pt() : x(0), y(0L), r(&g) {}
+          Pt(a : int, b : long) : x(a), y(b), r(&g) {}
+      }
+      union M { n : int; p : Pt; a : int[2]; }
+      make() : M[2] {
+          result : M[2];
+          result[0].n = 7;
+          result[1].p = Pt(6, 60L);
+          return result;
+      }
+      main() : int { result : M[2]; result = make(); return 0; }
+      ```
+      `array_assignment_union_element` in `gen_operators_assign.cpp` selects
+      per-payload copying only when the union needs cleanup.
+      `has_nontrivial_destructor_alternative` in `model_union.hpp` treats every
+      sized-array alternative as needing cleanup; the per-payload path rejects
+      a pointer-bearing struct without a copy constructor, while the other path
+      bypasses that check. The existing explicit-copy requirement is intentional
+      (`doc/spec/language/structs/constructors.md`); reconcile both assignment
+      paths without silently changing it. An explicit `Pt(other : const Pt&)`
+      constructor makes the three-alternative reproduction pass. This gap does
+      not block RTTI tests that follow the documented copy contract.
+
 - [ ] **Confirmed: implicit destruction does not enforce checked exception contracts.**
       The inferred contract of a generated memberwise copy covers only the copy
       constructors it calls. A destructor declared `throws(E)` is not checked at
