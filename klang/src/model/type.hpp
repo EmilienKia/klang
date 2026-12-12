@@ -822,6 +822,9 @@ public:
 
     std::shared_ptr<sized_array_type> with_size(unsigned long size) override;
 
+    // Aggregate leaves retain constructor-driven progressive counts.
+    std::shared_ptr<sized_array_type> get_default_nested_array() const;
+
     /**
      * Returns the LLVM struct type { i32, [N x T] } for this sized array.
      * Field 0: i32 (element count / capacity)

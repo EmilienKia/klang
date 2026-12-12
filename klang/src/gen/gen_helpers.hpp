@@ -678,6 +678,39 @@ inline void emit_sized_array_elements_cleanup(
     emit_array_elements_cleanup(builder, mod, functions, arr_alloca, arr_type, emit_call);
 }
 
+// The caller publishes the outer count; nested header stores cannot throw.
+inline void emit_nested_sized_array_default_headers(
+    llvm::IRBuilder<>* builder, llvm::Value* storage,
+    const std::shared_ptr<sized_array_type>& array)
+{
+    auto inner = array->get_default_nested_array();
+    auto* layout = array->get_llvm_struct_type();
+    auto* inner_layout = inner ? inner->get_llvm_struct_type() : nullptr;
+    if (!inner_layout || !layout || array->get_size() == 0) return;
+
+    auto& ctx = builder->getContext();
+    auto* fn = builder->GetInsertBlock()->getParent();
+    auto* data = builder->CreateStructGEP(layout, storage, array_type::FIELD_DATA, "nested_hdr_data");
+    auto* entry = builder->GetInsertBlock();
+    auto* loop = llvm::BasicBlock::Create(ctx, "nested_hdr_loop", fn);
+    auto* done = llvm::BasicBlock::Create(ctx, "nested_hdr_done", fn);
+    builder->CreateBr(loop);
+    builder->SetInsertPoint(loop);
+    auto* index = builder->CreatePHI(builder->getInt32Ty(), 2, "nested_hdr_index");
+    index->addIncoming(builder->getInt32(0), entry);
+    auto* element = builder->CreateInBoundsGEP(array->get_llvm_data_array_type(), data,
+        {builder->getInt32(0), index}, "nested_hdr_element");
+    builder->CreateStore(builder->getInt32(static_cast<uint32_t>(inner->get_size())),
+        builder->CreateStructGEP(inner_layout, element, array_type::FIELD_SIZE, "nested_hdr_count"));
+    emit_nested_sized_array_default_headers(builder, element, inner);
+    auto* next = builder->CreateAdd(index, builder->getInt32(1), "nested_hdr_next");
+    index->addIncoming(next, builder->GetInsertBlock());
+    builder->CreateCondBr(
+        builder->CreateICmpULT(next, builder->getInt32(static_cast<uint32_t>(array->get_size()))),
+        loop, done);
+    builder->SetInsertPoint(done);
+}
+
 inline bool value_cleanup_has_pending_children(const std::shared_ptr<type>& value_type) {
     auto bare = type::remove_const(type::canonical(value_type));
     if (type::is_sized_array(bare)) return true;

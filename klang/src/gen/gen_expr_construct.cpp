@@ -1293,6 +1293,7 @@ void implementation_generator::visit_constructor_invocation_expression(construct
             llvm::ConstantInt::get(llvm::Type::getInt32Ty(_builder->getContext()),
                 sized_arr_type->get_size(), false),
             size_field_ptr);
+        emit_nested_sized_array_default_headers(_builder.get(), object_ref, sized_arr_type);
         // Field 1 (data) is now zeroed — primitives are ready.
         // TODO: call default constructors for struct element types.
     } else if (type::is_callable(type::remove_const(var_type))) {

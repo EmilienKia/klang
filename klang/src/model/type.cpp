@@ -977,8 +977,35 @@ llvm::Constant* sized_array_type::generate_default_value_initializer() const {
     // { i32 N, zeroinitializer }
     auto* size_val = llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx),
                                             static_cast<uint64_t>(size), /*isSigned=*/false);
-    auto* data_zero = llvm::ConstantAggregateZero::get(st->getElementType(FIELD_DATA));
-    return llvm::ConstantStruct::get(st, {size_val, data_zero});
+    auto* data_type = llvm::cast<llvm::ArrayType>(st->getElementType(FIELD_DATA));
+    llvm::Constant* data = llvm::ConstantAggregateZero::get(data_type);
+    if (auto inner = get_default_nested_array(); inner && size > 0) {
+        auto* inner_default = inner->generate_default_value_initializer();
+        if (inner_default && inner_default->getType() == data_type->getElementType()) {
+            data = llvm::ConstantArray::get(
+                data_type, std::vector<llvm::Constant*>(size, inner_default));
+        }
+    }
+    return llvm::ConstantStruct::get(st, {size_val, data});
+}
+
+std::shared_ptr<sized_array_type> sized_array_type::get_default_nested_array() const {
+    auto bare_element = [](const sized_array_type& array) {
+        return type::canonical(type::remove_const(type::canonical(array.get_subtype())));
+    };
+    auto inner = std::dynamic_pointer_cast<sized_array_type>(bare_element(*this));
+    if (!inner) return nullptr;
+    for (auto leaf = inner; leaf;) {
+        auto element = bare_element(*leaf);
+        if (auto next = std::dynamic_pointer_cast<sized_array_type>(element)) {
+            leaf = next;
+            continue;
+        }
+        auto aggregate = std::dynamic_pointer_cast<struct_type>(element);
+        if (aggregate && aggregate->get_struct()) return nullptr;
+        break;
+    }
+    return inner;
 }
 
 std::string sized_array_type::to_string() const {

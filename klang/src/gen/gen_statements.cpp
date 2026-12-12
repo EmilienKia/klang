@@ -6053,6 +6053,7 @@ void implementation_generator::visit_variable_statement(variable_statement& var)
             llvm::ConstantInt::get(llvm::Type::getInt32Ty(_builder->getContext()),
                 sized_arr->get_size(), false),
             size_ptr);
+        emit_nested_sized_array_default_headers(_builder.get(), alloca, sized_arr);
     } else {
         throw_error(static_cast<unsigned int>(k::diag::statement_diag::ERR_LOCAL_VAR_TYPE_UNRESOLVED), var_lexeme,
             "Variable '{}' has no initialisation expression; "
