@@ -363,6 +363,13 @@ for its initial counter and the API's representable size limit.
 
 ## 6. Creating and handling symmetric keys
 
+For salts, security tokens, or application-managed nonce bytes, use
+`k::crypto::SecureRandom`. Its ordinary source methods report
+`k::random::RandomException`; `bytesCrypto` and the other `*Crypto` helpers use
+`CryptoException`. `privateBytes` selects the private random-generation purpose.
+Neither ordinary byte-array ownership nor a secure source automatically erases
+all application copies. See [random generation](random.md).
+
 A `SymmetricKey` holds private key material and is generated or imported
 through a cipher descriptor. Generation uses the backend's secure random
 generator. Import requires exactly `cipher.keySize()` bytes:

@@ -19,11 +19,24 @@
 module k;
 
 // ── FFI declarations for UUID runtime helpers ────────────────────────────────
-@ffi::Extern("C") private __k_uuid_random_u64() : unsigned long;
 @ffi::Extern("C") private __k_uuid_gregorian_time_100ns() : unsigned long;
 @ffi::Extern("C") private __k_uuid_unix_time_millis() : unsigned long;
-@ffi::Extern("C") private __k_uuid_get_node_id() : unsigned long;
-@ffi::Extern("C") private __k_uuid_get_clock_sequence() : unsigned short;
+@ffi::Extern("C") private __k_uuid_get_node_id(status: int*) : unsigned long;
+@ffi::Extern("C") private __k_uuid_get_clock_sequence(status: int*) : unsigned short;
+
+private uuidNode() : unsigned long throws(random::RandomException) {
+    status : int = 0;
+    value : unsigned long = __k_uuid_get_node_id(&status);
+    if (status != 0) throw random::RandomOperationException(status);
+    return value;
+}
+
+private uuidClockSequence() : int throws(random::RandomException) {
+    status : int = 0;
+    value : unsigned short = __k_uuid_get_clock_sequence(&status);
+    if (status != 0) throw random::RandomOperationException(status);
+    return (int) value;
+}
 
 /**
  * Universally Unique Identifier (UUID) — RFC 4122 and RFC 9562 compliant.
@@ -172,10 +185,10 @@ public:
     /**
      * Version 1 Builder using system clock, system sequence, and hardware node MAC.
      */
-    public static v1() : Uuid {
+    public static v1() : Uuid throws(random::RandomException) {
         ts : unsigned long = __k_uuid_gregorian_time_100ns();
-        cs : int = (int) __k_uuid_get_clock_sequence();
-        nd : unsigned long = __k_uuid_get_node_id();
+        cs : int = uuidClockSequence();
+        nd : unsigned long = uuidNode();
         return v1(nd, cs, ts);
     }
 
@@ -198,10 +211,10 @@ public:
     /**
      * Version 2 Builder with current system time and hardware node MAC.
      */
-    public static v2(domain: byte, localId: unsigned int) : Uuid {
+    public static v2(domain: byte, localId: unsigned int) : Uuid throws(random::RandomException) {
         ts : unsigned long = __k_uuid_gregorian_time_100ns();
-        cs : int = (int) __k_uuid_get_clock_sequence();
-        nd : unsigned long = __k_uuid_get_node_id();
+        cs : int = uuidClockSequence();
+        nd : unsigned long = uuidNode();
         return v2(domain, localId, nd, cs, ts);
     }
 
@@ -246,9 +259,10 @@ public:
     /**
      * Version 4 Builder (Random UUID).
      */
-    public static v4() : Uuid {
-        ms : unsigned long = __k_uuid_random_u64();
-        ls : unsigned long = __k_uuid_random_u64();
+    public static v4() : Uuid throws(random::RandomException) {
+        source : random::OsEntropySource;
+        ms : unsigned long = source.nextUInt64();
+        ls : unsigned long = source.nextUInt64();
 
         // Set version 4 (0b0100) and RFC 4122 variant (0b10)
         ms = (ms & 0xFFFFFFFFFFFF0FFFuL) | 0x0000000000004000uL;
@@ -258,7 +272,7 @@ public:
     }
 
     /** Alias for v4(). */
-    public static random() : Uuid {
+    public static random() : Uuid throws(random::RandomException) {
         return v4();
     }
 
@@ -318,10 +332,10 @@ public:
     /**
      * Version 6 Builder using system time, sequence, and node MAC.
      */
-    public static v6() : Uuid {
+    public static v6() : Uuid throws(random::RandomException) {
         ts : unsigned long = __k_uuid_gregorian_time_100ns();
-        cs : int = (int) __k_uuid_get_clock_sequence();
-        nd : unsigned long = __k_uuid_get_node_id();
+        cs : int = uuidClockSequence();
+        nd : unsigned long = uuidNode();
         return v6(nd, cs, ts);
     }
 
@@ -341,16 +355,17 @@ public:
     /**
      * Version 7 Builder with explicit millisecond timestamp and random entropy.
      */
-    public static v7(timestampMs: unsigned long) : Uuid {
-        rndA : unsigned long = __k_uuid_random_u64();
-        rndB : unsigned long = __k_uuid_random_u64();
+    public static v7(timestampMs: unsigned long) : Uuid throws(random::RandomException) {
+        source : random::OsEntropySource;
+        rndA : unsigned long = source.nextUInt64();
+        rndB : unsigned long = source.nextUInt64();
         return v7(timestampMs, (unsigned int) (rndA & 0x0FFFuL), rndB);
     }
 
     /**
      * Version 7 Builder with current system time and random entropy.
      */
-    public static v7() : Uuid {
+    public static v7() : Uuid throws(random::RandomException) {
         ts : unsigned long = __k_uuid_unix_time_millis();
         return v7(ts);
     }

@@ -211,7 +211,7 @@ TEST_CASE("Uuid: Version 1 and Version 6 (Time-based)", "[libk][uuid]") {
     auto jit = jit_k(R"SRC(
         module __test_uuid_v1_v6__;
 
-        test() : int {
+        test() : int throws(k::random::RandomException) {
             res : int = 0;
 
             node : unsigned long = 0x00c04fd430c8uL;
@@ -321,7 +321,7 @@ TEST_CASE("Uuid: Version 4 (Random) and Version 7 (Unix Millis) and Version 8 (C
     auto jit = jit_k(R"SRC(
         module __test_uuid_v4_v7_v8__;
 
-        test() : int {
+        test() : int throws(k::random::RandomException) {
             res : int = 0;
 
             // v4

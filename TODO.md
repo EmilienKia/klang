@@ -91,6 +91,27 @@
 
 #### Current bugs and gaps to fix
 
+- [ ] **Investigate mixed-width unsigned comparisons narrowing a wide size.**
+      Random-source regression validation rejected a valid range with
+      `size: unsigned long = 0x100000001uL`, `offset: unsigned int = 0xffffffffu`
+      and `length: unsigned int = 2u` when using `offset > size` and
+      `length > size - offset`. Explicitly converting offset and length to
+      `unsigned long` before both expressions made the regression pass.
+      Reproduce with these expressions in a standalone K function and check
+      binary/comparison operand adaptation against the documented wider-type
+      promotion rule. The random facility now uses explicit 64-bit operands;
+      the compiler root cause is not yet confirmed.
+
+- [ ] **Investigate high-bit unsigned constant remainder evaluation.**
+      In the secure-random regression fixture, comparing a mocked
+      `0xa5a5a5a5a5a5a5a5uL` draw reduced modulo 1000 against the expression
+      `0xa5a5a5a5a5a5a5a5uL % 1000uL` failed. The independent reference value
+      `45uL` matched the runtime sampler. Reproduce by returning the constant
+      expression from a K function and comparing it with a runtime unsigned
+      remainder; inspect signedness in constant evaluation. The exact folded
+      value and root cause have not yet been isolated. The random tests use an
+      independent numeric reference rather than this compiler expression.
+
 - [ ] **Generic constraint validator leaks `if` condition variables into the enclosing scope.**
       In `klang/src/gen/resolvers_generic.cpp` (`generic_constraint_validator::validate_statement_tree`,
       the `if_else_statement` branch, ~line 455), condition variables are passed to
@@ -2098,7 +2119,16 @@
 
 #### Crypto
 
-- [ ] Secure random bytes for salts, tokens, and application-managed nonces.
+- [x] Secure random bytes for salts, tokens, and application-managed nonces.
+  - Two-layer sources and distributions are implemented under `k::random`,
+    including OS entropy, PCG32 and its `StandardRandomSource` alias.
+    `k::crypto::SecureRandom` adds public/private random byte generation and
+    bounded integers; cipher nonces share its backend. UUID entropy uses the
+    shared OS runtime without a weak fallback.
+  - Acceptance passed: all five focused random source, native, distribution,
+    secure-random and UUID targets, followed by the affected libk and crypto
+    replay (42/42 CTest entries). Reference and guide examples are covered by
+    permanent executable tests.
 - [x] HMAC generation and constant-time verification, including stream adapters.
 - [x] Complete HKDF for deriving purpose-specific symmetric keys.
   - Provider-backed extract, expand, combined derivation, key integration,
