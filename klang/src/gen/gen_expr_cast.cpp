@@ -1018,7 +1018,16 @@ void implementation_generator::visit_cast_expression(cast_expression& expr) {
     // ── Struct reference upcast: ref<Derived> → ref<Base> ────────────────────
     // Both source and target are references to struct types. We need to GEP to the
     // base subobject field within the derived struct.
-    if (type::is_reference(source_type) && type::is_reference(target_type)) {
+    // A ref<owner/drain<Derived>> source is handled by the indirection upcast below,
+    // which loads the held pointer first; this block would treat it as a no-op.
+    const auto ref_holds_owner_or_drain = [](const std::shared_ptr<type>& t) {
+        auto r = std::dynamic_pointer_cast<reference_type>(t);
+        if (!r) return false;
+        auto inner = type::remove_const(r->get_subtype());
+        return type::is_owner(inner) || type::is_drain(inner);
+    };
+    if (type::is_reference(source_type) && type::is_reference(target_type)
+        && !ref_holds_owner_or_drain(source_type)) {
         auto src_ref = std::dynamic_pointer_cast<reference_type>(source_type);
         auto tgt_ref = std::dynamic_pointer_cast<reference_type>(target_type);
         auto src_st_type = std::dynamic_pointer_cast<struct_type>(type::remove_const(src_ref->get_referenced_type()));
@@ -1242,6 +1251,23 @@ void implementation_generator::visit_cast_expression(cast_expression& expr) {
             auto src_inner = type::remove_const(src_ref->get_referenced_type());
             indir_src_st_type = std::dynamic_pointer_cast<struct_type>(src_inner);
             indir_tgt_st_type = get_indir_pointed(target_type);
+            if (indir_src_st_type && indir_tgt_st_type && indir_src_st_type != indir_tgt_st_type) {
+                auto src_st = indir_src_st_type->get_struct();
+                auto tgt_st = indir_tgt_st_type->get_struct();
+                if (src_st && tgt_st && src_st->is_derived_from(tgt_st)) {
+                    is_indir_upcast = true;
+                }
+            }
+        }
+
+        // ref<owner/drain<Derived>> -> ref<Base> (inherited member access through an
+        // owner or drain variable): load the held pointer, then GEP to the base sub-object.
+        if (src_needs_load && type::is_reference(target_type)
+            && (type::is_owner(effective_source) || type::is_drain(effective_source))) {
+            auto tgt_ref = std::dynamic_pointer_cast<reference_type>(target_type);
+            indir_src_st_type = get_indir_pointed(effective_source);
+            indir_tgt_st_type = std::dynamic_pointer_cast<struct_type>(
+                type::remove_const(tgt_ref->get_referenced_type()));
             if (indir_src_st_type && indir_tgt_st_type && indir_src_st_type != indir_tgt_st_type) {
                 auto src_st = indir_src_st_type->get_struct();
                 auto tgt_st = indir_tgt_st_type->get_struct();
