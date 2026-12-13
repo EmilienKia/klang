@@ -1107,13 +1107,25 @@ kdi::kdi_function kdi_builder::build_generic_template_function_signature(const f
     return sig;
 }
 
+// Prefer the materialised LLVM name: it is what llvm_def references, and it keeps
+// imported (legacy or suffixed) layouts and template names as they were.
+static std::string exported_llvm_type_name(const aggregate& agg) {
+    auto st = agg.get_struct_type();
+    if (!st) return "";
+    if (auto* llvm_st = llvm::dyn_cast_or_null<llvm::StructType>(st->get_llvm_type());
+        llvm_st && llvm_st->hasName()) {
+        return llvm_st->getName().str();
+    }
+    return st->llvm_name();
+}
+
 void kdi_builder::register_aggregate_type(const aggregate& agg) {
     const std::string fq = agg.get_fq_name();
     for (auto& e : _file.types.aggregates)
         if (e.fq_name == fq) return;
     kdi::kdi_aggregate_type_entry entry;
     entry.fq_name      = fq;
-    entry.mangled_name = agg.get_struct_type() ? agg.get_struct_type()->name() : "";
+    entry.mangled_name = exported_llvm_type_name(agg);
     _file.types.aggregates.push_back(std::move(entry));
 }
 
@@ -1342,7 +1354,7 @@ kdi::kdi_aggregate kdi_builder::begin_aggregate(const aggregate& agg) {
 
     kagg.name            = agg.get_short_name();
     kagg.fq_name         = agg.get_fq_name();
-    kagg.mangled_name    = agg.get_struct_type() ? agg.get_struct_type()->name() : "";
+    kagg.mangled_name    = exported_llvm_type_name(agg);
     kagg.visibility      = to_kdi_vis(agg.get_visibility());
     kagg.is_abstract     = agg.is_abstract();
     kagg.is_final        = agg.is_final();

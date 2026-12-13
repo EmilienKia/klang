@@ -10,6 +10,7 @@
  */
 #define _FILE_OFFSET_BITS 64
 #include "ccm_engine.h"
+#include "secure_random_ffi.h"
 
 #include <openssl/async.h>
 #include <openssl/crypto.h>
@@ -707,7 +708,7 @@ symmetric_cipher *__k_symmetric_cipher_from_name(const unsigned char *name) {
 
 int __k_symmetric_random(unsigned char *out, unsigned int length) {
     if ((length && !out) || length > INT_MAX) return INVALID;
-    return !length || RAND_bytes(out, (int)length) == 1 ? OK : OPERATION;
+    return __k_secure_random_fill(out, length, 0) == K_SECURE_RANDOM_OK ? OK : OPERATION;
 }
 
 symmetric_key *__k_symmetric_key_new(const symmetric_cipher *c, const unsigned char *data,

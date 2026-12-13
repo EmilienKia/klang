@@ -457,6 +457,12 @@ definitions, with the aggregate's own definition first. Importers must
 deduplicate each definition separately and reject conflicting bodies for the
 same LLVM name.
 
+Newly generated non-template aggregates use the namespace-qualified structure
+mangling for their LLVM name and `mangled_name`. Exporters retain the actual
+materialised name when re-exporting imported layouts. Different K identities must
+not claim the same LLVM name. This changes name values, not the `0.1` schema;
+older artifacts must be rebuilt to obtain qualified identities.
+
 A concrete specialization with a private template argument is not an accessible
 API declaration. Its layout may be retained in `llvm_def`, but it must not become
 an aggregate API record or expose constructors, methods, or private field names.

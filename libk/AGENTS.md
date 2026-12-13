@@ -178,6 +178,9 @@ Unless fully qualified, paths below are relative to `libk/libk/src/`.
 - `libk-tests-io-foundations-api`: K buffers, operation carriers and publication.
 - `libk-tests-executor`: leases, queues, task cleanup and executor contracts.
 - `libk-tests-uuid`, `libk-tests-time`: UUID and temporal APIs.
+- `libk-tests-random`, `libk-tests-random-native`,
+  `libk-tests-random-distributions`: sources, OS/UUID entropy failure paths,
+  deterministic PCG streams, and source-bound distributions.
 - `libk-perf-tests` (optional): stress/perf suite (`-DLIBK_PERF_TESTS=ON`).
 
 ### Scoped session rule
@@ -188,6 +191,8 @@ If in a working session, only `libk` changes (`.c` and/or `.k`), only recompile 
 # Build libk tests
 cd cmake-build-debug && ninja -j3 libk-tests-rtti-exceptions libk-tests-strings libk-tests-types libk-tests-io libk-tests-collections-sequential libk-tests-collections-associative libk-thread-io-tests libk-tests-module
 ninja -C cmake-build-debug -j3 libk_stdlib libk-tests-rtti-exceptions libk-tests-strings libk-tests-types libk-tests-big-integer-native libk-tests-io libk-tests-io-text libk-tests-collections-sequential libk-tests-collections-associative libk-thread-io-tests libk-tests-io-proactor libk-tests-io-proactor-kernel libk-tests-io-foundations-api libk-tests-file-channel-fully libk-tests-stream-channels libk-tests-datagram-channels libk-tests-application-lifecycle libk-tests-executor libk-tests-uuid libk-tests-time
+
+ninja -C cmake-build-debug -j3 libk-tests-random libk-tests-random-native libk-tests-random-distributions
 
 # Run libk tests
 /usr/bin/ctest --test-dir cmake-build-debug -j1 -R "^(libk-tests-.*|libk-thread-io-tests)$" --output-on-failure

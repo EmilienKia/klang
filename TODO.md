@@ -91,6 +91,27 @@
 
 #### Current bugs and gaps to fix
 
+- [ ] **Investigate mixed-width unsigned comparisons narrowing a wide size.**
+      Random-source regression validation rejected a valid range with
+      `size: unsigned long = 0x100000001uL`, `offset: unsigned int = 0xffffffffu`
+      and `length: unsigned int = 2u` when using `offset > size` and
+      `length > size - offset`. Explicitly converting offset and length to
+      `unsigned long` before both expressions made the regression pass.
+      Reproduce with these expressions in a standalone K function and check
+      binary/comparison operand adaptation against the documented wider-type
+      promotion rule. The random facility now uses explicit 64-bit operands;
+      the compiler root cause is not yet confirmed.
+
+- [ ] **Investigate high-bit unsigned constant remainder evaluation.**
+      In the secure-random regression fixture, comparing a mocked
+      `0xa5a5a5a5a5a5a5a5uL` draw reduced modulo 1000 against the expression
+      `0xa5a5a5a5a5a5a5a5uL % 1000uL` failed. The independent reference value
+      `45uL` matched the runtime sampler. Reproduce by returning the constant
+      expression from a K function and comparing it with a runtime unsigned
+      remainder; inspect signedness in constant evaluation. The exact folded
+      value and root cause have not yet been isolated. The random tests use an
+      independent numeric reference rather than this compiler expression.
+
 - [ ] **Generic constraint validator leaks `if` condition variables into the enclosing scope.**
       In `klang/src/gen/resolvers_generic.cpp` (`generic_constraint_validator::validate_statement_tree`,
       the `if_else_statement` branch, ~line 455), condition variables are passed to
@@ -1837,6 +1858,21 @@
 
 #### Current bugs and gaps to fix
 
+- [x] **Namespace homonyms exported conflicting LLVM aggregate names.**
+  `k::random::Gamma` and `visitor_fixture::container::Gamma` both exported
+  `%Gamma`, causing Error00F05 when their KDI files were imported together.
+  Non-template aggregates now use qualified structure mangling; KDI exports
+  retain the actual materialised LLVM name. The permanent import regression and
+  existing RTTI visitor pass, alongside all 82 compiler and 42 libk/crypto entries.
+
+- [ ] **Investigate namespace collisions in template LLVM struct names.**
+  `struct_type::llvm_name()` qualifies only non-template aggregates. Two modules
+  declaring `generic<typename T> class Box` in different namespaces and
+  instantiating `Box<int>` in both can still export the same `%Box...` LLVM name and
+  hit Error00F05 on import. Candidate repro: two `TmpKdi` modules (as in the
+  "same simple-name classes" test in `klang/tests/test-import-core.cpp`) using
+  generic `Box<int>`. This template-specific case has not been executed.
+
 - [ ] **Assigning a struct or class value leaks the replaced destination.**
   `g = h` for an aggregate with a copy constructor copy-constructs a staging value
   and stores it over `g` without destroying the previous contents of `g` (only the
@@ -2096,9 +2132,47 @@
   - database client
   - message-bus client
 
+#### Random number generation
+
+- [x] Two-layer byte sources and source-bound distributions, including OS entropy,
+  PCG32, the `StandardRandomSource` alias, and OpenSSL-backed `SecureRandom`.
+- [x] Additional distributions: binomial, geometric, log-normal, Weibull, gamma,
+  beta, chi-squared, and Student's t, with numerical-error handling and regressions.
+
+Provisional future additions below are candidates, not an approved implementation
+order. Preserve the shared source API and distinguish simulation from crypto use.
+
+- [ ] More distributions: Cauchy, Laplace, logistic, negative binomial,
+  hypergeometric, and multinomial; evaluate algorithms and numerical domains.
+- [ ] Weighted discrete sampling and piecewise-constant/piecewise-linear
+  distributions, with validated weights and unbiased discrete selection.
+- [ ] Shuffle, sampling without replacement, and permutation helpers using the
+  existing unbiased bounded-integer samplers.
+- [ ] Additional noncryptographic engines where justified by reproducibility,
+  statistical quality, state size, or throughput requirements.
+- [ ] Explicit jump-ahead and independent-stream controls for suitable engines;
+  document guarantees and avoid accidental stream duplication.
+- [ ] Versioned engine-state serialization and restoration, including buffered
+  bytes; never expose serialization or deterministic seeding for `SecureRandom`.
+- [ ] Performance benchmarks and optimization of large-parameter distributions,
+  particularly binomial sampling near `p = 0.5`, without changing the target law.
+- [ ] Broader architecture, operating-system, and OpenSSL-provider coverage;
+  strengthen reproducibility, concurrency, fork, and entropy-failure checks.
+- [ ] Secure-source integration with future crypto key-generation APIs, preserving
+  secure key ownership and keeping OpenSSL implementation details private.
+
 #### Crypto
 
-- [ ] Secure random bytes for salts, tokens, and application-managed nonces.
+- [x] Secure random bytes for salts, tokens, and application-managed nonces.
+  - Two-layer sources and distributions are implemented under `k::random`,
+    including OS entropy, PCG32 and its `StandardRandomSource` alias.
+    `k::crypto::SecureRandom` adds public/private random byte generation and
+    bounded integers; cipher nonces share its backend. UUID entropy uses the
+    shared OS runtime without a weak fallback.
+  - Acceptance passed: all five focused random source, native, distribution,
+    secure-random and UUID targets, followed by the affected libk and crypto
+    replay (42/42 CTest entries). Reference and guide examples are covered by
+    permanent executable tests.
 - [x] HMAC generation and constant-time verification, including stream adapters.
 - [x] Complete HKDF for deriving purpose-specific symmetric keys.
   - Provider-backed extract, expand, combined derivation, key integration,

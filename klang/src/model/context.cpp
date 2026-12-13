@@ -157,7 +157,7 @@ void context::materialise_opaque_struct_type(std::shared_ptr<struct_type> st_typ
     if (st_type->is_resolved()) return; // already has an LLVM type
     // Create an opaque (body-less) LLVM StructType so that is_resolved() returns true.
     // The body can be set later (e.g. via resolve_struct_type) if needed.
-    auto llvm_type = llvm::StructType::create(llvm_context(), st_type->name());
+    auto llvm_type = llvm::StructType::create(llvm_context(), st_type->llvm_name());
     auto default_const = llvm::ConstantAggregateZero::get(llvm_type);
     st_type->set_llvm_type({}, llvm_type, default_const);
 }
@@ -232,7 +232,7 @@ void context::build_imported_struct_body(std::shared_ptr<struct_type> st_type) {
     // Not yet resolved — create a new named StructType.
     auto* llvm_type = llvm::StructType::create(llvm_context(),
                                                llvm::ArrayRef<llvm::Type*>(llvm_types),
-                                               st_type->name());
+                                               st_type->llvm_name());
     auto* default_const = llvm::ConstantAggregateZero::get(llvm_type);
     st_type->set_llvm_type(std::move(fields), llvm_type, default_const);
 }
@@ -1247,7 +1247,7 @@ void context::resolve_struct_type(std::shared_ptr<struct_type> st_type,
         // defined 'Retention' and an imported 'k::annotations::Retention'). Using
         // getTypeByName would pick up the wrong one, leading to mismatched bodies.
         // LLVM automatically suffixes the name to keep it unique.
-        llvm_struct = llvm::StructType::create(llvm_context(), st_type->name());
+        llvm_struct = llvm::StructType::create(llvm_context(), st_type->llvm_name());
         st_type->set_llvm_type({}, llvm_struct, nullptr);
     }
 
@@ -1601,7 +1601,7 @@ void context::rebuild_instantiation_layouts() {
         if (auto* cur = llvm::dyn_cast_or_null<llvm::StructType>(st->get_llvm_type())) {
             cur->setName("");   // make it anonymous, freeing the name in *_context
         }
-        auto* fresh = llvm::StructType::create(llvm_context(), st->name());
+        auto* fresh = llvm::StructType::create(llvm_context(), st->llvm_name());
         st->set_llvm_type({}, fresh, nullptr);
     }
     std::unordered_set<struct_type*> in_progress;

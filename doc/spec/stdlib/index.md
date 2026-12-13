@@ -52,6 +52,7 @@ Contents:
 | [`Filesystem Infrastructure`](io-file.md) | Structured filesystem support in `k::io::file`: immutable `Path`, `FileSystem`/`FileSystemProvider`, local UNIX and sandboxed directory providers, and typed entries (`File`, `Directory`, `Symlink`, `AnyFileSystemEntry`). | `src/io/file/` |
 | [`Proactive Network I/O`](io-network.md) | TCP/UDP IPv4 and Unix stream/datagram channels: callback/Future/Sync, packet source/truncation, stream fully operations, draining close, bounded hostname resolution and shared direction gates. | `src/io/socket_channel.k`, `src/io/server_socket.k`, `src/io/datagram_socket.k`, `src/io/network_address.k` |
 | [`k::math::Math`](math.md) | Static utility class for integer and long mathematical operations (`abs`, `min`, `max`, `clamp`, …). | `src/math/math.k` |
+| [`k::random`](random.md) | OS entropy, deterministic PCG sources, `StandardRandomSource`, and source-bound statistical distributions. | `src/random/` |
 
 *(More types and namespaces will be added as the language evolves.)*
 
