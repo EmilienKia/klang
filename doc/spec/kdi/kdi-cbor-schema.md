@@ -555,6 +555,15 @@ supplies itself. An importer must therefore accept that definition in any bundle
 and must reject, rather than ignore, a combined set of definitions that LLVM
 refuses to parse: a partial parse leaves referenced dependencies opaque (unsized).
 
+For a newly generated non-template aggregate, the LLVM struct name, `mangled_name` and the
+`llvm_def` header are the namespace-qualified structure mangling of `fq_name`
+(e.g. `_KN15visitor_fixture9container5GammaE`), so classes sharing a simple name in
+different namespaces have distinct LLVM identities. The exporter emits the name of
+the materialised LLVM type, so imported layouts keep their original names. Template
+instantiations keep their instantiation naming. The schema stays at `0.1`; only
+the text values change, with no DTO or codec change. Rebuild older KDI files
+and their corresponding compiled artifacts to obtain qualified LLVM identities.
+
 When embedded under a generic `TemplateDef.aggregate_signature`, this payload is
 declaration-only: ABI fields such as `mangled_name` and `llvm_def` may be empty,
 and `layout` only needs the accessible named members required for type-checking.

@@ -1858,6 +1858,21 @@
 
 #### Current bugs and gaps to fix
 
+- [x] **Namespace homonyms exported conflicting LLVM aggregate names.**
+  `k::random::Gamma` and `visitor_fixture::container::Gamma` both exported
+  `%Gamma`, causing Error00F05 when their KDI files were imported together.
+  Non-template aggregates now use qualified structure mangling; KDI exports
+  retain the actual materialised LLVM name. The permanent import regression and
+  existing RTTI visitor pass, alongside all 82 compiler and 42 libk/crypto entries.
+
+- [ ] **Investigate namespace collisions in template LLVM struct names.**
+  `struct_type::llvm_name()` qualifies only non-template aggregates. Two modules
+  declaring `generic<typename T> class Box` in different namespaces and
+  instantiating `Box<int>` in both can still export the same `%Box...` LLVM name and
+  hit Error00F05 on import. Candidate repro: two `TmpKdi` modules (as in the
+  "same simple-name classes" test in `klang/tests/test-import-core.cpp`) using
+  generic `Box<int>`. This template-specific case has not been executed.
+
 - [ ] **Assigning a struct or class value leaks the replaced destination.**
   `g = h` for an aggregate with a copy constructor copy-constructs a staging value
   and stores it over `g` without destroying the previous contents of `g` (only the

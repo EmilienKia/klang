@@ -1025,6 +1025,15 @@ std::shared_ptr<struct_type> struct_type_builder::build() {
 // Structure type
 //
 
+std::string struct_type::llvm_name() const {
+    if (auto agg = _struct.lock()) {
+        if (!agg->has_tpl_args() && !agg->get_mangled_name().empty()) {
+            return agg->get_mangled_name();
+        }
+    }
+    return _name;
+}
+
 struct_type::struct_type(const std::string& name, std::weak_ptr<k::model::aggregate> st):
 type(nullptr),
 _name(name),
