@@ -513,6 +513,153 @@ reports invalid inputs, `CryptoAuthenticationException` reports failed
 authentication, `CryptoOperationException` reports operation failures, and
 `CryptoStateException` reports use in an invalid state.
 
+## Asymmetric key model
+
+`AsymmetricKey` extends `Key` and is the common base of `PublicKey` and
+`PrivateKey`. Keys expose `keyType()`, an `AsymmetricKeyType` (`Rsa`, `Ec`,
+`X25519`, `X448`, `Ed25519`, `Ed448`). Parameters are addressed by provider
+name and read through typed accessors: `integerParameter()` (signed, fits in a
+`long`), `unsignedIntegerParameter()` (big-endian magnitude octets, without
+leading zeros), `utf8Parameter()` and `octetParameter()`. Each accessor throws
+`CryptoException` when the parameter is absent or has a different type. The
+model defines no key generation or cryptographic operation.
+
+`AsymmetricKeyParameter` describes a parameter reported by the provider. It
+exposes `keyType()`, `name()`, `parameterType()` (`AsymmetricKeyParameterType`:
+`Integer`, `UnsignedInteger`, `Utf8String` or `OctetString`), and
+`isGettable()` / `isSettable()` (provider metadata), `isSensitive()` (secret key
+components such as private exponents, primes and private scalars) and
+`isReadable()` (gettable and not sensitive: whether the `AsymmetricKey`
+accessors can read it). A sensitive parameter may be provider-gettable but is
+never readable through this API. Other provider parameter types are omitted.
+
+## Asymmetric keypair generation
+
+Owned key wrappers are non-copyable. Typed keypair classes generate keys with
+the provider's secure randomness (no caller PRNG):
+
+| Class | Generators | Constraints |
+|-------|------------|-------------|
+| `RsaKeyPair` | `generate(bits)`, `generate()` (3072) | `bits` multiple of 8 in [2048, 16384]; exponent 65537 |
+| `EcKeyPair` | `generate(curve)`, `P256()`, `P384()`, `P521()` | `P-256`, `P-384`, `P-521`, `secp256k1`, `brainpoolP256r1`, `brainpoolP384r1`, `brainpoolP512r1`; exactly the curves `ellipticCurves()` can report |
+| `EdKeyPair` | `ed25519()`, `ed448()` | none |
+| `XKeyPair` | `x25519()`, `x448()` | none |
+
+Unsupported combinations (weak, oversize or unaligned RSA sizes, other curves,
+embedded NULs) throw `CryptoInvalidInputException` before any provider call.
+Generators never return null: when the active providers cannot serve the key
+family or curve they throw `CryptoUnsupportedException`; other provider failures
+throw `CryptoOperationException`.
+
+Every keypair implements `AsymmetricKeyPair`, which exposes `keyType()` and the
+generic `asymmetricPrivateKey()` / `asymmetricPublicKey()` (returning
+`PrivateKey` / `PublicKey`; the names differ from the typed accessors because K
+has no covariant returns). A keypair also exposes typed `privateKey()` and
+`publicKey()`; each call
+returns a new independent owner. `RsaPublicKey` adds `modulusBits()`,
+`modulus()` and `publicExponent()`; `EcPublicKey` adds `curve()` (`P-256`,
+`P-384` or `P-521`) and `point()` (uncompressed point); `EdPublicKey` and
+`XPublicKey` add `encoded()` (raw public bytes). `RsaPrivateKey` and
+`EcPrivateKey` expose `modulusBits()` and `curve()` respectively. Each private
+key offers `publicKey()`, which extracts a public-only key and returns null when
+the provider does not permit it. Public wrappers always hold public-only
+provider keys. Keypair generation extracts the public key immediately and fails
+with `CryptoOperationException` if the provider does not permit it, so
+`KeyPair::publicKey()` never falls back to the private key object.
+
+Secret key components are never readable through the generic parameter
+accessors; they behave as absent parameters. PEM/DER/SPKI/PKCS#8 encoding
+and key agreement are not part of this API yet; RSA-OAEP encryption and digital
+signatures are described below.
+
+`integerParameter()` throws `CryptoInvalidInputException` for an absent, secret or
+wrong-typed parameter and `CryptoOperationException` for a provider failure.
+Role checks inside operations preserve the caller's error queue.
+
+Failed operations leave their provider errors on the thread's OpenSSL error
+queue (inspect with `asymmetricProviderError()`, which does not consume it);
+successful operations and merely unavailable families leave the queue as found.
+
+## RSA-OAEP encryption
+
+`RsaOaep` is a stateless final class of static functions built on the OpenSSL
+EVP provider API (`EVP_PKEY_encrypt` / `EVP_PKEY_decrypt`). Raw RSA and PKCS#1
+v1.5 padding are not exposed. The OAEP digest and the MGF1 digest are both
+explicitly SHA-256, and the OAEP label is empty.
+
+| Function | Contract |
+|----------|----------|
+| `encrypt(key: const RsaPublicKey&, data: const unsigned byte[]) : unsigned byte[]!` | Output is exactly the modulus size and randomized. `data` may be empty and holds at most `maxPlaintextSize(key)` bytes. |
+| `decrypt(key: const RsaPrivateKey&, data: const unsigned byte[]) : unsigned byte[]!` | `data` must be exactly the modulus size. Returns the original plaintext. |
+| `maxPlaintextSize(key: const RsaPublicKey&) : unsigned int` | Modulus bytes minus 66 (190 for RSA-2048). |
+
+Encryption requires a public key and decryption a private key: the parameter
+types enforce the role statically, and the native bridge additionally rejects a
+private handle for encryption and a public-only handle for decryption. Oversize
+plaintexts and ciphertexts of the wrong size throw `CryptoInvalidInputException`.
+A wrong key, corrupted ciphertext or invalid padding throws
+`CryptoOperationException` without further detail (no padding oracle); other
+provider failures also throw `CryptoOperationException`, and failed encryptions
+leave provider errors on the OpenSSL error queue. Decryption failures clear them.
+Key agreement is described under "Key agreement"; key serialization is not part of this API.
+
+## Digital signatures
+
+`EdDsa`, `Ecdsa` and `RsaPss` are stateless final classes of static functions
+built on the OpenSSL EVP provider digest-sign API (`EVP_DigestSign` /
+`EVP_DigestVerify`). Signing takes the private key type and verification the
+public key type, so the role is enforced statically. Keys are only read.
+Key serialization remains out of scope; signatures are plain byte arrays in the
+standard encodings below.
+
+| Class | Key types | Digest | Signature encoding |
+|-------|-----------|--------|--------------------|
+| `EdDsa` | `EdPrivateKey` / `EdPublicKey` (Ed25519, Ed448) | none (one-shot pure EdDSA, no context) | raw RFC 8032: 64 bytes (Ed25519), 114 bytes (Ed448); deterministic |
+| `Ecdsa` | `EcPrivateKey` / `EcPublicKey` (any `EcKeyPair` curve) | explicit `MessageDigestAlgorithm`, no default | DER `ECDSA-Sig-Value` (variable size); randomized |
+| `RsaPss` | `RsaPrivateKey` / `RsaPublicKey` | explicit `MessageDigestAlgorithm`, no default | RFC 8017 octet string of the modulus size; randomized |
+
+RSA-PSS uses PSS padding with the MGF1 digest equal to the message digest and a
+salt length equal to the digest length.
+
+| Function | Contract |
+|----------|----------|
+| `EdDsa::sign(key, data) : unsigned byte[]!` | Signs `data` (possibly empty). |
+| `EdDsa::verify(key, data, signature) : bool` | |
+| `Ecdsa::sign(key, digest, data)` / `Ecdsa::verify(key, digest, data, signature)` | Same shape with the explicit digest. |
+| `RsaPss::sign(key, digest, data)` / `RsaPss::verify(key, digest, data, signature)` | Same shape with the explicit digest. |
+
+`verify` returns `false` for any invalid signature: tampered data or signature,
+a wrong key or digest, or a malformed or wrong-sized signature. It never throws
+for those cases. An unknown or malformed digest name throws
+`CryptoInvalidInputException`; backend failures (provider setup, signing
+failure, or a negative provider verification result) throw `CryptoOperationException` and leave their provider errors on
+the OpenSSL error queue. Rejected signatures leave the queue as found.
+Key agreement is described in the next section.
+
+## Key agreement
+
+`KeyAgreement` is a stateless final class built on `EVP_PKEY_derive` with
+explicit peer validation (`EVP_PKEY_derive_set_peer_ex`). It supports ECDH on
+the named Weierstrass curves of `EcKeyPair`, and X25519/X448.
+
+| Function | Contract |
+|----------|----------|
+| `KeyAgreement::ecdh(EcPrivateKey, EcPublicKey, Hkdf[, salt]) : HkdfPrk!` | ECDH on the shared curve. |
+| `KeyAgreement::x(XPrivateKey, XPublicKey, Hkdf[, salt]) : HkdfPrk!` | X25519 or X448; both keys must share the type. |
+
+The raw shared secret is never returned. It is used as the input keying
+material of `Hkdf::extract` (with the given salt, or the RFC 5869 no-salt form)
+and the caller receives an owned `HkdfPrk`; use `expand*` to obtain keys. Both
+parties get equal PRKs for the same `Hkdf` and salt. The native secret buffer
+is wiped on every path.
+
+The private key and the peer must have the same family and, for EC, the same
+curve, and the roles are fixed by the static types. Mismatches, invalid peer
+points and low-order peers (including an all-zero shared secret) throw
+`CryptoInvalidInputException` and leave the OpenSSL error queue as found;
+provider failures throw `CryptoOperationException`. Key import from and export
+to encodings (PEM, DER, SPKI, PKCS#8) are not part of this API.
+
 ## Capability discovery
 
 `CryptoCapabilities::snapshot()` discovers available digests, HMAC and HKDF
@@ -555,6 +702,20 @@ and its returned sequences own their data and remain unchanged if providers are
 subsequently reconfigured. An iterator borrows its sequence. Availability may
 change between discovery and use, so a later factory call can still return
 null. Discovery failures are reported as crypto errors.
+
+Asymmetric discovery uses provider metadata only and creates no keys. It probes
+the key families `RSA`, `EC`, `X25519`, `X448`, `Ed25519` and `Ed448` and lists
+their gettable and settable provider parameters.
+`asymmetricKeyTypes()` returns the families that are available.
+`asymmetricKeyParameters(keyType)` returns the `AsymmetricKeyParameter`
+descriptors for one family, and is empty when the family is unavailable.
+`ellipticCurves()` lists the named EC curves accepted by a parameter-only EC
+probe (`P-256`, `P-384`, `P-521`, `secp256k1`, `brainpoolP256r1`,
+`brainpoolP384r1`, `brainpoolP512r1`). `asymmetricCurves(keyType)` returns
+those curves for `Ec`, the family name for available Edwards and Montgomery
+families (`X25519`, `X448`, `Ed25519`, `Ed448`), and nothing for `Rsa`.
+Unavailable providers are skipped. Discovery restores the caller OpenSSL error
+queue; it does not perform key or parameter generation.
 
 When available, the `CHACHA20` / `STREAM` extension is unauthenticated. Its
 16-byte IV consists of a 64-bit little-endian initial block counter followed by

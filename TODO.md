@@ -2202,9 +2202,15 @@ order. Preserve the shared source API and distinguish simulation from crypto use
   - [ ] Parameter calibration, concurrency controls, and cancellation.
   - [ ] Test additional providers, including FIPS; retain explicit availability
     handling for Argon2id.
-- [ ] Asymmetric key pairs: generation, public/private keys, and metadata.
-- [ ] Digital signatures and verification: Ed25519, ECDSA, and RSA-PSS.
-- [ ] Key agreement: X25519 and ECDH, with HKDF integration.
+- [x] Asymmetric key pairs: generation, public/private keys, and metadata.
+  - Provider-backed key-pair generation, public/private key handling, metadata,
+    and generic provider-aware key-type, parameter and curve discovery. RSA
+    keys are generated with 2048 to 16384 bits in multiples of 8. Supported
+    curves: P-256, P-384, P-521, secp256k1, brainpoolP256r1 and
+    brainpoolP384r1 (as reported by the provider).
+- [x] Digital signatures and verification: Ed25519, Ed448, ECDSA, and RSA-PSS.
+- [x] Key agreement: X25519, X448 and ECDH, with HKDF integration.
+- [x] RSA-OAEP encryption and decryption.
 - [ ] Key serialization: PEM/DER, SubjectPublicKeyInfo, PKCS#1, and SEC1.
 - [ ] PKCS#8 private-key import/export, including encrypted keys.
 - [ ] X.509 certificate creation, extensions, and self-signing.
