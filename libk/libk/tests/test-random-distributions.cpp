@@ -479,3 +479,312 @@ TEST_CASE("Distributions propagate source failures", "[libk][random][distributio
     REQUIRE(fn);
     REQUIRE(fn() == 3);
 }
+
+TEST_CASE("Binomial and Geometric: endpoints, validation and moments", "[libk][random][distributions]") {
+    auto jit = jit_k(with_script("__test_dist_discrete__", R"SRC(
+        test() : int throws(k::random::RandomException) {
+            res : int = 0;
+            zero : ScriptedSource(0uL);
+            top : ScriptedSource(0xFFFFFFFFFFFFFFFFuL);
+
+            b0 : k::random::Binomial(zero, 5L, 0.0d);
+            b1 : k::random::Binomial(zero, 5L, 1.0d);
+            bn : k::random::Binomial(zero, 0L, 0.5d);
+            if (b0.next() == 0L && b1.next() == 5L && bn.next() == 0L && zero.calls() == 0) { res += 1; }
+
+            // Zero unit values make every trial a success; the symmetric branch mirrors it.
+            lo : k::random::Binomial(zero, 5L, 0.3d);
+            hi : k::random::Binomial(zero, 5L, 0.7d);
+            if (lo.next() == 5L && hi.next() == 0L) { res += 2; }
+            // A maximal unit value skips far past n: no success.
+            miss : k::random::Binomial(top, 5L, 0.3d);
+            if (miss.next() == 0L) { res += 4; }
+
+            rng : k::random::Pcg32(21uL, 4uL);
+            bin : k::random::Binomial(rng, 50L, 0.3d);
+            sum : long = 0;
+            ok : bool = true;
+            i : int = 0;
+            while (i < 2000) {
+                x : long = bin.next();
+                if (x < 0L || x > 50L) { ok = false; }
+                sum += x;
+                ++i;
+            }
+            mean : double = (double) sum / 2000.0d;
+            if (ok && mean > 14.5d && mean < 15.5d) { res += 8; }
+
+            big : k::random::Binomial(rng, 9007199254740992L, 0.0d);
+            if (big.next() == 0L) { res += 16; }
+            bad : int = 0;
+            try { b : k::random::Binomial(rng, -1L, 0.5d); } catch (e: k::random::RandomInvalidInputException&) { ++bad; }
+            try { b : k::random::Binomial(rng, 9007199254740993L, 0.5d); } catch (e: k::random::RandomInvalidInputException&) { ++bad; }
+            try { b : k::random::Binomial(rng, 5L, 1.5d); } catch (e: k::random::RandomInvalidInputException&) { ++bad; }
+            try { nan : double = 0.0d / 0.0d; b : k::random::Binomial(rng, 5L, nan); } catch (e: k::random::RandomInvalidInputException&) { ++bad; }
+            if (bad == 4) { res += 32; }
+
+            g0 : k::random::Geometric(zero, 0.5d);
+            g1 : k::random::Geometric(top, 1.0d);
+            if (g0.next() == 0L && g1.next() == 0L) { res += 64; }
+            gt : k::random::Geometric(top, 0.5d);
+            v : long = gt.next();
+            if (v >= 52L && v <= 53L) { res += 128; }
+            gp : k::random::Geometric(rng, 0.25d);
+            gsum : long = 0;
+            i = 0;
+            while (i < 4000) { gsum += gp.next(); ++i; }
+            gmean : double = (double) gsum / 4000.0d;
+            if (gmean > 2.8d && gmean < 3.2d) { res += 256; }
+            gtiny : k::random::Geometric(top, 1e-320d);
+            try { gtiny.next(); } catch (e: k::random::RandomNumericException&) { res += 512; }
+            gbad : int = 0;
+            try { g : k::random::Geometric(rng, 0.0d); } catch (e: k::random::RandomInvalidInputException&) { ++gbad; }
+            try { g : k::random::Geometric(rng, 1.5d); } catch (e: k::random::RandomInvalidInputException&) { ++gbad; }
+            if (gbad == 2) { res += 1024; }
+            return res;
+        }
+    )SRC"));
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 2047);
+}
+
+TEST_CASE("LogNormal and Weibull: endpoints, numeric failures and moments", "[libk][random][distributions]") {
+    auto jit = jit_k(with_script("__test_dist_positive__", R"SRC(
+        test() : int throws(k::random::RandomException) {
+            res : int = 0;
+            zero : ScriptedSource(0uL);
+            top : ScriptedSource(0xFFFFFFFFFFFFFFFFuL);
+            rng : k::random::Pcg32(31uL, 5uL);
+
+            ln0 : k::random::LogNormal(zero, 0.0d, 0.0d);
+            if (ln0.next() == 1.0d && zero.calls() == 0) { res += 1; }
+            ok : bool = true;
+            sum : double = 0.0d;
+            ln : k::random::LogNormal(rng, 0.0d, 0.5d);
+            i : int = 0;
+            while (i < 4000) {
+                x : double = ln.next();
+                if (!(x > 0.0d)) { ok = false; }
+                sum += x;
+                ++i;
+            }
+            lmean : double = sum / 4000.0d;
+            if (ok && lmean > 1.08d && lmean < 1.19d) { res += 2; }
+            huge : k::random::LogNormal(zero, 1000.0d, 0.0d);
+            try { huge.next(); } catch (e: k::random::RandomNumericException&) { res += 4; }
+            small : k::random::LogNormal(zero, -1000.0d, 0.0d);
+            try { small.next(); } catch (e: k::random::RandomNumericException&) { res += 8; }
+            lbad : int = 0;
+            try { l : k::random::LogNormal(rng, 0.0d, -1.0d); } catch (e: k::random::RandomInvalidInputException&) { ++lbad; }
+            try { nan : double = 0.0d / 0.0d; l : k::random::LogNormal(rng, nan, 1.0d); } catch (e: k::random::RandomInvalidInputException&) { ++lbad; }
+            if (lbad == 2) { res += 16; }
+
+            w0 : k::random::Weibull(zero, 2.0d, 3.0d);
+            if (w0.next() == 0.0d) { res += 32; }
+            wt : k::random::Weibull(top, 1.0d, 2.0d);
+            wv : double = wt.next();
+            if (wv > 73.0d && wv < 73.8d) { res += 64; }
+            wsum : double = 0.0d;
+            w : k::random::Weibull(rng, 2.0d, 1.0d);
+            i = 0;
+            while (i < 4000) { wsum += w.next(); ++i; }
+            wmean : double = wsum / 4000.0d;
+            if (wmean > 0.86d && wmean < 0.91d) { res += 128; }
+            wover : k::random::Weibull(top, 1.0d, 1e308d);
+            try { wover.next(); } catch (e: k::random::RandomNumericException&) { res += 256; }
+            // Unit value 2^-53 with shape 0.01 underflows a positive result: explicit error.
+            tinyUnit : ScriptedSource(0x800uL);
+            wunder : k::random::Weibull(tinyUnit, 0.01d, 1.0d);
+            try { wunder.next(); } catch (e: k::random::RandomNumericException&) { res += 512; }
+            wbad : int = 0;
+            try { x : k::random::Weibull(rng, 0.0d, 1.0d); } catch (e: k::random::RandomInvalidInputException&) { ++wbad; }
+            try { x : k::random::Weibull(rng, 1.0d, 0.0d); } catch (e: k::random::RandomInvalidInputException&) { ++wbad; }
+            if (wbad == 2) { res += 1024; }
+            return res;
+        }
+    )SRC"));
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 2047);
+}
+
+TEST_CASE("Gamma, Beta, ChiSquared, StudentT: ranges, extreme parameters and moments", "[libk][random][distributions]") {
+    auto jit = jit_k(with_script("__test_dist_gamma_family__", R"SRC(
+        mean(count: int, sum: double) : double { return sum / (double) count; }
+
+        test() : int throws(k::random::RandomException) {
+            res : int = 0;
+            rng : k::random::Pcg32(41uL, 9uL);
+
+            g3 : k::random::Gamma(rng, 3.0d, 2.0d);
+            g5 : k::random::Gamma(rng, 0.5d, 1.0d);
+            s3 : double = 0.0d;
+            s5 : double = 0.0d;
+            i : int = 0;
+            while (i < 4000) { s3 += g3.next(); s5 += g5.next(); ++i; }
+            if (mean(4000, s3) > 5.8d && mean(4000, s3) < 6.2d && mean(4000, s5) > 0.46d && mean(4000, s5) < 0.54d) { res += 1; }
+
+            gh : k::random::Gamma(rng, 1000000000.0d, 1.0d);
+            hv : double = gh.next();
+            if (hv > 999500000.0d && hv < 1000500000.0d) { res += 2; }
+            gover : k::random::Gamma(rng, 1000000000.0d, 1e308d);
+            try { gover.next(); } catch (e: k::random::RandomNumericException&) { res += 4; }
+
+            // Tiny shapes either give a finite positive value or an explicit numeric error.
+            gt : k::random::Gamma(rng, 0.01d, 1.0d);
+            bt : k::random::Beta(rng, 0.01d, 0.01d);
+            bh : k::random::Beta(rng, 1000000000.0d, 0.01d);
+            clean : bool = true;
+            i = 0;
+            while (i < 300) {
+                try { v : double = gt.next(); if (!(v > 0.0d)) { clean = false; } } catch (e: k::random::RandomNumericException&) { }
+                try { v : double = bt.next(); if (!(v > 0.0d && v <= 1.0d)) { clean = false; } } catch (e: k::random::RandomNumericException&) { }
+                try { v : double = bh.next(); if (!(v > 0.0d && v <= 1.0d)) { clean = false; } } catch (e: k::random::RandomNumericException&) { }
+                ++i;
+            }
+            if (clean) { res += 8; }
+
+            b25 : k::random::Beta(rng, 2.0d, 5.0d);
+            bs : double = 0.0d;
+            i = 0;
+            while (i < 4000) { bs += b25.next(); ++i; }
+            if (mean(4000, bs) > 0.275d && mean(4000, bs) < 0.296d) { res += 16; }
+            bb : k::random::Beta(rng, 1000000000.0d, 1000000000.0d);
+            bv : double = bb.next();
+            if (bv > 0.499d && bv < 0.501d) { res += 32; }
+
+            c4 : k::random::ChiSquared(rng, 4.0d);
+            cs : double = 0.0d;
+            i = 0;
+            while (i < 4000) { cs += c4.next(); ++i; }
+            if (mean(4000, cs) > 3.85d && mean(4000, cs) < 4.15d) { res += 64; }
+
+            t30 : k::random::StudentT(rng, 30.0d);
+            ts : double = 0.0d;
+            i = 0;
+            while (i < 4000) { ts += t30.next(); ++i; }
+            tm : double = mean(4000, ts);
+            if (tm > -0.08d && tm < 0.08d) { res += 128; }
+            heavy : k::random::StudentT(rng, 0.02d);
+            tclean : bool = true;
+            i = 0;
+            while (i < 200) {
+                try { v : double = heavy.next(); if (v != v) { tclean = false; } } catch (e: k::random::RandomNumericException&) { }
+                ++i;
+            }
+            if (tclean) { res += 256; }
+
+            bad : int = 0;
+            try { x : k::random::Gamma(rng, 0.0d, 1.0d); } catch (e: k::random::RandomInvalidInputException&) { ++bad; }
+            try { x : k::random::Gamma(rng, 2.0d, 0.0d); } catch (e: k::random::RandomInvalidInputException&) { ++bad; }
+            try { x : k::random::Gamma(rng, 2000000000.0d, 1.0d); } catch (e: k::random::RandomInvalidInputException&) { ++bad; }
+            try { x : k::random::Beta(rng, 0.0d, 1.0d); } catch (e: k::random::RandomInvalidInputException&) { ++bad; }
+            try { x : k::random::ChiSquared(rng, 0.0d); } catch (e: k::random::RandomInvalidInputException&) { ++bad; }
+            try { x : k::random::StudentT(rng, 3000000000.0d); } catch (e: k::random::RandomInvalidInputException&) { ++bad; }
+            try { nan : double = 0.0d / 0.0d; x : k::random::StudentT(rng, nan); } catch (e: k::random::RandomInvalidInputException&) { ++bad; }
+            if (bad == 7) { res += 512; }
+
+            // Same seed, same sequence.
+            r1 : k::random::Pcg32(5uL, 5uL);
+            r2 : k::random::Pcg32(5uL, 5uL);
+            d1 : k::random::Gamma(r1, 0.7d, 1.5d);
+            d2 : k::random::Gamma(r2, 0.7d, 1.5d);
+            same : bool = true;
+            i = 0;
+            while (i < 50) {
+                if (d1.next() != d2.next()) { same = false; }
+                ++i;
+            }
+            if (same) { res += 1024; }
+            return res;
+        }
+    )SRC"));
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 2047);
+}
+
+TEST_CASE("Gamma-family calculations preserve tiny shapes and representable ratios", "[libk][random][distributions]") {
+    auto jit = jit_k(with_script("__test_dist_log_edges__", R"SRC(
+        test() : int throws(k::random::RandomException) {
+            res : int = 0;
+            source : ScriptedSource(0xc000000000000000uL);
+            tiny : k::random::Gamma(source, 0.001d, 1.0d);
+            try { tiny.next(); } catch (e: k::random::RandomNumericException&) { res += 1; }
+            equal : k::random::Beta(source, 0.001d, 0.001d);
+            if (equal.next() == 0.5d) { res += 2; }
+            subnormal : k::random::Beta(source, 0.00098d, 0.002d);
+            ratio : double = subnormal.next();
+            if (ratio > 0.0d && ratio < 1e-308d) { res += 4; }
+            unrepresentable : k::random::Beta(source, 1e-320d, 1e-320d);
+            try { unrepresentable.next(); } catch (e: k::random::RandomNumericException&) { res += 8; }
+            // x = 0, y = 0.5 gives an exact zero normal; the chi draw is still consumed.
+            zeroNormal : PhasedSource(0x8000000000000000uL, 1, 0xc000000000000000uL);
+            t : k::random::StudentT(zeroNormal, 0.001d);
+            if (t.next() == 0.0d && zeroNormal.calls() > 2) { res += 16; }
+            return res;
+        }
+    )SRC"));
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 31);
+}
+
+TEST_CASE("New distributions propagate source failures", "[libk][random][distributions]") {
+    auto jit = jit_k(with_script("__test_dist_fail_more__", R"SRC(
+        class FailingSource : public k::random::RandomSource {
+        public:
+            FailingSource() {}
+            override fill(buffer: unsigned byte[], offset: unsigned int, length: unsigned int) : void throws(k::random::RandomException) {
+                throw k::random::RandomOperationException(5);
+            }
+        }
+
+        test() : int throws(k::random::RandomException) {
+            res : int = 0;
+            f : FailingSource;
+            b : k::random::Binomial(f, 10L, 0.5d);
+            try { b.next(); } catch (e: k::random::RandomOperationException&) { res += 1; }
+            g : k::random::Gamma(f, 0.5d, 1.0d);
+            try { g.next(); } catch (e: k::random::RandomOperationException&) { res += 2; }
+            t : k::random::StudentT(f, 5.0d);
+            try { t.next(); } catch (e: k::random::RandomOperationException&) { res += 4; }
+            return res;
+        }
+    )SRC"));
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 7);
+}
+
+// Guide example (doc/guides/random.md), promoted verbatim apart from the checker.
+TEST_CASE("Random guide example for further distributions runs", "[libk][random][distributions]") {
+    auto jit = jit_k(R"SRC(
+        module statistics;
+
+        sample() : double throws(k::random::RandomException) {
+            source : k::random::StandardRandomSource(7uL, 11uL);
+            hits : k::random::Binomial(source, 20L, 0.25d);
+            wait : k::random::Geometric(source, 0.5d);
+            share : k::random::Beta(source, 2.0d, 5.0d);
+            t : k::random::StudentT(source, 5.0d);
+            return (double) (hits.next() + wait.next()) + share.next() + t.next();
+        }
+
+        test() : int throws(k::random::RandomException) {
+            v : double = sample();
+            if (v == v && v == sample()) { return 1; }
+            return 0;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 1);
+}

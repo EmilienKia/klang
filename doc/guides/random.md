@@ -39,6 +39,24 @@ uses a half-open interval: it may return the lower endpoint but must not
 return the upper endpoint. Bernoulli generates booleans; exponential, normal,
 and Poisson distributions provide common nonuniform sampling.
 
+Further distributions are `Binomial`, `Geometric`, `LogNormal`, `Weibull`,
+`Gamma`, `Beta`, `ChiSquared` and `StudentT`. They never clamp: an
+unrepresentable result throws `RandomNumericException`, so catch it when using
+small shapes or heavy tails.
+
+```k
+module statistics;
+
+sample() : double throws(k::random::RandomException) {
+    source : k::random::StandardRandomSource(7uL, 11uL);
+    hits : k::random::Binomial(source, 20L, 0.25d);
+    wait : k::random::Geometric(source, 0.5d);
+    share : k::random::Beta(source, 2.0d, 5.0d);
+    t : k::random::StudentT(source, 5.0d);
+    return (double) (hits.next() + wait.next()) + share.next() + t.next();
+}
+```
+
 A normal distribution may cache another sample. Resetting that cache does
 not reset or rewind its source. Sharing mutable sources or distribution
 instances across threads requires appropriate synchronization.

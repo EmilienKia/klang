@@ -124,6 +124,14 @@ is propagated, not replaced with a default result.
 | `Exponential` | Nonnegative floating-point value with a finite positive rate. |
 | `Normal` | `double` with finite mean and finite nonnegative standard deviation; zero returns the mean without consuming the source. |
 | `Poisson` | Nonnegative `long` with finite lambda in `[0, 1e9]`; lambda zero produces zero without consuming the source. |
+| `Binomial(source, n, p)` | `long` successes; `n` in `[0, 2^53]`, `p` in `[0, 1]`; `p` 0 and 1 are exact and consume nothing. |
+| `Geometric(source, p)` | `long` failures before the first success, `p` in `(0, 1]`; `p` 1 yields 0 without consuming the source. |
+| `LogNormal(source, mu, sigma)` | `exp(mu + sigma Z)`, finite `mu`, finite `sigma >= 0`. |
+| `Weibull(source, shape, scale)` | Value in `[0, inf)`, finite positive shape and scale. |
+| `Gamma(source, shape, scale)` | Positive value; shape in `(0, 1e9]`, finite positive scale. |
+| `Beta(source, alpha, beta)` | Value in `(0, 1]` after rounding; both parameters in `(0, 1e9]`. |
+| `ChiSquared(source, dof)` | Positive value; finite positive degrees of freedom up to `2e9`, with representable positive `dof/2`. |
+| `StudentT(source, dof)` | `double`; same degrees-of-freedom constraints as `ChiSquared`. |
 
 Bounded integer generation uses rejection sampling rather than a biased modulo
 reduction or floating-point conversion. Floating-point distributions represent
@@ -137,6 +145,23 @@ shared, even if their underlying source supports concurrent calls.
 `Exponential` uses a stable inverse transform. `Normal` uses the Marsaglia polar
 method. `Poisson` uses Knuth multiplication below lambda 10 and transformed
 rejection at lambda 10 and above.
+
+`Binomial` samples independent Bernoulli trials through geometric waiting times
+(expected cost approximately `n * min(p, 1 - p) + 1` draws). Very large `n`
+with `p` near `0.5` can therefore be expensive. `Geometric`
+and `Weibull` use inverse transforms with `log1p`. `Gamma` uses Marsaglia-Tsang
+and, below shape 1, the augmentation `G(a) = G(a + 1) * U^(1/a)`. `Gamma`,
+`Beta`, `ChiSquared` and `StudentT` are composed in log space, so tiny shapes and
+extreme ratios never produce `0/0` or NaN: `Beta` is `1 / (1 + exp(logY - logX))`,
+`StudentT` is `Z * exp((log nu - log C) / 2)`. Gamma-family and `LogNormal`
+draws use a stateless standard normal that discards the polar method's second
+variate.
+
+These distributions never clamp or substitute a fallback. Overflow, and
+underflow of a strictly positive result to 0 (frequent for small shapes), throw
+`RandomNumericException`. A `Beta` result that rounds to exactly 1.0 is returned
+as 1.0. Out-of-range or non-finite parameters throw
+`RandomInvalidInputException` at construction.
 
 Poisson generation must not silently substitute a normal approximation or
 clamp an out-of-range result. Unsupported numerical parameters and result

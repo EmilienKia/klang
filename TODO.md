@@ -2132,6 +2132,35 @@
   - database client
   - message-bus client
 
+#### Random number generation
+
+- [x] Two-layer byte sources and source-bound distributions, including OS entropy,
+  PCG32, the `StandardRandomSource` alias, and OpenSSL-backed `SecureRandom`.
+- [x] Additional distributions: binomial, geometric, log-normal, Weibull, gamma,
+  beta, chi-squared, and Student's t, with numerical-error handling and regressions.
+
+Provisional future additions below are candidates, not an approved implementation
+order. Preserve the shared source API and distinguish simulation from crypto use.
+
+- [ ] More distributions: Cauchy, Laplace, logistic, negative binomial,
+  hypergeometric, and multinomial; evaluate algorithms and numerical domains.
+- [ ] Weighted discrete sampling and piecewise-constant/piecewise-linear
+  distributions, with validated weights and unbiased discrete selection.
+- [ ] Shuffle, sampling without replacement, and permutation helpers using the
+  existing unbiased bounded-integer samplers.
+- [ ] Additional noncryptographic engines where justified by reproducibility,
+  statistical quality, state size, or throughput requirements.
+- [ ] Explicit jump-ahead and independent-stream controls for suitable engines;
+  document guarantees and avoid accidental stream duplication.
+- [ ] Versioned engine-state serialization and restoration, including buffered
+  bytes; never expose serialization or deterministic seeding for `SecureRandom`.
+- [ ] Performance benchmarks and optimization of large-parameter distributions,
+  particularly binomial sampling near `p = 0.5`, without changing the target law.
+- [ ] Broader architecture, operating-system, and OpenSSL-provider coverage;
+  strengthen reproducibility, concurrency, fork, and entropy-failure checks.
+- [ ] Secure-source integration with future crypto key-generation APIs, preserving
+  secure key ownership and keeping OpenSSL implementation details private.
+
 #### Crypto
 
 - [x] Secure random bytes for salts, tokens, and application-managed nonces.
