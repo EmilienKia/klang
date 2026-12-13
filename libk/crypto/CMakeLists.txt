@@ -43,6 +43,7 @@ set(LIBK_CRYPTO_SOURCES
     ${LIBK_CRYPTO_DIGEST_CORE_SOURCE}
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hmac.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hkdf.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/password_kdf.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/keys.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/symmetric.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/secure_random.k
@@ -62,6 +63,8 @@ set(LIBK_CRYPTO_HMAC_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/hmac_ffi.c)
 set(LIBK_CRYPTO_HMAC_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/hmac_ffi.o)
 set(LIBK_CRYPTO_HKDF_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/hkdf_ffi.c)
 set(LIBK_CRYPTO_HKDF_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/hkdf_ffi.o)
+set(LIBK_CRYPTO_PASSWORD_KDF_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/password_kdf_ffi.c)
+set(LIBK_CRYPTO_PASSWORD_KDF_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/password_kdf_ffi.o)
 set(LIBK_CRYPTO_SECURE_RANDOM_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/secure_random_ffi.c)
 set(LIBK_CRYPTO_SECURE_RANDOM_FFI_H ${CMAKE_CURRENT_SOURCE_DIR}/src/secure_random_ffi.h)
 set(LIBK_CRYPTO_SECURE_RANDOM_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/secure_random_ffi.o)
@@ -121,6 +124,15 @@ add_custom_command(
 )
 
 add_custom_command(
+    OUTPUT ${LIBK_CRYPTO_PASSWORD_KDF_FFI_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
+            -o ${LIBK_CRYPTO_PASSWORD_KDF_FFI_OBJ} ${LIBK_CRYPTO_PASSWORD_KDF_FFI_C}
+    DEPENDS ${LIBK_CRYPTO_PASSWORD_KDF_FFI_C}
+    COMMENT "Compiling libk-crypto password KDF OpenSSL bridge"
+    VERBATIM
+)
+
+add_custom_command(
     OUTPUT ${LIBK_CRYPTO_CCM_OBJ}
     COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
             -o ${LIBK_CRYPTO_CCM_OBJ} ${LIBK_CRYPTO_CCM_C}
@@ -161,11 +173,13 @@ add_custom_command(
         ${LIBK_CRYPTO_SYMMETRIC_FFI_OBJ}
         ${LIBK_CRYPTO_HMAC_FFI_OBJ}
         ${LIBK_CRYPTO_HKDF_FFI_OBJ}
+        ${LIBK_CRYPTO_PASSWORD_KDF_FFI_OBJ}
         ${LIBK_CRYPTO_SECURE_RANDOM_FFI_OBJ}
         ${LIBK_CRYPTO_CCM_OBJ}
     DEPENDS klangc libk_stdlib ${LIBK_CRYPTO_SOURCES}
             ${LIBK_CRYPTO_OPENSSL_FFI_OBJ} ${LIBK_CRYPTO_SYMMETRIC_FFI_OBJ}
             ${LIBK_CRYPTO_HMAC_FFI_OBJ} ${LIBK_CRYPTO_HKDF_FFI_OBJ}
+            ${LIBK_CRYPTO_PASSWORD_KDF_FFI_OBJ}
             ${LIBK_CRYPTO_CCM_OBJ} ${LIBK_CRYPTO_SECURE_RANDOM_FFI_OBJ}
             ${OPENSSL_CRYPTO_LIBRARY}
     WORKING_DIRECTORY ${LIBK_CRYPTO_OUTPUT_DIR}
@@ -302,6 +316,10 @@ libk_crypto_add_test(libk-crypto-hkdf-tests 120
     tests/test-hkdf.cpp tests/test-hkdf-capabilities.cpp)
 target_include_directories(libk-crypto-hkdf-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(libk-crypto-hkdf-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+libk_crypto_add_test(libk-crypto-password-kdf-tests 120 tests/test-password-kdf.cpp
+    tests/test-password-kdf-capabilities.cpp)
+target_include_directories(libk-crypto-password-kdf-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-password-kdf-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY} pthread)
 libk_crypto_add_test(libk-crypto-secure-random-tests 120 tests/test-secure-random.cpp)
 target_include_directories(libk-crypto-secure-random-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(libk-crypto-secure-random-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY} pthread)

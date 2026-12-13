@@ -58,7 +58,7 @@ private hkdfCheck(status: int) throws(CryptoException) {
 /**
  * An immutable provider-backed HKDF descriptor. Empty salt is distinct from
  * the no-salt overload, which supplies the RFC 5869 HashLen zero bytes.
- * OpenSSL's standard HKDF provider limits info to 1024 bytes; provider
+ * HKDF info limits depend on the provider and its version; provider
  * rejection is reported as an operation failure, never silently truncated.
  * The OpenSSL library context must outlive this descriptor, its PRKs and
  * their operations. Threads using a nondefault context must exit before it is
