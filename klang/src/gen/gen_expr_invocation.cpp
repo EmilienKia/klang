@@ -2566,7 +2566,7 @@ void implementation_generator::visit_function_invocation_expression(function_inv
     // For functions that return non-primitive types via sret, _value after the call
     // is the sret alloca pointer (already written by the callee).
     // If the struct has a destructor and this is a temporary, track it for cleanup.
-    auto handle_sret_result = [&](llvm::Value* sret_ptr_val) {
+    auto handle_sret_result = [&](llvm::Value* sret_ptr_val, bool foreign_abi = false) {
         _value = sret_ptr_val;
 
         // If the sret destination was consumed from _sret_destination (variable init),
@@ -2579,6 +2579,14 @@ void implementation_generator::visit_function_invocation_expression(function_inv
         // Track for temporary cleanup if the struct has a destructor
         if (!expr.get_type()) return;
         auto ret_type_nc = type::remove_const(type::canonical(expr.get_type()));
+        if (auto array = std::dynamic_pointer_cast<sized_array_type>(ret_type_nc)) {
+            if (!foreign_abi && value_type_needs_cleanup(array))
+                if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(sret_ptr_val)) {
+                    expression_temporary_cleanup temporary{alloca, nullptr, array};
+                    _expression_temporaries.push_back(temporary);
+                }
+            return;
+        }
         auto ret_st = std::dynamic_pointer_cast<struct_type>(ret_type_nc);
         if (!ret_st) return;
         auto st = ret_st->get_struct();
@@ -3266,7 +3274,7 @@ void implementation_generator::visit_function_invocation_expression(function_inv
         auto* result = create_call_or_invoke(llvm_func->getFunctionType(), llvm_func, args);
         auto* destination = get_sret_ptr_for_call();
         _builder->CreateStore(result, destination);
-        handle_sret_result(destination);
+        handle_sret_result(destination, true);
     } else {
         argument_cleanup.transfer();
         _value = create_call_or_invoke(llvm_func->getFunctionType(), llvm_func, args);

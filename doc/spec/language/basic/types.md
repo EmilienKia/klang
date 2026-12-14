@@ -762,8 +762,13 @@ g   : double[100];      // global array of 100 doubles, zero-initialised
   ```
 
 **Lifetime:**
-- An array never changes its size or type during its lifetime.
+- An array's declared extent and type never change during its lifetime.
 - The compiler allocates the full storage at the point of declaration.
+- Runtime `size` reports the constructed prefix, normally the declared extent.
+  Transferring a resource-bearing array empties its source prefix without changing
+  its allocated storage. Assignment may reuse that storage and publishes the
+  installed prefix while retaining any untouched live tail; it is not a resizing
+  operation.
 
 ---
 
@@ -874,8 +879,35 @@ If copying throws, the failing element is left unconstructed; the completed pref
 remains assigned and subsequent elements retain their previous values. The source is
 not consumed, and self-assignment must have no effect.
 
-Lifecycle-aware assignment for other resource-bearing element kinds remains a known
-limitation tracked in `TODO.md`.
+For sized array values with non-union elements that need cleanup, assignment
+prepares incoming values before replacing the destination's live elements:
+
+- An ordinary lvalue source is copied into a temporary without consuming the
+  source. If copying throws, the completed temporary prefix is destroyed and
+  the destination remains unchanged. Copyability and copy-constructor access
+  requirements still apply.
+- A call result or array temporary transfers its values. A drained move-only
+  source transfers its constructed prefix and becomes empty; a copyable
+  drained source retains independent values. A later assignment may reuse the
+  emptied storage. An exception after transfer does not restore the source.
+- Incoming elements beyond the destination's declared extent are destroyed
+  first, in reverse order. Each replaced live destination element is destroyed
+  at its original address immediately before its incoming element is installed.
+  Untouched live destination tails are retained; absent elements are not destroyed.
+- If a replaced-element destructor throws, remaining replaced live elements
+  are released and the complete incoming prefix is installed before the
+  exception propagates. The destination publishes its resulting live prefix
+  on both normal completion and this recovery path.
+- Self-assignment, including a drain into the same array, performs no copies,
+  transfers or destruction. Operand evaluation still occurs normally.
+
+By-value array results (`T[N]`) follow the ordinary element copy/transfer
+requirements. Returning a local array transfers its values; returning another
+lvalue copies them. The result remains alive during consumption. An unconsumed
+result is destroyed at the end of the full expression, including during unwind.
+If return cleanup throws, the pending result is destroyed rather than exposed
+to the caller. An unmarked lvalue array of move-only elements (e.g. owners) is
+not copyable; use a drain (`#source`) or a temporary.
 
 ```k
 a : int[3];

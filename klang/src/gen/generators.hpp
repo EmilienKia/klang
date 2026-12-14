@@ -450,6 +450,9 @@ protected:
     unsigned _lpad_depth_counter = 0;
     unsigned _function_cleanup_depth = 0;
     std::shared_ptr<variable_statement> _pending_return_result;
+    // Constructed array result protected while callee return cleanup runs.
+    llvm::Value* _pending_return_storage = nullptr;
+    std::shared_ptr<sized_array_type> _pending_return_storage_type;
 
     /** Per-function shared alloca for storing the exception pointer during unwinding.
      *  Created once at function entry when the function has any cleanup obligations.

@@ -572,6 +572,14 @@ uninstantiated recipes whose signature types remain deferred.
 - Array temporary form is supported: `T[]{init...}` (including in `return` expressions).
   - Result type: `T[N]&` (`N` inferred from initializer size).
   - Element initialization semantics are identical to local array brace-init.
+- By-value array call results remain alive during consumption. Unconsumed results
+  are destroyed at the end of the full expression, including during unwind.
+  Failed return cleanup releases the pending result without exposing it.
+- For non-union elements, resource-bearing array assignment prepares incoming
+  values before replacing live elements at their original addresses. A throwing old-element
+  destructor completes the handoff before propagating. Self-assignment is a no-op.
+  Move-only drains empty their source; that storage can be reused by assignment.
+  The declared extent remains fixed, while runtime `size` reports the live prefix.
 
 ---
 
@@ -587,7 +595,8 @@ uninstantiated recipes whose signature types remain deferred.
 
 `expr ;` — used for side effects. `;` alone = empty statement.
 - If produces an unassigned `T!`: warning `0x0E05`, object destroyed immediately.
-- Struct temporaries and temporary arrays are destroyed at end of statement in reverse order.
+- Struct temporaries, temporary arrays and unconsumed by-value array results are
+  destroyed at end of statement in reverse order.
 
 ### 9.3 Variable Declaration
 

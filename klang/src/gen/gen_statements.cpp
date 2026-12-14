@@ -479,10 +479,11 @@ void implementation_generator::emit_early_exit_cleanup(
             else vars.push_back(var);
         }
         {
-            const bool protect_result = _pending_return_result
-                && _dtor_flags.count(_pending_return_result);
+            const bool protect_result = (_pending_return_result
+                && _dtor_flags.count(_pending_return_result)) || _pending_return_storage;
             call_argument_cleanup_scope guard(*this, protect_result);
             guard.track_variable(_pending_return_result);
+            guard.track_storage(_pending_return_storage_type, _pending_return_storage);
             emit_scope_variable_cleanup(vars, owner_cleanup_name, true);
         }
         _cleanup_vars_stack.pop();
@@ -511,10 +512,11 @@ void implementation_generator::emit_early_exit_cleanup(
         }
         if (ctx.finally_body) {
             {
-                const bool protect_result = _pending_return_result
-                    && _dtor_flags.count(_pending_return_result);
+                const bool protect_result = (_pending_return_result
+                    && _dtor_flags.count(_pending_return_result)) || _pending_return_storage;
                 call_argument_cleanup_scope guard(*this, protect_result);
                 guard.track_variable(_pending_return_result);
+                guard.track_storage(_pending_return_storage_type, _pending_return_storage);
                 ctx.finally_body->accept(*this);
             }
             if (_builder->GetInsertBlock()->getTerminator()) return;
@@ -1202,6 +1204,17 @@ void implementation_generator::visit_return_statement(return_statement& stmt) {
     auto return_lexeme = get_statement_debug_lexeme(stmt);
     auto transferred_var = named_ret_var;
 
+    std::shared_ptr<sized_array_type> result_array;
+    if (_sret_ptr && func && !named_ret_var && func->get_return_type()) {
+        auto result_type = type::canonical(type::remove_const(type::canonical(func->get_return_type())));
+        result_array = std::dynamic_pointer_cast<sized_array_type>(result_type);
+        if (result_array && !value_type_needs_cleanup(result_array)) result_array = nullptr;
+    }
+    auto previous_pending_storage = std::make_pair(_pending_return_storage, _pending_return_storage_type);
+    auto restore_pending_storage = k::make_scope_exit([&]() {
+        std::tie(_pending_return_storage, _pending_return_storage_type) = previous_pending_storage;
+    });
+
     // Evaluate the return expression first (before any destructor calls)
     llvm::Value* ret_value = nullptr;
     if (auto expr = stmt.get_expression()) {
@@ -1272,33 +1285,73 @@ void implementation_generator::visit_return_statement(return_statement& stmt) {
                 _sret_destination = _sret_ptr;
             }
 
-            expr->accept(*this);
-            ret_value = _value;
-            _value = nullptr;
-
-            // Reset destination (may have been consumed by a function call)
-            _sret_destination = nullptr;
-
-            if (_sret_ptr && ret_value) {
-                // For sret: store the result into the sret pointer
-                // (unless already written there by a nested sret call)
-                if (ret_value != _sret_ptr) {
-                    // If ret_value is a pointer (alloca from materialized struct or local var),
-                    // load the aggregate and store into sret
-                    if (llvm::isa<llvm::AllocaInst>(ret_value) || llvm::isa<llvm::GetElementPtrInst>(ret_value)) {
-                        auto func_model = stmt.get_block()->get_function();
-                        auto ret_type = func_model->get_return_type();
-                        llvm::Type* llvm_ret_type = _context->get_llvm_type(ret_type);
-                        llvm::Value* loaded = _builder->CreateLoad(llvm_ret_type, ret_value, "sret_load");
-                        _builder->CreateStore(loaded, _sret_ptr);
-                    } else {
-                        // Raw aggregate value
-                        _builder->CreateStore(ret_value, _sret_ptr);
-                    }
+            // Transfer local/drained storage; copy other lvalues under the ordinary copy contract.
+            std::shared_ptr<expression> array_source;
+            if (result_array) {
+                if (auto load = std::dynamic_pointer_cast<load_value_expression>(expr)) {
+                    auto candidate = load->sub_expr();
+                    auto candidate_type = candidate ? candidate->get_type() : nullptr;
+                    auto candidate_array = candidate_type && (type::is_reference(candidate_type) || type::is_drain(candidate_type))
+                        ? std::dynamic_pointer_cast<sized_array_type>(type::canonical(type::remove_const(
+                              type::canonical(candidate_type->get_subtype())))) : nullptr;
+                    if (candidate_array && candidate_array->get_size() == result_array->get_size()
+                        && !std::dynamic_pointer_cast<temporary_construction_expression>(candidate))
+                        array_source = candidate;
                 }
-            } else if (ret_value && _retval_alloca) {
-                // Non-sret: store the return value so we can load it after destructor calls
-                _builder->CreateStore(ret_value, _retval_alloca);
+            }
+            if (array_source) {
+                _sret_destination = nullptr;
+                auto source_type = array_source->get_type();
+                auto operand = evaluate_expression(*array_source);
+                auto source = require_place(operand, *array_source);
+                auto symbol = std::dynamic_pointer_cast<symbol_expression>(array_source);
+                auto local = symbol && symbol->is_variable_def()
+                    ? std::dynamic_pointer_cast<variable_statement>(symbol->get_variable_def()) : nullptr;
+                const bool hands_over = type::is_drain(source_type)
+                    || (local && local->get_type() && !type::is_reference(local->get_type()));
+                if (hands_over) {
+                    _builder->CreateStore(_builder->CreateLoad(_context->get_llvm_type(result_array),
+                                                               source.address, "array_result_load"), _sret_ptr);
+                    _builder->CreateStore(_builder->getInt32(0), _builder->CreateStructGEP(
+                        result_array->get_llvm_struct_type(), source.address, sized_array_type::FIELD_SIZE));
+                } else {
+                    emit_value_copy_or_move(_sret_ptr, source.address, result_array, false, return_lexeme,
+                        "return", false, false, nullptr,
+                        source_type->get_subtype() && type::is_const(source_type->get_subtype()));
+                }
+            } else {
+                expr->accept(*this);
+                ret_value = _value;
+                _value = nullptr;
+
+                // Reset destination (may have been consumed by a function call)
+                _sret_destination = nullptr;
+
+                if (_sret_ptr && ret_value) {
+                    // For sret: store the result into the sret pointer
+                    // (unless already written there by a nested sret call)
+                    if (ret_value != _sret_ptr) {
+                        // If ret_value is a pointer (alloca from materialized struct or local var),
+                        // load the aggregate and store into sret
+                        if (llvm::isa<llvm::AllocaInst>(ret_value) || llvm::isa<llvm::GetElementPtrInst>(ret_value)) {
+                            auto func_model = stmt.get_block()->get_function();
+                            auto ret_type = func_model->get_return_type();
+                            llvm::Type* llvm_ret_type = _context->get_llvm_type(ret_type);
+                            llvm::Value* loaded = _builder->CreateLoad(llvm_ret_type, ret_value, "sret_load");
+                            _builder->CreateStore(loaded, _sret_ptr);
+                        } else {
+                            // Raw aggregate value
+                            _builder->CreateStore(ret_value, _sret_ptr);
+                        }
+                        // Disarm the cleanup of the transferred temporary.
+                        if (result_array && cancel_temporary_cleanup(ret_value))
+                            _builder->CreateStore(_builder->getInt32(0), _builder->CreateStructGEP(
+                                result_array->get_llvm_struct_type(), ret_value, sized_array_type::FIELD_SIZE));
+                    }
+                } else if (ret_value && _retval_alloca) {
+                    // Non-sret: store the return value so we can load it after destructor calls
+                    _builder->CreateStore(ret_value, _retval_alloca);
+                }
             }
         } else {
             // Full NRVO return: after the RAUW pass in visit_function, the NRVO
@@ -1309,7 +1362,19 @@ void implementation_generator::visit_return_statement(return_statement& stmt) {
 
         // Step 1: Evaluate the return expression (if any)
         // Destroy any struct temporaries created during the return expression evaluation
-        emit_expression_temporaries_cleanup(return_lexeme);
+        if (result_array) {
+            _pending_return_storage = _sret_ptr;
+            _pending_return_storage_type = result_array;
+        }
+        if (result_array && !_expression_temporaries.empty()) {
+            {
+                call_argument_cleanup_scope published(*this, true);
+                published.track_storage(result_array, _sret_ptr);
+                emit_expression_temporaries_cleanup(return_lexeme);
+            }
+        } else {
+            emit_expression_temporaries_cleanup(return_lexeme);
+        }
         } // end else (non-named-return expression handling)
     }
 
@@ -1340,8 +1405,9 @@ void implementation_generator::visit_return_statement(return_statement& stmt) {
             _landing_pad_stack.pop();
         const auto pending_result = _sret_ptr && transferred_var
             && _dtor_flags.count(transferred_var) ? transferred_var : _pending_return_result;
-        call_argument_cleanup_scope guard(*this, pending_result != nullptr);
+        call_argument_cleanup_scope guard(*this, pending_result != nullptr || _pending_return_storage != nullptr);
         guard.track_variable(pending_result);
+        guard.track_storage(_pending_return_storage_type, _pending_return_storage);
         emit_active_parameter_cleanup("ret_param");
     }
 

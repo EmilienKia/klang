@@ -28,6 +28,7 @@
 
 #include "../common/llvm_scope_exit.hpp"
 
+#include <algorithm>
 #include <tuple>
 
 namespace k::model::gen {
@@ -2003,6 +2004,45 @@ void implementation_generator::visit_simple_assignation_expression(simple_assign
         // right is the pointer to the source struct { i32, [N x T] }
         auto* i32_t = llvm::Type::getInt32Ty(_builder->getContext());
 
+        // Stage lvalue copies before modifying the destination; consume existing temporaries.
+        bool consume_source = false;
+        if (!array_assignment_union_element(dest_arr->get_subtype())
+            && value_type_needs_cleanup(type::canonical(type::remove_const(type::canonical(dest_arr->get_subtype()))))) {
+            if (is_expression_temporary(right)) {
+                consume_source = true;
+            } else if (auto source_array = array_assignment_source_array(expr.right()->get_type())) {
+                auto* current = _builder->GetInsertBlock()->getParent();
+                llvm::IRBuilder<> entry_builder(&current->getEntryBlock(), current->getEntryBlock().begin());
+                auto* staging = entry_builder.CreateAlloca(source_array->get_llvm_struct_type(), nullptr,
+                                                           "array_assign_copy");
+                const bool steal = type::is_drain(expr.right()->get_type()) && value_type_is_move_only(source_array);
+                // An empty staged prefix makes self-assignment a no-op.
+                auto* same = _builder->CreateICmpEQ(left, right, "array_assign_same");
+                auto* keep = llvm::BasicBlock::Create(_builder->getContext(), "arr_asgn_same", current);
+                auto* take = llvm::BasicBlock::Create(_builder->getContext(), "arr_asgn_take", current);
+                auto* staged = llvm::BasicBlock::Create(_builder->getContext(), "arr_asgn_staged", current);
+                _builder->CreateCondBr(same, keep, take);
+                _builder->SetInsertPoint(keep);
+                _builder->CreateStore(_builder->getInt32(0), _builder->CreateStructGEP(
+                    source_array->get_llvm_struct_type(), staging, sized_array_type::FIELD_SIZE));
+                _builder->CreateBr(staged);
+                _builder->SetInsertPoint(take);
+                if (steal) {
+                    _builder->CreateStore(_builder->CreateLoad(source_array->get_llvm_struct_type(), right), staging);
+                    emit_transferred_value_reset(_builder.get(), right, source_array);
+                } else {
+                    emit_value_copy_or_move(staging, right, source_array, false, expr.first_lexeme(),
+                        "array assignment", false, false, nullptr,
+                        array_assignment_source_const(expr.right()->get_type(), source_array));
+                }
+                _builder->CreateBr(staged);
+                _builder->SetInsertPoint(staged);
+                _expression_temporaries.push_back({staging, nullptr, source_array});
+                right = staging;
+                consume_source = true;
+            }
+        }
+
         // Source capacity (runtime value from field 0)
         llvm::Value* src_size_ptr = _builder->CreateStructGEP(struct_llvm, right,
             sized_array_type::FIELD_SIZE, "src_sz_ptr");
@@ -2018,6 +2058,197 @@ void implementation_generator::visit_simple_assignation_expression(simple_assign
         auto* dest_n_val = llvm::ConstantInt::get(i32_t, dest_n, false);
         llvm::Value* copy_n = _builder->CreateSelect(
             _builder->CreateICmpULT(src_n, dest_n_val), src_n, dest_n_val, "copy_n");
+
+        if (consume_source) {
+            auto src_array = array_assignment_source_array(expr.right()->get_type());
+            auto found = std::find_if(_expression_temporaries.begin(), _expression_temporaries.end(),
+                [&](const expression_temporary_cleanup& temporary) { return temporary.alloca == right; });
+            if (!src_array || found == _expression_temporaries.end()) {
+                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F035),
+                    expr.first_lexeme(), "Internal error: array assignment source temporary is not tracked");
+            }
+            auto element = type::remove_const(type::canonical(dest_arr->get_subtype()));
+            auto src_element = type::remove_const(type::canonical(src_array->get_subtype()));
+            auto* src_data_type = src_array->get_llvm_data_array_type();
+            auto temporary = *found;
+            _expression_temporaries.erase(found);
+            const bool pending_children = value_cleanup_has_pending_children(src_element);
+            const bool rerun_current = value_cleanup_has_pending_children(element);
+
+            auto* fn = _builder->GetInsertBlock()->getParent();
+            auto& ctx = _builder->getContext();
+            auto* ptr_type = llvm::PointerType::get(ctx, 0);
+            auto* exception_type = llvm::StructType::get(ctx, {ptr_type, i32_t});
+            llvm::IRBuilder<> entry_builder(&fn->getEntryBlock(), fn->getEntryBlock().begin());
+            auto* started = entry_builder.CreateAlloca(i32_t, nullptr, "asgn_started");
+            auto* resume_at = entry_builder.CreateAlloca(i32_t, nullptr, "asgn_resume_at");
+            auto make_block = [&](const char* name) { return llvm::BasicBlock::Create(ctx, name, fn); };
+
+            {
+                call_argument_cleanup_scope commit(*this, true);
+                auto* live = commit.track_temporary(temporary);
+
+                // Release the unconsumed source tail before touching destination storage.
+                auto* tail_test = make_block("arr_asgn_tail_test");
+                auto* tail_destroy = make_block("arr_asgn_tail_destroy");
+                auto* tail_done = make_block("arr_asgn_tail_done");
+                _builder->CreateBr(tail_test);
+                _builder->SetInsertPoint(tail_test);
+                auto* tail_count = _builder->CreateLoad(i32_t, src_size_ptr, "tail_count");
+                _builder->CreateCondBr(_builder->CreateICmpUGT(tail_count, copy_n), tail_destroy, tail_done);
+                _builder->SetInsertPoint(tail_destroy);
+                auto* tail_index = _builder->CreateSub(tail_count, _builder->getInt32(1));
+                if (!pending_children) _builder->CreateStore(tail_index, src_size_ptr);
+                auto* tail_element = _builder->CreateGEP(src_data_type, src_data,
+                    {_builder->getInt32(0), tail_index}, "tail_elem");
+                emit_value_cleanup(_builder.get(), get_module(), _context->_functions, tail_element,
+                                   src_element, make_virtual_call_emitter());
+                if (pending_children) _builder->CreateStore(tail_index, src_size_ptr);
+                _builder->CreateBr(tail_test);
+                _builder->SetInsertPoint(tail_done);
+
+                // Destroy old elements in place. If destruction throws, finish the handoff on unwind.
+                if (!fn->hasPersonalityFn()) {
+                    auto personality = get_module().getOrInsertFunction("__gxx_personality_v0",
+                        llvm::FunctionType::get(i32_t, true));
+                    fn->setPersonalityFn(llvm::cast<llvm::Constant>(personality.getCallee()));
+                }
+                if (!_exc_ptr_slot) {
+                    llvm::IRBuilder<> entry(&fn->getEntryBlock(), fn->getEntryBlock().begin());
+                    _exc_ptr_slot = entry.CreateAlloca(ptr_type);
+                    _exc_sel_slot = entry.CreateAlloca(entry.getInt32Ty());
+                }
+                cleanup_lpad_context recovery;
+                recovery.lpad_bb = make_block("arr_asgn_lpad");
+                recovery.cleanup_code_bb = make_block("arr_asgn_recover");
+                const unsigned cleanup_depth = _cleanup_lpad_stack.empty() ? 0 : _cleanup_lpad_stack.top().depth;
+                const unsigned catch_depth = _landing_pad_stack.empty() ? 0 : _landing_pad_stack.top().depth;
+                const bool has_catch = catch_depth != 0;
+                if (cleanup_depth > catch_depth) {
+                    recovery.continuation = cleanup_lpad_context::CHAIN_TO_OUTER_CLEANUP;
+                    recovery.chain_target_bb = _cleanup_lpad_stack.top().cleanup_code_bb;
+                } else if (has_catch) {
+                    recovery.continuation = cleanup_lpad_context::CHAIN_TO_CATCH_DISPATCH;
+                    recovery.chain_target_bb = _landing_pad_stack.top().dispatch_bb;
+                    recovery.catch_exc_alloca = _landing_pad_stack.top().exc_ptr_alloca;
+                    recovery.catch_exc_sel_alloca = _landing_pad_stack.top().exc_sel_alloca;
+                } else {
+                    recovery.continuation = cleanup_lpad_context::RESUME;
+                }
+                recovery.depth = ++_lpad_depth_counter;
+
+                // A drained destination may have only a partial live prefix.
+                auto* dest_count_ptr = _builder->CreateStructGEP(struct_llvm, left,
+                    sized_array_type::FIELD_SIZE, "dest_count_ptr");
+                auto* dest_live_count = _builder->CreateLoad(i32_t, dest_count_ptr, "dest_live_count");
+                auto* dest_shorter = _builder->CreateICmpULT(dest_live_count, copy_n);
+                auto* replace_n = _builder->CreateSelect(dest_shorter, dest_live_count, copy_n, "replace_n");
+                auto* final_count = _builder->CreateSelect(dest_shorter, copy_n, dest_live_count, "final_count");
+
+                _builder->CreateStore(_builder->getInt32(0), started);
+                auto* pre_commit = _builder->GetInsertBlock();
+                auto* commit_loop = make_block("arr_asgn_commit");
+                auto* commit_destroy = make_block("arr_asgn_commit_destroy");
+                auto* commit_install = make_block("arr_asgn_commit_install");
+                auto* commit_done = make_block("arr_asgn_commit_done");
+                _builder->CreateCondBr(_builder->CreateICmpUGT(copy_n, _builder->getInt32(0)),
+                                       commit_loop, commit_done);
+                _cleanup_lpad_stack.push(recovery);
+                _builder->SetInsertPoint(commit_loop);
+                auto* index = _builder->CreatePHI(i32_t, 2, "commit_idx");
+                index->addIncoming(_builder->getInt32(0), pre_commit);
+                auto* next_index = _builder->CreateAdd(index, _builder->getInt32(1), "commit_nxt");
+                auto* replaced = _builder->CreateGEP(data_arr_llvm, dest_data,
+                    {_builder->getInt32(0), index}, "replaced_elem");
+                auto* incoming = _builder->CreateGEP(src_data_type, src_data,
+                    {_builder->getInt32(0), index}, "incoming_elem");
+                _builder->CreateCondBr(_builder->CreateICmpULT(index, replace_n), commit_destroy, commit_install);
+                _builder->SetInsertPoint(commit_destroy);
+                _builder->CreateStore(next_index, started);
+                emit_value_cleanup(_builder.get(), get_module(), _context->_functions, replaced,
+                                   element, make_virtual_call_emitter());
+                _builder->CreateBr(commit_install);
+                _builder->SetInsertPoint(commit_install);
+                _builder->CreateStore(_builder->CreateLoad(elem_llvm, incoming, "incoming_value"), replaced);
+                index->addIncoming(next_index, _builder->GetInsertBlock());
+                _builder->CreateCondBr(_builder->CreateICmpULT(next_index, copy_n), commit_loop, commit_done);
+                _cleanup_lpad_stack.pop();
+
+                _builder->SetInsertPoint(recovery.lpad_bb);
+                auto* exception = _builder->CreateLandingPad(exception_type, has_catch ? 1 : 0);
+                exception->setCleanup(true);
+                if (has_catch) exception->addClause(llvm::ConstantPointerNull::get(ptr_type));
+                _builder->CreateStore(_builder->CreateExtractValue(exception, 0), _exc_ptr_slot);
+                _builder->CreateStore(_builder->CreateExtractValue(exception, 1), _exc_sel_slot);
+                llvm::Value* first_pending = _builder->CreateLoad(i32_t, started);
+                if (rerun_current) first_pending = _builder->CreateSub(first_pending, _builder->getInt32(1));
+                _builder->CreateStore(first_pending, resume_at);
+                _builder->CreateBr(recovery.cleanup_code_bb);
+
+                _builder->SetInsertPoint(recovery.cleanup_code_bb);
+                auto pending_metadata = save_pending_exception_metadata();
+                cleanup_fault_guard fault(*this, recovery.cleanup_code_bb, has_catch);
+                auto* recover_test = make_block("arr_asgn_recover_test");
+                auto* recover_destroy = make_block("arr_asgn_recover_destroy");
+                auto* recover_install = make_block("arr_asgn_recover_install");
+                _builder->CreateBr(recover_test);
+                _builder->SetInsertPoint(recover_test);
+                auto* pending_index = _builder->CreateLoad(i32_t, resume_at);
+                _builder->CreateCondBr(_builder->CreateICmpULT(pending_index, replace_n),
+                                       recover_destroy, recover_install);
+                _builder->SetInsertPoint(recover_destroy);
+                if (!rerun_current)
+                    _builder->CreateStore(_builder->CreateAdd(pending_index, _builder->getInt32(1)), resume_at);
+                emit_value_cleanup(_builder.get(), get_module(), _context->_functions,
+                    _builder->CreateGEP(data_arr_llvm, dest_data, {_builder->getInt32(0), pending_index}),
+                    element, make_virtual_call_emitter());
+                if (rerun_current)
+                    _builder->CreateStore(_builder->CreateAdd(pending_index, _builder->getInt32(1)), resume_at);
+                _builder->CreateBr(recover_test);
+                _builder->SetInsertPoint(recover_install);
+                auto* install_loop = make_block("arr_asgn_recover_install_loop");
+                auto* install_done = make_block("arr_asgn_recover_done");
+                _builder->CreateCondBr(_builder->CreateICmpUGT(copy_n, _builder->getInt32(0)),
+                                       install_loop, install_done);
+                _builder->SetInsertPoint(install_loop);
+                auto* install_index = _builder->CreatePHI(i32_t, 2, "recover_idx");
+                install_index->addIncoming(_builder->getInt32(0), recover_install);
+                auto* install_slot = _builder->CreateGEP(data_arr_llvm, dest_data,
+                    {_builder->getInt32(0), install_index}, "recover_slot");
+                auto* install_value = _builder->CreateGEP(src_data_type, src_data,
+                    {_builder->getInt32(0), install_index}, "recover_value");
+                _builder->CreateStore(_builder->CreateLoad(elem_llvm, install_value), install_slot);
+                auto* install_next = _builder->CreateAdd(install_index, _builder->getInt32(1));
+                install_index->addIncoming(install_next, install_loop);
+                _builder->CreateCondBr(_builder->CreateICmpULT(install_next, copy_n), install_loop, install_done);
+                _builder->SetInsertPoint(install_done);
+                _builder->CreateStore(final_count, dest_count_ptr);
+                _builder->CreateStore(_builder->getInt32(0), src_size_ptr);
+                fault.close();
+                restore_pending_exception_metadata(pending_metadata);
+                if (recovery.continuation == cleanup_lpad_context::CHAIN_TO_OUTER_CLEANUP) {
+                    _builder->CreateBr(recovery.chain_target_bb);
+                } else {
+                    auto* exception_ptr = _builder->CreateLoad(ptr_type, _exc_ptr_slot);
+                    auto* selector = _builder->CreateLoad(i32_t, _exc_sel_slot);
+                    if (recovery.continuation == cleanup_lpad_context::CHAIN_TO_CATCH_DISPATCH) {
+                        _builder->CreateStore(exception_ptr, recovery.catch_exc_alloca);
+                        _builder->CreateStore(selector, recovery.catch_exc_sel_alloca);
+                        _builder->CreateBr(recovery.chain_target_bb);
+                    } else {
+                        auto* resume = _builder->CreateInsertValue(llvm::UndefValue::get(exception_type), exception_ptr, 0);
+                        _builder->CreateResume(_builder->CreateInsertValue(resume, selector, 1));
+                    }
+                }
+
+                _builder->SetInsertPoint(commit_done);
+                _builder->CreateStore(final_count, dest_count_ptr);
+                _builder->CreateStore(_builder->getInt32(0), src_size_ptr);
+                _builder->CreateStore(_builder->getFalse(), live);
+            }
+            publish_expression_result(expr, destination);
+            return;
+        }
 
         auto element_union = array_assignment_union_element(dest_arr->get_subtype());
         bool source_const = false;
