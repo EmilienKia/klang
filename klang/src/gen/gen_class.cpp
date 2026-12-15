@@ -2476,19 +2476,22 @@ void implementation_generator::visit_klass(klass& klass) {
                 // leaving the other base slot pointing at the imported
                 // (anonymous) method.
                 llvm::Function* llvm_func = nullptr;
+                // A deleted override owns no body and must not inherit the base's.
+                bool deleted_override = false;
                 std::shared_ptr<aggregate> implementation_owner;
                 for (auto& primary_entry : vt->entries) {
                     if (primary_entry.introducing_func && base_entry.introducing_func
                         && have_same_virtual_signature(*primary_entry.introducing_func,
                                                        *base_entry.introducing_func)) {
-                        llvm_func = _context->lookup_llvm_function(primary_entry.func);
+                        llvm_func = _context->lookup_body_llvm_function(primary_entry.func);
+                        deleted_override = primary_entry.func && primary_entry.func->is_deleted();
                         if (primary_entry.func) implementation_owner = implementation_receiver_owner(*primary_entry.func);
                         break;
                     }
                 }
-                if (!llvm_func) {
+                if (!llvm_func && !deleted_override) {
                     // Fallback: try the base entry's own function
-                    llvm_func = _context->lookup_llvm_function(base_entry.func);
+                    llvm_func = _context->lookup_body_llvm_function(base_entry.func);
                     if (base_entry.func) implementation_owner = implementation_receiver_owner(*base_entry.func);
                 }
                 if (!llvm_func) {
@@ -3395,7 +3398,8 @@ void implementation_generator::fill_primary_vtable(klass& klass) {
         vtable_init.push_back(rtti_slot);
 
         for (auto& entry : vt->entries) {
-            llvm::Function* llvm_func = _context->lookup_llvm_function(entry.func);
+            // A deleted slot occupant has no body of its own, even when a same-owner twin shares its symbol.
+            llvm::Function* llvm_func = _context->lookup_body_llvm_function(entry.func);
             if (!llvm_func) {
                 vtable_init.push_back(llvm::ConstantPointerNull::get(
                     llvm::cast<llvm::PointerType>(ptr_ty)));
@@ -3550,7 +3554,7 @@ void implementation_generator::fill_secondary_vtables(klass& klass) {
                 continue;
             }
 
-            llvm::Function* real_llvm_func = _context->lookup_llvm_function(ti.real_func);
+            llvm::Function* real_llvm_func = _context->lookup_body_llvm_function(ti.real_func);
             if (!real_llvm_func) {
                 sec_init.push_back(llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptr_ty)));
                 continue;
@@ -3744,29 +3748,32 @@ void implementation_generator::fill_imported_base_vtables(klass& klass) {
                     // Names do not distinguish overloaded methods. The imported
                     // model retains slot identity and the inherited override chain.
                     llvm::Function* override_func = nullptr;
+                    // A deleted override owns no body and must not inherit the base's.
+                    bool deleted_override = false;
                     std::shared_ptr<aggregate> implementation_owner;
                     for (auto& entry : vt->entries) {
                         if (!entry.func || !base_entry) continue;
                         if (overrides(entry.func, base_entry->func)
                             || overrides(entry.func, base_entry->introducing_func)) {
-                            override_func = _context->lookup_llvm_function(entry.func);
+                            override_func = _context->lookup_body_llvm_function(entry.func);
+                            deleted_override = entry.func->is_deleted();
                             implementation_owner = implementation_receiver_owner(*entry.func);
                             break;
                         }
                     }
-                    if (!override_func && base_entry && base_entry->func
+                    if (!override_func && !deleted_override && base_entry && base_entry->func
                         && base_entry->func->is_abstract_func()) {
                         for (auto& entry : vt->entries) {
                             if (entry.func && !entry.func->is_abstract_func()
                                 && have_same_virtual_signature(*entry.func, *base_entry->func)) {
-                                override_func = _context->lookup_llvm_function(entry.func);
+                                override_func = _context->lookup_body_llvm_function(entry.func);
                                 implementation_owner = implementation_receiver_owner(*entry.func);
                                 break;
                             }
                         }
                     }
-                    if (!override_func && base_entry && base_entry->func) {
-                        override_func = _context->lookup_llvm_function(base_entry->func);
+                    if (!override_func && !deleted_override && base_entry && base_entry->func) {
+                        override_func = _context->lookup_body_llvm_function(base_entry->func);
                         implementation_owner = implementation_receiver_owner(*base_entry->func);
                     }
 

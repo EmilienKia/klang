@@ -434,6 +434,13 @@ public:
         return it != _functions.end() ? it->second : nullptr;
     }
 
+    /**
+     * The LLVM Function holding the body of this model function. Deleted and abstract
+     * declarations own no body: a symbol-name fallback would borrow the body of a same-owner
+     * twin sharing their mangled name, so only their own registration is accepted.
+     */
+    llvm::Function* lookup_body_llvm_function(const std::shared_ptr<function>& func) const;
+
 protected:
 
     std::shared_ptr<unresolved_type> create_unresolved(const name& type_id);

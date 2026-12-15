@@ -1969,6 +1969,11 @@ llvm::Function* context::lookup_llvm_function(const std::shared_ptr<function>& f
     return nullptr;
 }
 
+llvm::Function* context::lookup_body_llvm_function(const std::shared_ptr<function>& func) const {
+    if (func && (func->is_deleted() || func->is_abstract_func())) return registered_llvm_function(func);
+    return lookup_llvm_function(func);
+}
+
 
 std::shared_ptr<type> context::resolve_type(const std::shared_ptr<type>& t) {
     if (!t) return nullptr;
