@@ -108,6 +108,10 @@ void *k_invocation_frame_result_address(KInvocationFrame *frame);
 int32_t k_invocation_frame_begin_disposal(KInvocationFrame *frame);
 void k_invocation_frame_release(KInvocationFrame *frame);
 
+/* Cold virtual-owner unwind lookup. saved_vtable was captured before D1 changed
+ * the object's dispatch state; no invocation frame or allocation is involved. */
+void *__k_owner_complete_root(const void *object, const void *saved_vtable);
+
 /* Private test diagnostics. Published plans are never reset or freed. */
 uint64_t k_invocation_plan_count(void);
 uint64_t k_invocation_live_frames(void);
