@@ -343,6 +343,36 @@ TEST_CASE("Redirect inherited receivers use provider subobjects without redirect
     CHECK(test() == 148);
 }
 
+TEST_CASE("Redirect boolean conversions use provider subobjects in if conditions",
+          "[redirect][semantic-signature][receiver][if-local-var][redirect-if-condition][regression]") {
+    const bool optimize = GENERATE(false, true);
+    auto jit = gen_jit(R"SRC(
+        module redirect_if_condition_receiver;
+        struct Prefix { padding : long = 91; }
+        struct Base {
+            value : int = 0;
+            const enabled() : bool { return value != 0; }
+        }
+        struct Derived : public Prefix, public Base {
+            const operator() : bool -> Base::enabled;
+        }
+        make(value : int) : Derived {
+            result : Derived;
+            result.value = value;
+            return result;
+        }
+        test() : int {
+            if (zero : Derived = make(0)) { return -1; }
+            if (set : Derived = make(5)) { return 42; }
+            return -2;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test);
+    CHECK(test() == 42);
+}
+
 TEST_CASE("Redirect unbound references cannot conceal a receiver adjustment",
           "[redirect][semantic-signature][receiver][error][regression]") {
     REQUIRE_THROWS(gen_jit_throws(R"SRC(
