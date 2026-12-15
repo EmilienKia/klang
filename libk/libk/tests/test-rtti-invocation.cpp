@@ -2398,6 +2398,204 @@ constexpr std::string_view source = R"K(
         report : rtti::InvocationValidation = function.validateArgs(empty);
         return (int) report.getDetail();
     }
+    switchLoopRoute(limit : int) : int {
+        ++calls;
+        sum : int = 0; i : int = 0;
+        while (i < limit) {
+            switch (i % 3) {
+                case 0: sum = sum + 1; break;
+                case 1: ++i; continue;
+                default: if (i > 6) return sum * 100;
+            }
+            ++i;
+        }
+        return sum;
+    }
+    class Router {
+        public bias : int = 1000;
+        public Router() {}
+        public route(selector : int) : int {
+            ++calls;
+            switch (selector) {
+                case 1: return bias + 1;
+                case 2: {
+                    i : int = 0;
+                    while (i < 3) {
+                        switch (i) { case 1: return bias + 20 + i; default: break; }
+                        ++i;
+                    }
+                    return bias;
+                }
+                default: break;
+            }
+            return -bias;
+        }
+    }
+    template<typename T>
+    switchTemplateRoute(seed : T, limit : int) : T {
+        ++calls;
+        sum : T = seed; i : int = 0;
+        while (i < limit) {
+            switch (i % 2) {
+                case 0: sum = sum + seed; break;
+                default: if (i > 3) return sum;
+            }
+            ++i;
+        }
+        return sum;
+    }
+    template<typename T>
+    class Accumulator {
+        public base : T = 7;
+        public Accumulator() {}
+        public fold(limit : int) : T {
+            ++calls;
+            total : T = base; i : int = 0;
+            while (i < limit) {
+                switch (i) {
+                    case 1: ++i; continue;
+                    case 2: return total + base;
+                    default: total = total + base;
+                }
+                ++i;
+            }
+            return total;
+        }
+    }
+    testSwitchBodies() : int {
+        limit5 : int = 5; limit10 : int = 10; limit0 : int = 0;
+        args5 : Argument[1]{Argument::capture(limit5)};
+        args10 : Argument[1]{Argument::capture(limit10)};
+        args0 : Argument[1]{Argument::capture(limit0)};
+        function : const Function& = find("switchLoopRoute");
+        before : int = calls;
+        if (switchLoopRoute(5) != 2 || function.invokeAs<int>(args5) != 2) return 1;
+        if (switchLoopRoute(10) != 300 || function.invokeAs<int>(args10) != 300) return 2;
+        if (switchLoopRoute(0) != 0 || function.invokeAs<int>(args0) != 0) return 3;
+        if (calls != before + 6) return 4;
+        router : Router;
+        receiver : Argument = Argument::capture(router);
+        method : const Function& = lookup(router.getClass().getFunctions(), "route");
+        one : int = 1; two : int = 2; three : int = 3;
+        args1 : Argument[1]{Argument::capture(one)};
+        args2 : Argument[1]{Argument::capture(two)};
+        args3 : Argument[1]{Argument::capture(three)};
+        if (router.route(1) != 1001 || method.invokeOnAs<int>(receiver, args1) != 1001) return 5;
+        if (router.route(2) != 1021 || method.invokeOnAs<int>(receiver, args2) != 1021) return 6;
+        if (router.route(3) != -1000 || method.invokeOnAs<int>(receiver, args3) != -1000) return 7;
+        if (calls != before + 12 || k_invocation_live_frames() != 0uL) return 8;
+        return 0;
+    }
+    testSwitchTemplates() : int {
+        before : int = calls;
+        // Concrete function template instances are not part of Unit.getFunctions(): only
+        // the dependent recipe is. The free instance is therefore checked directly, and the
+        // reflective path goes through the instantiated class, whose method descriptors exist.
+        if (switchTemplateRoute<int>(10, 6) != 40) return 1;
+        if (switchTemplateRoute<int>(10, 3) != 30) return 2;
+        accumulator : Accumulator<int>;
+        receiver : Argument = Argument::capture(accumulator);
+        method : const Function& = lookup(accumulator.getClass().getFunctions(), "fold");
+        four : int = 4; one : int = 1;
+        foldFour : Argument[1]{Argument::capture(four)};
+        foldOne : Argument[1]{Argument::capture(one)};
+        if (accumulator.fold(4) != 21 || method.invokeOnAs<int>(receiver, foldFour) != 21) return 3;
+        if (accumulator.fold(1) != 14 || method.invokeOnAs<int>(receiver, foldOne) != 14) return 4;
+        if (calls != before + 6 || k_invocation_live_frames() != 0uL) return 5;
+        return 0;
+    }
+    switchOwnedReturn(function : const Function&, args : const Argument[]&) : int {
+        switch (function.invokeAs<Tracked!>(args)) {
+            case Tracked*: if (drops != 0) return -1; return 5;
+            default: return 6;
+        }
+        return 7;
+    }
+    switchOwnedReturnOrdinary(value : int) : int {
+        switch (ownedTrackedResult(value)) {
+            case Tracked*: if (drops != 0) return -1; return 5;
+            default: return 6;
+        }
+        return 7;
+    }
+    switchOwnedThrow(function : const Function&, args : const Argument[]&) : int {
+        switch (function.invokeAs<Tracked!>(args)) {
+            case Tracked*: if (drops != 0) return -1; throw ProbeError(41);
+            default: return 6;
+        }
+        return 7;
+    }
+    switchOwnedThrowOrdinary(value : int) : int {
+        switch (ownedTrackedResult(value)) {
+            case Tracked*: if (drops != 0) return -1; throw ProbeError(41);
+            default: return 6;
+        }
+        return 7;
+    }
+    switchOwnedLoop(function : const Function&, args : const Argument[]&) : int {
+        i : int = 0; seen : int = 0;
+        while (i < 3) {
+            switch (function.invokeAs<Tracked!>(args)) {
+                case Tracked*: if (drops != i) return -1 - i; ++seen; ++i; continue;
+                default: return 90;
+            }
+        }
+        return seen;
+    }
+    switchOwnedLoopOrdinary(value : int) : int {
+        i : int = 0; seen : int = 0;
+        while (i < 3) {
+            switch (ownedTrackedResult(value)) {
+                case Tracked*: if (drops != i) return -1 - i; ++seen; ++i; continue;
+                default: return 90;
+            }
+        }
+        return seen;
+    }
+    switchOwnedHeader(function : const Function&, args : const Argument[]&) : int {
+        switch (held : Tracked! = function.invokeAs<Tracked!>(args); held.id) {
+            case 81: if (drops != 0) return -1; break;
+            default: return 6;
+        }
+        if (drops != 1 || lastDropped != 81) return -2;
+        return 5;
+    }
+    switchOwnedHeaderOrdinary(value : int) : int {
+        switch (held : Tracked! = ownedTrackedResult(value); held.id) {
+            case 81: if (drops != 0) return -1; break;
+            default: return 6;
+        }
+        if (drops != 1 || lastDropped != 81) return -2;
+        return 5;
+    }
+    testOwnedSwitchSelectors() : int {
+        value : int = 81; args : Argument[1]{Argument::capture(value)};
+        function : const Function& = find("ownedTrackedResult");
+        drops = 0; lastDropped = 0;
+        if (switchOwnedReturnOrdinary(81) != 5 || drops != 1 || lastDropped != 81) return 1;
+        drops = 0; lastDropped = 0;
+        if (switchOwnedReturn(function, args) != 5 || drops != 1 || lastDropped != 81) return 2;
+        drops = 0; lastDropped = 0;
+        try { switchOwnedThrowOrdinary(81); return 3; }
+        catch (error : ProbeError&) { if (error.getCode() != 41) return 4; }
+        if (drops != 1 || lastDropped != 81) return 5;
+        drops = 0; lastDropped = 0;
+        try { switchOwnedThrow(function, args); return 6; }
+        catch (error : ProbeError&) { if (error.getCode() != 41) return 7; }
+        if (drops != 1 || lastDropped != 81) return 8;
+        drops = 0;
+        if (switchOwnedLoopOrdinary(81) != 3 || drops != 3) return 9;
+        drops = 0;
+        if (switchOwnedLoop(function, args) != 3 || drops != 3) return 10;
+        drops = 0; lastDropped = 0;
+        if (switchOwnedHeaderOrdinary(81) != 5) return 11;
+        if (drops != 1 || lastDropped != 81) return 12;
+        drops = 0; lastDropped = 0;
+        if (switchOwnedHeader(function, args) != 5) return 13;
+        if (drops != 1 || lastDropped != 81) return 14;
+        if (k_invocation_live_frames() != 0uL) return 15;
+        return 0;
+    }
 )K";
 
 llvm::Constant* record(llvm::Constant* pointer);
@@ -2703,6 +2901,18 @@ TEST_CASE("K invocation: owned results support discard observation and explicit 
 TEST_CASE("K invocation: deleting an owner result destroys it exactly once",
           "[rtti-invocation][owned-result][delete-prvalue]") {
     CHECK(fixture().run("testOwnedDeleteResults") == 0);
+}
+TEST_CASE("K invocation: switch and loop bodies match ordinary dispatch",
+          "[rtti-invocation][switch]") {
+    CHECK(fixture().run("testSwitchBodies") == 0);
+}
+TEST_CASE("K invocation: template instances with switch and loop bodies match ordinary dispatch",
+          "[rtti-invocation][switch][template]") {
+    CHECK(fixture().run("testSwitchTemplates") == 0);
+}
+TEST_CASE("K invocation: owner results held by switch selectors are destroyed exactly once",
+          "[rtti-invocation][owned-result][switch]") {
+    CHECK(fixture().run("testOwnedSwitchSelectors") == 0);
 }
 TEST_CASE("K invocation: owner result lifecycle preserves target and destructor exceptions",
           "[rtti-invocation][owned-result][unwind]") {
