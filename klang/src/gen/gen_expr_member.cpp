@@ -986,6 +986,8 @@ void type_reference_resolver::visit_member_of_pointer_expression(member_of_point
             }
         }
         auto field_type = field->field_type.lock();
+        if (field_type && type::is_const(pointed_type))
+            field_type = type::remove_const(field_type)->get_const();
         expr.set_type(field_type ? field_type->get_reference() : nullptr);
     } else if (struct_subtype->get_struct()
                && !collect_member_overloads(struct_subtype->get_struct(), name_str).empty()) {

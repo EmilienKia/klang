@@ -1188,3 +1188,70 @@ TEST_CASE("Const pointer-to-container field: get() returning const T& where T is
     REQUIRE(fn != nullptr);
     REQUIRE(fn() == 42);
 }
+
+TEST_CASE("Readonly reference fields forward their referent through const holders",
+          "[gen][const][reference-field][readonly-forward][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module k;
+        struct Item {
+            public value : int = 0;
+            const peek() : int { return value; }
+        }
+        struct Wrapper {
+            public target : Item&;
+            Wrapper(item : Item&) : target(item) {}
+        }
+        readOnly(item : const Item&) : int { return item.peek(); }
+        direct(box : const Wrapper&) : int { return box.target.peek(); }
+        forward(box : const Wrapper&) : int { return readOnly(box.target); }
+        test() : int {
+            item : Item;
+            item.value = 5;
+            box : Wrapper(item);
+            first : int = direct(box) * 10 + forward(box);
+            item.value = 9;
+            return first + direct(box) + forward(box);
+        }
+    )SRC", false, false);
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    CHECK(fn() == 73);
+}
+
+TEST_CASE("Member access through a pointer or link to const keeps fields readonly",
+          "[gen][const][error][readonly-forward][regression]") {
+    std::string_view source;
+    SECTION("pointer to const") {
+        source = R"SRC(
+            module k;
+            struct Pair { public first : int = 1; public second : int = 2; }
+            write(value : const Pair*) { value->first = 5; }
+        )SRC";
+    }
+    SECTION("link to const") {
+        source = R"SRC(
+            module k;
+            struct Pair { public first : int = 1; public second : int = 2; }
+            write(value : const Pair+) { value->second = 5; }
+        )SRC";
+    }
+    REQUIRE_THROWS_AS(gen_jit_throws(source, false, false), k::log::compiler_error);
+}
+
+TEST_CASE("Member access through a pointer to const reads fields",
+          "[gen][const][readonly-forward][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module k;
+        struct Pair { public first : int = 1; public second : int = 2; }
+        sum(value : const Pair*) : int { return value->first + value->second; }
+        test() : int {
+            pair : Pair;
+            return sum(&pair);
+        }
+    )SRC", false, false);
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    CHECK(fn() == 3);
+}

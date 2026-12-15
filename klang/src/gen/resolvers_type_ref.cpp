@@ -3833,8 +3833,9 @@ type_reference_resolver::compute_cast_weight(const std::shared_ptr<expression>& 
     // Step 4: Double reference: unwrap one level
     // --- Double reference: unwrap one level ---
     std::shared_ptr<k::model::type> effective_src = type_src;
-    if (type::is_double_reference(type_src)) {
-        effective_src = std::dynamic_pointer_cast<reference_type>(type_src)->get_subtype();
+    if (type::is_reference(type_src)
+        && type::is_reference(type::remove_const(type_src->get_subtype()))) {
+        effective_src = type::remove_const(type_src->get_subtype());
     }
 
     auto enum_backing_src = type::remove_const(effective_src);
@@ -5469,8 +5470,8 @@ std::shared_ptr<expression> type_reference_resolver::adapt_reference_load_value(
     if (!expr) return nullptr;
     auto type = expr->get_type();
 
-    if(!type::is_resolved(type)) {
-        // Arguments must not be null, expr must have a type and this must be resolved.
+    if (!expr || !type || (!type::is_resolved(type) && type::contains_unresolved(type))) {
+        // Match adapt_type: semantic resolution can precede LLVM layout.
         return nullptr;
     }
 
@@ -5858,13 +5859,13 @@ std::shared_ptr<expression> type_reference_resolver::adapt_type(std::shared_ptr<
         }
     }
 
-    // Double reference: collapse one level
-    if(type::is_double_reference(type_src)) {
-        auto ref_src = std::dynamic_pointer_cast<reference_type>(type_src);
-        auto deref = load_value_expression::make_shared(expr);
-        deref->set_type(ref_src->get_subtype());
-        expr = deref;
-        type_src = ref_src->get_subtype();
+    // A readonly reference field is ref<const(ref<T>)>. Loading its binding
+    // removes only binding const, never const on the referenced value.
+    if (type::is_reference(type_src)
+        && type::is_reference(type::remove_const(type_src->get_subtype()))) {
+        expr = adapt_reference_load_value(expr);
+        if (!expr) return {};
+        type_src = expr->get_type();
     }
 
     if(type::is_reference(type_src)) {
