@@ -341,7 +341,7 @@ Use this mapping to choose the smallest relevant executable first:
 | `klang-tests-gen-types-const` | const semantics (`test-gen-const.cpp`); CTest shards 0–1 |
 | `klang-tests-gen-types-null` | null semantics (`test-gen-null-semantics.cpp`) |
 | `klang-tests-gen-types-meta-designated` | annotations and designated init (`test-gen-annotation-meta.cpp`, `test-gen-designated-init.cpp`); CTest shards 0–1 |
-| `klang-tests-gen-aliases` | alias/typedef/callable-alias |
+| `klang-tests-gen-aliases` | alias/typedef/callable-alias; CTest shards 0–2 |
 | `klang-tests-gen-classes` | class basics/inheritance/upcasts |
 | `klang-tests-gen-virtuality` | virtual/interface/override/diamond |
 | `klang-tests-gen-memory-ownership` | owner/drain/indirection; CTest shards 0–2 |

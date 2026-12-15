@@ -389,9 +389,9 @@ klang_gen_test(klang-tests-gen-types-meta-designated 120 SHARD_COUNT 2
 
 # ---------------------------------------------------------------------------
 # Group 5b — Alias, typedef, redirector, callable-alias
-# Estimated wall-clock: ~40s on a low-spec VM.
+# Catch2 shards bound the signature- and import-heavy alias matrix.
 # ---------------------------------------------------------------------------
-klang_gen_test(klang-tests-gen-aliases 120
+klang_gen_test(klang-tests-gen-aliases 120 SHARD_COUNT 3
         tests/test-gen-redirector.cpp
         tests/test-gen-alias-soft.cpp
         tests/test-gen-typedef.cpp
