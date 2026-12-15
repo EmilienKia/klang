@@ -945,6 +945,49 @@ TEST_CASE("Owner as function parameter: ownership transferred", "[gen][owner][mo
 // -----------------------------------------------------------------------------
 // Chain: make → pass → consume: dtor called exactly once.
 // -----------------------------------------------------------------------------
+TEST_CASE("Owner initializers adjust nonzero base subobjects and preserve moves",
+          "[gen][owner][move][owner-base-init][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module owner_base_initialization;
+        dropped : int = 0;
+        class Primary {
+        public:
+            a : int;
+            Primary() : a(11) {}
+        }
+        class Secondary {
+        public:
+            b : int;
+            Secondary() : b(22) {}
+        }
+        class Derived : public Primary, public Secondary {
+            Derived() {}
+            ~Derived() { ++dropped; }
+        }
+        test() : int {
+            dropped = 0;
+            {
+                target : Secondary! = new Derived();
+                if (target->b != 22) return -1;
+            }
+            if (dropped != 1) return -2;
+            {
+                source : Derived! = new Derived();
+                target : Secondary! = source;
+                if (source != null || target->b != 22) return -3;
+            }
+            if (dropped != 2) return -4;
+            empty : Derived!;
+            target : Secondary! = empty;
+            return empty == null && target == null ? 1 : -5;
+        }
+    )SRC", false, false);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int (*)()>("test");
+    REQUIRE(run);
+    CHECK(run() == 1);
+}
+
 TEST_CASE("Owner chain: make → pass → consume, dtor called once", "[gen][owner][move][jit]") {
     auto jit = gen_jit_throws(R"SRC(
         module gen_owner_14;
