@@ -1843,14 +1843,7 @@ void implementation_generator::visit_function(function &function) {
     {
         std::vector<std::shared_ptr<parameter>> owner_params;
         for (const auto& param : function.parameters()) {
-            auto pt = param->get_type();
-            if (type::is_owner(pt)) {
-                owner_params.push_back(param);
-            } else if (auto ct = std::dynamic_pointer_cast<callable_type>(pt)) {
-                if (ct->is_owner()) {
-                    owner_params.push_back(param);
-                }
-            }
+            if (callee_cleans_owner_parameter(param->get_type())) owner_params.push_back(param);
         }
         if (!owner_params.empty()) {
             _owner_params_stack.push(owner_params);
