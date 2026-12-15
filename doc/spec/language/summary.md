@@ -198,6 +198,11 @@ Internal representation: `{ uint32 count; T[N] data; }`.
   binding must not discard that qualification or change a slot's referent type.
 - Subscript: `arr[i]` — runtime bounds check (unsigned comparison). Out-of-bounds throws `IndexOutOfBoundsError`.
 - Virtual member `size`: `arr.size` returns `unsigned int` (element count).
+- Nested fixed arrays (`T[M][N]`) have outer extent `N`. Struct/class leaves are
+  default-constructed in row-major order, including members and globals; defaulted
+  constructor parameters are evaluated per leaf. A throwing constructor unwinds
+  only completed leaves, in reverse order. Zero extents need no default constructor.
+  Explicit uniform constructor arguments on an outer extent are rejected.
 - Indirection arrays: `int+[]`, `int*[]`, `int?[]`, `int![]` are supported. Each element is an address slot.
 - Module `k` supplies same-element-type array comparisons: `==` checks length
   and then element equality, `!=` negates it, and `<=>` orders lexicographically

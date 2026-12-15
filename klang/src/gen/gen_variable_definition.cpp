@@ -1394,9 +1394,7 @@ void type_reference_resolver::validate_sized_array_variable(var_init_context& ct
         return;
     }
     auto array = std::dynamic_pointer_cast<sized_array_type>(ctx.var_type);
-    auto element_type = type::canonical(type::remove_const(array->get_subtype()));
-    auto element_struct = std::dynamic_pointer_cast<struct_type>(element_type);
-    if (!element_struct || !element_struct->get_struct() || array->get_size() == 0) return;
+    if (!array->get_aggregate_leaf() || array->get_size() == 0) return;
 
     // Default construction must go through overload resolution, just like T()[N].
     // Zero-filled class storage is not a live object (in particular, it has no vptr).

@@ -163,9 +163,7 @@ void type_reference_resolver::visit_constructor_invocation_expression(constructo
             }
         }
     } else if (auto array = std::dynamic_pointer_cast<sized_array_type>(var_type)) {
-        auto element_struct = std::dynamic_pointer_cast<struct_type>(
-            type::canonical(type::remove_const(array->get_subtype())));
-        if (expr.empty() && array->get_size() != 0 && element_struct && element_struct->get_struct()) {
+        if (expr.empty() && array->get_size() != 0 && array->get_aggregate_leaf()) {
             auto default_init = array_init_expression::make_uniform_shared(var_def, {}, array->get_size());
             // Preserve the constructor's lexical context until the caller attaches the replacement.
             default_init->set_parent_expression(expr.shared_as<expression>());

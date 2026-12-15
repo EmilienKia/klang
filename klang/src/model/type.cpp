@@ -989,23 +989,37 @@ llvm::Constant* sized_array_type::generate_default_value_initializer() const {
     return llvm::ConstantStruct::get(st, {size_val, data});
 }
 
+namespace {
+
+std::shared_ptr<type> bare_array_element(const sized_array_type& array) {
+    return type::canonical(type::remove_const(type::canonical(array.get_subtype())));
+}
+
+} // namespace
+
 std::shared_ptr<sized_array_type> sized_array_type::get_default_nested_array() const {
-    auto bare_element = [](const sized_array_type& array) {
-        return type::canonical(type::remove_const(type::canonical(array.get_subtype())));
-    };
-    auto inner = std::dynamic_pointer_cast<sized_array_type>(bare_element(*this));
-    if (!inner) return nullptr;
-    for (auto leaf = inner; leaf;) {
-        auto element = bare_element(*leaf);
-        if (auto next = std::dynamic_pointer_cast<sized_array_type>(element)) {
-            leaf = next;
-            continue;
-        }
-        auto aggregate = std::dynamic_pointer_cast<struct_type>(element);
-        if (aggregate && aggregate->get_struct()) return nullptr;
-        break;
-    }
+    auto inner = std::dynamic_pointer_cast<sized_array_type>(bare_array_element(*this));
+    if (!inner || get_aggregate_leaf()) return nullptr;
     return inner;
+}
+
+std::shared_ptr<struct_type> sized_array_type::get_aggregate_leaf() const {
+    auto element = bare_array_element(*this);
+    while (auto next = std::dynamic_pointer_cast<sized_array_type>(element)) {
+        element = bare_array_element(*next);
+    }
+    auto aggregate = std::dynamic_pointer_cast<struct_type>(element);
+    return aggregate && aggregate->get_struct() ? aggregate : nullptr;
+}
+
+bool sized_array_type::has_zero_extent() const {
+    if (size == 0) return true;
+    auto element = bare_array_element(*this);
+    while (auto next = std::dynamic_pointer_cast<sized_array_type>(element)) {
+        if (next->size == 0) return true;
+        element = bare_array_element(*next);
+    }
+    return false;
 }
 
 std::string sized_array_type::to_string() const {

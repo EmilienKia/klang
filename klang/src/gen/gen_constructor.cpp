@@ -798,9 +798,8 @@ void implementation_generator::visit_global_destructor_function(global_destructo
                     if (st_type->get_struct() && st_type->get_struct()->get_destructor()) { has_work = true; break; }
                 } else if (auto array = std::dynamic_pointer_cast<sized_array_type>(
                                type::canonical((*gv)->get_type()))) {
-                    auto element = std::dynamic_pointer_cast<struct_type>(
-                        type::canonical(type::remove_const(array->get_subtype())));
-                    if (element && element->get_struct() && element->get_struct()->get_destructor()) {
+                    auto leaf = array->get_aggregate_leaf();
+                    if (leaf && leaf->get_struct()->get_destructor()) {
                         has_work = true;
                         break;
                     }

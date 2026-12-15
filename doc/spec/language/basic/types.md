@@ -737,6 +737,20 @@ g   : double[100];      // global array of 100 doubles, zero-initialised
   Class elements are fully constructed before subsequent assignment or virtual dispatch.
   If an element constructor throws, only the successfully constructed prefix is destroyed,
   in reverse index order; an array whose declaration has not been reached is not destroyed.
+- Fixed arrays of fixed arrays are default-initialised recursively, including
+  struct/class members and globals. The last bracket is the outermost extent:
+  `grid : Tracked[3][2]` contains two rows of three elements, so `grid.size == 2`
+  and `grid[r].size == 3`. Struct/class leaves run their accessible default
+  constructor in row-major index order, including through synthesized container
+  constructors. Defaulted constructor parameters are evaluated for each leaf.
+  If a leaf constructor throws, fully constructed leaves are destroyed in
+  reverse order: the completed prefix of the current row, then earlier rows.
+  The throwing leaf and unreached leaves are not destroyed. Each array's count
+  describes its immediate elements, not the total number of leaves.
+  A zero extent constructs no leaves and requires no default constructor.
+  Otherwise a missing or inaccessible default constructor, or an abstract leaf
+  class, is a compile error. Explicit uniform constructor arguments on an outer
+  extent, such as `Tracked[2](5)[3]`, are not supported and are rejected.
 - Explicit initialisation with a brace initializer list is supported:
   ```k
   arr : int[3] {1, 2, 3};           // each element explicitly initialised
