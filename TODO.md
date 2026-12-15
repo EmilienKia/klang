@@ -1633,6 +1633,40 @@
   F1 union-member repair and does not affect its one-member Expected/Holder
   fixtures. No execution or unrelated ordering change was made here.
 
+- [ ] **Constructor member initializers run in name order, not declaration order.**
+  `gen_constructor.cpp::symbol_resolver::visit_constructor()` and fallback
+  initializer injection iterate `st->variables()`, the same name-sorted map.
+  Reproducer: declare `z : int` before `a : int`, initialize them with
+  `z(mark(1)), a(mark(2))`, and let `mark()` append its argument to a global
+  decimal trace. Declaration order requires `12`; the compiled oracle returns
+  `21`, confirming that `a` runs first. This finding is separate
+  from RTTI owner-result lifetime: a throwing field named `failure` ran before
+  `id`, so no owner result had been produced. The lifetime fixture now uses
+  `id` and `later`, agreeing in declaration and name order without changing
+  compiler behavior. An ordering repair must use declaration-order members.
+
+- [ ] **Designated constructor-form initialization ignores pointer-like members.**
+  Source-backed finding, not yet executed: the resolver in
+  `gen_expr_memory.cpp::visit_designated_struct_init_expression()` accepts
+  indirection members, but the code generator's `m.is_call_form` fallback
+  handles only primitive members. For example, `struct Holder { public p : int*; }`
+  with `x : int = 1; h : Holder { .p(&x) };` leaves `h.p` null and never
+  evaluates the argument. Assignment form `.p = &x` uses a different path.
+  An isolated repair needs ordinary pointer, link/view and owner-member cases,
+  including source-slot transfer and non-null checks; it must not merely
+  widen a predicate and introduce incorrect resource copies. This does not
+  leak a new RTTI result because the ignored expression is never evaluated.
+
+- [ ] **Uniform array initialization ignores pointer-like elements.**
+  Source-backed finding, not yet executed: the uniform branches of
+  `gen_expr_memory.cpp::visit_array_init_expression()` and array `new` handle
+  struct constructors and primitive values but omit pointer, link/view and
+  owner element types. A uniform declaration `values : T(args)[N]` with such
+  an element type leaves the elements empty and never evaluates `args`.
+  Reproduce with a pointer-producing argument that increments a counter, then
+  check the counter and array entries. An isolated repair must preserve
+  per-element evaluation, owner transfer and partial-construction cleanup.
+
 - [x] **Targeted import/resolution follow-up — repaired and regression gates accepted.**
   Later enum/Writer/member-main/source-emitter/private-prelude regressions
   passed; all six function/import-template shards passed within the unchanged
