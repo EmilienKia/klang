@@ -1674,7 +1674,7 @@ void implementation_generator::visit_simple_assignation_expression(simple_assign
                 auto* invalid = llvm::BasicBlock::Create(**_context, "union_assign_invalid", fn);
                 _builder->CreateCondBr(in_range, valid, invalid);
                 _builder->SetInsertPoint(invalid);
-                _builder->CreateCall(llvm::Intrinsic::getDeclaration(&get_module(), llvm::Intrinsic::trap));
+                _builder->CreateIntrinsic(llvm::Intrinsic::trap, llvm::ArrayRef<llvm::Type*>{}, {});
                 _builder->CreateUnreachable();
                 _builder->SetInsertPoint(valid);
             }
