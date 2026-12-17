@@ -340,11 +340,11 @@ Use this mapping to choose the smallest relevant executable first:
 | `klang-tests-gen-resolution` | symbol resolution, visibility, multi-source; CTest shards 0–1 |
 | `klang-tests-gen-extern-intrinsics` | extern C, compiler intrinsics, varargs; CTest shards 0–1 |
 | `klang-tests-gen-functions` | callables/lambda/func-ref; CTest shards 0-4 |
-| `klang-tests-gen-control` | statements/control-flow/init-order/static ctor-dtor |
+| `klang-tests-gen-control` | statements/control-flow/init-order/static ctor-dtor; CTest shards 0-5 |
 | `klang-tests-gen-exceptions` | throw/catch/contracts/rethrow/unwinding; CTest shards 0-5 |
 | `klang-tests-gen-ternary` | ternary expression behavior matrix |
 | `klang-tests-gen-arithmetic-int8-16` | 8/16-bit integer arithmetic (byte..uint16); CTest shards 0–2 |
-| `klang-tests-gen-arithmetic-int32-64` | 32/64-bit integer arithmetic (int32..uint64) |
+| `klang-tests-gen-arithmetic-int32-64` | 32/64-bit integer arithmetic (int32..uint64); CTest shards 0–3 |
 | `klang-tests-gen-arithmetic-float` | float/double/bool/incr-decr arithmetic; CTest shards 0–1 |
 | `klang-tests-gen-operators` | operator overload/comparison/spaceship/assign |
 | `klang-tests-gen-casts` | scalar casts and indirection casts; CTest shards 0–1 |
@@ -391,8 +391,12 @@ Grouping policy:
 - `SHARD_COUNT 5` gives the metadata-heavy virtuality suite five serial entries,
   `<target>-shard-0` through `<target>-shard-4`, preserving its executable,
   case selection, lexical order, RNG seed and 120-second timeout.
-- `SHARD_COUNT 6` gives the exception suite six serial entries,
-  `<target>-shard-0` through `<target>-shard-5`, without changing its executable,
+- `SHARD_COUNT 4` gives the 32/64-bit integer arithmetic suite four serial entries,
+  `<target>-shard-0` through `<target>-shard-3`, so that its four large
+  per-type arithmetic cases fall into two separate entries, without changing its
+  executable, sources, case selection, lexical order, RNG seed or 120-second timeout.
+- `SHARD_COUNT 6` gives the exception and control-flow suites six serial entries,
+  `<target>-shard-0` through `<target>-shard-5`, without changing their executables,
   sources, case selection, lexical order, RNG seed or 120-second timeout.
 - `SHARD_COUNT 15` gives the import-template suite fifteen serial entries,
   `<target>-shard-0` through `<target>-shard-14`, without changing its executable,

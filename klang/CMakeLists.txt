@@ -293,7 +293,7 @@ klang_gen_test(klang-tests-gen-functions 120 SHARD_COUNT 5
 # Group 3e — Codegen: statements, control flow, init order, static lifecycle
 # Catch2 shards keep this broad suite below the 120-second CTest budget.
 # ---------------------------------------------------------------------------
-klang_gen_test(klang-tests-gen-control 120 SHARD_COUNT 3
+klang_gen_test(klang-tests-gen-control 120 SHARD_COUNT 6
         tests/test-gen-statements.cpp
         tests/test-gen-if-link-softfail.cpp
         tests/test-gen-if-local-var.cpp
@@ -334,7 +334,7 @@ klang_gen_test(klang-tests-gen-arithmetic-int8-16 120 SHARD_COUNT 3
 # Group 4b — Arithmetic operators: 32/64-bit integers (int, uint, long, ulong)
 # Catch2 shards keep this suite below the 120-second CTest budget.
 # ---------------------------------------------------------------------------
-klang_gen_test(klang-tests-gen-arithmetic-int32-64 120 SHARD_COUNT 2
+klang_gen_test(klang-tests-gen-arithmetic-int32-64 120 SHARD_COUNT 4
         tests/test-gen-arithmetic-int32-64.cpp
 )
 
