@@ -1793,30 +1793,54 @@ void implementation_generator::visit_throw_statement(throw_statement& stmt) {
     llvm::Type* llvm_exc_type = _context->get_llvm_type(obj_type);
     uint64_t exc_size = mod.getDataLayout().getTypeAllocSize(llvm_exc_type);
 
-    // 1. __cxa_allocate_exception(size_t) -> void*
-    auto cxa_alloc = mod.getOrInsertFunction("__cxa_allocate_exception",
-        llvm::FunctionType::get(ptr_ty, {i64_ty}, false));
-    llvm::Value* exc_mem = _builder->CreateCall(cxa_alloc,
-        {llvm::ConstantInt::get(i64_ty, exc_size)}, "exc_mem");
-
-    // 2. Copy the exception value into the allocated memory
-    if (llvm_exc_type->isAggregateType()) {
-        // For struct types, use memcpy
-        // If throw_val is a pointer/alloca, load from it; if it's a value, store then copy
-        if (throw_val->getType()->isPointerTy()) {
-            // Source is a pointer — memcpy from it
-            _builder->CreateMemCpy(exc_mem, llvm::MaybeAlign(1),
-                                   throw_val, llvm::MaybeAlign(1), exc_size);
-        } else {
-            // Have an aggregate value — store to temporary, then memcpy
-            auto* tmp = _builder->CreateAlloca(llvm_exc_type, nullptr, "exc_tmp");
-            _builder->CreateStore(throw_val, tmp);
-            _builder->CreateMemCpy(exc_mem, llvm::MaybeAlign(1),
-                                   tmp, llvm::MaybeAlign(1), exc_size);
+    // A throw never reaches the full-expression boundary, so the operand temporaries must be
+    // destroyed here, before the exception is allocated and published (an operand destructor
+    // may throw: nothing is then leaked and the active exception state is untouched). The
+    // thrown prvalue's own temporary is detached and kept protected until it is moved into
+    // the exception object: if an operand destructor throws, the unwinding destroys it.
+    std::optional<expression_temporary_cleanup> thrown_source;
+    for (auto it = _expression_temporaries.rbegin(); it != _expression_temporaries.rend(); ++it) {
+        if (it->alloca == throw_val) {
+            thrown_source = *it;
+            _expression_temporaries.erase(std::next(it).base());
+            break;
         }
-    } else {
-        // For primitive types, store directly
-        _builder->CreateStore(throw_val, exc_mem);
+    }
+
+    llvm::Value* exc_mem = nullptr;
+    {
+        call_argument_cleanup_scope source_guard(*this, thrown_source.has_value());
+        llvm::AllocaInst* source_live = thrown_source ? source_guard.track_temporary(*thrown_source) : nullptr;
+        emit_expression_temporaries_cleanup(get_statement_debug_lexeme(stmt));
+
+        // 1. __cxa_allocate_exception(size_t) -> void*
+        auto cxa_alloc = mod.getOrInsertFunction("__cxa_allocate_exception",
+            llvm::FunctionType::get(ptr_ty, {i64_ty}, false));
+        exc_mem = _builder->CreateCall(cxa_alloc,
+            {llvm::ConstantInt::get(i64_ty, exc_size)}, "exc_mem");
+
+        // 2. Copy the exception value into the allocated memory
+        if (llvm_exc_type->isAggregateType()) {
+            // For struct types, use memcpy
+            // If throw_val is a pointer/alloca, load from it; if it's a value, store then copy
+            if (throw_val->getType()->isPointerTy()) {
+                // Source is a pointer — memcpy from it
+                _builder->CreateMemCpy(exc_mem, llvm::MaybeAlign(1),
+                                       throw_val, llvm::MaybeAlign(1), exc_size);
+            } else {
+                // Have an aggregate value — store to temporary, then memcpy
+                auto* tmp = _builder->CreateAlloca(llvm_exc_type, nullptr, "exc_tmp");
+                _builder->CreateStore(throw_val, tmp);
+                _builder->CreateMemCpy(exc_mem, llvm::MaybeAlign(1),
+                                       tmp, llvm::MaybeAlign(1), exc_size);
+            }
+        } else {
+            // For primitive types, store directly
+            _builder->CreateStore(throw_val, exc_mem);
+        }
+
+        // The exception object took over the thrown prvalue: its temporary must not be destroyed.
+        if (source_live) _builder->CreateStore(_builder->getFalse(), source_live);
     }
 
     // 3. Build or retrieve the typeinfo global for this exception type.

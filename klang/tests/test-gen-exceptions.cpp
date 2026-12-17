@@ -5282,6 +5282,120 @@ TEST_CASE("exceptions: a landing pad reached before an owner declaration must no
     REQUIRE(res.exit_code == 7);
 }
 
+TEST_CASE("exceptions: a conditional throw's temporaries are not destroyed on the other path",
+          "[gen][exceptions][temporaries][destructor][regression]") {
+    // Regression: the thrown prvalue and the temporaries of its operand were registered as
+    // expression temporaries, but a throw never reaches the full-expression boundary. They stayed
+    // pending and were destroyed at the next statement boundary, i.e. on the path where the throw
+    // did not execute and the temporaries were never constructed (uninitialised stack slots).
+    auto res = build_and_exec(R"(
+        module gen_exceptions_conditional_throw_temporaries;
+
+        errDrops : int = 0;
+        markerDrops : int = 0;
+
+        struct Marker {
+            _id : int;
+            Marker(id : int) : _id(id) {}
+            ~Marker() { ++markerDrops; }
+            const id() : int { return _id; }
+        }
+
+        class Err : public Exception {
+        public:
+            Err(m : const Marker&) : Exception(m.id()) {}
+            ~Err() { ++errDrops; }
+        }
+
+        check(fail : bool) : int throws(Exception) {
+            if (fail) {
+                throw Err(Marker(7));
+            }
+            after : int = 1;
+            return after;
+        }
+
+        main() : int {
+            plain : int = 0;
+            try { plain = check(false); }
+            catch (e : Exception&) { return 4; }
+            if (plain != 1) return 5;
+            // The throw was not executed: nothing was constructed, nothing may be destroyed.
+            if (markerDrops != 0) return 10;
+            if (errDrops != 0) return 11;
+
+            code : int = 0;
+            dropsInCatch : int = -1;
+            try {
+                check(true);
+            } catch (e : Exception&) {
+                code = e.getCode();
+                // The thrown object owns its value until the catch ends: it must not be destroyed yet.
+                dropsInCatch = errDrops;
+            }
+            if (code != 7) return 20;
+            if (dropsInCatch != 0) return 21;
+            // The operand temporary is destroyed exactly once, at the throw.
+            if (markerDrops != 1) return 30;
+            return 0;
+        }
+    )");
+    if (!res.out.empty()) INFO("stdout: " << res.out);
+    if (!res.err.empty()) INFO("stderr: " << res.err);
+    REQUIRE(res.exit_code == 0);
+}
+
+TEST_CASE("exceptions: a throwing operand destructor destroys the thrown value exactly once",
+          "[gen][exceptions][temporaries][destructor][regression]") {
+    // The operand temporary is destroyed before the exception object is allocated. If that
+    // destructor throws, the not-yet-thrown value must be destroyed by the unwinding (once) and
+    // the secondary exception must be the one observed.
+    auto res = build_and_exec(R"(
+        module gen_exceptions_throwing_operand_destructor;
+
+        errDrops : int = 0;
+        markerDrops : int = 0;
+
+        struct Marker {
+            _id : int;
+            Marker(id : int) : _id(id) {}
+            ~Marker() {
+                ++markerDrops;
+                if (_id == 8) throw FatalError(99);
+            }
+            const id() : int { return _id; }
+        }
+
+        class Err : public Exception {
+        public:
+            Err(m : const Marker&) : Exception(m.id()) {}
+            ~Err() { ++errDrops; }
+        }
+
+        check(id : int) : int throws(Exception) {
+            throw Err(Marker(id));
+        }
+
+        main() : int {
+            code : int = 0;
+            try {
+                check(8);
+            } catch (e : FatalError&) {
+                code = e.getCode();
+            } catch (e : Exception&) {
+                code = -1;
+            }
+            if (code != 99) return 10;
+            if (markerDrops != 1) return 20;
+            if (errDrops != 1) return 30;
+            return 0;
+        }
+    )");
+    if (!res.out.empty()) INFO("stdout: " << res.out);
+    if (!res.err.empty()) INFO("stderr: " << res.err);
+    REQUIRE(res.exit_code == 0);
+}
+
 namespace {
 
 const char* const generated_copy_leaf = R"K(
