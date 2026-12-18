@@ -140,6 +140,27 @@
 
 #### Current bugs and gaps to fix
 
+- [ ] **An owner prvalue used as a member-call receiver is never released.**
+      Cause: in the ordinary member-call receiver path of
+      `klang/src/gen/gen_expr_invocation.cpp` (~2965-2985, `owner_this_load`), the receiver
+      of `make().member()` where `make() : T!` is only loaded. An ordinary call result is
+      not registered as an owner result (only reflective `invokeAs<T!>` results are), so
+      nothing destroys it. Found while testing throw-operand cleanup: a drop counter
+      observed a count other than 1 on the feature branch, also without the throw fix.
+      By source comparison this load-only path is unchanged between the `049de6c7`
+      baseline and the feature branch; it has not been run on the baseline.
+      Expected drop count 1, observed 0 (reproduced on the current 5-line compiler). Repro (expect
+      the destructor to run once, exit 0):
+      ```
+      drops : int = 0;
+      struct Marker { _id : int; Marker(id : int) : _id(id) {} ~Marker() { ++drops; }
+                      const id() : int { return _id; } }
+      make() : Marker! { return new Marker(7); }
+      main() : int { v : int = make().id(); return v == 7 && drops == 1 ? 0 : 1; }
+      ```
+      Fix by releasing the receiver temporary at the end of the full expression (keeping the
+      reflective owner-result path) and add a regression, including a throw operand.
+
 - [ ] **Generic constraint validator leaks `if` condition variables into the enclosing scope.**
       In `klang/src/gen/resolvers_generic.cpp` (`generic_constraint_validator::validate_statement_tree`,
       the `if_else_statement` branch, ~line 455), condition variables are passed to
