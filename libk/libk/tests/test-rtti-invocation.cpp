@@ -365,6 +365,11 @@ constexpr std::string_view source = R"K(
     repeatedInput(value : const PlainRoot&) : int { ++calls; return value.value; }
     structProvider(self : PlainRoot&, value : int) : int -> PlainRoot::compute;
     class ProbeError : public FatalError { public ProbeError(code : int) : FatalError(code) {} }
+    errorDrops : int = 0;
+    class ProbeOwnedError : public FatalError {
+        public ProbeOwnedError(code : int) : FatalError(code) {}
+        public ~ProbeOwnedError() { ++errorDrops; }
+    }
     struct Scope { ~Scope() { ++drops; } }
     throwing(value : int) : int { ++calls; guard : Scope; throw ProbeError(value); }
     trackedResult(value : int) : Tracked { ++calls; result : Tracked(value); return result; }
@@ -1468,6 +1473,18 @@ constexpr std::string_view source = R"K(
         find("ownerResult").invokeArgs(empty);
         find("ownerResult").invokeAs<int!>(empty);
         if (k_invocation_live_frames() != 0uL) return 21;
+        return 0;
+    }
+    testOwnedThrowOperand() : int {
+        value : int = 81; args : Argument[1]{Argument::capture(value)};
+        drops = 0; errorDrops = 0;
+        code : int = 0; seen : int = -1;
+        try { throw ProbeOwnedError(find("ownedTrackedResult").invokeAs<Tracked!>(args).id); }
+        catch (error : ProbeOwnedError&) { code = error.getCode(); seen = errorDrops; }
+        if (code != 81) return 1;
+        if (seen != 0) return 2;
+        if (drops != 1) return 3;
+        if (k_invocation_live_frames() != 0uL) return 4;
         return 0;
     }
     testOwnedAliases() : int {
@@ -2889,6 +2906,7 @@ TEST_CASE("K invocation: nontrivial result disposal is prepared before entry",
 TEST_CASE("K invocation: owned results support discard observation and explicit take",
           "[rtti-invocation][owned-result]") {
     CHECK(fixture().run("testOwnedResults") == 0);
+    CHECK(fixture().run("testOwnedThrowOperand") == 0);
     CHECK(fixture().run("testOwnedAliases") == 0);
     CHECK(fixture().run("testOwnedTypedTransfers") == 0);
     CHECK(fixture().run("testOwnedExpressionBoundaries") == 0);

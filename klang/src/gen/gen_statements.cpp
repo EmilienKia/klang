@@ -1829,7 +1829,7 @@ void implementation_generator::visit_throw_statement(throw_statement& stmt) {
     {
         call_argument_cleanup_scope source_guard(*this, thrown_source.has_value());
         llvm::AllocaInst* source_live = thrown_source ? source_guard.track_temporary(*thrown_source) : nullptr;
-        emit_expression_temporaries_cleanup(get_statement_debug_lexeme(stmt));
+        emit_expression_temporaries_cleanup_now(get_statement_debug_lexeme(stmt));
 
         // 1. __cxa_allocate_exception(size_t) -> void*
         auto cxa_alloc = mod.getOrInsertFunction("__cxa_allocate_exception",
@@ -1860,6 +1860,9 @@ void implementation_generator::visit_throw_statement(throw_statement& stmt) {
         // The exception object took over the thrown prvalue: its temporary must not be destroyed.
         if (source_live) _builder->CreateStore(_builder->getFalse(), source_live);
     }
+    // The lazily opened full-expression unwind guard sits below source_guard: close it only now.
+    finish_full_expression_guard();
+    _invocation_owner_results.clear();
 
     // 3. Build or retrieve the typeinfo global for this exception type.
     //    We use a simple Itanium ABI compatible typeinfo: an external global
