@@ -1039,3 +1039,19 @@ void __k_invocation_free(void *pointer) {
 void __k_invocation_require(int32_t code) {
     if (code != K_INVOCATION_OK) abort();
 }
+
+/* The stored prefix of a sized array is trusted only up to its static extent; a corrupted
+   header is an invariant failure, never clamped, because disposal would walk foreign memory. */
+uint64_t __k_invocation_array_count(const void *header, uint32_t bits, uint64_t extent) {
+    uint64_t count = 0;
+    if (!header) abort();
+    switch (bits) {
+    case 8: { uint8_t value; memcpy(&value, header, sizeof(value)); count = value; break; }
+    case 16: { uint16_t value; memcpy(&value, header, sizeof(value)); count = value; break; }
+    case 32: { uint32_t value; memcpy(&value, header, sizeof(value)); count = value; break; }
+    case 64: { uint64_t value; memcpy(&value, header, sizeof(value)); count = value; break; }
+    default: abort();
+    }
+    if (count > extent) abort();
+    return count;
+}

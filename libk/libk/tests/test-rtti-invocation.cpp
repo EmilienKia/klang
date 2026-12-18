@@ -19,6 +19,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <pthread.h>
 #include <vector>
 
 namespace {
@@ -2198,6 +2199,180 @@ constexpr std::string_view source = R"K(
         return result;
     }
     resourceArrayResult() : Nontrivial[2] { ++calls; result : Nontrivial[2]; return result; }
+    bigResourceResult() : Nontrivial[128] { ++calls; result : Nontrivial[128]; return result; }
+    trail : int = 0;
+    failId : int = -1;
+    failHigh : int = -1;
+    failLow : int = -1;
+    struct Cell {
+        public id : int;
+        ~Cell() {
+            ++drops; trail = trail * 10 + id;
+            if (id == failId) { failId = -1; throw ProbeError(96); }
+            if (id == failHigh) { failHigh = -1; throw ProbeError(93); }
+            if (id == failLow) { failLow = -1; throw ProbeError(92); }
+        }
+    }
+    cellsResult() : Cell[3] {
+        ++calls;
+        result : Cell[3];
+        result[0].id = 1; result[1].id = 2; result[2].id = 3;
+        return result;
+    }
+    cellsThrowing(code : int) : Cell[3] { ++calls; guard : Scope; throw ProbeError(code); }
+    cellGridResult() : Cell[2][2] {
+        ++calls;
+        result : Cell[2][2];
+        result[0][0].id = 1; result[0][1].id = 2; result[1][0].id = 3; result[1][1].id = 4;
+        return result;
+    }
+    ownerGridResult() : Tracked![2][2] {
+        ++calls;
+        result : Tracked![2][2]{{new Tracked(10), new Tracked(11)}, {new Tracked(12), new Tracked(13)}};
+        return result;
+    }
+    struct Slot {
+        public box : Tracked! = null;
+        public id : int = 0;
+        Slot() {}
+        ~Slot() { ++drops; trail = trail * 10 + id; }
+    }
+    oneSlot(id : int) : Slot[1] { ++calls; result : Slot[1]; result[0].id = id; return result; }
+    emptySlotsResult() : Slot[3] {
+        ++calls;
+        result : Slot[3];
+        result[0].id = 1; result[1].id = 2; result[2].id = 3;
+        sink : Slot[3];
+        sink = #result;
+        return result;
+    }
+    slotsPartialResult() : Slot[3] {
+        ++calls;
+        result : Slot[3];
+        result[0].id = 1; result[1].id = 2; result[2].id = 3;
+        sink : Slot[3];
+        sink = #result;
+        result = oneSlot(4);
+        return result;
+    }
+    oneOwner(id : int) : Tracked![1] { ++calls; result : Tracked![1]{new Tracked(id)}; return result; }
+    ownersResult() : Tracked![2] {
+        ++calls;
+        result : Tracked![2]{new Tracked(10), new Tracked(11)};
+        return result;
+    }
+    ownersPartialResult() : Tracked![3] {
+        ++calls;
+        result : Tracked![3]{new Tracked(40), new Tracked(41), new Tracked(42)};
+        sink : Tracked![3]{new Tracked(1), new Tracked(2), new Tracked(3)};
+        sink = #result;
+        result = oneOwner(43);
+        return result;
+    }
+    primitiveOwnersResult() : int![2] { ++calls; result : int![2]{new int(5), new int(6)}; return result; }
+    classOwnersResult() : OwnMulti![2] {
+        ++calls;
+        result : OwnMulti![2]{new OwnMulti(), new OwnMulti()};
+        return result;
+    }
+    boomOwnersResult() : Boom![2] {
+        ++calls;
+        result : Boom![2]{new Boom(1), new Boom(2)};
+        return result;
+    }
+    ownersThrowing(code : int) : Tracked![2] {
+        ++calls;
+        result : Tracked![2]{new Tracked(1), new Tracked(2)};
+        throw ProbeError(code);
+    }
+    unionArrayResult() : TrivResource[2] { ++calls; result : TrivResource[2]; return result; }
+    struct Fault {
+        public id : int;
+        ~Fault() { ++drops; throw ProbeError(id); }
+    }
+    faultsResult() : Fault[64] {
+        ++calls;
+        result : Fault[64];
+        n : int = 0;
+        while (n < 64) { result[n].id = n + 1; ++n; }
+        return result;
+    }
+    hugeFaultsResult() : Fault[4096] {
+        ++calls;
+        result : Fault[4096];
+        n : int = 0;
+        while (n < 4096) { result[n].id = n + 1; ++n; }
+        return result;
+    }
+    oneFaultResult() : Fault[1] { ++calls; result : Fault[1]; result[0].id = 1; return result; }
+    hugeNontrivialResult() : Nontrivial[4096] { ++calls; result : Nontrivial[4096]; return result; }
+    class ResourceArrayObserver : public rtti::InvocationObserver {
+        public mode : int = 0;
+        public entered : bool = false;
+        public ok : bool = false;
+        public fail : bool = false;
+        public dropsDuring : int = -1;
+        public ResourceArrayObserver() {}
+        public override onVoid() { entered = true; ok = false; }
+        public override onValue(argument : const Argument&) {
+            entered = true;
+            dropsDuring = drops;
+            ok = argument.isBound() && argument.canRead() && !argument.canMutate()
+                && !argument.canTakeOwner()
+                && argument.getLogicalType()->getKind() == rtti::TypeKind::SIZED_ARRAY;
+            if (mode == 1)
+                ok = ok && argument.read<Cell[3]>().size == 3u
+                    && argument.read<Cell[3]>()[0].id == 1 && argument.read<Cell[3]>()[2].id == 3;
+            else if (mode == 2)
+                ok = ok && argument.read<Slot[3]>().size == 1u && argument.read<Slot[3]>()[0].id == 4;
+            else if (mode == 3)
+                ok = ok && argument.read<Tracked![2]>().size == 2u
+                    && argument.read<Tracked![2]>()[0].id == 10
+                    && argument.read<Tracked![2]>()[1].id == 11;
+            else if (mode == 4)
+                ok = ok && argument.read<Tracked![3]>().size == 1u
+                    && argument.read<Tracked![3]>()[0].id == 43;
+            else if (mode == 5)
+                ok = ok && argument.read<int![2]>().size == 2u
+                    && *argument.read<int![2]>()[0] == 5 && *argument.read<int![2]>()[1] == 6;
+            else if (mode == 6)
+                ok = ok && argument.read<Cell[2][2]>().size == 2u
+                    && argument.read<Cell[2][2]>()[1].size == 2u
+                    && argument.read<Cell[2][2]>()[1][1].id == 4;
+            else if (mode == 7)
+                ok = ok && argument.read<Tracked![2][2]>().size == 2u
+                    && argument.read<Tracked![2][2]>()[1][0].id == 12;
+            else if (mode == 8)
+                ok = ok && argument.read<Slot[3]>().size == 0u;
+            if (fail) throw ProbeError(99);
+        }
+    }
+    /* Allocation failures before entry; returns the refusal count or a negative diagnostic. */
+    resourceSweep(function : const Function&) : int {
+        empty : Argument[0]{};
+        refused : int = 0; n : long = 0L;
+        while (n < 40L) {
+            before : int = calls; dropped : int = drops;
+            failed : bool = false;
+            k_invocation_fail_allocation_after(n);
+            try { function.invokeArgs(empty); }
+            catch (error : rtti::InvocationError&) {
+                k_invocation_fail_allocation_after(-1L);
+                if (error.getReason() != rtti::InvocationReason::ALLOCATION_FAILED) return -1;
+                failed = true;
+            }
+            k_invocation_fail_allocation_after(-1L);
+            if (k_invocation_live_frames() != 0uL) return -2;
+            if (failed) {
+                if (calls != before || drops != dropped) return -3;
+                ++refused;
+            } else {
+                return calls == before + 1 && drops > dropped ? refused : -4;
+            }
+            ++n;
+        }
+        return -5;
+    }
     resourceUnionResult() : TrivResource { ++calls; result : TrivResource; result.n = 1; return result; }
     pointerUnionResult() : TrivPointer { ++calls; result : TrivPointer; result.n = 1; return result; }
     callableUnionResult() : TrivCallable { ++calls; result : TrivCallable; result.n = 1; return result; }
@@ -2389,11 +2564,545 @@ constexpr std::string_view source = R"K(
         if (!observer.entered || k_invocation_live_frames() != 0uL) return 27;
         return 0;
     }
+    testResourceCells() : int {
+        empty : Argument[0]{};
+        report : rtti::InvocationValidation = find("cellsResult").validateArgs(empty);
+        if (!report.isValid()) return 1000 + (int) report.getReason() * 100 + (int) report.getDetail();
+        drops = 0; trail = 0;
+        cellsResult();
+        ordinaryDrops : int = drops; ordinaryTrail : int = trail;
+        if (ordinaryDrops != 3 || ordinaryTrail != 321) return 1;
+        drops = 0; trail = 0;
+        find("cellsResult").invokeArgs(empty);
+        if (drops != ordinaryDrops || trail != ordinaryTrail) return 2;
+        drops = 0; trail = 0;
+        shapeStatement : int = 0; shapeDrops : int = 0; shapeTrail : int = 0;
+        {
+            ordinaryHeld : Cell[3];
+            ordinaryHeld = cellsResult();
+            shapeStatement = drops;
+        }
+        shapeDrops = drops; shapeTrail = trail;
+        drops = 0; trail = 0;
+        {
+            typed : Cell[3];
+            typed = find("cellsResult").invokeAs<Cell[3]>(empty);
+            if (typed.size != 3u || typed[0].id != 1 || typed[2].id != 3) return 3;
+            if (drops != shapeStatement) return 40;
+        }
+        if (drops != shapeDrops || trail != shapeTrail) return 4;
+        drops = 0; trail = 0;
+        find("cellsResult").invokeAs<Cell[3]>(empty);
+        if (drops != ordinaryDrops || trail != ordinaryTrail) return 5;
+        observer : ResourceArrayObserver; observer.mode = 1;
+        drops = 0; trail = 0;
+        find("cellsResult").invokeWithResultArgs(observer, empty);
+        if (!observer.ok || observer.dropsDuring != 0) return 6;
+        if (drops != ordinaryDrops || trail != ordinaryTrail) return 7;
+        if (k_invocation_live_frames() != 0uL) return 8;
+        return 0;
+    }
+    testResourceCellAssign() : int {
+        empty : Argument[0]{};
+        ordinaryStatement : int = 0;
+        drops = 0; trail = 0;
+        {
+            dest : Cell[3];
+            dest[0].id = 7; dest[1].id = 8; dest[2].id = 9;
+            dest = cellsResult();
+            ordinaryStatement = drops;
+            if (dest[0].id != 1 || dest[2].id != 3) return 1;
+        }
+        ordinaryDrops : int = drops; ordinaryTrail : int = trail;
+        if (ordinaryDrops < 6) return 2;
+        drops = 0; trail = 0;
+        {
+            dest : Cell[3];
+            dest[0].id = 7; dest[1].id = 8; dest[2].id = 9;
+            dest = find("cellsResult").invokeAs<Cell[3]>(empty);
+            if (drops != ordinaryStatement) return 3;
+            if (dest[0].id != 1 || dest[2].id != 3) return 4;
+        }
+        if (drops != ordinaryDrops || trail != ordinaryTrail) return 5;
+        return k_invocation_live_frames() == 0uL ? 0 : 6;
+    }
+    testResourceCellUnwind() : int {
+        empty : Argument[0]{};
+        failId = 2; drops = 0; trail = 0;
+        try { cellsResult(); return 1; }
+        catch (error : ProbeError&) { if (error.getCode() != 96) return 2; }
+        ordinaryDrops : int = drops; ordinaryTrail : int = trail;
+        if (failId != -1 || ordinaryDrops != 3 || ordinaryTrail != 321) return 3;
+        failId = 2; drops = 0; trail = 0;
+        try { find("cellsResult").invokeArgs(empty); return 4; }
+        catch (error : ProbeError&) { if (error.getCode() != 96) return 5; }
+        if (failId != -1 || drops != ordinaryDrops || trail != ordinaryTrail) return 6;
+        failId = 2; drops = 0; trail = 0;
+        try { find("cellsResult").invokeAs<Cell[3]>(empty); return 7; }
+        catch (error : ProbeError&) { if (error.getCode() != 96) return 8; }
+        if (failId != -1 || drops != ordinaryDrops || trail != ordinaryTrail) return 9;
+        observer : ResourceArrayObserver; observer.mode = 1;
+        failId = 2; drops = 0; trail = 0;
+        try { find("cellsResult").invokeWithResultArgs(observer, empty); return 10; }
+        catch (error : ProbeError&) { if (error.getCode() != 96) return 11; }
+        if (!observer.ok || failId != -1 || drops != ordinaryDrops || trail != ordinaryTrail) return 12;
+        observer.fail = true; drops = 0; trail = 0;
+        try { find("cellsResult").invokeWithResultArgs(observer, empty); return 13; }
+        catch (error : ProbeError&) { if (error.getCode() != 99) return 14; }
+        if (!observer.entered || observer.dropsDuring != 0) return 15;
+        if (drops != 3 || trail != 321) return 16;
+        code : int = 41; args : Argument[1]{Argument::capture(code)};
+        drops = 0;
+        try { cellsThrowing(code); return 17; }
+        catch (error : ProbeError&) { if (error.getCode() != 41) return 18; }
+        guardDrops : int = drops;
+        drops = 0; trail = 0;
+        try { find("cellsThrowing").invokeAs<Cell[3]>(args); return 19; }
+        catch (error : ProbeError&) { if (error.getCode() != 41) return 20; }
+        if (drops != guardDrops || trail != 0) return 21;
+        return k_invocation_live_frames() == 0uL ? 0 : 22;
+    }
+    /* Several leaf destructors throw: every leaf is still released once, in reverse order, and
+       each RTTI delivery propagates the very exception the ordinary call propagates. */
+    testResourceCellMultiThrow() : int {
+        empty : Argument[0]{};
+        failHigh = 3; failLow = 2; drops = 0; trail = 0;
+        winner : int = 0;
+        try { cellsResult(); return 1; }
+        catch (error : ProbeError&) { winner = error.getCode(); }
+        if (winner != 92) return 2;
+        if (failHigh != -1 || failLow != -1 || drops != 3 || trail != 321) return 3;
+        failHigh = 3; failLow = 2; drops = 0; trail = 0;
+        try { find("cellsResult").invokeArgs(empty); return 4; }
+        catch (error : ProbeError&) { if (error.getCode() != winner) return 5; }
+        if (failHigh != -1 || failLow != -1 || drops != 3 || trail != 321) return 6;
+        failHigh = 3; failLow = 2; drops = 0; trail = 0;
+        try { find("cellsResult").invokeAs<Cell[3]>(empty); return 7; }
+        catch (error : ProbeError&) { if (error.getCode() != winner) return 8; }
+        if (failHigh != -1 || failLow != -1 || drops != 3 || trail != 321) return 9;
+        observer : ResourceArrayObserver; observer.mode = 1;
+        failHigh = 3; failLow = 2; drops = 0; trail = 0;
+        try { find("cellsResult").invokeWithResultArgs(observer, empty); return 10; }
+        catch (error : ProbeError&) { if (error.getCode() != winner) return 11; }
+        if (!observer.ok || failHigh != -1 || failLow != -1 || drops != 3 || trail != 321) return 12;
+        failId = 1; failHigh = 3; failLow = 2; drops = 0; trail = 0;
+        ordinaryAll : int = 0;
+        try { cellsResult(); return 13; }
+        catch (error : ProbeError&) { ordinaryAll = error.getCode(); }
+        if (failId != -1 || failHigh != -1 || failLow != -1 || drops != 3 || trail != 321) return 14;
+        failId = 1; failHigh = 3; failLow = 2; drops = 0; trail = 0;
+        try { find("cellsResult").invokeAs<Cell[3]>(empty); return 15; }
+        catch (error : ProbeError&) { if (error.getCode() != ordinaryAll) return 16; }
+        if (failId != -1 || failHigh != -1 || failLow != -1 || drops != 3 || trail != 321) return 17;
+        return k_invocation_live_frames() == 0uL ? 0 : 18;
+    }
+    /* Every leaf destructor throws: all 64 leaves are released once, and the last exception
+       thrown (element 0, code 1) propagates from every delivery, as for an ordinary call. */
+    testResourceFaultStorm() : int {
+        empty : Argument[0]{};
+        drops = 0; winner : int = 0;
+        try { faultsResult(); return 1; }
+        catch (error : ProbeError&) { winner = error.getCode(); }
+        if (winner != 1 || drops != 64) return 2;
+        drops = 0;
+        try { find("faultsResult").invokeArgs(empty); return 3; }
+        catch (error : ProbeError&) { if (error.getCode() != winner) return 4; }
+        if (drops != 64) return 5;
+        drops = 0;
+        try { find("faultsResult").invokeAs<Fault[64]>(empty); return 6; }
+        catch (error : ProbeError&) { if (error.getCode() != winner) return 7; }
+        if (drops != 64) return 8;
+        observer : ResourceArrayObserver; observer.mode = 0;
+        drops = 0;
+        try { find("faultsResult").invokeWithResultArgs(observer, empty); return 9; }
+        catch (error : ProbeError&) { if (error.getCode() != winner) return 10; }
+        if (!observer.ok || drops != 64) return 11;
+        return k_invocation_live_frames() == 0uL ? 0 : 12;
+    }
+    /* One round of the throwing-extent proof for a target whose every leaf destructor throws:
+       all leaves are released, and the last exception thrown (element 0, code 1) propagates
+       from the discard and the observer deliveries. */
+    stormRound(function : const Function&, count : int) : int {
+        empty : Argument[0]{};
+        observer : ResourceArrayObserver; observer.mode = 0;
+        drops = 0;
+        try { function.invokeArgs(empty); return 1; }
+        catch (error : ProbeError&) { if (error.getCode() != 1) return 2; }
+        if (drops != count) return 3;
+        drops = 0;
+        try { function.invokeWithResultArgs(observer, empty); return 4; }
+        catch (error : ProbeError&) { if (error.getCode() != 1) return 5; }
+        if (!observer.ok || drops != count) return 6;
+        return k_invocation_live_frames() == 0uL ? 0 : 7;
+    }
+    /* Same stack footprint as the huge round with a single leaf: the growth baseline. */
+    testResourceStormBaseline() : int {
+        drops = 0;
+        try { oneFaultResult(); return 1; }
+        catch (error : ProbeError&) { if (error.getCode() != 1) return 2; }
+        if (drops != 1) return 3;
+        return stormRound(find("oneFaultResult"), 1);
+    }
+    /* 4096 throwing leaves, ordinary call first, then every delivery: run on a bounded stack, a
+       release recursing once per throwing leaf cannot complete. */
+    testResourceHugeStorm() : int {
+        drops = 0;
+        try { hugeFaultsResult(); return 1; }
+        catch (error : ProbeError&) { if (error.getCode() != 1) return 2; }
+        if (drops != 4096) return 3;
+        return stormRound(find("hugeFaultsResult"), 4096);
+    }
+    /* The disposal resources do not depend on the extent: a 4096 extent needs the allocations of
+       a 2 extent, and still releases every leaf. */
+    testResourceAllocationHuge() : int {
+        empty : Argument[0]{};
+        small : int = resourceSweep(find("resourceArrayResult"));
+        huge : int = resourceSweep(find("hugeNontrivialResult"));
+        if (small < 2 || huge != small) return 1;
+        drops = 0;
+        find("hugeNontrivialResult").invokeArgs(empty);
+        if (drops != 4096) return 2;
+        return k_invocation_live_frames() == 0uL ? 0 : 3;
+    }
+    /* A destructor-only struct is zero-sized, so every leaf shares the data address and only the
+       stored count proves that each destructor ran. The drop counter observes each call. */
+    testZeroSizedResourceLeaves() : int {
+        empty : Argument[0]{};
+        returned : const rtti::Type? = find("resourceArrayResult").getReturnType();
+        if (returned == null || returned->getKind() != rtti::TypeKind::SIZED_ARRAY
+            || returned->getElement() == null || !returned->getElement()->hasLayout()
+            || returned->getElement()->getSize() != 0uL) return 1;
+        drops = 0;
+        resourceArrayResult();
+        ordinaryDrops : int = drops;
+        if (ordinaryDrops != 2) return 2;
+        drops = 0;
+        find("resourceArrayResult").invokeArgs(empty);
+        if (drops != ordinaryDrops) return 3;
+        drops = 0;
+        {
+            ordinaryHeld : Nontrivial[2];
+            ordinaryHeld = resourceArrayResult();
+        }
+        shapeDrops : int = drops;
+        drops = 0;
+        {
+            typed : Nontrivial[2];
+            typed = find("resourceArrayResult").invokeAs<Nontrivial[2]>(empty);
+        }
+        if (drops != shapeDrops) return 4;
+        observer : ResourceArrayObserver;
+        drops = 0;
+        find("resourceArrayResult").invokeWithResultArgs(observer, empty);
+        if (!observer.ok || observer.dropsDuring != 0 || drops != ordinaryDrops) return 5;
+        return k_invocation_live_frames() == 0uL ? 0 : 6;
+    }
+    /* Ordinary reference: a pending 99 unwinds through a finally block that discards the same call-result
+       array, so its leaf destructors run under the ordinary full-expression cleanup (last throw wins).
+       The array is constructed inside the finally block, so this compares the destructor policy only; the
+       observer rounds below separately cover a result that is alive before the observer throws. */
+    ordinaryFinallyDiscard() : int {
+        code : int = 0;
+        try {
+            try { throw ProbeError(99); }
+            finally { cellsResult(); }
+        } catch (error : ProbeError&) { code = error.getCode(); }
+        return code;
+    }
+    ordinaryUnwindRound(expected : int) : int {
+        drops = 0; trail = 0;
+        ordinary : int = ordinaryFinallyDiscard();
+        if (ordinary != expected || drops != 3 || trail != 321) return 1;
+        if (failId != -1 || failHigh != -1 || failLow != -1) return 2;
+        return 0;
+    }
+    testResourceCellFaultDuringUnwind() : int {
+        empty : Argument[0]{};
+        observer : ResourceArrayObserver; observer.mode = 1; observer.fail = true;
+        code : int = 0;
+        failId = 2;
+        if (ordinaryUnwindRound(96) != 0) return 1;
+        failId = 2; drops = 0; trail = 0;
+        try { find("cellsResult").invokeWithResultArgs(observer, empty); return 2; }
+        catch (error : ProbeError&) { code = error.getCode(); }
+        if (code != 96 || !observer.entered || failId != -1 || drops != 3 || trail != 321) return 3;
+        if (k_invocation_live_frames() != 0uL) return 4;
+        failHigh = 3; failLow = 2;
+        if (ordinaryUnwindRound(92) != 0) return 5;
+        failHigh = 3; failLow = 2; drops = 0; trail = 0;
+        try { find("cellsResult").invokeWithResultArgs(observer, empty); return 6; }
+        catch (error : ProbeError&) { code = error.getCode(); }
+        if (code != 92 || failHigh != -1 || failLow != -1 || drops != 3 || trail != 321) return 7;
+        if (k_invocation_live_frames() != 0uL) return 8;
+        failId = 1; failHigh = 3; failLow = 2;
+        if (ordinaryUnwindRound(96) != 0) return 9;
+        failId = 1; failHigh = 3; failLow = 2; drops = 0; trail = 0;
+        try { find("cellsResult").invokeWithResultArgs(observer, empty); return 10; }
+        catch (error : ProbeError&) { code = error.getCode(); }
+        if (code != 96 || failId != -1 || failHigh != -1 || failLow != -1) return 11;
+        if (drops != 3 || trail != 321) return 12;
+        return k_invocation_live_frames() == 0uL ? 0 : 13;
+    }
+    testResourceSlots() : int {
+        empty : Argument[0]{};
+        report : rtti::InvocationValidation = find("slotsPartialResult").validateArgs(empty);
+        if (!report.isValid()) return 1000 + (int) report.getReason() * 100 + (int) report.getDetail();
+        drops = 0; trail = 0;
+        slotsPartialResult();
+        ordinaryDrops : int = drops; ordinaryTrail : int = trail;
+        if (trail % 10 != 4 || ordinaryDrops < 1) return 1;
+        drops = 0; trail = 0;
+        find("slotsPartialResult").invokeArgs(empty);
+        if (drops != ordinaryDrops || trail != ordinaryTrail) return 2;
+        drops = 0; trail = 0;
+        shapeStatement : int = 0; shapeDrops : int = 0; shapeTrail : int = 0;
+        shapeSize : unsigned int = 0u; shapeFirst : int = 0; shapeSecond : int = 0;
+        {
+            ordinaryHeld : Slot[3];
+            ordinaryHeld = slotsPartialResult();
+            shapeStatement = drops;
+            shapeSize = ordinaryHeld.size; shapeFirst = ordinaryHeld[0].id; shapeSecond = ordinaryHeld[1].id;
+        }
+        shapeDrops = drops; shapeTrail = trail;
+        drops = 0; trail = 0;
+        {
+            typed : Slot[3];
+            typed = find("slotsPartialResult").invokeAs<Slot[3]>(empty);
+            // A preconstructed destination keeps its full live prefix; only the stored prefix is assigned.
+            if (typed.size != shapeSize || typed[0].id != shapeFirst || typed[1].id != shapeSecond
+                || shapeSize != 3u || shapeFirst != 4) return 3;
+            if (drops != shapeStatement) return 40;
+        }
+        if (drops != shapeDrops || trail != shapeTrail) return 4;
+        observer : ResourceArrayObserver; observer.mode = 2;
+        drops = 0; trail = 0;
+        find("slotsPartialResult").invokeWithResultArgs(observer, empty);
+        if (!observer.ok || drops != ordinaryDrops || trail != ordinaryTrail) return 5;
+        // An empty live prefix: the callee drained its result into a local sink, so a discarded call
+        // releases the three replaced default slots (id 0) and then the three drained leaves (6 and 321).
+        drops = 0; trail = 0;
+        emptySlotsResult();
+        emptyDrops : int = drops; emptyTrail : int = trail;
+        if (emptyDrops != 6 || emptyTrail != 321) return 7;
+        drops = 0; trail = 0;
+        find("emptySlotsResult").invokeArgs(empty);
+        if (drops != emptyDrops || trail != emptyTrail) return 8;
+        drops = 0; trail = 0;
+        emptyStatement : int = 0; emptyShapeDrops : int = 0; emptyShapeTrail : int = 0;
+        emptyShapeSize : unsigned int = 0u;
+        {
+            ordinaryDrained : Slot[3];
+            ordinaryDrained = emptySlotsResult();
+            emptyStatement = drops;
+            emptyShapeSize = ordinaryDrained.size;
+        }
+        emptyShapeDrops = drops; emptyShapeTrail = trail;
+        drops = 0; trail = 0;
+        {
+            drained : Slot[3];
+            drained = find("emptySlotsResult").invokeAs<Slot[3]>(empty);
+            if (drained.size != emptyShapeSize || emptyShapeSize != 3u || drops != emptyStatement) return 9;
+        }
+        if (drops != emptyShapeDrops || trail != emptyShapeTrail) return 10;
+        observer.mode = 8; drops = 0; trail = 0;
+        find("emptySlotsResult").invokeWithResultArgs(observer, empty);
+        if (!observer.ok || drops != emptyDrops || trail != emptyTrail) return 11;
+        return k_invocation_live_frames() == 0uL ? 0 : 6;
+    }
+    testResourceOwners() : int {
+        empty : Argument[0]{};
+        invalid : int = resourceInvalid(find("ownersResult")) + resourceInvalid(find("ownersPartialResult"))
+            + resourceInvalid(find("primitiveOwnersResult")) + resourceInvalid(find("classOwnersResult"))
+            + resourceInvalid(find("boomOwnersResult"));
+        if (invalid != 0) return 1000 + invalid;
+        drops = 0; lastDropped = 0;
+        ownersResult();
+        if (drops != 2 || lastDropped != 10) return 1;
+        drops = 0; lastDropped = 0;
+        find("ownersResult").invokeArgs(empty);
+        if (drops != 2 || lastDropped != 10) return 2;
+        drops = 0; lastDropped = 0;
+        find("ownersResult").invokeAs<Tracked![2]>(empty);
+        if (drops != 2 || lastDropped != 10) return 3;
+        drops = 0;
+        {
+            held : Tracked![2];
+            held = find("ownersResult").invokeAs<Tracked![2]>(empty);
+            if (held.size != 2u || held[0]->id != 10 || held[1]->id != 11 || drops != 0) return 4;
+        }
+        if (drops != 2) return 5;
+        observer : ResourceArrayObserver; observer.mode = 3;
+        drops = 0; lastDropped = 0;
+        find("ownersResult").invokeWithResultArgs(observer, empty);
+        if (!observer.ok || observer.dropsDuring != 0 || drops != 2 || lastDropped != 10) return 6;
+        observer.fail = true; drops = 0;
+        try { find("ownersResult").invokeWithResultArgs(observer, empty); return 7; }
+        catch (error : ProbeError&) { if (error.getCode() != 99) return 8; }
+        if (drops != 2) return 9;
+        drops = 0; lastDropped = 0;
+        ownersPartialResult();
+        ordinaryDrops : int = drops;
+        if (lastDropped != 43 || ordinaryDrops < 1) return 10;
+        shapeSize : unsigned int = 0u; shapeFirst : int = 0;
+        {
+            ordinaryHeld : Tracked![3];
+            ordinaryHeld = ownersPartialResult();
+            shapeSize = ordinaryHeld.size; shapeFirst = ordinaryHeld[0]->id;
+        }
+        drops = 0; lastDropped = 0;
+        find("ownersPartialResult").invokeArgs(empty);
+        if (drops != ordinaryDrops || lastDropped != 43) return 11;
+        drops = 0; lastDropped = 0;
+        {
+            partial : Tracked![3];
+            partial = find("ownersPartialResult").invokeAs<Tracked![3]>(empty);
+            // A preconstructed destination keeps its full live prefix; only the stored prefix is assigned.
+            if (partial.size != shapeSize || partial[0]->id != shapeFirst
+                || shapeSize != 3u || shapeFirst != 43) return 12;
+        }
+        if (drops != ordinaryDrops || lastDropped != 43) return 13;
+        observer.fail = false; observer.mode = 4; drops = 0;
+        find("ownersPartialResult").invokeWithResultArgs(observer, empty);
+        if (!observer.ok || drops != ordinaryDrops) return 14;
+        observer.mode = 5;
+        find("primitiveOwnersResult").invokeWithResultArgs(observer, empty);
+        if (!observer.ok) return 15;
+        find("primitiveOwnersResult").invokeArgs(empty);
+        find("primitiveOwnersResult").invokeAs<int![2]>(empty);
+        drops = 0; lastDropped = 0;
+        classOwnersResult();
+        classDrops : int = drops;
+        if (classDrops != 2 || lastDropped != 900) return 16;
+        drops = 0; lastDropped = 0;
+        find("classOwnersResult").invokeArgs(empty);
+        if (drops != classDrops || lastDropped != 900) return 17;
+        drops = 0;
+        find("classOwnersResult").invokeAs<OwnMulti![2]>(empty);
+        if (drops != classDrops) return 18;
+        boomArmed = true; drops = 0;
+        try { boomOwnersResult(); return 19; }
+        catch (error : ProbeError&) { if (error.getCode() != 2) return 20; }
+        boomDrops : int = drops;
+        if (boomArmed || boomDrops != 2) return 21;
+        boomArmed = true; drops = 0;
+        try { find("boomOwnersResult").invokeArgs(empty); return 22; }
+        catch (error : ProbeError&) { if (error.getCode() != 2) return 23; }
+        if (boomArmed || drops != boomDrops) return 24;
+        boomArmed = true; drops = 0;
+        try { find("boomOwnersResult").invokeAs<Boom![2]>(empty); return 25; }
+        catch (error : ProbeError&) { if (error.getCode() != 2) return 26; }
+        if (boomArmed || drops != boomDrops) return 27;
+        code : int = 41; args : Argument[1]{Argument::capture(code)};
+        drops = 0;
+        try { ownersThrowing(code); return 28; }
+        catch (error : ProbeError&) { if (error.getCode() != 41) return 29; }
+        localDrops : int = drops;
+        drops = 0;
+        try { find("ownersThrowing").invokeAs<Tracked![2]>(args); return 30; }
+        catch (error : ProbeError&) { if (error.getCode() != 41) return 31; }
+        if (drops != localDrops) return 32;
+        return k_invocation_live_frames() == 0uL ? 0 : 33;
+    }
+    testResourceOwnerAssign() : int {
+        empty : Argument[0]{};
+        ordinaryStatement : int = 0;
+        drops = 0; lastDropped = 0;
+        {
+            held : Tracked![2]{new Tracked(1), new Tracked(2)};
+            held = ownersResult();
+            ordinaryStatement = drops;
+            if (held.size != 2u || held[0]->id != 10 || held[1]->id != 11) return 1;
+        }
+        ordinaryDrops : int = drops;
+        if (ordinaryStatement != 2 || ordinaryDrops != 4 || lastDropped != 10) return 2;
+        drops = 0; lastDropped = 0;
+        {
+            held : Tracked![2]{new Tracked(1), new Tracked(2)};
+            held = find("ownersResult").invokeAs<Tracked![2]>(empty);
+            if (drops != ordinaryStatement) return 3;
+            if (held.size != 2u || held[0]->id != 10 || held[1]->id != 11) return 4;
+        }
+        if (drops != ordinaryDrops || lastDropped != 10) return 5;
+        return k_invocation_live_frames() == 0uL ? 0 : 6;
+    }
+    testResourceNested() : int {
+        empty : Argument[0]{};
+        invalid : int = resourceInvalid(find("cellGridResult")) + resourceInvalid(find("ownerGridResult"));
+        if (invalid != 0) return 1000 + invalid;
+        drops = 0; trail = 0;
+        cellGridResult();
+        ordinaryDrops : int = drops; ordinaryTrail : int = trail;
+        if (ordinaryDrops != 4 || ordinaryTrail != 4321) return 1;
+        drops = 0; trail = 0;
+        find("cellGridResult").invokeArgs(empty);
+        if (drops != ordinaryDrops || trail != ordinaryTrail) return 2;
+        drops = 0; trail = 0;
+        shapeStatement : int = 0; shapeDrops : int = 0; shapeTrail : int = 0;
+        {
+            ordinaryHeld : Cell[2][2];
+            ordinaryHeld = cellGridResult();
+            shapeStatement = drops;
+        }
+        shapeDrops = drops; shapeTrail = trail;
+        drops = 0; trail = 0;
+        {
+            typed : Cell[2][2];
+            typed = find("cellGridResult").invokeAs<Cell[2][2]>(empty);
+            if (typed.size != 2u || typed[1].size != 2u || typed[1][1].id != 4) return 3;
+            if (drops != shapeStatement) return 40;
+        }
+        if (drops != shapeDrops || trail != shapeTrail) return 4;
+        observer : ResourceArrayObserver; observer.mode = 6;
+        drops = 0; trail = 0;
+        find("cellGridResult").invokeWithResultArgs(observer, empty);
+        if (!observer.ok || drops != ordinaryDrops || trail != ordinaryTrail) return 5;
+        failId = 2; drops = 0; trail = 0;
+        try { cellGridResult(); return 6; }
+        catch (error : ProbeError&) { if (error.getCode() != 96) return 7; }
+        throwDrops : int = drops; throwTrail : int = trail;
+        if (throwDrops != 4 || throwTrail != 4321) return 8;
+        failId = 2; drops = 0; trail = 0;
+        try { find("cellGridResult").invokeArgs(empty); return 9; }
+        catch (error : ProbeError&) { if (error.getCode() != 96) return 10; }
+        if (drops != throwDrops || trail != throwTrail) return 11;
+        drops = 0; lastDropped = 0;
+        ownerGridResult();
+        ownerDrops : int = drops;
+        if (ownerDrops != 4 || lastDropped != 10) return 12;
+        drops = 0; lastDropped = 0;
+        find("ownerGridResult").invokeArgs(empty);
+        if (drops != ownerDrops || lastDropped != 10) return 13;
+        observer.mode = 7; drops = 0;
+        find("ownerGridResult").invokeWithResultArgs(observer, empty);
+        if (!observer.ok || drops != ownerDrops) return 14;
+        drops = 0;
+        find("ownerGridResult").invokeAs<Tracked![2][2]>(empty);
+        if (drops != ownerDrops) return 15;
+        return k_invocation_live_frames() == 0uL ? 0 : 16;
+    }
+    testResourceAllocation() : int {
+        empty : Argument[0]{};
+        small : int = resourceSweep(find("resourceArrayResult"));
+        large : int = resourceSweep(find("bigResourceResult"));
+        cells : int = resourceSweep(find("cellsResult"));
+        owners : int = resourceSweep(find("ownersResult"));
+        if (small < 2 || cells < 2 || owners < 2) return 1;
+        if (large != small) return 2;
+        drops = 0;
+        find("bigResourceResult").invokeArgs(empty);
+        if (drops != 128) return 3;
+        return k_invocation_live_frames() == 0uL ? 0 : 4;
+    }
+    resourceInvalid(function : const Function&) : int {
+        empty : Argument[0]{};
+        report : rtti::InvocationValidation = function.validateArgs(empty);
+        return report.isValid() ? 0 : 1000 + (int) report.getReason() * 100 + (int) report.getDetail();
+    }
     testPlainRefusals() : int {
         empty : Argument[0]{};
         before : int = calls;
         dropsBefore : int = drops;
-        if (find("resourceArrayResult").validateArgs(empty).getDetail()
+        if (find("unionArrayResult").validateArgs(empty).getDetail()
             != rtti::InvocationDetail::INCOMPLETE_S4_ARRAY_RESULT) return 1;
         if (find("resourceUnionResult").validateArgs(empty).getDetail()
             != rtti::InvocationDetail::INCOMPLETE_S4_NONTRIVIAL_RESULT) return 2;
@@ -2401,7 +3110,7 @@ constexpr std::string_view source = R"K(
             != rtti::InvocationDetail::INCOMPLETE_S4_NONTRIVIAL_RESULT) return 3;
         if (find("callableUnionResult").validateArgs(empty).getDetail()
             != rtti::InvocationDetail::INCOMPLETE_S4_NONTRIVIAL_RESULT) return 4;
-        try { find("resourceArrayResult").invokeArgs(empty); return 5; }
+        try { find("unionArrayResult").invokeArgs(empty); return 5; }
         catch (error : rtti::InvocationError&) { }
         try { find("resourceUnionResult").invokeArgs(empty); return 6; }
         catch (error : rtti::InvocationError&) { }
@@ -2896,6 +3605,69 @@ TEST_CASE("K invocation: plain array and union results use the actual native bod
     CHECK(fixture().run("testPlainResults") == 0);
     CHECK(fixture().run("testPlainThrows") == 0);
     CHECK(fixture().run("testPlainRefusals") == 0);
+}
+
+TEST_CASE("K invocation: resource array results match the ordinary call lifetime",
+          "[rtti-invocation][resource-array-result]") {
+    CHECK(fixture().run("testResourceCells") == 0);
+    CHECK(fixture().run("testResourceCellAssign") == 0);
+    CHECK(fixture().run("testResourceSlots") == 0);
+    CHECK(fixture().run("testResourceOwners") == 0);
+    CHECK(fixture().run("testResourceOwnerAssign") == 0);
+}
+
+TEST_CASE("K invocation: resource array target, destructor and observer exceptions",
+          "[rtti-invocation][resource-array-result][unwind]") {
+    CHECK(fixture().run("testResourceCellUnwind") == 0);
+    CHECK(fixture().run("testResourceCellMultiThrow") == 0);
+    CHECK(fixture().run("testResourceFaultStorm") == 0);
+    CHECK(fixture().run("testResourceCellFaultDuringUnwind") == 0);
+}
+
+TEST_CASE("K invocation: resource array disposal records are prepared before entry",
+          "[rtti-invocation][resource-array-result][allocation]") {
+    CHECK(fixture().run("testResourceAllocation") == 0);
+    CHECK(fixture().run("testZeroSizedResourceLeaves") == 0);
+}
+
+namespace {
+struct StackJob { int (*function)(); int result; };
+int run_on_stack(int (*function)(), size_t stack_size) {
+    StackJob job{function, -1};
+    pthread_attr_t attributes;
+    REQUIRE(pthread_attr_init(&attributes) == 0);
+    REQUIRE(pthread_attr_setstacksize(&attributes, stack_size) == 0);
+    pthread_t thread;
+    REQUIRE(pthread_create(&thread, &attributes, [](void* data) -> void* {
+        auto* work = static_cast<StackJob*>(data);
+        work->result = work->function();
+        return nullptr;
+    }, &job) == 0);
+    REQUIRE(pthread_join(thread, nullptr) == 0);
+    pthread_attr_destroy(&attributes);
+    return job.result;
+}
+}
+
+TEST_CASE("K invocation: a huge throwing resource array is released on a bounded stack",
+          "[rtti-invocation][resource-array-result][stack]") {
+    auto& instance = fixture();
+    auto baseline = instance.jit->lookup_symbol<int(*)()>("testResourceStormBaseline");
+    auto huge = instance.jit->lookup_symbol<int(*)()>("testResourceHugeStorm");
+    REQUIRE(baseline);
+    REQUIRE(huge);
+    // Warm up on the full test stack so lazy compilation does not count against the bound.
+    CHECK(baseline() == 0);
+    CHECK(huge() == 0);
+    constexpr size_t bounded_stack = 256 * 1024;
+    CHECK(run_on_stack(baseline, bounded_stack) == 0);
+    CHECK(run_on_stack(huge, bounded_stack) == 0);
+    CHECK(instance.run("testResourceAllocationHuge") == 0);
+}
+
+TEST_CASE("K invocation: nested resource array results release every constructed leaf",
+          "[rtti-invocation][resource-array-result][nested]") {
+    CHECK(fixture().run("testResourceNested") == 0);
 }
 
 TEST_CASE("K invocation: nontrivial result disposal is prepared before entry",

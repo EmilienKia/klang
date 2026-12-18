@@ -1535,9 +1535,36 @@ the same discard, observer and exact typed-storage paths as other results. There
 no invocation-specific element-count or extent limit; ordinary representability and
 allocation bounds of the value still apply. The observer receives a read-only borrowed
 `Argument` that exposes no copy, move or take, because an array or union value is not
-an owner. An array or union whose own element or alternative is directly an owner,
-drain, class or interface, struct with destruction, pointer, reference, view, link,
-callable or unsized array stays incomplete.
+an owner. A union whose alternative is directly an owner, drain, class or interface,
+struct with destruction, pointer, reference, view, link, callable or unsized array stays
+incomplete, as does an array of such unions.
+
+A sized array (at any nesting depth) whose leaves are structs with a public,
+non-deleted complete-object destructor, or supported owner results, is a resource array
+and is delivered with the same paths. The runtime reads the stored element count of each
+array level, bounded by its static extent (a larger count is an invariant failure, never
+clamped), and releases the constructed prefix in reverse order, nested levels included;
+absent elements are never destroyed. A destructor that throws does not stop the release
+of the remaining elements, and when several throw, the exception that propagates is the
+one an ordinary call of the same function propagates (the last one thrown, the earlier
+ones being released). The release runs as a compiler-synthesized retry loop: it uses
+constant native stack and no allocation however many leaves throw, and only the nesting
+depth of the array type adds frames. The disposal resources, one
+reusable destruction frame per distinct leaf signature, are prepared before target entry
+and do not depend on the extent or element count. A leaf whose type has no data but a
+destructor (size zero) is supported: every stored element still runs its destructor.
+A typed result belongs to the caller's variable or full-expression temporary and is
+destroyed exactly like the ordinary call result. An array of unions, pointers or callables
+that needs destruction is still refused.
+
+A resource array result delivers the callee's stored prefix, not its declared extent. A
+borrowed observer value reports the stored element count as its `size` (it may be smaller
+than the extent, or zero when the callee drained its result). A typed result assigned to an
+existing destination follows the ordinary array assignment rules: the destination keeps its
+full live prefix, only the stored prefix is assigned over it, and replaced elements are
+destroyed before the incoming ones are installed. A target that throws before returning leaves no result to destroy, and the prepared
+frames are released exactly once on every path.
+There is no public take of an array result.
 
 Owner results may refer to primitives/enums, plain structs with supported native
 destruction, or classes/interfaces with the native virtual destructor contract.
@@ -1653,7 +1680,7 @@ has the following explicit details:
 | `INCOMPLETE_S4_OWNER` | An owner referent has no supported release contract, or an owner formal lacks the supported callee-cleanup contract. |
 | `INCOMPLETE_S4_DRAIN` | Drain results are not yet implemented. |
 | `INCOMPLETE_S4_NONTRIVIAL_RESULT` | No supported accessible result destructor is available, or a union result has an alternative whose leaf is not a plain value; nontrivial struct results with a published native destructor and plain-value unions are supported. |
-| `INCOMPLETE_S4_ARRAY_RESULT` | An unsized array result, or a sized array result with a leaf that is not a plain value, has no supported delivery yet; plain-value sized arrays are supported. |
+| `INCOMPLETE_S4_ARRAY_RESULT` | An unsized array result, or a sized array result whose leaf is not a plain value, a destructor-bearing struct or a supported owner (for example a resource union), has no supported delivery yet. |
 | `INCOMPLETE_S4_CALLABLE_RESULT` | Owning and unbound member callable result delivery is not yet implemented. |
 | `INCOMPLETE_S4_DIRECT_RESULT` | Direct native aggregate returns other than non-owning callable results are not yet classified. |
 | `INCOMPLETE_S4_I128` | Reserved; exact 128-bit inputs and results no longer report this detail. |

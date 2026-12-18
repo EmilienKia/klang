@@ -6,6 +6,10 @@
 #include <catch2/catch_all.hpp>
 #include "rtti_invocation.h"
 #include "runtime_ffi_internal.h"
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -1254,6 +1258,56 @@ TEST_CASE("K invocation native: destroy frames are re-pointed without allocation
         CHECK(k_invocation_frame_rearm_pointer(staged.get(), &cells[1]) == K_INVOCATION_FRAME);
     }
     CHECK(k_invocation_live_frames() == frames);
+}
+
+TEST_CASE("K invocation native: array prefixes are read at every length width without clamping",
+          "[rtti-invocation-native][array-count]") {
+    const uint8_t narrow = 200;
+    const uint16_t half = 60000;
+    const uint32_t word = 4000000000u;
+    const uint64_t wide = 5000000000ull;
+    CHECK(__k_invocation_array_count(&narrow, 8, 255) == 200);
+    CHECK(__k_invocation_array_count(&narrow, 8, 200) == 200);
+    CHECK(__k_invocation_array_count(&half, 16, 65535) == 60000);
+    CHECK(__k_invocation_array_count(&word, 32, 4294967295ull) == 4000000000ull);
+    CHECK(__k_invocation_array_count(&wide, 64, 5000000000ull) == 5000000000ull);
+    const uint32_t none = 0;
+    CHECK(__k_invocation_array_count(&none, 32, 0) == 0);
+}
+
+// Each case aborts in its own child process, so the parent test process is never affected.
+static bool array_count_aborts(const void* header, uint32_t bits, uint64_t extent) {
+    const pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        struct sigaction action{};
+        action.sa_handler = SIG_DFL;
+        if (sigemptyset(&action.sa_mask) != 0 || sigaction(SIGABRT, &action, nullptr) != 0) _exit(2);
+        rlimit limit{0, 0};
+        if (setrlimit(RLIMIT_CORE, &limit) != 0) _exit(2);
+        const uint64_t count = __k_invocation_array_count(header, bits, extent);
+        _exit(count > extent ? 3 : 0);
+    }
+    int status = 0;
+    REQUIRE(waitpid(child, &status, 0) == child);
+    return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+}
+
+TEST_CASE("K invocation native: a stored prefix above its extent aborts and is never clamped",
+          "[rtti-invocation-native][array-count][array-count-abort]") {
+    const uint8_t narrow = 4;
+    const uint16_t half = 513;
+    const uint32_t word = 7;
+    const uint64_t wide = 5000000001ull;
+    CHECK(array_count_aborts(&narrow, 8, 3));
+    CHECK(array_count_aborts(&half, 16, 512));
+    CHECK(array_count_aborts(&word, 32, 6));
+    CHECK(array_count_aborts(&wide, 64, 5000000000ull));
+    CHECK(array_count_aborts(&word, 32, 0));
+    CHECK(array_count_aborts(&word, 24, 100));
+    CHECK(array_count_aborts(nullptr, 32, 100));
+    // Control: the same child harness must not report an abort for a valid prefix.
+    CHECK_FALSE(array_count_aborts(&word, 32, 7));
 }
 
 TEST_CASE("K invocation native: wide lanes preserve production GPR and shadow mappings",

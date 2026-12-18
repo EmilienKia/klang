@@ -228,8 +228,17 @@ bool implementation_generator::emit_invocation_intrinsic(function_invocation_exp
     }
     if (fresh_destination && sret) {
         auto bare = type::remove_const(type::canonical(result_type));
-        auto result_struct = std::dynamic_pointer_cast<struct_type>(bare);
         auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(fresh_destination);
+        // A typed fresh array is a typed temporary; the invocation is never a foreign call.
+        if (auto array = std::dynamic_pointer_cast<sized_array_type>(bare)) {
+            if (alloca && value_type_needs_cleanup(array)) {
+                expression_temporary_cleanup temporary{alloca, nullptr, array};
+                _expression_temporaries.push_back(temporary);
+                adoption_scope().track_adopted_owner(temporary);
+            }
+            return true;
+        }
+        auto result_struct = std::dynamic_pointer_cast<struct_type>(bare);
         if (result_struct && alloca) {
             auto aggregate_def = result_struct->get_struct();
             if (auto un = result_struct->get_union(); un && value_type_needs_cleanup(result_struct)) {

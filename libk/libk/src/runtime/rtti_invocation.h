@@ -149,6 +149,7 @@ int32_t __k_invocation_owner_view(KInvocationFrame *frame, uint32_t index, void 
                                   void *expected, const void *view, KInvocationFrame *destroy,
                                   const void *entry, int32_t inherit);
 int32_t __k_invocation_rearm_pointer(KInvocationFrame *frame, const void *pointer);
+uint64_t __k_invocation_array_count(const void *header, uint32_t bits, uint64_t extent);
 
 /* Erased binding/metadata helpers, never reflected target calls. */
 void *__k_invocation_load_pointer(const void *slot);

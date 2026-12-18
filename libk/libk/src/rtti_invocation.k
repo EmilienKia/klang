@@ -77,6 +77,10 @@ namespace rtti {
                                                  bytes : const byte*, size : unsigned long) : int;
     @ffi::Extern("C") private __k_invocation_pointer(frame : byte*, index : unsigned int,
                                                    pointer : const byte*) : int;
+    @ffi::Extern("C") private __k_invocation_rearm_pointer(frame : byte*,
+                                                         pointer : const byte*) : int;
+    @ffi::Extern("C") private __k_invocation_array_count(header : const byte*, bits : unsigned int,
+                                                       extent : unsigned long) : unsigned long;
     @ffi::Extern("C") private __k_invocation_owner(frame : byte*, index : unsigned int,
                                                  slot : byte*, expected : byte*,
                                                  pointer : const byte*) : int;
@@ -131,16 +135,10 @@ namespace rtti {
         ~InvocationViewGuard() { if (record != null) __k_rtti_view_finish(record); }
     }
 
-    /* A public observer take clears this same slot. Prepare every destroy frame before entry;
-       disposal only fills the known receiver cell and calls the existing native D1. */
-    private struct InvocationOwnerGuard {
-        public frame : byte* = null;
-        public destroy : byte* = null;
-        public entry : const byte* = null;
-        public mode : unsigned int = 0u;
-        ~InvocationOwnerGuard() {
-            if (mode == 0u || __k_invocation_begin_disposal(frame) == 0) return;
-            slot : byte* = __k_invocation_result(frame);
+    /* Releases the owner stored in one slot. The prepared destroy frame is re-pointed to each
+       object, so one frame serves any number of owners without allocating. */
+    private struct InvocationOwnerRelease {
+        public static run(slot : byte*, destroy : byte*, entry : const byte*, mode : unsigned int) {
             object : byte* = __k_invocation_load_pointer(slot);
             if (object == null) return;
             __k_invocation_store_pointer(slot, null);
@@ -158,7 +156,7 @@ namespace rtti {
                 released : InvocationFreeGuard;
                 released.pointer = object;
                 if (destroy != null) {
-                    __k_invocation_require(__k_invocation_pointer(destroy, 0u, object));
+                    __k_invocation_require(__k_invocation_rearm_pointer(destroy, object));
                     __k_invocation_require(__k_invocation_execute(destroy, entry));
                 }
                 return;
@@ -167,8 +165,91 @@ namespace rtti {
             dynamicEntry : const byte* = __k_invocation_destructor(object, (byte*) &root);
             released : InvocationFreeGuard;
             released.pointer = root;
-            __k_invocation_require(__k_invocation_pointer(destroy, 0u, object));
+            __k_invocation_require(__k_invocation_rearm_pointer(destroy, object));
             __k_invocation_require(__k_invocation_execute(destroy, dynamicEntry));
+        }
+    }
+
+    /* A public observer take clears this same slot. Prepare every destroy frame before entry;
+       disposal only fills the known receiver cell and calls the existing native D1. */
+    private struct InvocationOwnerGuard {
+        public frame : byte* = null;
+        public destroy : byte* = null;
+        public entry : const byte* = null;
+        public mode : unsigned int = 0u;
+        ~InvocationOwnerGuard() {
+            if (mode == 0u || __k_invocation_begin_disposal(frame) == 0) return;
+            InvocationOwnerRelease::run(__k_invocation_result(frame), destroy, entry, mode);
+        }
+    }
+
+    /* Releases the stored prefix of one sized array, last element first, one leaf per _step().
+       The compiler-synthesized drain() calls _step() until it reports done and keeps going when
+       a step throws: the last exception thrown is the one rethrown, exactly as for an ordinary
+       cleanup fault, with constant stack, no allocation and no cap on the extent. _step()
+       records its progress before the leaf call, so a throwing leaf is never repeated. Only
+       array type nesting recurses. A stored count above the static extent is a corrupted
+       result and aborts; it is never clamped. */
+    private struct InvocationArrayCursor {
+        public destroy : byte* = null;
+        public entry : const byte* = null;
+        public mode : unsigned int = 0u;
+        public address : byte* = null;
+        /* A view is bound once at construction: it cannot be reseated afterwards. */
+        public array : const Type? = null;
+        public stride : unsigned long = 0uL;
+        public dataOffset : unsigned long = 0uL;
+        public remaining : unsigned long = 0uL;
+
+        public InvocationArrayCursor(arrayType : const Type?, storage : byte*, destroyValue : byte*,
+                                     entryValue : const byte*, modeValue : unsigned int)
+            : destroy(destroyValue), entry(entryValue), mode(modeValue), address(storage),
+              array(InvocationArrayCursor::strip(arrayType)) {
+            stride = InvocationArrayCursor::strip(array->getElement())->getSize();
+            dataOffset = array->getArrayDataOffset();
+            remaining = __k_invocation_array_count(
+                __k_invocation_project_step(storage, (long) array->getArrayLengthOffset(), 0),
+                array->getArrayLengthBitWidth(), array->getExtent());
+        }
+        public static strip(input : const Type?, depth : unsigned int = 0u) : const Type? {
+            if (input == null || depth >= 64u) return null;
+            if (input->getKind() != TypeKind::CONST && input->getKind() != TypeKind::ALIAS) return input;
+            return strip(input->getElement(), depth + 1u);
+        }
+        @annotations::Intrinsic("runtime::fault_tolerant_drain")
+        public drain();
+        private _step() : bool {
+            if (remaining == 0uL) return false;
+            --remaining;
+            slot : byte* = __k_invocation_project_step(address,
+                (long) (dataOffset + remaining * stride), 0);
+            element : const Type? = strip(array->getElement());
+            kind : TypeKind = element->getKind();
+            if (kind == TypeKind::SIZED_ARRAY) {
+                inner : InvocationArrayCursor(element, slot, destroy, entry, mode);
+                inner.drain();
+            } else if (kind == TypeKind::OWNER) {
+                InvocationOwnerRelease::run(slot, destroy, entry, mode);
+            } else {
+                __k_invocation_require(__k_invocation_rearm_pointer(destroy, slot));
+                __k_invocation_require(__k_invocation_execute(destroy, entry));
+            }
+            return true;
+        }
+    }
+
+    /* Disposes a constructed resource-array result owned by the invocation frame. */
+    private struct InvocationArrayGuard {
+        public frame : byte* = null;
+        public destroy : byte* = null;
+        public entry : const byte* = null;
+        public mode : unsigned int = 0u;
+        public array : const Type? = null;
+        public InvocationArrayGuard(arrayType : const Type?) : array(arrayType) {}
+        ~InvocationArrayGuard() {
+            if (frame == null || __k_invocation_begin_disposal(frame) == 0) return;
+            cursor : InvocationArrayCursor(array, __k_invocation_result(frame), destroy, entry, mode);
+            cursor.drain();
         }
     }
 
@@ -199,15 +280,17 @@ namespace rtti {
         public destroyPlan : const byte* = null;
         /* 0 value, 1 free-only owner, 2 plain-struct owner, 3 virtual owner. */
         public release : unsigned int = 0u;
+        /* The destructor-bearing struct or owner at the bottom of a resource-array result. */
+        public leaf : const Type? = null;
 
         public InvocationState() {}
         public InvocationState(bodyValue : const Signature?, receiverValue : byte*,
                                receiverTypeValue : const Type?, snapshotValue : byte*,
                                resultValue : const Type?, destroyValue : const Signature? = null,
-                               releaseValue : unsigned int = 0u)
+                               releaseValue : unsigned int = 0u, leafValue : const Type? = null)
             : body(bodyValue), receiver(receiverValue), receiverType(receiverTypeValue),
               receiverSnapshot(snapshotValue), result(resultValue), destroy(destroyValue),
-              release(releaseValue) {}
+              release(releaseValue), leaf(leafValue) {}
     }
 
     private struct Invocation {
@@ -682,7 +765,14 @@ namespace rtti {
             if (value == null) return null;
             if (value->getKind() == TypeKind::OWNER)
                 return _ownerDestroyer(value, _ownerMode(value));
-            // Sized arrays and unions accepted by _plainValue own nothing to destroy.
+            if (value->getKind() == TypeKind::SIZED_ARRAY) {
+                leaf : const Type? = _arrayLeaf(value);
+                if (leaf == null) return null;
+                if (leaf->getKind() == TypeKind::OWNER)
+                    return _ownerDestroyer(leaf, _ownerMode(leaf));
+                return _destroyer(leaf);
+            }
+            // Unions accepted by _plainValue own nothing to destroy.
             if (value->getKind() != TypeKind::STRUCT
                 || value->hasTrivialAggregateDestruction()) return null;
             return _destroyer(value);
@@ -737,6 +827,67 @@ namespace rtti {
                 return InvocationValidation(InvocationReason::UNSUPPORTED_NATIVE_ABI,
                     InvocationDetail::INCOMPLETE_S4_OWNER, -3);
             return InvocationValidation();
+        }
+        /* The destructor-bearing struct or owner under nested sized arrays, else null. */
+        private static _arrayLeaf(input : const Type?, depth : unsigned int = 0u) : const Type? {
+            current : const Type? = _representation(input);
+            if (current == null || depth >= 64u) return null;
+            if (current->getKind() == TypeKind::SIZED_ARRAY) return _arrayLeaf(current->getElement(), depth + 1u);
+            if (current->getKind() == TypeKind::OWNER) return current;
+            if (current->getKind() == TypeKind::STRUCT && !current->hasTrivialAggregateDestruction())
+                return current;
+            return null;
+        }
+        /* The array leaf of a sized-array result, null for any other result. */
+        private static _resultLeaf(result : const Type?) : const Type? {
+            if (result == null || result->getKind() != TypeKind::SIZED_ARRAY) return null;
+            return _arrayLeaf(result);
+        }
+        /* Validates one array level's header and element storage, then descends. Disposal walks the
+           stored prefix by these offsets, so bad layout metadata must fail before target entry.
+           A zero-sized element (a destructor-only struct) has stride 0: every element shares the
+           data address and only the stored count bounds the walk. */
+        private static _resourceArray(input : const Type?, depth : unsigned int = 0u) : InvocationValidation {
+            if (depth >= 64u)
+                return InvocationValidation(InvocationReason::INVALID_METADATA, InvocationDetail::UNRESOLVED, -3);
+            array : const Type? = _representation(input);
+            if (array == null || array->getKind() != TypeKind::SIZED_ARRAY)
+                return InvocationValidation(InvocationReason::UNSUPPORTED_NATIVE_ABI,
+                    InvocationDetail::INCOMPLETE_S4_ARRAY_RESULT, -3);
+            if (!_trusted(array))
+                return InvocationValidation(InvocationReason::NOT_INVOKABLE,
+                    InvocationDetail::PRODUCER_METADATA_REQUIRED, -3);
+            element : const Type? = _representation(array->getElement());
+            if (element == null || !_trusted(element))
+                return InvocationValidation(InvocationReason::NOT_INVOKABLE,
+                    InvocationDetail::PRODUCER_METADATA_REQUIRED, -3);
+            size : unsigned long = array->getSize();
+            extent : unsigned long = array->getExtent();
+            stride : unsigned long = element->getSize();
+            dataOffset : unsigned long = array->getArrayDataOffset();
+            lengthOffset : unsigned long = array->getArrayLengthOffset();
+            bits : unsigned int = array->getArrayLengthBitWidth();
+            if (!array->hasLayout() || !element->hasLayout()
+                || (bits != 8u && bits != 16u && bits != 32u && bits != 64u)
+                || (bits == 8u && extent > 255uL) || (bits == 16u && extent > 65535uL)
+                || (bits == 32u && extent > 4294967295uL)
+                || lengthOffset > size || (unsigned long) (bits / 8u) > size - lengthOffset
+                || dataOffset > size || (stride != 0uL && extent > (size - dataOffset) / stride))
+                return InvocationValidation(InvocationReason::INVALID_METADATA,
+                    InvocationDetail::RESULT_STORAGE, -3);
+            kind : TypeKind = element->getKind();
+            if (kind == TypeKind::SIZED_ARRAY) return _resourceArray(element, depth + 1u);
+            if (kind == TypeKind::OWNER) return _ownerResult(element);
+            if (kind == TypeKind::STRUCT && !element->hasTrivialAggregateDestruction()) {
+                declared : const Lifecycle? = _destructor(element);
+                if (declared != null && (declared->getFlags() & 4u) != 0u)
+                    return InvocationValidation(InvocationReason::NOT_INVOKABLE, InvocationDetail::DELETED, -3);
+                if (declared != null && (declared->getFlags() & 3u) != 0u)
+                    return InvocationValidation(InvocationReason::NOT_INVOKABLE, InvocationDetail::VISIBILITY, -3);
+                if (_destroyer(element) != null) return InvocationValidation();
+            }
+            return InvocationValidation(InvocationReason::UNSUPPORTED_NATIVE_ABI,
+                InvocationDetail::INCOMPLETE_S4_ARRAY_RESULT, -3);
         }
         // Eligible trivial structs remain opaque leaves.
         private static _plainValue(input : const Type?, depth : unsigned int = 0u) : InvocationValidation {
@@ -804,8 +955,11 @@ namespace rtti {
                         if (plain.getDetail() != InvocationDetail::INCOMPLETE_S4_NONTRIVIAL_RESULT)
                             return plain;
                         detail = InvocationDetail::INCOMPLETE_S4_NONTRIVIAL_RESULT;
-                        if (kind == TypeKind::SIZED_ARRAY)
-                            detail = InvocationDetail::INCOMPLETE_S4_ARRAY_RESULT;
+                        if (kind == TypeKind::SIZED_ARRAY) {
+                            resource : InvocationValidation = _resourceArray(value);
+                            if (!resource.isValid()) return resource;
+                            detail = InvocationDetail::NONE;
+                        }
                     }
                 } else if (!value->hasTrivialAggregateDestruction()) {
                     declared : const Lifecycle? = _destructor(value);
@@ -1094,10 +1248,13 @@ namespace rtti {
             index : int = -1;
             ownerType : const Type? = _representation(state.result);
             releaseMode : unsigned int = 0u;
+            leaf : const Type? = _resultLeaf(ownerType);
             if (ownerType != null && ownerType->getKind() == TypeKind::OWNER)
                 releaseMode = _ownerMode(ownerType);
+            else if (leaf != null && leaf->getKind() == TypeKind::OWNER)
+                releaseMode = _ownerMode(leaf);
             state = InvocationState(state.body, state.receiver, state.receiverType,
-                state.receiverSnapshot, state.result, _disposal(state.result), releaseMode);
+                state.receiverSnapshot, state.result, _disposal(state.result), releaseMode, leaf);
             state.plan = __k_invocation_prepare(native, &code, &index);
             if (code != 0 || state.plan == null) {
                 if (index >= 0 && (unsigned int) index < count) {
@@ -1112,65 +1269,41 @@ namespace rtti {
             }
             return InvocationValidation();
         }
-        private static _execute(function : const k::Function&, receiver : const Argument&,
-                                hasReceiver : bool, arguments : const Argument[]&,
-                                expected : const Type?, destination : byte*,
-                                size : unsigned long, alignment : unsigned long,
-                                observer : InvocationObserver*) {
-            state : InvocationState;
-            report : InvocationValidation = _preflight(function, receiver, hasReceiver, arguments,
-                expected, destination, size, alignment, state);
-            if (!report.isValid()) throw InvocationError(report);
-            snapshots : byte*[]! = new byte*[arguments.size];
-            observed : unsigned int = 0u;
-            while (observed < arguments.size) {
-                snapshots[observed] = _address(arguments[observed]);
-                ++observed;
-            }
+        /* Runs the staged call. Its disposal guards may throw from their destructors; that abandons
+           the locals declared before them, so the caller owns every frame and scratch buffer. */
+        private static _run(state : InvocationState&, receiver : const Argument&, hasReceiver : bool,
+                            arguments : const Argument[]&, destination : byte*,
+                            observer : InvocationObserver*, snapshots : byte*[],
+                            bindings : InvocationBinding[], frame : byte*, destroyFrame : byte*) {
             native : const NativeSignature? = state.body->getNative();
             types : const Type?[]? = state.body->getParameterTypes();
             values : const NativeValue?[]? = native->getArguments();
             count : unsigned int = 0u;
             if (values != null) count = values->size;
-            bindings : InvocationBinding[]! = new InvocationBinding[count];
             code : int = 0;
-            guard : InvocationFrameGuard;
-            resultAlignment : unsigned long = native->getResultAlignment();
-            if (resultAlignment == 0uL) resultAlignment = 1uL;
-            guard.frame = __k_invocation_frame(state.plan, destination, native->getResultSize(),
-                                              resultAlignment, &code);
-            if (code != 0 || guard.frame == null) throw InvocationError(_nativeFailure(code, -1));
-            destroyGuard : InvocationFrameGuard;
+            report : InvocationValidation;
             disposal : InvocationResultGuard;
             ownerDisposal : InvocationOwnerGuard;
-            if (state.destroy != null && destination == null) {
-                destroyNative : const NativeSignature? = state.destroy->getNative();
-                destroySize : unsigned long = destroyNative->getResultSize();
-                destroyAlignment : unsigned long = destroyNative->getResultAlignment();
-                if (destroyNative->getResult()->getSize() > destroySize)
-                    destroySize = destroyNative->getResult()->getSize();
-                if (destroyNative->getResult()->getAlignment() > destroyAlignment)
-                    destroyAlignment = destroyNative->getResult()->getAlignment();
-                if (destroyAlignment == 0uL) destroyAlignment = 1uL;
-                destroyGuard.frame = __k_invocation_frame(state.destroyPlan, null, destroySize,
-                                                         destroyAlignment, &code);
-                if (code != 0 || destroyGuard.frame == null)
-                    throw InvocationError(_nativeFailure(code, -3));
-                destroyReceiver : byte* = null;
-                if (state.release == 0u) destroyReceiver = __k_invocation_result(guard.frame);
-                code = __k_invocation_pointer(destroyGuard.frame, 0u, destroyReceiver);
-                if (code != 0) throw InvocationError(_nativeFailure(code, -3));
-                if (state.release == 0u) {
-                    disposal.frame = guard.frame;
-                    disposal.destroy = destroyGuard.frame;
+            arrayDisposal : InvocationArrayGuard(state.result);
+            if (destroyFrame != null) {
+                if (state.leaf != null) {
+                    arrayDisposal.destroy = destroyFrame;
+                    arrayDisposal.entry = state.destroy->getEntry();
+                } else if (state.release == 0u) {
+                    disposal.frame = frame;
+                    disposal.destroy = destroyFrame;
                     disposal.entry = state.destroy->getEntry();
                 } else {
-                    ownerDisposal.destroy = destroyGuard.frame;
+                    ownerDisposal.destroy = destroyFrame;
                     ownerDisposal.entry = state.destroy->getEntry();
                 }
             }
-            if (state.release != 0u && destination == null) {
-                ownerDisposal.frame = guard.frame;
+            /* The array guard is armed last: only a frame whose destroy frame is ready disposes. */
+            if (state.leaf != null && destination == null) {
+                arrayDisposal.frame = frame;
+                arrayDisposal.mode = state.release;
+            } else if (state.release != 0u && destination == null) {
+                ownerDisposal.frame = frame;
                 ownerDisposal.mode = state.release;
             }
             i : unsigned int = 0u;
@@ -1178,7 +1311,7 @@ namespace rtti {
                 value : const NativeValue? = values[i];
                 logical : int = value->getLogicalIndex();
                 if (logical == -1) {
-                    code = __k_invocation_pointer(guard.frame, i, __k_invocation_result(guard.frame));
+                    code = __k_invocation_pointer(frame, i, __k_invocation_result(frame));
                 } else if (logical == -2) {
                     address : byte* = state.receiver;
                     if (value->requiresReceiverProjection()) {
@@ -1188,7 +1321,7 @@ namespace rtti {
                     if (address == null)
                         throw InvocationError(InvocationValidation(InvocationReason::RECEIVER_MISMATCH,
                             InvocationDetail::AMBIGUOUS_PROJECTION, -2));
-                    code = __k_invocation_pointer(guard.frame, i, address);
+                    code = __k_invocation_pointer(frame, i, address);
                 } else {
                     ordinal : unsigned int = (unsigned int) logical;
                     if (value->requiresReceiverProjection())
@@ -1197,14 +1330,14 @@ namespace rtti {
                         report = _binding(arguments[ordinal], types[ordinal], logical, bindings[i]);
                     if (!report.isValid()) throw InvocationError(report);
                     if (bindings[i].owner != null && bindings[i].view != null)
-                        code = _stageView(guard.frame, i, logical, bindings[i]);
+                        code = _stageView(frame, i, logical, bindings[i]);
                     else if (bindings[i].owner != null)
-                        code = __k_invocation_owner(guard.frame, i, bindings[i].owner,
+                        code = __k_invocation_owner(frame, i, bindings[i].owner,
                                                     bindings[i].snapshot, bindings[i].address);
                     else if (bindings[i].pointer)
-                        code = __k_invocation_pointer(guard.frame, i, bindings[i].address);
+                        code = __k_invocation_pointer(frame, i, bindings[i].address);
                     else
-                        code = __k_invocation_write(guard.frame, i, bindings[i].address, value->getSize());
+                        code = __k_invocation_write(frame, i, bindings[i].address, value->getSize());
                 }
                 if (code != 0) throw InvocationError(_nativeFailure(code, logical));
                 ++i;
@@ -1222,16 +1355,16 @@ namespace rtti {
                 ++i;
             }
             /* Owner slots are verified and cleared inside the native commit, right before entry. */
-            code = __k_invocation_execute(guard.frame, state.body->getEntry());
+            code = __k_invocation_execute(frame, state.body->getEntry());
             /* 6: a source slot or release record changed; 5: a release-record key collision. */
-            if (code == 6 || (code == 5 && __k_invocation_failed_index(guard.frame) >= 0)) {
-                failed : int = __k_invocation_failed_index(guard.frame);
+            if (code == 6 || (code == 5 && __k_invocation_failed_index(frame) >= 0)) {
+                failed : int = __k_invocation_failed_index(frame);
                 if (failed >= 0 && (unsigned int) failed < count)
                     failed = values[(unsigned int) failed]->getLogicalIndex();
                 throw InvocationError(_nativeFailure(code, failed));
             }
             if (code != 0) throw InvocationError(_nativeFailure(code, -1));
-            resultAddress : byte* = __k_invocation_result(guard.frame);
+            resultAddress : byte* = __k_invocation_result(frame);
             if (!_same(_unqualified(state.body->getReturnType()), _unqualified(state.result))) {
                 actual : const Type? = _representation(state.body->getReturnType());
                 declared : const Type? = _representation(state.result);
@@ -1263,6 +1396,58 @@ namespace rtti {
                     }
                 }
             }
+        }
+        private static _execute(function : const k::Function&, receiver : const Argument&,
+                                hasReceiver : bool, arguments : const Argument[]&,
+                                expected : const Type?, destination : byte*,
+                                size : unsigned long, alignment : unsigned long,
+                                observer : InvocationObserver*) {
+            state : InvocationState;
+            report : InvocationValidation = _preflight(function, receiver, hasReceiver, arguments,
+                expected, destination, size, alignment, state);
+            if (!report.isValid()) throw InvocationError(report);
+            snapshots : byte*[]! = new byte*[arguments.size];
+            observed : unsigned int = 0u;
+            while (observed < arguments.size) {
+                snapshots[observed] = _address(arguments[observed]);
+                ++observed;
+            }
+            native : const NativeSignature? = state.body->getNative();
+            values : const NativeValue?[]? = native->getArguments();
+            count : unsigned int = 0u;
+            if (values != null) count = values->size;
+            bindings : InvocationBinding[]! = new InvocationBinding[count];
+            code : int = 0;
+            guard : InvocationFrameGuard;
+            resultAlignment : unsigned long = native->getResultAlignment();
+            if (resultAlignment == 0uL) resultAlignment = 1uL;
+            guard.frame = __k_invocation_frame(state.plan, destination, native->getResultSize(),
+                                              resultAlignment, &code);
+            if (code != 0 || guard.frame == null) throw InvocationError(_nativeFailure(code, -1));
+            destroyGuard : InvocationFrameGuard;
+            if (state.destroy != null && destination == null) {
+                destroyNative : const NativeSignature? = state.destroy->getNative();
+                destroySize : unsigned long = destroyNative->getResultSize();
+                destroyAlignment : unsigned long = destroyNative->getResultAlignment();
+                if (destroyNative->getResult()->getSize() > destroySize)
+                    destroySize = destroyNative->getResult()->getSize();
+                if (destroyNative->getResult()->getAlignment() > destroyAlignment)
+                    destroyAlignment = destroyNative->getResult()->getAlignment();
+                if (destroyAlignment == 0uL) destroyAlignment = 1uL;
+                destroyGuard.frame = __k_invocation_frame(state.destroyPlan, null, destroySize,
+                                                         destroyAlignment, &code);
+                if (code != 0 || destroyGuard.frame == null)
+                    throw InvocationError(_nativeFailure(code, -3));
+                destroyReceiver : byte* = null;
+                if (state.release == 0u && state.leaf == null)
+                    destroyReceiver = __k_invocation_result(guard.frame);
+                code = __k_invocation_pointer(destroyGuard.frame, 0u, destroyReceiver);
+                if (code != 0) throw InvocationError(_nativeFailure(code, -3));
+            }
+            /* The disposal guards may throw from their destructors, which abandons the locals declared
+               before them. They live in _run so that the frame guards above are always released. */
+            _run(state, receiver, hasReceiver, arguments, destination, observer, snapshots, bindings,
+                 guard.frame, destroyGuard.frame);
         }
     public:
         static validate(function : const k::Function&, receiver : const Argument&,
