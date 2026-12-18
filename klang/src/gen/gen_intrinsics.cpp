@@ -1204,6 +1204,117 @@ void implementation_generator::emit_ctor_invoke_with_construction_exception_wrap
     _builder->SetInsertPoint(normal_bb);
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// runtime::fault_tolerant_drain — constant-stack, last-throw-wins step loop
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Body of a bodyless `drain()` for a struct that owns `private _step() : bool`.
+// `_step` performs one unit of cleanup and returns whether more remain; it must record its
+// progress before anything that can throw, so a throwing step is never repeated. A throw
+// from a step does not stop the loop: it replaces the pending one, which is released as a
+// finally replacement releases it, and the last throw is resumed once `_step` reports done.
+// This is the cleanup-fault retry of a call scope in a standalone body: constant native
+// stack and no allocation, whatever the number of steps that throw.
+void implementation_generator::emit_intrinsic_fault_tolerant_drain(function& function, llvm::Function* func) {
+    const auto contract_error = [&](const char* message) {
+        throw_error(static_cast<unsigned>(k::diag::type_diag::ERR_INVOKE_METHOD_ARG_MISMATCH),
+            lex::opt_any_lexeme{}, "Invalid runtime::fault_tolerant_drain intrinsic '{}': {}",
+            {function.get_fq_name(), message});
+    };
+    auto owner = function.get_owner();
+    if (!owner || owner->is_template() || !owner->get_struct_type())
+        contract_error("the owner must be a concrete struct or class");
+    if (!function.is_member() || function.is_static() || function.is_virtual()
+        || function.has_return_type() || function.is_template() || !function.parameters().empty())
+        contract_error("drain must be a non-virtual instance function without parameters or result");
+    const auto steps = owner->get_functions("_step");
+    if (steps.size() != 1) contract_error("the owner must declare exactly one _step");
+    auto step = steps.front();
+    auto step_result = step->has_return_type()
+        ? std::dynamic_pointer_cast<primitive_type>(type::remove_const(type::canonical(step->get_return_type())))
+        : nullptr;
+    if (!step->is_member() || step->is_static() || step->is_virtual() || step->is_template()
+        || step->get_visibility() != PRIVATE || !step->parameters().empty()
+        || !step_result || step_result->get_type() != primitive_type::BOOL)
+        contract_error("_step must be a private non-virtual instance function without parameters returning bool");
+
+    auto& llvm_ctx = _context->llvm_context();
+    auto* ptr_ty = llvm::PointerType::get(llvm_ctx, 0);
+    auto* i32_ty = llvm::Type::getInt32Ty(llvm_ctx);
+    auto* i1_ty = llvm::Type::getInt1Ty(llvm_ctx);
+    auto* lpad_ty = llvm::StructType::get(llvm_ctx, {ptr_ty, i32_ty});
+    auto* step_fn = ensure_function_declared(*step);
+    if (!func->hasPersonalityFn()) {
+        auto personality = get_module().getOrInsertFunction("__gxx_personality_v0",
+            llvm::FunctionType::get(i32_ty, true));
+        func->setPersonalityFn(llvm::cast<llvm::Constant>(personality.getCallee()));
+    }
+
+    auto* entry_bb = &func->getEntryBlock();
+    llvm::IRBuilder<> allocas(entry_bb, entry_bb->begin());
+    auto* pending = allocas.CreateAlloca(i1_ty, nullptr, "drain_pending");
+    auto* pending_ptr = allocas.CreateAlloca(ptr_ty, nullptr, "drain_pending_ptr");
+    auto* pending_sel = allocas.CreateAlloca(i32_ty, nullptr, "drain_pending_sel");
+    auto* self = func->getArg(0);
+
+    auto* loop_bb = llvm::BasicBlock::Create(llvm_ctx, "drain_loop", func);
+    auto* next_bb = llvm::BasicBlock::Create(llvm_ctx, "drain_next", func);
+    auto* lpad_bb = llvm::BasicBlock::Create(llvm_ctx, "drain_lpad", func);
+    auto* release_bb = llvm::BasicBlock::Create(llvm_ctx, "drain_release_superseded", func);
+    auto* check_same_bb = llvm::BasicBlock::Create(llvm_ctx, "drain_check_superseded", func);
+    auto* record_bb = llvm::BasicBlock::Create(llvm_ctx, "drain_record", func);
+    auto* done_bb = llvm::BasicBlock::Create(llvm_ctx, "drain_done", func);
+    auto* rethrow_bb = llvm::BasicBlock::Create(llvm_ctx, "drain_rethrow", func);
+    auto* return_bb = llvm::BasicBlock::Create(llvm_ctx, "drain_return", func);
+
+    _builder->CreateStore(_builder->getFalse(), pending);
+    _builder->CreateBr(loop_bb);
+
+    // _step must unwind to this function's own landing pad: it is an ordinary throwing call.
+    _builder->SetInsertPoint(loop_bb);
+    llvm::Value* more = _builder->CreateInvoke(step_fn->getFunctionType(), step_fn, next_bb, lpad_bb, {self}, "more");
+    if (!more->getType()->isIntegerTy(1))
+        more = _builder->CreateICmpNE(more, llvm::ConstantInt::get(more->getType(), 0));
+    _builder->SetInsertPoint(next_bb);
+    _builder->CreateCondBr(more, loop_bb, done_bb);
+
+    _builder->SetInsertPoint(lpad_bb);
+    auto* lpad = _builder->CreateLandingPad(lpad_ty, 0, "drain_exception");
+    lpad->setCleanup(true);
+    auto* thrown_ptr = _builder->CreateExtractValue(lpad, 0);
+    auto* thrown_sel = _builder->CreateExtractValue(lpad, 1);
+    // The metadata describes the exception just thrown; later steps may overwrite it.
+    auto metadata = save_pending_exception_metadata();
+    _builder->CreateCondBr(_builder->CreateLoad(i1_ty, pending), check_same_bb, record_bb);
+
+    _builder->SetInsertPoint(check_same_bb);
+    auto* superseded = _builder->CreateLoad(ptr_ty, pending_ptr);
+    _builder->CreateCondBr(_builder->CreateICmpEQ(superseded, thrown_ptr), record_bb, release_bb);
+
+    _builder->SetInsertPoint(release_bb);
+    // Balanced begin/end releases the superseded exception and its uncaught count.
+    emit_abandoned_exception_cleanup(superseded);
+    _builder->CreateBr(record_bb);
+
+    _builder->SetInsertPoint(record_bb);
+    _builder->CreateStore(thrown_ptr, pending_ptr);
+    _builder->CreateStore(thrown_sel, pending_sel);
+    _builder->CreateStore(_builder->getTrue(), pending);
+    _builder->CreateBr(loop_bb);
+
+    _builder->SetInsertPoint(done_bb);
+    _builder->CreateCondBr(_builder->CreateLoad(i1_ty, pending), rethrow_bb, return_bb);
+
+    _builder->SetInsertPoint(rethrow_bb);
+    restore_pending_exception_metadata(metadata);
+    llvm::Value* resumed = _builder->CreateInsertValue(llvm::UndefValue::get(lpad_ty),
+        _builder->CreateLoad(ptr_ty, pending_ptr), 0);
+    resumed = _builder->CreateInsertValue(resumed, _builder->CreateLoad(i32_ty, pending_sel), 1);
+    _builder->CreateResume(resumed);
+
+    _builder->SetInsertPoint(return_bb);
+    _builder->CreateRetVoid();
+    llvm::verifyFunction(*func);
+}
+
 } // namespace k::model::gen
-
-

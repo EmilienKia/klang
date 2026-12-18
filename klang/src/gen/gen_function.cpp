@@ -2090,6 +2090,9 @@ void implementation_generator::visit_function(function &function) {
         } else if (*intrinsic == "MultiSlot::get") {
             emit_intrinsic_multislot_get(function, func);
             return;
+        } else if (*intrinsic == "runtime::fault_tolerant_drain") {
+            emit_intrinsic_fault_tolerant_drain(function, func);
+            return;
         }
         // Unknown intrinsic — fall through to normal codegen (may fail)
     }

@@ -802,6 +802,12 @@ public:
     void emit_intrinsic_multislot_get(function& function, llvm::Function* func);
 
     /**
+     * Emit the body of a bodyless drain() that repeats the owner's private _step() : bool until it
+     * reports done, resuming the last exception any step throws once every step has run.
+     */
+    void emit_intrinsic_fault_tolerant_drain(function& function, llvm::Function* func);
+
+    /**
      * Emit function return epilogue: owner/struct parameter cleanup, return instruction,
      * NRVO alloca→sret replacement, dead instruction elimination, and verification.
      */

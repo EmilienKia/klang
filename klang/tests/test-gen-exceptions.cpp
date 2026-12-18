@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <exception>
+#include <pthread.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -5623,4 +5624,210 @@ TEST_CASE("Exception contract: unused generated copy exposes the selected const 
     auto assignments = outer->get_functions("__operator_aS_");
     REQUIRE(assignments.size() == 1);
     CHECK(assignments.front()->get_throws_spec().size() == 1);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+//  runtime::fault_tolerant_drain: constant-stack, last-throw-wins step loop
+// ════════════════════════════════════════════════════════════════════════════
+
+namespace {
+// Shared fixture: drain() is synthesized by the compiler and calls the private _step() until
+// it reports completion. A throwing step never stops the loop; the last exception wins.
+constexpr const char* FAULT_DRAIN_FIXTURE = R"K(
+        annotation Intrinsic { name : const char[]; }
+        class Fail : public Exception {
+        public:
+            Fail(code : int) : Exception(code) {}
+        }
+        struct Cursor {
+            public next : int = 0;
+            public count : int = 0;
+            public failMod : int = 0;
+            public failId : int = -1;
+            public ran : int = 0;
+            public swallowed : int = 0;
+            public swallow : bool = false;
+            @Intrinsic("runtime::fault_tolerant_drain")
+            public drain();
+            private _step() : bool {
+                if (next >= count) return false;
+                id : int = next;
+                ++next;
+                ++ran;
+                if (id == failId || (failMod > 0 && id % failMod == 0)) throw Fail(100 + id);
+                if (swallow && id > 0) {
+                    try { throw Fail(5); } catch (e : Fail&) { ++swallowed; }
+                }
+                return true;
+            }
+        }
+        // Returns the caught code, or -1 when drain() completed without an exception.
+        run(c : Cursor&) : int {
+            try { c.drain(); }
+            catch (e : Fail&) { return e.getCode(); }
+            return -1;
+        }
+)K";
+}
+
+TEST_CASE("Fault tolerant drain: runs every step and rethrows the last exception",
+          "[gen][exceptions][intrinsic][fault-tolerant-drain]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(std::string("module gen_fault_drain_basic;\n") + FAULT_DRAIN_FIXTURE + R"K(
+        plain() : int {
+            c : Cursor; c.count = 5;
+            return run(c) == -1 && c.ran == 5 ? 0 : 1;
+        }
+        single() : int {
+            c : Cursor; c.count = 5; c.failId = 2;
+            return run(c) == 102 && c.ran == 5 ? 0 : 1;
+        }
+        lastWins() : int {
+            c : Cursor; c.count = 6; c.failMod = 2;
+            return run(c) == 104 && c.ran == 6 ? 0 : 1;
+        }
+        firstOnly() : int {
+            c : Cursor; c.count = 4; c.failId = 0;
+            return run(c) == 100 && c.ran == 4 ? 0 : 1;
+        }
+        caughtInsideStep() : int {
+            c : Cursor; c.count = 4; c.swallow = true;
+            return run(c) == -1 && c.ran == 4 && c.swallowed == 3 ? 0 : 1;
+        }
+        caughtAfterPending() : int {
+            // The pending exception of step 0 survives handled exceptions inside later steps.
+            c : Cursor; c.count = 4; c.failId = 0; c.swallow = true;
+            return run(c) == 100 && c.ran == 4 && c.swallowed == 3 ? 0 : 1;
+        }
+        reusable() : int {
+            c : Cursor; c.count = 3; c.failMod = 1;
+            first : int = run(c);
+            c.next = 0; c.ran = 0; c.failMod = 0;
+            second : int = run(c);
+            c.next = 0; c.ran = 0; c.failMod = 3;
+            third : int = run(c);
+            return first == 102 && second == -1 && third == 100 && c.ran == 3 ? 0 : 1;
+        }
+    )K");
+    REQUIRE(jit != nullptr);
+    for (const char* name : {"plain", "single", "lastWins", "firstOnly", "caughtInsideStep",
+                             "caughtAfterPending", "reusable"}) {
+        CAPTURE(name);
+        auto fn = jit->lookup_symbol<int(*)()>(name);
+        REQUIRE(fn != nullptr);
+        CHECK(fn() == 0);
+    }
+}
+
+TEST_CASE("Fault tolerant drain: a throwing storm uses constant stack and no extent cap",
+          "[gen][exceptions][intrinsic][fault-tolerant-drain][storm]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(std::string("module gen_fault_drain_storm;\n") + FAULT_DRAIN_FIXTURE + R"K(
+        // Every step throws; a recursive release would need one frame per throwing step.
+        storm() : int {
+            c : Cursor; c.count = 50000; c.failMod = 1;
+            return run(c) == 100 + 49999 && c.ran == 50000 ? 0 : 1;
+        }
+    )K");
+    REQUIRE(jit != nullptr);
+    auto storm = jit->lookup_symbol<int(*)()>("storm");
+    REQUIRE(storm != nullptr);
+    CHECK(storm() == 0);
+
+    // A recursive release would need one frame per throwing step: run it on a small stack.
+    struct Job { int (*fn)(); int result; } job{storm, -1};
+    pthread_attr_t attr;
+    REQUIRE(pthread_attr_init(&attr) == 0);
+    REQUIRE(pthread_attr_setstacksize(&attr, 256 * 1024) == 0);
+    pthread_t thread;
+    REQUIRE(pthread_create(&thread, &attr, [](void* data) -> void* {
+        auto* work = static_cast<Job*>(data);
+        work->result = work->fn();
+        return nullptr;
+    }, &job) == 0);
+    REQUIRE(pthread_join(thread, nullptr) == 0);
+    pthread_attr_destroy(&attr);
+    CHECK(job.result == 0);
+}
+
+TEST_CASE("Fault tolerant drain: a drain during unwinding replaces the pending exception",
+          "[gen][exceptions][intrinsic][fault-tolerant-drain][unwinding]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(std::string("module gen_fault_drain_unwind;\n") + FAULT_DRAIN_FIXTURE + R"K(
+        struct Releaser {
+            public cursor : Cursor;
+            ~Releaser() { cursor.drain(); }
+        }
+        // Ordinary reference: a throwing destructor replaces the exception being unwound.
+        struct Plain {
+            public code : int = 0;
+            ~Plain() { if (code != 0) throw Fail(code); }
+        }
+        outer(withDrain : bool) : int {
+            try {
+                if (withDrain) {
+                    r : Releaser;
+                    r.cursor.count = 6; r.cursor.failMod = 2;
+                    throw Fail(7);
+                } else {
+                    p : Plain;
+                    p.code = 104;
+                    throw Fail(7);
+                }
+            }
+            catch (e : Fail&) { return e.getCode(); }
+            return -1;
+        }
+        drained() : int { return outer(true) == outer(false) && outer(true) == 104 ? 0 : 1; }
+        quiet() : int {
+            code : int = 0;
+            try {
+                r : Releaser;
+                r.cursor.count = 3;
+                throw Fail(7);
+            }
+            catch (e : Fail&) { code = e.getCode(); }
+            return code == 7 ? 0 : 1;
+        }
+    )K");
+    REQUIRE(jit != nullptr);
+    for (const char* name : {"drained", "quiet"}) {
+        CAPTURE(name);
+        auto fn = jit->lookup_symbol<int(*)()>(name);
+        REQUIRE(fn != nullptr);
+        CHECK(fn() == 0);
+    }
+}
+
+TEST_CASE("Fault tolerant drain: contract violations are rejected",
+          "[gen][exceptions][intrinsic][fault-tolerant-drain][contract]") {
+    constexpr const char* drain = "@Intrinsic(\"runtime::fault_tolerant_drain\") ";
+    constexpr const char* step_reason = "_step must be a private non-virtual instance function";
+    constexpr const char* drain_reason = "drain must be a non-virtual instance function";
+    struct Shape { const char* name; std::string members; const char* reason; };
+    const auto shape = GENERATE_COPY(
+        Shape{"missing step", std::string(drain) + "public drain();", "exactly one _step"},
+        Shape{"public step", std::string(drain) + "public drain(); public _step() : bool { return false; }", step_reason},
+        Shape{"int step", std::string(drain) + "public drain(); private _step() : int { return 0; }", step_reason},
+        Shape{"step with parameter", std::string(drain) + "public drain(); private _step(n : int) : bool { return false; }", step_reason},
+        Shape{"static step", std::string(drain) + "public drain(); private static _step() : bool { return false; }", step_reason},
+        Shape{"drain with parameter", std::string(drain) + "public drain(n : int); private _step() : bool { return false; }", drain_reason},
+        Shape{"drain with result", std::string(drain) + "public drain() : int; private _step() : bool { return false; }", drain_reason});
+    CAPTURE(shape.name);
+    // Only the intrinsic contract diagnostic is a valid rejection, never another failure.
+    auto rejects_contract = Catch::Matchers::Predicate<k::model::gen::generation_error>(
+        [&](const k::model::gen::generation_error& error) {
+            const auto& diagnostic = error.get_diagnostic();
+            return diagnostic.code == static_cast<unsigned>(k::diag::type_diag::ERR_INVOKE_METHOD_ARG_MISMATCH)
+                && diagnostic.message.find("Invalid runtime::fault_tolerant_drain intrinsic") != std::string::npos
+                && diagnostic.args.size() == 2 && diagnostic.args[0].find("Cursor") != std::string::npos
+                && diagnostic.args[1].find(shape.reason) != std::string::npos;
+        }, "rejects with the fault_tolerant_drain contract diagnostic");
+    REQUIRE_THROWS_MATCHES(gen_jit_throws(std::string("module gen_fault_drain_contract;\n"
+        "annotation Intrinsic { name : const char[]; }\n"
+        "struct Cursor { ") + shape.members + " }\n"
+        "use() { c : Cursor; }\n"), k::model::gen::generation_error, rejects_contract);
 }
