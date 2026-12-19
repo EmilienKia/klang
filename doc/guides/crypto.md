@@ -740,3 +740,21 @@ For a deployed protocol:
 5. Send the nonce, ciphertext, and tag in the protocol's specified format.
 6. Release AEAD plaintext only after successful verification; handle failures explicitly.
 7. Respect per-key, per-message, storage, and staging limits, and rotate keys.
+
+## 10. Inspecting X.509 certificates
+
+`X509Certificate::load(bytes)` parses one DER or PEM certificate (strict, bounded)
+and exposes its fields without deciding anything about trust:
+
+```k
+cert: X509Certificate! = X509Certificate::load(pemBytes);
+subject: String = cert.subject().toRfc4514();
+if (cert.hasSubjectAltNames()) {
+    names: X509GeneralNames! = cert.subjectAltNames();
+    first: String = names.text(0u);
+}
+key: PublicKey! = cert.publicKey();
+```
+
+Parsing does not verify the signature, the validity period against a clock, any
+chain or any name; see the [X.509 specification](../spec/stdlib/crypto-x509.md).

@@ -2237,6 +2237,9 @@ order. Preserve the shared source API and distinguish simulation from crypto use
   - Raw keys, JWK/JWE and OpenSSH formats are also supported where applicable.
 - [x] PKCS#8 private-key import/export, including PBES2-encrypted keys.
 - [x] PKCS#12 import/export for private-key archives, with encryption and MAC.
+- [x] X.509 certificate parsing and inspection (`X509Certificate`): strict PEM/DER
+  loading, lossless names and extensions, typed common extensions; no
+  verification, chains or trust (see `doc/spec/stdlib/crypto-x509.md`).
 - [ ] X.509 certificate creation, extensions, and self-signing.
 - [ ] Certificate signing requests: creation, signing, parsing, and verification.
 - [ ] CA signing and issuance of certificates from signing requests.
