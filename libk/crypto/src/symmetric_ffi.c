@@ -750,6 +750,11 @@ const unsigned char *__k_symmetric_key_borrow(const symmetric_key *key) {
     return key ? key->bytes : NULL;
 }
 
+/* Copies the key bytes into a caller buffer of at least `length` bytes. */
+void __k_symmetric_key_export(const symmetric_key *key, unsigned char *out, unsigned int length) {
+    if (key && out && length) memcpy(out, key->bytes, length);
+}
+
 static int spool_init(spool *s, int file_mode) {
     s->file_mode = file_mode;
     if (!file_mode) return OK;

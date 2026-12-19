@@ -1,9 +1,15 @@
 # `k::crypto`
 
 The separately built `libk-crypto` library provides incremental message
-digests, HMAC, HKDF, password-based key derivation, secure random bytes, and
-symmetric encryption. Programs using it must import `k::crypto`
+digests, HMAC, HKDF, password-based key derivation, secure random bytes,
+symmetric encryption, asymmetric keys and cryptographic object serialization.
+Programs using it must import `k::crypto`
 and link the crypto library.
+
+See [cryptographic object serialization](crypto-serialization.md) for the
+format, protection, credential and persistence contracts. New serialization
+stream adapters belong to `k::crypto::io`; existing cryptographic decorators
+remain in `k::io::crypto`.
 
 ## Secure random sources
 
@@ -568,9 +574,9 @@ with `CryptoOperationException` if the provider does not permit it, so
 `KeyPair::publicKey()` never falls back to the private key object.
 
 Secret key components are never readable through the generic parameter
-accessors; they behave as absent parameters. PEM/DER/SPKI/PKCS#8 encoding
-and key agreement are not part of this API yet; RSA-OAEP encryption and digital
-signatures are described below.
+accessors; they behave as absent parameters. Explicit key import/export is
+provided by the separate [serialization API](crypto-serialization.md).
+RSA-OAEP encryption, digital signatures and key agreement are described below.
 
 `integerParameter()` throws `CryptoInvalidInputException` for an absent, secret or
 wrong-typed parameter and `CryptoOperationException` for a provider failure.
@@ -601,7 +607,8 @@ A wrong key, corrupted ciphertext or invalid padding throws
 `CryptoOperationException` without further detail (no padding oracle); other
 provider failures also throw `CryptoOperationException`, and failed encryptions
 leave provider errors on the OpenSSL error queue. Decryption failures clear them.
-Key agreement is described under "Key agreement"; key serialization is not part of this API.
+Key agreement is described under "Key agreement"; key serialization uses the
+separate [serialization API](crypto-serialization.md).
 
 ## Digital signatures
 
@@ -609,8 +616,8 @@ Key agreement is described under "Key agreement"; key serialization is not part 
 built on the OpenSSL EVP provider digest-sign API (`EVP_DigestSign` /
 `EVP_DigestVerify`). Signing takes the private key type and verification the
 public key type, so the role is enforced statically. Keys are only read.
-Key serialization remains out of scope; signatures are plain byte arrays in the
-standard encodings below.
+Signatures are plain byte arrays in the standard encodings below; key
+serialization uses the separate [serialization API](crypto-serialization.md).
 
 | Class | Key types | Digest | Signature encoding |
 |-------|-----------|--------|--------------------|
@@ -657,8 +664,8 @@ The private key and the peer must have the same family and, for EC, the same
 curve, and the roles are fixed by the static types. Mismatches, invalid peer
 points and low-order peers (including an all-zero shared secret) throw
 `CryptoInvalidInputException` and leave the OpenSSL error queue as found;
-provider failures throw `CryptoOperationException`. Key import from and export
-to encodings (PEM, DER, SPKI, PKCS#8) are not part of this API.
+provider failures throw `CryptoOperationException`. Key import from and export to standard encodings use the separate
+[serialization API](crypto-serialization.md).
 
 ## Capability discovery
 
@@ -724,3 +731,38 @@ Counter ranges must not overlap, and a session rejects counter wrap. Use a
 separate key from ChaCha20-Poly1305, and provide independent authentication
 when integrity is required. A session's `maxDataSize()` accounts for its
 initial counter and is capped at the largest `unsigned long` value.
+
+## Asymmetric key serialization (`AsymmetricKeySerialization`)
+
+See the [serialization reference](crypto-serialization.md) for the complete
+API, security boundaries and additional formats.
+
+| Family | Public | Private |
+|--------|--------|---------|
+| RSA | SPKI, PKCS#1 | PKCS#8, PKCS#1 |
+| EC (P-256/384/521, secp256k1, brainpool) | SPKI, raw point (explicit curve) | PKCS#8, SEC1 |
+| Ed25519/Ed448, X25519/X448 | SPKI, raw | PKCS#8, raw |
+
+- Encodings: DER and strictly parsed PEM (one block, no headers, canonical base64, no
+  surrounding text). `Auto` detects PEM/DER and the structure; PEM label and DER structure
+  must agree.
+- Encrypted export (`exportPrivateEncrypted`) and plaintext export
+  (`exportPrivateUnencrypted`, returns `SecretBytes`) are separate calls. Encryption is
+  PKCS#8 PBES2 only. Default: PBKDF2-HMAC-SHA256, 600000 iterations, 16-byte salt,
+  AES-256-CBC, 16-byte IV. Alternative: scrypt N=131072, r=8, p=1. HMAC-SHA-1 is
+  load-only and needs `CryptoLoadPolicy::withLegacyPrf(true)`.
+- Inputs (`EncryptionInputKind`: Password, Salt, Iv, KeyEncryptionKey, ContentKey,
+  IntegrityPassword) are resolved per input: direct `EncryptionInputs` first, then the
+  synchronous `EncryptionInputCallback` for each still-missing input. Results distinguish
+  provided (possibly empty), not provided and cancelled. Direct options are validated before
+  any secret is resolved; an unencrypted record never invokes the callback. PBES2 consumes
+  Password (load/export) and Salt/Iv (export, otherwise generated). Other formats
+  consume the applicable content-key, wrapping-key and integrity-password inputs.
+- A wrong password and a corrupt encrypted payload both throw
+  `CryptoAuthenticationException`. Limits (`CryptoLoadPolicy`) throw
+  `CryptoLimitException`; syntax errors `CryptoMalformedInputException`; family, curve or
+  role mismatches `CryptoKeyMismatchException`.
+- `loadXxxKeyPair` rebuilds a keypair whose public half is genuinely public-only.
+- Traditional PEM encryption (`Proc-Type`/`DEK-Info`) requires the explicitly
+  named compatibility API; generic loaders do not enable it automatically.
+  JWK/JWE, OpenSSH, PKCS#12 and `k::crypto::io` have separate adapters.
