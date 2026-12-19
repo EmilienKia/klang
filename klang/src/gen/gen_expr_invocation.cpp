@@ -2287,43 +2287,49 @@ void type_reference_resolver::visit_function_invocation_expression(function_invo
     }
 }
 
+void implementation_generator::push_cleanup_context(cleanup_lpad_context& context, bool& has_local_catch) {
+    auto& llvm_ctx = _context->llvm_context();
+    auto* func = _builder->GetInsertBlock()->getParent();
+    auto* ptr_ty = llvm::PointerType::get(llvm_ctx, 0);
+    auto* i32_ty = llvm::Type::getInt32Ty(llvm_ctx);
+    if (!func->hasPersonalityFn()) {
+        auto personality = get_module().getOrInsertFunction("__gxx_personality_v0",
+            llvm::FunctionType::get(i32_ty, true));
+        func->setPersonalityFn(llvm::cast<llvm::Constant>(personality.getCallee()));
+    }
+    if (!_exc_ptr_slot) {
+        llvm::IRBuilder<> entry_builder(&func->getEntryBlock(), func->getEntryBlock().begin());
+        _exc_ptr_slot = entry_builder.CreateAlloca(ptr_ty, nullptr, "arg_exc_ptr");
+        _exc_sel_slot = entry_builder.CreateAlloca(i32_ty, nullptr, "arg_exc_sel");
+    }
+    context.lpad_bb = llvm::BasicBlock::Create(llvm_ctx, "argument_lpad", func);
+    context.cleanup_code_bb = llvm::BasicBlock::Create(llvm_ctx, "argument_unwind", func);
+    const unsigned cleanup_depth = _cleanup_lpad_stack.empty() ? 0 : _cleanup_lpad_stack.top().depth;
+    const unsigned catch_depth = _landing_pad_stack.empty() ? 0 : _landing_pad_stack.top().depth;
+    has_local_catch = catch_depth != 0 && _landing_pad_stack.top().has_handler;
+    if (cleanup_depth > catch_depth) {
+        context.continuation = cleanup_lpad_context::CHAIN_TO_OUTER_CLEANUP;
+        context.chain_target_bb = _cleanup_lpad_stack.top().cleanup_code_bb;
+    } else if (catch_depth) {
+        context.continuation = cleanup_lpad_context::CHAIN_TO_CATCH_DISPATCH;
+        const auto& outer = _landing_pad_stack.top();
+        context.chain_target_bb = outer.dispatch_bb;
+        context.catch_exc_alloca = outer.exc_ptr_alloca;
+        context.catch_exc_sel_alloca = outer.exc_sel_alloca;
+    } else {
+        context.continuation = cleanup_lpad_context::RESUME;
+    }
+    context.depth = ++_lpad_depth_counter;
+    _cleanup_lpad_stack.push(context);
+}
+
 implementation_generator::call_argument_cleanup_scope::call_argument_cleanup_scope(
     implementation_generator& gen, bool enabled)
     : _gen(gen), _enabled(enabled), _uncaught_exceptions(std::uncaught_exceptions()) {
     if (!_enabled) return;
-    auto& llvm_ctx = gen._context->llvm_context();
-    auto* func = gen._builder->GetInsertBlock()->getParent();
-    auto* ptr_ty = llvm::PointerType::get(llvm_ctx, 0);
-    auto* i32_ty = llvm::Type::getInt32Ty(llvm_ctx);
-    if (!func->hasPersonalityFn()) {
-        auto personality = gen.get_module().getOrInsertFunction("__gxx_personality_v0",
-            llvm::FunctionType::get(i32_ty, true));
-        func->setPersonalityFn(llvm::cast<llvm::Constant>(personality.getCallee()));
-    }
-    if (!gen._exc_ptr_slot) {
-        llvm::IRBuilder<> entry_builder(&func->getEntryBlock(), func->getEntryBlock().begin());
-        gen._exc_ptr_slot = entry_builder.CreateAlloca(ptr_ty, nullptr, "arg_exc_ptr");
-        gen._exc_sel_slot = entry_builder.CreateAlloca(i32_ty, nullptr, "arg_exc_sel");
-    }
-    _context.lpad_bb = llvm::BasicBlock::Create(llvm_ctx, "argument_lpad", func);
-    _context.cleanup_code_bb = llvm::BasicBlock::Create(llvm_ctx, "argument_unwind", func);
-    const unsigned cleanup_depth = gen._cleanup_lpad_stack.empty() ? 0 : gen._cleanup_lpad_stack.top().depth;
-    const unsigned catch_depth = gen._landing_pad_stack.empty() ? 0 : gen._landing_pad_stack.top().depth;
-    _has_local_catch = catch_depth != 0 && gen._landing_pad_stack.top().has_handler;
-    if (cleanup_depth > catch_depth) {
-        _context.continuation = cleanup_lpad_context::CHAIN_TO_OUTER_CLEANUP;
-        _context.chain_target_bb = gen._cleanup_lpad_stack.top().cleanup_code_bb;
-    } else if (catch_depth) {
-        _context.continuation = cleanup_lpad_context::CHAIN_TO_CATCH_DISPATCH;
-        const auto& outer = gen._landing_pad_stack.top();
-        _context.chain_target_bb = outer.dispatch_bb;
-        _context.catch_exc_alloca = outer.exc_ptr_alloca;
-        _context.catch_exc_sel_alloca = outer.exc_sel_alloca;
-    } else {
-        _context.continuation = cleanup_lpad_context::RESUME;
-    }
-    _context.depth = ++gen._lpad_depth_counter;
-    gen._cleanup_lpad_stack.push(_context);
+    _previous_active = gen._active_argument_cleanup;
+    gen._active_argument_cleanup = this;
+    gen.push_cleanup_context(_context, _has_local_catch);
 }
 
 llvm::Value* implementation_generator::call_argument_cleanup_scope::track(
@@ -2371,6 +2377,132 @@ void implementation_generator::call_argument_cleanup_scope::track_storage(
     _entries.push_back({storage, live, value_type});
 }
 
+void implementation_generator::call_argument_cleanup_scope::track_borrowed_owner(
+    llvm::Value* slot, const std::shared_ptr<type>& owner_type) {
+    if (!_enabled || !slot || !owner_type) return;
+    auto* func = _gen._builder->GetInsertBlock()->getParent();
+    llvm::IRBuilder<> entry_builder(&func->getEntryBlock(), func->getEntryBlock().begin());
+    auto* live = entry_builder.CreateAlloca(entry_builder.getInt1Ty(), nullptr, "borrowed_owner_live");
+    entry_builder.CreateStore(entry_builder.getFalse(), live);
+    _gen._builder->CreateStore(_gen._builder->getTrue(), live);
+    _entries.push_back({slot, live, owner_type, nullptr, true});
+}
+
+bool is_fresh_owner_producer(const std::shared_ptr<expression>& source) {
+    // Only a freshly produced owner is a temporary; an owner read through a variable or a
+    // reference parameter still belongs to its holder.
+    return source
+        && (std::dynamic_pointer_cast<function_invocation_expression>(source)
+            || std::dynamic_pointer_cast<callable_invocation_expression>(source)
+            || std::dynamic_pointer_cast<new_expression>(source)
+            || std::dynamic_pointer_cast<owner_move_expression>(source));
+}
+
+bool is_by_value_receiver_call(member_of_expression& member) {
+    auto call = std::dynamic_pointer_cast<function_invocation_expression>(member.get_parent_expression());
+    if (!call || call->callee_expr().get() != &member) return false;
+    if (!call->get_type()) return true;
+    auto result = type::remove_const(type::canonical(call->get_type()));
+    return type::is_primitive(result) || type::is_enum(result) || type::is_struct(result)
+        || type::is_owner(result);
+}
+
+bool implementation_generator::is_borrowed_owner_argument(const std::shared_ptr<expression>& arg) {
+    auto cast = std::dynamic_pointer_cast<cast_expression>(arg);
+    if (!cast || !cast->get_type() || !type::is_reference(type::canonical(type::remove_const(cast->get_type())))) {
+        return false;
+    }
+    auto source = cast->sub_expr();
+    if (!source || !source->get_type()
+        || !type::is_owner(type::canonical(type::remove_const(source->get_type())))) {
+        return false;
+    }
+    return is_fresh_owner_producer(source);
+}
+
+void implementation_generator::guard_borrowed_owner(
+    llvm::Value* slot, const std::shared_ptr<type>& owned_type) {
+    if (!slot || !owned_type) return;
+    if (!_statement_guard) {
+        auto guard = std::make_shared<statement_unwind_guard>();
+        push_cleanup_context(guard->context, guard->has_local_catch);
+        _statement_guard = std::move(guard);
+    }
+    auto* func = _builder->GetInsertBlock()->getParent();
+    llvm::IRBuilder<> entry_builder(&func->getEntryBlock(), func->getEntryBlock().begin());
+    auto* live = entry_builder.CreateAlloca(entry_builder.getInt1Ty(), nullptr, "guarded_owner_live");
+    entry_builder.CreateStore(entry_builder.getFalse(), live);
+    _builder->CreateStore(_builder->getTrue(), live);
+    _statement_guard->entries.push_back({slot, live, owned_type});
+}
+
+llvm::AllocaInst* implementation_generator::guarded_owner_live_flag(llvm::Value* slot) const {
+    if (!_statement_guard) return nullptr;
+    for (auto it = _statement_guard->entries.rbegin(); it != _statement_guard->entries.rend(); ++it) {
+        if (it->slot == slot) return it->live;
+    }
+    return nullptr;
+}
+
+void implementation_generator::finish_statement_guard() {
+    if (!_statement_guard) return;
+    auto guard = std::move(_statement_guard);
+    _statement_guard.reset();
+    if (_cleanup_lpad_stack.empty() || _cleanup_lpad_stack.top().depth != guard->context.depth) {
+        throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F033), std::nullopt,
+            "Internal error: a borrowed-owner statement guard was closed out of order");
+    }
+    _cleanup_lpad_stack.pop();
+    auto& llvm_ctx = _context->llvm_context();
+    auto* normal_bb = _builder->GetInsertBlock();
+    auto normal_point = _builder->GetInsertPoint();
+    const auto debug_loc = _builder->getCurrentDebugLocation();
+    auto* func = normal_bb->getParent();
+    auto* ptr_ty = llvm::PointerType::get(llvm_ctx, 0);
+    auto* i32_ty = llvm::Type::getInt32Ty(llvm_ctx);
+    auto* lpad_type = llvm::StructType::get(llvm_ctx, {ptr_ty, i32_ty});
+    const auto& context = guard->context;
+    _builder->SetInsertPoint(context.lpad_bb);
+    auto* lpad = _builder->CreateLandingPad(lpad_type, guard->has_local_catch ? 1 : 0, "statement_exception");
+    lpad->setCleanup(true);
+    if (guard->has_local_catch) lpad->addClause(llvm::ConstantPointerNull::get(ptr_ty));
+    _builder->CreateStore(_builder->CreateExtractValue(lpad, 0), _exc_ptr_slot);
+    _builder->CreateStore(_builder->CreateExtractValue(lpad, 1), _exc_sel_slot);
+    _builder->CreateBr(context.cleanup_code_bb);
+    _builder->SetInsertPoint(context.cleanup_code_bb);
+    auto pending_metadata = save_pending_exception_metadata();
+    for (auto it = guard->entries.rbegin(); it != guard->entries.rend(); ++it) {
+        auto* destroy_bb = llvm::BasicBlock::Create(llvm_ctx, "statement_destroy", func);
+        auto* next_bb = llvm::BasicBlock::Create(llvm_ctx, "statement_destroy_done", func);
+        auto* live = _builder->CreateLoad(_builder->getInt1Ty(), it->live);
+        _builder->CreateCondBr(live, destroy_bb, next_bb);
+        _builder->SetInsertPoint(destroy_bb);
+        _builder->CreateStore(_builder->getFalse(), it->live);
+        emit_owner_cleanup_if_nonnull(_builder.get(), get_module(), _context->_functions,
+            it->slot, it->owned_type, "statement_borrowed_owner", make_virtual_call_emitter());
+        _builder->CreateBr(next_bb);
+        _builder->SetInsertPoint(next_bb);
+    }
+    restore_pending_exception_metadata(pending_metadata);
+    if (context.continuation == cleanup_lpad_context::CHAIN_TO_OUTER_CLEANUP) {
+        _builder->CreateBr(context.chain_target_bb);
+    } else {
+        auto* exc_ptr = _builder->CreateLoad(ptr_ty, _exc_ptr_slot);
+        auto* exc_sel = _builder->CreateLoad(i32_ty, _exc_sel_slot);
+        if (context.continuation == cleanup_lpad_context::CHAIN_TO_CATCH_DISPATCH) {
+            _builder->CreateStore(exc_ptr, context.catch_exc_alloca);
+            _builder->CreateStore(exc_sel, context.catch_exc_sel_alloca);
+            _builder->CreateBr(context.chain_target_bb);
+        } else {
+            auto* resume = _builder->CreateInsertValue(llvm::UndefValue::get(lpad_type), exc_ptr, 0);
+            resume = _builder->CreateInsertValue(resume, exc_sel, 1);
+            _builder->CreateResume(resume);
+        }
+    }
+    _builder->SetInsertPoint(normal_bb, normal_point);
+    _builder->SetCurrentDebugLocation(debug_loc);
+}
+
 void implementation_generator::call_argument_cleanup_scope::track_variable(
     const std::shared_ptr<variable_statement>& variable) {
     if (_enabled && variable) _entries.push_back({nullptr, nullptr, nullptr, variable});
@@ -2379,15 +2511,24 @@ void implementation_generator::call_argument_cleanup_scope::track_variable(
 void implementation_generator::call_argument_cleanup_scope::transfer() {
     // The callee owns by-value arguments from entry, including when its body throws.
     for (const auto& entry : _entries) {
-        if (entry.live) _gen._builder->CreateStore(_gen._builder->getFalse(), entry.live);
+        if (entry.live && !entry.borrowed) _gen._builder->CreateStore(_gen._builder->getFalse(), entry.live);
     }
 }
 
 implementation_generator::call_argument_cleanup_scope::~call_argument_cleanup_scope() noexcept(false) {
     if (!_enabled) return;
+    _gen._active_argument_cleanup = _previous_active;
     _gen._cleanup_lpad_stack.pop();
     if (std::uncaught_exceptions() > _uncaught_exceptions) return;
     auto* normal_bb = _gen._builder->GetInsertBlock();
+    // After a normal return the object stays a temporary of the enclosing protection:
+    // an outer argument scope, or the statement guard that lives until the full expression ends.
+    for (const auto& entry : _entries) {
+        if (!entry.borrowed) continue;
+        _gen._builder->CreateStore(_gen._builder->getFalse(), entry.live);
+        if (_previous_active) _previous_active->track_borrowed_owner(entry.storage, entry.value_type);
+        else _gen.guard_borrowed_owner(entry.storage, entry.value_type);
+    }
     auto* result = _gen._value;
     const auto debug_loc = _gen._builder->getCurrentDebugLocation();
     auto& llvm_ctx = _gen._context->llvm_context();
@@ -2415,7 +2556,10 @@ implementation_generator::call_argument_cleanup_scope::~call_argument_cleanup_sc
         _gen._builder->CreateCondBr(live, destroy_bb, next_bb);
         _gen._builder->SetInsertPoint(destroy_bb);
         _gen._builder->CreateStore(_gen._builder->getFalse(), it->live);
-        if (auto own = std::dynamic_pointer_cast<owner_type>(it->value_type)) {
+        if (it->borrowed) {
+            emit_owner_cleanup_if_nonnull(_gen._builder.get(), _gen.get_module(), _gen._context->_functions,
+                it->storage, it->value_type, "argument_borrowed_owner", _gen.make_virtual_call_emitter());
+        } else if (auto own = std::dynamic_pointer_cast<owner_type>(it->value_type)) {
             emit_owner_cleanup_if_nonnull(_gen._builder.get(), _gen.get_module(), _gen._context->_functions,
                 it->storage, own->get_owned_type(), "argument_owner", _gen.make_virtual_call_emitter());
         } else if (auto ct = std::dynamic_pointer_cast<callable_type>(it->value_type)) {
@@ -2494,6 +2638,7 @@ void implementation_generator::visit_function_invocation_expression(function_inv
     for (const auto& arg : expr.arguments()) {
         auto arg_type = arg->get_type() ? type::canonical(type::remove_const(arg->get_type())) : nullptr;
         if (type::is_owner(arg_type)) needs_argument_cleanup = true;
+        if (is_borrowed_owner_argument(arg)) needs_argument_cleanup = true;
         if (auto st = std::dynamic_pointer_cast<struct_type>(arg_type)) {
             auto agg = st->get_struct();
             auto un = agg ? nullptr : find_union_by_struct_type(_unit.get_root_namespace(), st);

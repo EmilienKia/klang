@@ -690,6 +690,17 @@ type_reference_resolver::adapt_from_owner(
             cast->set_type(type_nc);
             return cast;
         }
+        // Borrowing upcast: owner<Derived> → ref<Base> (no ownership transfer)
+        auto src_st = std::dynamic_pointer_cast<struct_type>(src_sub_nc);
+        auto tgt_st = std::dynamic_pointer_cast<struct_type>(tgt_sub_nc);
+        if (src_st && tgt_st && src_st->get_struct() && tgt_st->get_struct() &&
+            src_st->get_struct()->is_derived_from(tgt_st->get_struct())) {
+            if (type::is_const(src_sub) && !type::is_const(
+                    std::dynamic_pointer_cast<reference_type>(type_nc)->get_subtype())) return {};
+            auto upcast = cast_expression::make_shared(expr, type_nc);
+            upcast->set_type(type_nc);
+            return upcast;
+        }
     }
     return {};
 }
@@ -898,6 +909,18 @@ type_reference_resolver::adapt_from_ref_owner(
             auto cast = cast_expression::make_shared(loaded, type_nc);
             cast->set_type(type_nc);
             return cast;
+        }
+        // Borrowing upcast: ref<owner<Derived>> → ref<Base>. The cast codegen loads the
+        // held pointer and adjusts it; the owner slot is neither moved nor cleared.
+        auto src_st = std::dynamic_pointer_cast<struct_type>(own_sub_nc);
+        auto tgt_st = std::dynamic_pointer_cast<struct_type>(tgt_sub_nc);
+        if (src_st && tgt_st && src_st->get_struct() && tgt_st->get_struct() &&
+            src_st->get_struct()->is_derived_from(tgt_st->get_struct())) {
+            if (type::is_const(inner_nc->get_subtype()) &&
+                !type::is_const(std::dynamic_pointer_cast<reference_type>(type_nc)->get_subtype())) return {};
+            auto upcast = cast_expression::make_shared(expr, type_nc);
+            upcast->set_type(type_nc);
+            return upcast;
         }
     }
     return {};
