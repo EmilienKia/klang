@@ -2244,7 +2244,9 @@ order. Preserve the shared source API and distinguish simulation from crypto use
   name and general-name builders; see `doc/spec/stdlib/crypto-x509.md`).
 - [x] Certificate signing requests: creation, signing, parsing, and verification.
 - [x] CA signing and issuance of certificates from signing requests.
-- [ ] Certificate and chain validation, trust stores, and hostname checks.
+- [x] X.509 signature-only verification and direct-issuer checks with explicit time,
+  DNS/IP identity and purpose (`X509DirectCheckResult`); not chain validation.
+- [ ] Certificate chain validation and trust stores.
 - [ ] Certificate revocation checks using CRLs and OCSP.
 - [ ] PKCS#12 certificate-chain import/export; certificate bags are currently
   rejected rather than discarded.

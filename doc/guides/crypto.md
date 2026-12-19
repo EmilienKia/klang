@@ -800,3 +800,25 @@ if (csr.verifySignature()) {
 A request signature only proves the requester holds the key. Names, usages, CA status and
 extensions are granted solely by the policy; see
 [Certification requests](../spec/stdlib/crypto-x509.md#certification-requests).
+
+### Checking a signature and a direct issuer
+
+Verification is explicit: there is no trust store, no implicit clock and no chain
+building. A passing result means only that the local checks passed.
+
+```k
+policy: X509DirectCheckPolicy! = X509DirectCheckPolicy::atTime(nowSeconds);
+policy.expectDnsName(String("www.example.org"));
+policy.requirePurpose(X509Purpose::TlsServer);
+
+result: X509DirectCheckResult! = X509DirectCheckResult::evaluate(leaf, candidateIssuer, policy);
+if (result.satisfiesPolicy()) {
+    // leaf is correctly signed by candidateIssuer and matches the policy;
+    // whether candidateIssuer is trusted is still your decision.
+}
+```
+
+Unknown critical extensions, a wrong key, an expired certificate or a non-CA issuer make
+`satisfiesPolicy()` false; inspect `result.status(X509DirectCheck::Signature)` and the
+other checks for details. See
+[Signature and direct issuer checks](../spec/stdlib/crypto-x509.md#signature-and-direct-issuer-checks).

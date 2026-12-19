@@ -15,7 +15,8 @@
  *     trailing bytes, bounded depth) and must also be accepted by OpenSSL's d2i_X509.
  *   - Typed decoders cover only structural extensions (basicConstraints, keyUsage,
  *     extKeyUsage, SKI, AKI and GeneralNames); other extension values stay raw.
- *   - Nothing here validates a chain, a signature, a time or a trust anchor.
+ *   - Nothing here validates a chain, a time or a trust anchor; the only cryptographic
+ *     operation is the signature-only check of kx_run_verify.
  *   - Statuses and ks_buf results follow serialization_ffi.h; text results carry a NUL
  *     terminator (the K String source layout). Entry points run through the
  *     caller-error-queue isolation helper. Native code never calls back into K.
@@ -68,7 +69,7 @@ enum {
     KX_B_SKI_SHA1 = 10, KX_B_IP_PARSE = 11, KX_B_EXT_HAS_OID = 12
 };
 
-enum { KX_OP_PARSE = 100, KX_OP_CERT = 101, KX_OP_QUERY = 102, KX_OP_BUILD = 103, KX_OP_CSR = 104 };
+enum { KX_OP_PARSE = 100, KX_OP_CERT = 101, KX_OP_QUERY = 102, KX_OP_BUILD = 103, KX_OP_CSR = 104, KX_OP_VERIFY = 105 };
 
 /* Certification request operations, see x509_request.k. */
 enum {
@@ -1605,6 +1606,38 @@ done:
     a->status = rc;
 }
 
+/* ------------------------------------------------------ signature verification */
+
+/*
+ * Checks the signature of one certificate DER against one SubjectPublicKeyInfo DER and
+ * nothing else: no algorithm policy, time, name, extension or trust decision. *num is 1
+ * for a valid signature, 0 for a signature that does not verify and -1 when OpenSSL
+ * cannot evaluate it (unknown algorithm, unusable key). Malformed certificate input
+ * is a status error.
+ */
+static void kx_run_verify(kx_args *a) {
+    const unsigned char *p = a->data;
+    X509 *x = (a->data && a->len) ? d2i_X509(NULL, &p, (long)a->len) : NULL;
+    EVP_PKEY *key = NULL;
+    int rc;
+
+    a->num = -1;
+    if (!x || p != a->data + a->len) {
+        X509_free(x);
+        a->status = KS_MALFORMED;
+        return;
+    }
+    p = a->data2;
+    if (a->data2 && a->len2) key = d2i_PUBKEY(NULL, &p, (long)a->len2);
+    if (key && p == a->data2 + a->len2) {
+        rc = X509_verify(x, key);
+        a->num = rc == 1 ? 1 : (rc == 0 ? 0 : -1);
+    }
+    EVP_PKEY_free(key);
+    X509_free(x);
+    a->status = KS_OK;
+}
+
 /* -------------------------------------------------------------- entry points */
 
 static void kx_run(void *p) {
@@ -1615,6 +1648,7 @@ static void kx_run(void *p) {
     case KX_OP_CERT: kx_run_cert(a); break;
     case KX_OP_BUILD: kx_run_build(a); break;
     case KX_OP_CSR: kx_run_csr(a); break;
+    case KX_OP_VERIFY: kx_run_verify(a); break;
     default: kx_run_query(a); break;
     }
     ks_err_end(marked, a->status);
@@ -1746,4 +1780,20 @@ ks_buf *__k_x509_csr(int op, const unsigned char *data, unsigned long len, int e
         return NULL;
     }
     return a.buf;
+}
+
+/* Signature-only verification of a certificate DER by a SubjectPublicKeyInfo DER (see kx_run_verify). */
+void __k_x509_verify(const unsigned char *der, unsigned long len, const unsigned char *spki,
+                     unsigned long spki_len, long *num, int *status) {
+    kx_args a;
+    memset(&a, 0, sizeof(a));
+    a.family = KX_OP_VERIFY;
+    a.data = der;
+    a.len = (size_t)len;
+    a.data2 = spki;
+    a.len2 = (size_t)spki_len;
+    kx_exec(&a);
+    *num = a.num;
+    *status = a.status;
+    if (a.status != KS_OK) kx_undo(&a);
 }

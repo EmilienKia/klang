@@ -6,7 +6,9 @@ requests (see [Certification requests](#certification-requests)).
 Parsing must not be used as signature verification, validity checking against a
 clock, revocation checking, name checking or chain validation, and it makes no
 trust decision. A successfully loaded certificate is structurally well-formed,
-nothing more.
+nothing more. Explicit signature and direct-issuer checks are available separately
+(see [Signature and direct issuer checks](#signature-and-direct-issuer-checks)); they
+are not trust or chain validation either.
 
 ## Loading
 
@@ -211,10 +213,63 @@ OpenSSL, which may accept more algorithms than the builder produces); only the
 extensionRequest attribute is interpreted; no trust, chain or subject-name policy beyond
 the table above.
 
+## Signature and direct issuer checks
+
+Provided by `src/x509_verify.k` and `X509Certificate`. **This is not certificate
+path validation and makes no trust decision**: no trust store, no chain building, no
+revocation, no implicit clock, no network access.
+
+### Bare signature verification
+
+`cert.verifySignature(issuerSpkiDer)` and `cert.verifySignatureBy(issuer)` return
+`X509SignatureStatus` (`Valid`, `Invalid`, `Unsupported`). They check only that the
+signature was made by the given key over the certificate's TBS bytes (OpenSSL
+`X509_verify`). `Valid` says nothing about the issuer, validity period or names.
+A malformed certificate or key throws `CryptoException`.
+
+### Direct checks
+
+`X509DirectCheckPolicy::atTime(seconds)` creates a policy; the evaluation time (Unix
+seconds) is mandatory and never defaulted. Optional requirements:
+`expectDnsName(name)`, `expectIpAddress(text)`, `requirePurpose(X509Purpose)`, and
+`clearSignatureAlgorithms()` / `allowSignatureAlgorithm(X509SignatureAlgorithm)` to
+restrict algorithms (all 14 supported algorithms are allowed by default).
+
+`X509DirectCheckResult::evaluate(subject, issuer, policy)` evaluates a candidate
+issuer for a subject and records one `X509CheckStatus` (`NotChecked`, `Passed`,
+`Failed`) per `X509DirectCheck`, readable with `status(check)`. `hasFailures()` and
+`satisfiesPolicy()` summarise it; `satisfiesPolicy()` is true only when every
+mandatory check plus every requested check (Identity, Purpose) passed. `NotChecked` is
+never a success. Local failures are recorded, never thrown, and any internal error
+fails the check (fail closed).
+
+| Check | Passes when |
+|---|---|
+| SignatureAlgorithm | The outer and TBS algorithms are identical, canonically encoded, supported and allowed by the policy (SHA-1/MD5 are not representable). |
+| Signature | The issuer key verifies the signature (only evaluated if the algorithm passed). |
+| SubjectValidity / IssuerValidity | The evaluation time lies within notBefore..notAfter (inclusive) of each certificate. |
+| IssuerName | The issuer Name is non-empty and byte-identical to the subject's issuer field. |
+| IssuerKeyIdentifier | AKI keyIdentifier/serial agree with the issuer's SKI/serial where both sides carry them. |
+| IssuerCa | The issuer is v3 with basicConstraints cA=true. |
+| IssuerKeyUsage | The issuer has no keyUsage, or it includes keyCertSign. |
+| IssuerPathLength | pathLenConstraint 0 does not cover a non-self-issued CA subject. |
+| Extensions | Every critical extension of both certificates is processed (basicConstraints, keyUsage, extendedKeyUsage, subjectAltName, SKI, AKI), decodes, and appears once. Any other critical extension fails. A critical extendedKeyUsage on either certificate also fails unless a purpose is requested, since nothing else would enforce it. |
+| Identity | (requested only) The DNS name matches a subjectAltName dNSName, or the IP equals an iPAddress entry. The Common Name is never used. |
+| Purpose | (requested only) The extendedKeyUsage of both the subject and the issuer (when present) contains the purpose or anyExtendedKeyUsage, and the subject keyUsage (when present) allows it. |
+
+DNS matching is case-insensitive; a wildcard is accepted only as the whole leftmost
+label (`*.example.org`), matching exactly one non-empty label and requiring at least
+two labels after it.
+
+Limitations: name constraints, certificate policies and RSA minimum key size are not
+evaluated; Name comparison is byte-based (no canonicalization); a non-critical issuer
+extendedKeyUsage is enforced only when a purpose is requested; a critical subjectAltName
+is only validated, not enforced, unless a name is requested.
+
 ## Limitations
 
-Not provided: signature verification, chain building, trust
-stores, hostname checks, revocation (CRL/OCSP), SCEP/EST/ACME enrollment,
+Not provided: chain building and path validation, trust
+stores, revocation (CRL/OCSP), SCEP/EST/ACME enrollment,
 RSA PKCS#1 v1.5 and SHA-1/SHA-3 signature algorithms, name constraints and
 policy extensions as typed builders (use `addExtension`), PKCS#12 certificate bags, PEM bundles (one certificate per
 input), fingerprints (hash `der()` instead), name canonicalization and

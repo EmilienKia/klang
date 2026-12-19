@@ -17,6 +17,8 @@ private struct NativeX509Certificate {}
 @ffi::Extern("C") private __k_x509_free(certificate: NativeX509Certificate*);
 @ffi::Extern("C") private __k_x509_cert_query(certificate: NativeX509Certificate*, op: int,
     index: unsigned long, num: long*, status: int*) : NativeSerBuffer*;
+@ffi::Extern("C") private __k_x509_verify(der: const unsigned byte*, length: unsigned long,
+    spki: const unsigned byte*, spkiLength: unsigned long, num: long*, status: int*);
 @ffi::Extern("C") private __k_x509_query(op: int, data: const unsigned byte*, length: unsigned long,
     limits: const unsigned long*, a: unsigned long, b: unsigned long, num: long*, num2: long*,
     status: int*) : NativeSerBuffer*;
@@ -174,6 +176,29 @@ public enum X509GeneralNameType {
     Uri;
     IpAddress;
     RegisteredId;
+}
+
+/**
+ * Outcome of a bare signature check. Valid means only that the signature verifies under
+ * the supplied key; it says nothing about who holds the key, time, names or trust.
+ * Unsupported means the signature algorithm or the key could not be evaluated.
+ */
+public enum X509SignatureStatus {
+    Valid;
+    Invalid;
+    Unsupported;
+}
+
+private x509VerifyDer(certificate: const unsigned byte[], spki: const unsigned byte[])
+        : X509SignatureStatus throws(CryptoException) {
+    num: long = 0L;
+    status: int = 0;
+    __k_x509_verify(pwkdfData(certificate), (unsigned long) certificate.size,
+        pwkdfData(spki), (unsigned long) spki.size, &num, &status);
+    serCheck(status);
+    if (num == 1L) return X509SignatureStatus::Valid;
+    if (num == 0L) return X509SignatureStatus::Invalid;
+    return X509SignatureStatus::Unsupported;
 }
 
 /** KeyUsage bits; the order is the ASN.1 named bit position. */
@@ -449,8 +474,9 @@ public:
  * extensions or key info are rejected. The exact DER is retained and every field is a
  * view of it, so unknown extensions, attribute types and algorithms are preserved.
  *
- * This type inspects a certificate only. It does not verify the signature, the validity
- * period against a clock, revocation, names or any chain, and it does not decide trust.
+ * This type inspects a certificate. Apart from the explicit signature-only
+ * verifySignature calls, it does not verify the validity period against a clock,
+ * revocation, names or any chain, and it does not decide trust.
  */
 public final class X509Certificate {
 private:
@@ -608,6 +634,30 @@ public:
      */
     const coversTime(seconds: long) : bool throws(CryptoException) {
         return notBefore() <= seconds && seconds <= notAfter();
+    }
+
+    /**
+     * Signature-only check of this certificate against a DER SubjectPublicKeyInfo. No
+     * signature-algorithm policy, validity period, issuer name, extension, purpose or
+     * trust is evaluated, so Valid must never be read as "this certificate is trusted".
+     * Use X509DirectCheckResult::evaluate for the direct issuer checks.
+     */
+    const verifySignature(issuerSpkiDer: const unsigned byte[]) : X509SignatureStatus throws(CryptoException) {
+        mine: unsigned byte[]! = der();
+        try {
+            return x509VerifyDer(mine, issuerSpkiDer);
+        } finally {
+            delete mine;
+        }
+    }
+    /** Signature-only check against the public key of another certificate (see verifySignature). */
+    const verifySignatureBy(issuer: const X509Certificate&) : X509SignatureStatus throws(CryptoException) {
+        spki: unsigned byte[]! = issuer.subjectPublicKeyInfoDer();
+        try {
+            return verifySignature(spki);
+        } finally {
+            delete spki;
+        }
     }
 
     /** DER of the SubjectPublicKeyInfo, whatever the key algorithm. */
