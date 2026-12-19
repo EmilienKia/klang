@@ -2233,13 +2233,18 @@ order. Preserve the shared source API and distinguish simulation from crypto use
 - [x] Digital signatures and verification: Ed25519, Ed448, ECDSA, and RSA-PSS.
 - [x] Key agreement: X25519, X448 and ECDH, with HKDF integration.
 - [x] RSA-OAEP encryption and decryption.
-- [ ] Key serialization: PEM/DER, SubjectPublicKeyInfo, PKCS#1, and SEC1.
-- [ ] PKCS#8 private-key import/export, including encrypted keys.
+- [x] Key serialization: PEM/DER, SubjectPublicKeyInfo, PKCS#1, and SEC1.
+  - Raw keys, JWK/JWE and OpenSSH formats are also supported where applicable.
+- [x] PKCS#8 private-key import/export, including PBES2-encrypted keys.
+- [x] PKCS#12 import/export for private-key archives, with encryption and MAC.
 - [ ] X.509 certificate creation, extensions, and self-signing.
 - [ ] Certificate signing requests: creation, signing, parsing, and verification.
 - [ ] CA signing and issuance of certificates from signing requests.
 - [ ] Certificate and chain validation, trust stores, and hostname checks.
 - [ ] Certificate revocation checks using CRLs and OCSP.
-- [ ] PKCS#12 import/export for keys and certificate chains.
+- [ ] PKCS#12 certificate-chain import/export; certificate bags are currently
+  rejected rather than discarded.
 - [ ] PKCS#7/CMS signed and encrypted message support.
-- [ ] Provider-aware capability discovery for the new crypto operations.
+- [ ] Extend provider-aware capability discovery to the remaining certificate
+  and CMS operations. Discovery for password KDFs, asymmetric keys and
+  serialization is implemented.
