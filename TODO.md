@@ -2247,7 +2247,12 @@ order. Preserve the shared source API and distinguish simulation from crypto use
 - [x] X.509 signature-only verification and direct-issuer checks with explicit time,
   DNS/IP identity and purpose (`X509DirectCheckResult`); not chain validation.
 - [ ] Certificate chain validation and trust stores.
-- [ ] Certificate revocation checks using CRLs and OCSP.
+- [x] Direct complete X.509 CRLs: build, load, verify against an explicit issuer and look up a
+  certificate at an explicit instant; delta/indirect/IDP fail closed (`crypto-x509-crl.md`).
+- [ ] CRL delta, indirect and partitioned support.
+- [ ] Offline OCSP request creation and response verification with explicit issuer and time.
+- [ ] Consider OCSP network transport and system trust integration in a higher-level PKI/TLS
+  component; define responder authorization, caching and failure policies there.
 - [ ] PKCS#12 certificate-chain import/export; certificate bags are currently
   rejected rather than discarded.
 - [ ] PKCS#7/CMS signed and encrypted message support.

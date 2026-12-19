@@ -69,7 +69,8 @@ for package paths and explicit archive selection.
 
 The separately built `libk-crypto` library provides cryptographic APIs,
 including [`MessageDigest`](crypto.md) and
-[X.509 certificate inspection, creation, certification requests and direct issuer checks](crypto-x509.md). It is not part of the automatically
+[X.509 certificate inspection, creation, certification requests and direct issuer checks](crypto-x509.md) and
+[direct complete CRLs](crypto-x509-crl.md). It is not part of the automatically
 linked base module `k`.
 
 ---
