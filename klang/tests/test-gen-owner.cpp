@@ -1051,3 +1051,30 @@ TEST_CASE("new abstract class — error 0x0114", "[gen][owner][error]") {
         }
     )SRC"));
 }
+
+TEST_CASE("inherited members called through a derived owner use the loaded base subobject",
+          "[gen][owner][owner-cast][class][jit]") {
+    auto jit = gen_jit(R"SRC(
+        module owner_inherited_member_call;
+
+        class Padding {
+            public padding : long = 123;
+        }
+        class Base {
+            public baseValue : int = 37;
+            read() : int { return baseValue; }
+        }
+        class Derived : public Padding, public Base {
+            public derivedValue : int = 19;
+        }
+
+        test() : int {
+            d : Derived! = new Derived();
+            return d.read() + d.baseValue - 74 + d.derivedValue - 19;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN27owner_inherited_member_call4testEv");
+    REQUIRE(fn);
+    REQUIRE(fn() == 0);
+}

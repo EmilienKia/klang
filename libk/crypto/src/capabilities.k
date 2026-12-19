@@ -53,6 +53,33 @@ private struct NativePasswordKdfCapabilities {}
     index: unsigned int, out: unsigned byte*);
 @ffi::Extern("C") private __k_cap_pwkdf_free(catalog: NativePasswordKdfCapabilities*);
 
+private struct NativeAsymmetricCapabilities {}
+
+@ffi::Extern("C") private __k_cap_asym_new(status: int*) : NativeAsymmetricCapabilities*;
+@ffi::Extern("C") private __k_cap_asym_type_count(catalog: const NativeAsymmetricCapabilities*)
+    : unsigned int;
+@ffi::Extern("C") private __k_cap_asym_type_kind(catalog: const NativeAsymmetricCapabilities*,
+    index: unsigned int) : int;
+@ffi::Extern("C") private __k_cap_asym_param_count(catalog: const NativeAsymmetricCapabilities*)
+    : unsigned int;
+@ffi::Extern("C") private __k_cap_asym_param_kind(catalog: const NativeAsymmetricCapabilities*,
+    index: unsigned int) : int;
+@ffi::Extern("C") private __k_cap_asym_param_type(catalog: const NativeAsymmetricCapabilities*,
+    index: unsigned int) : int;
+@ffi::Extern("C") private __k_cap_asym_param_flags(catalog: const NativeAsymmetricCapabilities*,
+    index: unsigned int) : unsigned int;
+@ffi::Extern("C") private __k_cap_asym_param_name_size(catalog: const NativeAsymmetricCapabilities*,
+    index: unsigned int) : unsigned int;
+@ffi::Extern("C") private __k_cap_asym_param_name_copy(catalog: const NativeAsymmetricCapabilities*,
+    index: unsigned int, out: unsigned byte*);
+@ffi::Extern("C") private __k_cap_asym_curve_count(catalog: const NativeAsymmetricCapabilities*)
+    : unsigned int;
+@ffi::Extern("C") private __k_cap_asym_curve_size(catalog: const NativeAsymmetricCapabilities*,
+    index: unsigned int) : unsigned int;
+@ffi::Extern("C") private __k_cap_asym_curve_copy(catalog: const NativeAsymmetricCapabilities*,
+    index: unsigned int, out: unsigned byte*);
+@ffi::Extern("C") private __k_cap_asym_free(catalog: NativeAsymmetricCapabilities*);
+
 private capabilityDigestName(catalog: const NativeDigestCapabilities*, index: unsigned int)
         : String throws(CryptoException) {
     size: unsigned int = __k_cap_digest_size(catalog, index);
@@ -69,6 +96,60 @@ private capabilitySymmetricName(catalog: const NativeSymmetricCapabilities*,
     bytes: unsigned byte[]! = new unsigned byte[size + 1u];
     __k_cap_symmetric_copy(catalog, index, field, &bytes[0u]);
     return String(bytes);
+}
+
+private capabilityAsymmetricParamName(catalog: const NativeAsymmetricCapabilities*,
+        index: unsigned int) : String throws(CryptoException) {
+    size: unsigned int = __k_cap_asym_param_name_size(catalog, index);
+    if (size == 0xFFFFFFFFu) throw CryptoOperationException();
+    bytes: unsigned byte[]! = new unsigned byte[size + 1u];
+    __k_cap_asym_param_name_copy(catalog, index, &bytes[0u]);
+    return String(bytes);
+}
+
+private capabilityAsymmetricCurveName(catalog: const NativeAsymmetricCapabilities*,
+        index: unsigned int) : String throws(CryptoException) {
+    size: unsigned int = __k_cap_asym_curve_size(catalog, index);
+    if (size == 0xFFFFFFFFu) throw CryptoOperationException();
+    bytes: unsigned byte[]! = new unsigned byte[size + 1u];
+    __k_cap_asym_curve_copy(catalog, index, &bytes[0u]);
+    return String(bytes);
+}
+
+private capabilityAsymmetricKeyType(kind: int) : AsymmetricKeyType throws(CryptoException) {
+    if (kind == 1) return AsymmetricKeyType::Rsa;
+    if (kind == 2) return AsymmetricKeyType::Ec;
+    if (kind == 3) return AsymmetricKeyType::X25519;
+    if (kind == 4) return AsymmetricKeyType::X448;
+    if (kind == 5) return AsymmetricKeyType::Ed25519;
+    if (kind == 6) return AsymmetricKeyType::Ed448;
+    throw CryptoOperationException();
+}
+
+private capabilityAsymmetricParamType(kind: int) : AsymmetricKeyParameterType throws(CryptoException) {
+    if (kind == 1) return AsymmetricKeyParameterType::Integer;
+    if (kind == 2) return AsymmetricKeyParameterType::UnsignedInteger;
+    if (kind == 3) return AsymmetricKeyParameterType::Utf8String;
+    if (kind == 4) return AsymmetricKeyParameterType::OctetString;
+    throw CryptoOperationException();
+}
+
+private capabilityHasKeyType(types: const Vector<AsymmetricKeyType>&,
+        keyType: AsymmetricKeyType) : bool {
+    i: unsigned int = 0u;
+    while (i < types.size()) {
+        if (types[i] == keyType) return true;
+        ++i;
+    }
+    return false;
+}
+
+private capabilityAsymmetricKeyTypeName(keyType: AsymmetricKeyType) : String {
+    if (keyType == AsymmetricKeyType::X25519) return String("X25519");
+    if (keyType == AsymmetricKeyType::X448) return String("X448");
+    if (keyType == AsymmetricKeyType::Ed25519) return String("Ed25519");
+    if (keyType == AsymmetricKeyType::Ed448) return String("Ed448");
+    return String("RSA");
 }
 
 private capabilityAppendUnique(values: Vector<String>&, value: const String&) {
@@ -329,6 +410,100 @@ public:
 }
 
 /**
+ * A key parameter descriptor witnessed for one asymmetric key family with
+ * provider metadata only; no key is created. isGettable() and isSettable()
+ * report whether the provider lists the parameter for reads or writes.
+ */
+public final struct AsymmetricKeyParameter {
+    friend CryptoCapabilities;
+private:
+    _keyType: AsymmetricKeyType;
+    _name: String;
+    _type: AsymmetricKeyParameterType;
+    _gettable: bool;
+    _settable: bool;
+    _sensitive: bool;
+
+    AsymmetricKeyParameter(keyType: AsymmetricKeyType, name: const String&,
+            valueType: AsymmetricKeyParameterType, gettable: bool, settable: bool,
+            sensitive: bool)
+        : _keyType(keyType), _name(name), _type(valueType), _gettable(gettable),
+          _settable(settable), _sensitive(sensitive) {}
+public:
+    AsymmetricKeyParameter(other: const AsymmetricKeyParameter&)
+        : _keyType(other._keyType), _name(other._name), _type(other._type),
+          _gettable(other._gettable), _settable(other._settable),
+          _sensitive(other._sensitive) {}
+
+    const keyType() : AsymmetricKeyType { return _keyType; }
+    const name() : String { return String(_name); }
+    const parameterType() : AsymmetricKeyParameterType { return _type; }
+    const isGettable() : bool { return _gettable; }
+    const isSettable() : bool { return _settable; }
+    /** True for secret key components (private exponents, primes, private scalars). */
+    const isSensitive() : bool { return _sensitive; }
+    /**
+     * True when AsymmetricKey accessors can read the parameter: the provider lists it
+     * as gettable and it is not sensitive. Sensitive parameters stay unreadable even
+     * though the provider may report them as gettable.
+     */
+    const isReadable() : bool { return _gettable && !_sensitive; }
+}
+
+// Node-based storage: Vector<T> default-constructs then assigns elements, which is
+// unsafe for this struct (no default constructor, owning String members).
+private struct AsymmetricParameterNode {
+public:
+    value: AsymmetricKeyParameter;
+    next: AsymmetricParameterNode! = null;
+
+    AsymmetricParameterNode(parameter: const AsymmetricKeyParameter&) : value(parameter) {}
+}
+
+private class AsymmetricParameterIterator : public ConstIterator<AsymmetricKeyParameter> {
+    current: const AsymmetricParameterNode*;
+public:
+    AsymmetricParameterIterator(first: const AsymmetricParameterNode*) : current(first) {}
+    override next() : OptionalConstRef<AsymmetricKeyParameter> {
+        result: OptionalConstRef<AsymmetricKeyParameter>;
+        if (current != null) {
+            result.set(current->value);
+            current = current->next;
+        }
+        return result;
+    }
+}
+
+private class AsymmetricParameterSequence : public Sequence<AsymmetricKeyParameter> {
+    head: AsymmetricParameterNode! = null;
+    tail: AsymmetricParameterNode* = null;
+public:
+    AsymmetricParameterSequence() -> default;
+    AsymmetricParameterSequence(other: const AsymmetricParameterSequence&) -> delete;
+    operator =(other: const AsymmetricParameterSequence&) -> delete;
+    ~AsymmetricParameterSequence() {
+        while (head != null) {
+            next: AsymmetricParameterNode! = head.next;
+            head = next;
+        }
+        tail = null;
+    }
+    append(parameter: const AsymmetricKeyParameter&) {
+        node: AsymmetricParameterNode! = new AsymmetricParameterNode(parameter);
+        if (tail == null) {
+            tail = node;
+            head = node;
+        } else {
+            tail->next = node;
+            tail = tail->next;
+        }
+    }
+    override const constIterator() : ConstIterator<AsymmetricKeyParameter>! {
+        return new AsymmetricParameterIterator(head);
+    }
+}
+
+/**
  * Eager, immutable snapshot of the digest and symmetric capabilities visible
  * at acquisition time. Each returned sequence owns its values independently.
  */
@@ -339,6 +514,9 @@ private:
     _hkdfConfigurations: HkdfCapabilitySequence;
     _configurations: CapabilityConfigurationSequence;
     _passwordKdfConfigurations: PasswordKdfCapabilitySequence;
+    _asymmetricKeyTypes: Vector<AsymmetricKeyType>;
+    _asymmetricParameters: AsymmetricParameterSequence;
+    _ellipticCurves: Vector<String>;
 
     CryptoCapabilities() -> default;
     CryptoCapabilities(other: const CryptoCapabilities&) -> delete;
@@ -352,6 +530,7 @@ public:
         hkdf: NativeDigestCapabilities* = null;
         symmetric: NativeSymmetricCapabilities* = null;
         passwordKdf: NativePasswordKdfCapabilities* = null;
+        asymmetric: NativeAsymmetricCapabilities* = null;
         try {
             status: int = 0;
             digests = __k_cap_digest_new(&status);
@@ -368,6 +547,9 @@ public:
             status = 0;
             passwordKdf = __k_cap_pwkdf_new(&status);
             if (status != 0 || passwordKdf == null) throw CryptoOperationException();
+            status = 0;
+            asymmetric = __k_cap_asym_new(&status);
+            if (status != 0 || asymmetric == null) throw CryptoOperationException();
 
             count: unsigned int = __k_cap_digest_count(digests);
             i: unsigned int = 0u;
@@ -431,8 +613,41 @@ public:
                 result._passwordKdfConfigurations.append(configuration);
                 ++i;
             }
+
+            count = __k_cap_asym_type_count(asymmetric);
+            i = 0u;
+            while (i < count) {
+                keyType: AsymmetricKeyType = capabilityAsymmetricKeyType(
+                    __k_cap_asym_type_kind(asymmetric, i));
+                result._asymmetricKeyTypes.append(keyType);
+                ++i;
+            }
+
+            count = __k_cap_asym_param_count(asymmetric);
+            i = 0u;
+            while (i < count) {
+                keyType: AsymmetricKeyType = capabilityAsymmetricKeyType(
+                    __k_cap_asym_param_kind(asymmetric, i));
+                name: String = capabilityAsymmetricParamName(asymmetric, i);
+                valueType: AsymmetricKeyParameterType = capabilityAsymmetricParamType(
+                    __k_cap_asym_param_type(asymmetric, i));
+                flags: unsigned int = __k_cap_asym_param_flags(asymmetric, i);
+                descriptor: AsymmetricKeyParameter = AsymmetricKeyParameter(keyType, name,
+                    valueType, (flags & 1u) != 0u, (flags & 2u) != 0u, (flags & 4u) != 0u);
+                result._asymmetricParameters.append(descriptor);
+                ++i;
+            }
+
+            count = __k_cap_asym_curve_count(asymmetric);
+            i = 0u;
+            while (i < count) {
+                name: String = capabilityAsymmetricCurveName(asymmetric, i);
+                capabilityAppendUnique(result._ellipticCurves, name);
+                ++i;
+            }
             return result;
         } finally {
+            if (asymmetric != null) __k_cap_asym_free(asymmetric);
             if (passwordKdf != null) __k_cap_pwkdf_free(passwordKdf);
             if (symmetric != null) __k_cap_symmetric_free(symmetric);
             if (hkdf != null) __k_cap_digest_free(hkdf);
@@ -575,6 +790,70 @@ public:
                 capabilityAppendUnique(result, name);
             }
             current = it.next();
+        }
+        return result;
+    }
+
+    /** Asymmetric key families whose providers were witnessed by discovery. */
+    const asymmetricKeyTypes() : Sequence<AsymmetricKeyType>! {
+        result: Vector<AsymmetricKeyType>! = new Vector<AsymmetricKeyType>();
+        i: unsigned int = 0u;
+        while (i < _asymmetricKeyTypes.size()) {
+            result.append(_asymmetricKeyTypes[i]);
+            ++i;
+        }
+        return result;
+    }
+
+    /**
+     * Parameter descriptors reported by the provider for one asymmetric key
+     * family, in provider order. Empty when the family is unavailable. The
+     * returned sequence owns its descriptors independently of this snapshot.
+     */
+    const asymmetricKeyParameters(keyType: AsymmetricKeyType)
+            : Sequence<AsymmetricKeyParameter>! {
+        result: AsymmetricParameterSequence! = new AsymmetricParameterSequence();
+        it: ConstIterator<AsymmetricKeyParameter>! = _asymmetricParameters.constIterator();
+        current: OptionalConstRef<AsymmetricKeyParameter> = it.next();
+        while (current.hasValue()) {
+            if (current.get().keyType() == keyType) result.append(current.get());
+            current = it.next();
+        }
+        return result;
+    }
+
+    /**
+     * Named elliptic curves witnessed for EC keys with parameter-only probes. These
+     * are exactly the curves EcKeyPair::generate() accepts, from the curated list
+     * P-256, P-384, P-521, secp256k1, brainpoolP256r1, brainpoolP384r1 and
+     * brainpoolP512r1 that the active providers serve.
+     */
+    const ellipticCurves() : Sequence<EllipticCurve>! {
+        result: Vector<String>! = new Vector<String>();
+        i: unsigned int = 0u;
+        while (i < _ellipticCurves.size()) {
+            result.append(_ellipticCurves[i]);
+            ++i;
+        }
+        return result;
+    }
+
+    /**
+     * Curves usable with one asymmetric key family. EC returns ellipticCurves().
+     * X25519, X448, Ed25519 and Ed448 return their own name when available.
+     * RSA and unavailable families return an empty sequence.
+     */
+    const asymmetricCurves(keyType: AsymmetricKeyType) : Sequence<EllipticCurve>! {
+        result: Vector<String>! = new Vector<String>();
+        if (keyType == AsymmetricKeyType::Ec) {
+            i: unsigned int = 0u;
+            while (i < _ellipticCurves.size()) {
+                result.append(_ellipticCurves[i]);
+                ++i;
+            }
+        } else if (keyType != AsymmetricKeyType::Rsa &&
+                capabilityHasKeyType(_asymmetricKeyTypes, keyType)) {
+            result.append(capabilityAsymmetricKeyTypeName(keyType));
         }
         return result;
     }
