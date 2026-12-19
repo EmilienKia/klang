@@ -46,6 +46,13 @@ set(LIBK_CRYPTO_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/password_kdf.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/keys.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/asymmetric.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_capabilities.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_jose.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_secret.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_archive.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_legacy.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_io.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/symmetric.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/secure_random.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/libcrypto_ffi.k
@@ -68,6 +75,9 @@ set(LIBK_CRYPTO_PASSWORD_KDF_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/password_kdf_
 set(LIBK_CRYPTO_PASSWORD_KDF_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/password_kdf_ffi.o)
 set(LIBK_CRYPTO_ASYMMETRIC_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/asymmetric_ffi.c)
 set(LIBK_CRYPTO_ASYMMETRIC_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/asymmetric_ffi.o)
+set(LIBK_CRYPTO_SERIALIZATION_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_ffi.c)
+set(LIBK_CRYPTO_SERIALIZATION_FFI_H ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_ffi.h)
+set(LIBK_CRYPTO_SERIALIZATION_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/serialization_ffi.o)
 set(LIBK_CRYPTO_SECURE_RANDOM_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/secure_random_ffi.c)
 set(LIBK_CRYPTO_SECURE_RANDOM_FFI_H ${CMAKE_CURRENT_SOURCE_DIR}/src/secure_random_ffi.h)
 set(LIBK_CRYPTO_SECURE_RANDOM_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/secure_random_ffi.o)
@@ -79,6 +89,64 @@ set(LIBK_CRYPTO_C_FLAGS -c -fPIC -fexceptions -fasynchronous-unwind-tables -pthr
 if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
     list(APPEND LIBK_CRYPTO_C_FLAGS -DNDEBUG)
 endif()
+
+set(LIBK_CRYPTO_SERIALIZATION_NATIVE_OBJECTS)
+foreach(_serialization_source
+        serialization_error_queue.c serialization_json.cpp serialization_json_ffi.cpp serialization_ssh.c
+        serialization_pkcs12.c serialization_archive_ffi.c)
+    get_filename_component(_serialization_name "${_serialization_source}" NAME_WE)
+    set(_serialization_object "${CMAKE_CURRENT_BINARY_DIR}/${_serialization_name}.o")
+    set(_serialization_compiler "${CMAKE_C_COMPILER}")
+    set(_serialization_flags ${LIBK_CRYPTO_C_FLAGS})
+    if(_serialization_source MATCHES "\\.cpp$")
+        set(_serialization_compiler "${CMAKE_CXX_COMPILER}")
+        list(APPEND _serialization_flags -std=c++20)
+    endif()
+    add_custom_command(
+        OUTPUT "${_serialization_object}"
+        COMMAND "${_serialization_compiler}" ${_serialization_flags}
+                -I${CMAKE_CURRENT_SOURCE_DIR}/src/compat
+                -o "${_serialization_object}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/${_serialization_source}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/${_serialization_source}"
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_ffi.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_json.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_error_queue.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_ssh.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_pkcs12.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/compat/klang_bcrypt_compat.h
+        COMMENT "Compiling libk-crypto ${_serialization_source}"
+        VERBATIM
+    )
+    list(APPEND LIBK_CRYPTO_SERIALIZATION_NATIVE_OBJECTS "${_serialization_object}")
+endforeach()
+foreach(_bcrypt_source bcrypt_pbkdf.c blowfish.c)
+    get_filename_component(_bcrypt_name "${_bcrypt_source}" NAME_WE)
+    set(_bcrypt_object "${CMAKE_CURRENT_BINARY_DIR}/${_bcrypt_name}.o")
+    add_custom_command(
+        OUTPUT "${_bcrypt_object}"
+        COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
+                -I${CMAKE_CURRENT_SOURCE_DIR}/src/compat
+                -o "${_bcrypt_object}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/compat/${_bcrypt_source}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/compat/${_bcrypt_source}"
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/compat/klang_bcrypt_compat.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/compat/blf.h
+        COMMENT "Compiling libk-crypto ${_bcrypt_source}"
+        VERBATIM
+    )
+    list(APPEND LIBK_CRYPTO_SERIALIZATION_NATIVE_OBJECTS "${_bcrypt_object}")
+endforeach()
+set(LIBK_CRYPTO_SERIALIZATION_IO_OBJ "${CMAKE_CURRENT_BINARY_DIR}/serialization_io_ffi.o")
+add_custom_command(
+    OUTPUT "${LIBK_CRYPTO_SERIALIZATION_IO_OBJ}"
+    COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
+            -o "${LIBK_CRYPTO_SERIALIZATION_IO_OBJ}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_io_ffi.c"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_io_ffi.c"
+    COMMENT "Compiling libk-crypto serialization I/O bridge"
+    VERBATIM
+)
 
 add_custom_command(
     OUTPUT ${LIBK_CRYPTO_OPENSSL_FFI_OBJ}
@@ -145,6 +213,15 @@ add_custom_command(
 )
 
 add_custom_command(
+    OUTPUT ${LIBK_CRYPTO_SERIALIZATION_FFI_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
+            -o ${LIBK_CRYPTO_SERIALIZATION_FFI_OBJ} ${LIBK_CRYPTO_SERIALIZATION_FFI_C}
+    DEPENDS ${LIBK_CRYPTO_SERIALIZATION_FFI_C} ${LIBK_CRYPTO_SERIALIZATION_FFI_H}
+    COMMENT "Compiling libk-crypto key serialization OpenSSL bridge"
+    VERBATIM
+)
+
+add_custom_command(
     OUTPUT ${LIBK_CRYPTO_CCM_OBJ}
     COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
             -o ${LIBK_CRYPTO_CCM_OBJ} ${LIBK_CRYPTO_CCM_C}
@@ -180,6 +257,7 @@ add_custom_command(
         --module-name k::crypto
         --lib ${OPENSSL_CRYPTO_LIBRARY}
         --lib pthread
+        --lib stdc++
         ${LIBK_CRYPTO_SOURCES}
         ${LIBK_CRYPTO_OPENSSL_FFI_OBJ}
         ${LIBK_CRYPTO_SYMMETRIC_FFI_OBJ}
@@ -187,6 +265,9 @@ add_custom_command(
         ${LIBK_CRYPTO_HKDF_FFI_OBJ}
         ${LIBK_CRYPTO_PASSWORD_KDF_FFI_OBJ}
         ${LIBK_CRYPTO_ASYMMETRIC_FFI_OBJ}
+        ${LIBK_CRYPTO_SERIALIZATION_FFI_OBJ}
+        ${LIBK_CRYPTO_SERIALIZATION_NATIVE_OBJECTS}
+        ${LIBK_CRYPTO_SERIALIZATION_IO_OBJ}
         ${LIBK_CRYPTO_SECURE_RANDOM_FFI_OBJ}
         ${LIBK_CRYPTO_CCM_OBJ}
     DEPENDS klangc libk_stdlib ${LIBK_CRYPTO_SOURCES}
@@ -194,6 +275,9 @@ add_custom_command(
             ${LIBK_CRYPTO_HMAC_FFI_OBJ} ${LIBK_CRYPTO_HKDF_FFI_OBJ}
             ${LIBK_CRYPTO_PASSWORD_KDF_FFI_OBJ} ${LIBK_CRYPTO_ASYMMETRIC_FFI_OBJ}
             ${LIBK_CRYPTO_CCM_OBJ} ${LIBK_CRYPTO_SECURE_RANDOM_FFI_OBJ}
+            ${LIBK_CRYPTO_SERIALIZATION_FFI_OBJ}
+            ${LIBK_CRYPTO_SERIALIZATION_NATIVE_OBJECTS}
+            ${LIBK_CRYPTO_SERIALIZATION_IO_OBJ}
             ${OPENSSL_CRYPTO_LIBRARY}
     WORKING_DIRECTORY ${LIBK_CRYPTO_OUTPUT_DIR}
     COMMENT "Compiling K crypto standard library (module k::crypto)"
@@ -336,6 +420,45 @@ target_link_libraries(libk-crypto-password-kdf-tests PRIVATE ${OPENSSL_CRYPTO_LI
 libk_crypto_add_test(libk-crypto-secure-random-tests 120 tests/test-secure-random.cpp)
 libk_crypto_add_test(libk-crypto-asymmetric-tests 120
     tests/test-asymmetric-capabilities.cpp tests/test-asymmetric-keys.cpp)
+libk_crypto_add_test(libk-crypto-serialization-tests 120 tests/test-serialization.cpp)
+target_include_directories(libk-crypto-serialization-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-serialization-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+# Native core tests compile the bridge directly; asymmetric_ffi.c provides __k_asym_public_new.
+add_executable(libk-crypto-serialization-native-tests tests/test-serialization-native.cpp
+    src/serialization_ffi.c src/asymmetric_ffi.c src/serialization_error_queue.c)
+target_include_directories(libk-crypto-serialization-native-tests PRIVATE ${OPENSSL_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(libk-crypto-serialization-native-tests PRIVATE Catch2::Catch2WithMain ${OPENSSL_CRYPTO_LIBRARY} pthread)
+add_test(NAME libk-crypto-serialization-native-tests COMMAND libk-crypto-serialization-native-tests)
+klang_scale_ctest_timeout(_ser_native_timeout 120)
+set_tests_properties(libk-crypto-serialization-native-tests PROPERTIES TIMEOUT "${_ser_native_timeout}")
+libk_crypto_add_test(libk-crypto-serialization-io-tests 120 tests/test-serialization-io.cpp)
+libk_crypto_add_test(libk-crypto-serialization-jose-tests 120 tests/test-serialization-jose.cpp)
+libk_crypto_add_test(libk-crypto-serialization-secret-tests 120 tests/test-serialization-secret.cpp)
+libk_crypto_add_test(libk-crypto-serialization-archive-tests 120 tests/test-serialization-archive.cpp)
+libk_crypto_add_test(libk-crypto-serialization-legacy-api-tests 120 tests/test-serialization-legacy-api.cpp)
+
+macro(libk_crypto_add_native_serialization_test TARGET)
+    add_executable(${TARGET} ${ARGN})
+    target_include_directories(${TARGET} PRIVATE ${OPENSSL_INCLUDE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/compat)
+    target_link_libraries(${TARGET} PRIVATE Catch2::Catch2WithMain ${OPENSSL_CRYPTO_LIBRARY} pthread)
+    add_test(NAME ${TARGET} COMMAND ${TARGET})
+    klang_scale_ctest_timeout(_native_serialization_timeout 120)
+    set_tests_properties(${TARGET} PROPERTIES TIMEOUT "${_native_serialization_timeout}")
+endmacro()
+libk_crypto_add_native_serialization_test(libk-crypto-serialization-json-native-tests
+    tests/test-serialization-json.cpp src/serialization_json.cpp src/serialization_error_queue.c)
+libk_crypto_add_native_serialization_test(libk-crypto-serialization-ssh-native-tests
+    tests/test-serialization-ssh.cpp src/serialization_ssh.c src/serialization_error_queue.c
+    src/compat/bcrypt_pbkdf.c src/compat/blowfish.c)
+libk_crypto_add_native_serialization_test(libk-crypto-serialization-pkcs12-native-tests
+    tests/test-serialization-pkcs12.cpp src/serialization_pkcs12.c src/serialization_error_queue.c)
+libk_crypto_add_native_serialization_test(libk-crypto-bcrypt-pbkdf-tests
+    tests/test-bcrypt-pbkdf.cpp src/compat/bcrypt_pbkdf.c src/compat/blowfish.c)
+libk_crypto_add_native_serialization_test(libk-crypto-serialization-legacy-tests
+    tests/test-serialization-legacy.cpp src/serialization_ffi.c src/asymmetric_ffi.c
+    src/serialization_error_queue.c)
 target_include_directories(libk-crypto-secure-random-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(libk-crypto-secure-random-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY} pthread)
 libk_crypto_add_test(libk-crypto-symmetric-tests 120

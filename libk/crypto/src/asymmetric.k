@@ -13,7 +13,7 @@ module k::crypto;
 private struct NativeAsymmetricKey {}
 
 /** Thrown when the active providers cannot serve a requested key family or curve. */
-public class CryptoUnsupportedException : CryptoException {
+public class CryptoUnsupportedException : public CryptoException {
 public:
     CryptoUnsupportedException() : CryptoException(606) {}
 }
@@ -158,7 +158,9 @@ private asymmetricCurveName(native: NativeAsymmetricKey*) : EllipticCurve throws
  * Owned public key handle. Holds a provider key; copies are not allowed.
  * Secret components are never readable through the generic parameter accessors.
  */
-public class OwnedPublicKey : PublicKey {
+public class OwnedPublicKey : public PublicKey {
+    friend AsymmetricKeySerialization;
+    friend JsonWebKeySerialization;
     friend RsaOaep;
     friend EdDsa;
     friend Ecdsa;
@@ -194,7 +196,9 @@ public:
 }
 
 /** Owned private key handle; secret material is never exposed by this API. */
-public class OwnedPrivateKey : PrivateKey {
+public class OwnedPrivateKey : public PrivateKey {
+    friend AsymmetricKeySerialization;
+    friend JsonWebKeySerialization;
     friend RsaOaep;
     friend EdDsa;
     friend Ecdsa;
@@ -230,7 +234,9 @@ public:
 }
 
 /** Public part of an RSA keypair. */
-public final class RsaPublicKey : OwnedPublicKey {
+public final class RsaPublicKey : public OwnedPublicKey {
+    friend AsymmetricKeySerialization;
+    friend JsonWebKeySerialization;
     friend RsaPrivateKey;
     friend RsaKeyPair;
 private:
@@ -252,7 +258,9 @@ public:
 }
 
 /** Private key of a Rsa keypair. */
-public final class RsaPrivateKey : OwnedPrivateKey {
+public final class RsaPrivateKey : public OwnedPrivateKey {
+    friend AsymmetricKeySerialization;
+    friend JsonWebKeySerialization;
     friend RsaKeyPair;
 private:
     RsaPrivateKey(native: NativeAsymmetricKey*, keyType: AsymmetricKeyType)
@@ -272,7 +280,9 @@ public:
 }
 
 /** A generated Rsa keypair; each accessor returns a new independent owner. */
-public final class RsaKeyPair : AsymmetricKeyPair {
+public final class RsaKeyPair : public AsymmetricKeyPair {
+    friend AsymmetricKeySerialization;
+    friend JsonWebKeySerialization;
 private:
     _native: NativeAsymmetricKey*;
     _public: NativeAsymmetricKey*;
@@ -408,7 +418,9 @@ public:
 }
 
 /** Public part of a named-curve EC keypair. */
-public final class EcPublicKey : OwnedPublicKey {
+public final class EcPublicKey : public OwnedPublicKey {
+    friend AsymmetricKeySerialization;
+    friend JsonWebKeySerialization;
     friend EcPrivateKey;
     friend EcKeyPair;
 private:
@@ -426,7 +438,9 @@ public:
 }
 
 /** Private key of a Ec keypair. */
-public final class EcPrivateKey : OwnedPrivateKey {
+public final class EcPrivateKey : public OwnedPrivateKey {
+    friend AsymmetricKeySerialization;
+    friend JsonWebKeySerialization;
     friend EcKeyPair;
 private:
     EcPrivateKey(native: NativeAsymmetricKey*, keyType: AsymmetricKeyType)
@@ -446,7 +460,9 @@ public:
 }
 
 /** A generated Ec keypair; each accessor returns a new independent owner. */
-public final class EcKeyPair : AsymmetricKeyPair {
+public final class EcKeyPair : public AsymmetricKeyPair {
+    friend AsymmetricKeySerialization;
+    friend JsonWebKeySerialization;
 private:
     _native: NativeAsymmetricKey*;
     _public: NativeAsymmetricKey*;
@@ -517,7 +533,9 @@ public:
 }
 
 /** Public part of an Ed25519 or Ed448 keypair. */
-public final class EdPublicKey : OwnedPublicKey {
+public final class EdPublicKey : public OwnedPublicKey {
+    friend AsymmetricKeySerialization;
+    friend JsonWebKeySerialization;
     friend EdPrivateKey;
     friend EdKeyPair;
 private:
@@ -531,7 +549,9 @@ public:
 }
 
 /** Private key of a Ed keypair. */
-public final class EdPrivateKey : OwnedPrivateKey {
+public final class EdPrivateKey : public OwnedPrivateKey {
+    friend AsymmetricKeySerialization;
+    friend JsonWebKeySerialization;
     friend EdKeyPair;
 private:
     EdPrivateKey(native: NativeAsymmetricKey*, keyType: AsymmetricKeyType)
@@ -547,7 +567,9 @@ public:
 }
 
 /** A generated Ed keypair; each accessor returns a new independent owner. */
-public final class EdKeyPair : AsymmetricKeyPair {
+public final class EdKeyPair : public AsymmetricKeyPair {
+    friend AsymmetricKeySerialization;
+    friend JsonWebKeySerialization;
 private:
     _native: NativeAsymmetricKey*;
     _public: NativeAsymmetricKey*;
@@ -617,7 +639,9 @@ public:
 }
 
 /** Public part of an X25519 or X448 keypair. */
-public final class XPublicKey : OwnedPublicKey {
+public final class XPublicKey : public OwnedPublicKey {
+    friend AsymmetricKeySerialization;
+    friend JsonWebKeySerialization;
     friend XPrivateKey;
     friend XKeyPair;
 private:
@@ -631,7 +655,9 @@ public:
 }
 
 /** Private key of a X keypair. */
-public final class XPrivateKey : OwnedPrivateKey {
+public final class XPrivateKey : public OwnedPrivateKey {
+    friend AsymmetricKeySerialization;
+    friend JsonWebKeySerialization;
     friend XKeyPair;
 private:
     XPrivateKey(native: NativeAsymmetricKey*, keyType: AsymmetricKeyType)
@@ -647,7 +673,9 @@ public:
 }
 
 /** A generated X keypair; each accessor returns a new independent owner. */
-public final class XKeyPair : AsymmetricKeyPair {
+public final class XKeyPair : public AsymmetricKeyPair {
+    friend AsymmetricKeySerialization;
+    friend JsonWebKeySerialization;
 private:
     _native: NativeAsymmetricKey*;
     _public: NativeAsymmetricKey*;

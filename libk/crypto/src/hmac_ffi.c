@@ -90,6 +90,11 @@ const unsigned char *__k_hmac_key_borrow(const hmac_key *key) {
     return key ? key->bytes : NULL;
 }
 
+/* Copies the key bytes into a caller buffer of at least `length` bytes. */
+void __k_hmac_key_export(const hmac_key *key, unsigned char *out, unsigned int length) {
+    if (key && out && length) memcpy(out, key->bytes, length);
+}
+
 /* This helper runs only with an initially empty, isolated error queue. */
 static hmac_session *hmac_new_isolated(const unsigned char *name, const hmac_key *key,
                                        int *status) {

@@ -1404,6 +1404,8 @@ void implementation_generator::visit_enumeration(enumeration& en) {
     auto* previous_exc_sel = std::exchange(_exc_sel_slot, nullptr);
     auto* previous_sret = std::exchange(_sret_destination, nullptr);
     auto previous_temporaries = std::exchange(_expression_temporaries, {});
+    auto previous_guard = std::exchange(_statement_guard, nullptr);
+    auto* previous_active_arguments = std::exchange(_active_argument_cleanup, nullptr);
     auto* previous_null_failure = std::exchange(_null_failure_bb, nullptr);
     auto* previous_union_failure = std::exchange(_union_failure_bb, nullptr);
     auto* previous_scope = std::exchange(_current_debug_scope, nullptr);
@@ -1418,6 +1420,8 @@ void implementation_generator::visit_enumeration(enumeration& en) {
         _exc_sel_slot = previous_exc_sel;
         _sret_destination = previous_sret;
         _expression_temporaries = std::move(previous_temporaries);
+        _statement_guard = std::move(previous_guard);
+        _active_argument_cleanup = previous_active_arguments;
         _null_failure_bb = previous_null_failure;
         _union_failure_bb = previous_union_failure;
         _current_debug_scope = previous_scope;

@@ -91,6 +91,28 @@
 
 #### Current bugs and gaps to fix
 
+- [ ] **Member operator of an aggregate declared in a later namespace is not found.**
+      A binary operator call whose left operand type is declared in a namespace that
+      appears after the use site fails with `00809` "No matching operator overload
+      found for non-primitive type" (raised from `gen_operators_arithmetic.cpp`).
+      Minimal repro (the `P` alias, `Point` and `int` return-type variants all fail
+      the same way, so it is unrelated to soft-alias return types):
+      ```k
+      module ctl_op_before_int;
+      struct Point { x : int; }
+      f() : int { h : decl::Holder; q : Point; q.x = 0; c : int = h + q; return c; }
+      namespace decl {
+          public struct Holder { operator +(o: Point&) : int { return 3; } }
+      }
+      ```
+      Moving `namespace decl` before `f()` compiles. Scratch controls:
+      `cmake-build-debug/scratch-alias/ctl/op_before_{alias,direct,int}.k`
+      (`klangc -I libk/libk -c`). Start with the candidate collection and scoring in
+      `gen_operators_overload.cpp` (`collect_member_operators_from_hierarchy`,
+      `compute_cast_weight`) and check whether the signature pre-pass has completed
+      the member operator before the call is resolved. Plain member and static calls
+      to a later namespace work (see `test-gen-alias-soft.cpp`).
+
 - [ ] **Investigate mixed-width unsigned comparisons narrowing a wide size.**
       Random-source regression validation rejected a valid range with
       `size: unsigned long = 0x100000001uL`, `offset: unsigned int = 0xffffffffu`

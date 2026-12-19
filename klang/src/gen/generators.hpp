@@ -189,6 +189,12 @@ public:
     void generate();
 };
 
+/** True for an expression that yields a freshly produced owner (call, callable call, new, move). */
+bool is_fresh_owner_producer(const std::shared_ptr<expression>& source);
+
+/** True when `member` is the callee of a method call whose result cannot alias the receiver. */
+bool is_by_value_receiver_call(member_of_expression& member);
+
 
 /**
  * Really achieve function implementations and global variable initialization.
@@ -292,6 +298,7 @@ protected:
         std::shared_ptr<sized_array_type> array_type;
         std::shared_ptr<union_type_def> union_type;
         llvm::Value* live = nullptr;
+        std::shared_ptr<type> owned_object_type; // set for an owner rvalue slot (alloca holds the pointer)
     };
 
     /**
@@ -395,15 +402,19 @@ protected:
             llvm::AllocaInst* live;
             std::shared_ptr<type> value_type;
             std::shared_ptr<variable_statement> variable;
+            bool borrowed = false; ///< Borrowed owner rvalue: destroyed by the statement end after a normal call
         };
         std::vector<entry> _entries;
         cleanup_lpad_context _context{};
         bool _enabled;
         bool _has_local_catch = false;
         int _uncaught_exceptions;
+        call_argument_cleanup_scope* _previous_active = nullptr;
     public:
         call_argument_cleanup_scope(implementation_generator& gen, bool enabled);
         ~call_argument_cleanup_scope() noexcept(false);
+        /** Protect a pointer slot holding a borrowed owner rvalue until the call returns normally. */
+        void track_borrowed_owner(llvm::Value* slot, const std::shared_ptr<type>& owner_type);
         llvm::Value* track(const std::shared_ptr<type>& value_type, llvm::Value* value);
         void track_storage(const std::shared_ptr<type>& value_type, llvm::Value* storage);
         void track_variable(const std::shared_ptr<variable_statement>& variable);
@@ -414,6 +425,35 @@ protected:
      *  Incremented each time a landing pad or cleanup lpad is pushed.
      *  Used by create_call_or_invoke to determine the innermost handler. */
     unsigned _lpad_depth_counter = 0;
+    call_argument_cleanup_scope* _active_argument_cleanup = nullptr;
+
+    /**
+     * Statement-wide unwind protection for borrowed owner temporaries.
+     * Created lazily when the first borrowed owner is registered outside any argument
+     * scope, pushed on `_cleanup_lpad_stack`, and finished by the full-expression cleanup.
+     */
+    struct statement_unwind_guard {
+        cleanup_lpad_context context{};
+        bool has_local_catch = false;
+        struct entry {
+            llvm::Value* slot;
+            llvm::AllocaInst* live;
+            std::shared_ptr<type> owned_type;
+        };
+        std::vector<entry> entries;
+    };
+    std::shared_ptr<statement_unwind_guard> _statement_guard;
+
+    /** Build a cleanup landing-pad context chained to the innermost outer handler and push it. */
+    void push_cleanup_context(cleanup_lpad_context& context, bool& has_local_catch);
+    /** Protect a borrowed owner slot until the statement's temporaries are cleaned up. */
+    void guard_borrowed_owner(llvm::Value* slot, const std::shared_ptr<type>& owned_type);
+    /** Live flag of a guarded slot, or null when the slot is not guarded. */
+    llvm::AllocaInst* guarded_owner_live_flag(llvm::Value* slot) const;
+    /** Pop the guard and emit its unwind blocks; a no-op when no guard exists. */
+    void finish_statement_guard();
+    /** True for an owner-producing argument cast that borrows a fresh temporary. */
+    static bool is_borrowed_owner_argument(const std::shared_ptr<expression>& arg);
     unsigned _function_cleanup_depth = 0;
     std::shared_ptr<variable_statement> _pending_return_result;
 
@@ -940,6 +980,22 @@ public:
      * destructor must not run.  Returns true if an entry was removed.
      */
     bool cancel_temporary_cleanup(llvm::Value* ptr);
+
+    /**
+     * An owner rvalue (call result, `new`, moved owner) that is only borrowed as a
+     * reference argument has no other owner: keep its pointer in a null-initialised
+     * slot and destroy it at the end of the full expression.
+     * @return true when the value was registered.
+     */
+    bool track_borrowed_owner_rvalue(cast_expression& expr,
+                                     const std::shared_ptr<type>& source_type,
+                                     llvm::Value* owner_ptr, bool borrowing_upcast = false);
+
+    /**
+     * Register a fresh owner temporary (a call argument or a method receiver) so it is
+     * destroyed at the end of the full expression and on unwind.
+     */
+    void track_owner_temporary(llvm::Value* owner_ptr, const std::shared_ptr<type>& owner_type);
 
     /**
      * Return true when `ptr` is currently registered as a tracked expression

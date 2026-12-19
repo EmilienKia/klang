@@ -3613,9 +3613,20 @@ type_reference_resolver::compute_cast_weight(const std::shared_ptr<expression>& 
         }
         // owner<T> → ref<T>: borrow owned object as reference
         if (type::is_reference(tgt_nc)) {
-            auto tgt_sub_nc = type::remove_const(std::dynamic_pointer_cast<reference_type>(tgt_nc)->get_subtype());
+            auto tgt_sub = std::dynamic_pointer_cast<reference_type>(tgt_nc)->get_subtype();
+            auto tgt_sub_nc = type::remove_const(tgt_sub);
             if (same_conversion_type(src_sub_nc, tgt_sub_nc) || types_match_array_const_compatible(src_sub_nc, tgt_sub_nc))
                 return CAST_WIDENING;
+            // Borrowing upcast: owner<Derived> → ref<Base>; ownership stays in the source
+            auto src_st = std::dynamic_pointer_cast<struct_type>(src_sub_nc);
+            auto tgt_st = std::dynamic_pointer_cast<struct_type>(tgt_sub_nc);
+            if (src_st && tgt_st && src_st->get_struct() && tgt_st->get_struct() &&
+                src_st->get_struct()->is_derived_from(tgt_st->get_struct())) {
+                if (type::is_const(src_sub) && !type::is_const(tgt_sub)) return CAST_IMPOSSIBLE;
+                // Ranks below every same-type match and below observer upcasts
+                // (Base+/Base? = 1, Base* = 2); the value only orders candidates.
+                return CAST_NARROWING;
+            }
         }
         return CAST_IMPOSSIBLE;
     }
@@ -3745,10 +3756,19 @@ type_reference_resolver::compute_cast_weight(const std::shared_ptr<expression>& 
             }
             // ref<owner<T>> → ref<T>: load owner pointer value, borrow as reference
             if (type::is_reference(tgt_nc)) {
-                auto tgt_sub_nc = type::remove_const(std::dynamic_pointer_cast<reference_type>(tgt_nc)->get_subtype());
+                auto tgt_sub = std::dynamic_pointer_cast<reference_type>(tgt_nc)->get_subtype();
+                auto tgt_sub_nc = type::remove_const(tgt_sub);
                 if (same_conversion_type(own_sub_nc, tgt_sub_nc) ||
                     types_match_array_const_compatible(own_sub_nc, tgt_sub_nc))
                     return CAST_REF_CONV;
+                // Borrowing upcast: ref<owner<Derived>> → ref<Base>; the owner slot is untouched
+                auto src_st = std::dynamic_pointer_cast<struct_type>(own_sub_nc);
+                auto tgt_st = std::dynamic_pointer_cast<struct_type>(tgt_sub_nc);
+                if (src_st && tgt_st && src_st->get_struct() && tgt_st->get_struct() &&
+                    src_st->get_struct()->is_derived_from(tgt_st->get_struct())) {
+                    if (type::is_const(inner_nc->get_subtype()) && !type::is_const(tgt_sub)) return CAST_IMPOSSIBLE;
+                    return CAST_NARROWING; // below same-type (1) and observer upcasts (1..2)
+                }
             }
         }
     }
@@ -5686,6 +5706,14 @@ void type_reference_resolver::materialize_aliases(const alias_holder& holder, el
                         al->get_decl_lexeme(),
                         "Alias '{}' is defined in terms of itself", {al->get_fq_name()});
         }
+    }
+}
+
+void type_reference_resolver::ensure_callee_return_type(function& fn) {
+    if (fn.is_template() || !fn.get_return_type() || type::is_resolved(fn.get_return_type())) return;
+    auto resolved = resolve_type_chain(fn.get_return_type(), &fn);
+    if (resolved && !type::contains_unresolved(resolved)) {
+        fn.set_return_type(_context->collapse_callable_addresser(resolved));
     }
 }
 

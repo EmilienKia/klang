@@ -1214,6 +1214,7 @@ This applies to all four indirection types:
 | `Derived+`            | `Base*`                  | Init and rebind (link widened to pointer) |
 | `Derived?` or `Derived*` | `Base*`               | Rebind |
 | `Derived!` (owner lvalue) | `Base+`, `Base?`, `Base*` | Borrow: the address is copied, ownership stays in the owner |
+| `Derived!` (owner lvalue or temporary) | `Base&`, `const Base&` | Borrow: the base subobject address is bound, ownership is neither transferred nor cleared; a `const Derived!` does not bind to a mutable `Base&` |
 
 **Rules:**
 
@@ -1226,7 +1227,7 @@ This applies to all four indirection types:
    - Assigning a nullable source (ptr* or `view?`) to a non-null destination (`link+` or `ref&`) inserts a **runtime null-check** (throws `NullAssignationError` if null) and emits **warning 0x0C04**.
 5. Transitive upcasts (e.g. `C*→A*` where `C→B→A`) are supported via chained GEP.
 6. Virtual base upcasts are supported via the vbptr mechanism.
-7. In overload resolution, an upcast that keeps the observer kind (`Derived+` → `Base+`, `Derived*` → `Base*`, `Derived?` → `Base?`) ranks above one that changes it (`Derived+` → `Base*`). An owner argument (`Derived!`) ranks the link/view upcast (`Base+`, `Base?`) above the pointer upcast (`Base*`). Overloads on `Base+` and `Base*` therefore stay distinguishable for such arguments.
+7. In overload resolution, an upcast that keeps the observer kind (`Derived+` → `Base+`, `Derived*` → `Base*`, `Derived?` → `Base?`) ranks above one that changes it (`Derived+` → `Base*`). An owner argument (`Derived!`) ranks the link/view upcast (`Base+`, `Base?`) above the pointer upcast (`Base*`). Overloads on `Base+` and `Base*` therefore stay distinguishable for such arguments. A borrow into a reference (`Derived!` → `Base&`) ranks below the observer upcasts, and an exact `Derived&` parameter always wins over a `Base&` one. An owner temporary passed as a call argument to a reference parameter is destroyed at the end of the full expression; the owner it borrows from is never moved. A temporary derived owner converted to a base reference anywhere else (variable initialiser, assignment, return, conditional operand) is rejected with error 0x0F08; bind it to an owner variable first.
 
 **Cross-indirection widening (same pointed-at type):**
 

@@ -1,10 +1,18 @@
 # Cryptography with libk
 
-This guide covers the current `k::crypto` and `k::io::crypto` APIs: message
+This guide covers the current `k::crypto`, `k::io::crypto` and
+`k::crypto::io` APIs: message
 digests, HMAC, HKDF, password-based KDFs, capability discovery, symmetric keys
-and ciphers, encryption sessions, and stream adapters.
+and ciphers, encryption sessions, object serialization and stream adapters.
 See the [crypto reference](../spec/stdlib/crypto.md)
 for the complete API and parameter rules.
+
+New serialization adapters use the `k::crypto::io` sub-namespace within
+the `k::crypto` module and the same `libk.crypto` library. Existing digest, HMAC and
+cipher decorators retain `k::io::crypto`; the two namespaces must not be
+interchanged. See the
+[serialization reference](../spec/stdlib/crypto-serialization.md) for formats,
+credential resolution and secure persistence.
 
 The examples are module-level functions. Place them in a K module with this
 import; `k` itself is imported automatically:
@@ -15,8 +23,9 @@ import k::io::crypto;
 ```
 
 The I/O crypto module brings in its `k::crypto` dependency, so both namespaces
-are available. A module that does not use crypto stream adapters can instead
-import `k::crypto` directly. Do not import both modules in the same source:
+are available. A module that does not use the existing digest/HMAC/cipher
+stream decorators can instead import `k::crypto` directly, including for the
+new serialization I/O adapters. Do not import both modules in the same source:
 their shared root causes an import collision.
 
 `libk-crypto` is built separately from the base library. Make the crypto KDI

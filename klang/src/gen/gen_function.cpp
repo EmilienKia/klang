@@ -1512,6 +1512,8 @@ void implementation_generator::visit_function(function &function) {
     _nrvo_candidate = nullptr;
     _sret_destination = nullptr;
     _expression_temporaries.clear();
+    _statement_guard.reset();
+    _active_argument_cleanup = nullptr;
     _exc_ptr_slot = nullptr;
     _exc_sel_slot = nullptr;
     _dtor_flags.clear();
@@ -1814,6 +1816,9 @@ void implementation_generator::visit_function(function &function) {
             _exc_ptr_slot = alloca_builder.CreateAlloca(ptr_ty, nullptr, "exc_ptr_cleanup_slot");
             _exc_sel_slot = alloca_builder.CreateAlloca(i32_ty, nullptr, "exc_sel_cleanup_slot");
         }
+
+        // Any statement guard opened by the prologue must be closed before this outer context.
+        finish_statement_guard();
 
         // Create function-level cleanup landing pad
         auto* func_lpad_bb = llvm::BasicBlock::Create(llvm_ctx, "func_cleanup_lpad");

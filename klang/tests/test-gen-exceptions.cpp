@@ -5087,3 +5087,31 @@ TEST_CASE("exceptions: a landing pad reached before an owner declaration must no
     if (!res.err.empty()) INFO("stderr: " << res.err);
     REQUIRE(res.exit_code == 7);
 }
+
+TEST_CASE("exceptions: a throwing owned-array initializer must not free the uninitialised owner",
+          "[gen][exceptions][owner][unwinding]") {
+    auto res = build_and_exec(R"(
+        module gen_exceptions_94;
+
+        make(fail: bool) : byte[]! throws(Exception) {
+            if (fail) {
+                throw Exception(5);
+            }
+            return new byte[4u];
+        }
+
+        main() : int {
+            code : int = 0;
+            try {
+                data : byte[]! = make(true);
+                return 90;
+            } catch (e : Exception&) {
+                code = e.getCode();
+            }
+            return code;
+        }
+    )");
+    if (!res.out.empty()) INFO("stdout: " << res.out);
+    if (!res.err.empty()) INFO("stderr: " << res.err);
+    REQUIRE(res.exit_code == 5);
+}

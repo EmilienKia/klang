@@ -30,6 +30,7 @@ private struct NativeHmac {}
 public final class HmacKey : Key {
     friend Hmac;
     friend Hkdf;
+    friend SecretKeySerialization;
 private:
     _native: NativeHmacKey*;
     _size: unsigned int;

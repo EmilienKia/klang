@@ -10,13 +10,13 @@
  */
 module k::crypto;
 
-public class CryptoInvalidInputException : CryptoException {
+public class CryptoInvalidInputException : public CryptoException {
     CryptoInvalidInputException() : CryptoException(602) {}
 }
-public class CryptoAuthenticationException : CryptoException {
+public class CryptoAuthenticationException : public CryptoException {
     CryptoAuthenticationException() : CryptoException(603) {}
 }
-public class CryptoOperationException : CryptoException {
+public class CryptoOperationException : public CryptoException {
     CryptoOperationException() : CryptoException(604) {}
 }
 public class CryptoStateException : CryptoException {
@@ -137,6 +137,7 @@ private symmetricStaging(staging: DecryptionStaging) : int throws(CryptoExceptio
 public final class SymmetricKey : Key {
     friend SymmetricCipher;
     friend Hkdf;
+    friend SecretKeySerialization;
 private:
     _native: NativeSymmetricKey*;
     _size: unsigned int;

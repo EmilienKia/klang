@@ -180,6 +180,13 @@ enum class codegen_diag : unsigned int {
     ERR_KDI_NATIVE_ABI_UNPROVEN                    = 0x0F07,
 
     /**
+     * A temporary owner of a derived type was converted to a reference to one of its bases
+     * outside a direct call argument (variable, assignment, return, conditional operand...).
+     * The reference only borrows the temporary, which would then never be destroyed.
+     */
+    ERR_BORROWED_OWNER_TEMPORARY_ESCAPES           = 0x0F08,
+
+    /**
      * `mangler::mangle_type()` was given a type it cannot encode. `mangle_type()` is
      * total by contract: returning an empty string here would silently collapse distinct
      * symbols.
