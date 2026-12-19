@@ -22,13 +22,16 @@
  * Operation numbers are shared with x509.k: append only.
  */
 #include <arpa/inet.h>
+#include <limits.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/objects.h>
 #include <openssl/x509.h>
 
@@ -59,7 +62,21 @@ enum {
     KX_Q_GN_COUNT = 15, KX_Q_GN_TYPE = 16, KX_Q_GN_VALUE = 17, KX_Q_GN_TEXT = 18
 };
 
-enum { KX_OP_PARSE = 100, KX_OP_CERT = 101, KX_OP_QUERY = 102 };
+enum {
+    KX_B_TLV = 0, KX_B_INT_UNSIGNED = 1, KX_B_INT_LONG = 2, KX_B_OID_TLV = 3, KX_B_OID_CONTENT = 4,
+    KX_B_TIME = 5, KX_B_BITSTRING = 6, KX_B_SET_SORT = 7, KX_B_STRING = 8, KX_B_SPKI_KEY_BITS = 9,
+    KX_B_SKI_SHA1 = 10, KX_B_IP_PARSE = 11, KX_B_EXT_HAS_OID = 12
+};
+
+enum { KX_OP_PARSE = 100, KX_OP_CERT = 101, KX_OP_QUERY = 102, KX_OP_BUILD = 103, KX_OP_CSR = 104 };
+
+/* Certification request operations, see x509_request.k. */
+enum {
+    KX_R_LOAD = 0, KX_R_INFO = 1, KX_R_SIG_ALG_DER = 2, KX_R_SIGNATURE = 3, KX_R_SUBJECT = 4, KX_R_SPKI = 5,
+    KX_R_ATTR_COUNT = 6, KX_R_ATTR_OID = 7, KX_R_ATTR_VALUES = 8, KX_R_PEM = 9, KX_R_VERIFY = 10,
+    KX_R_EXT_COUNT = 11, KX_R_EXT_OID = 12, KX_R_EXT_CRITICAL = 13, KX_R_EXT_VALUE = 14, KX_R_EXT_DER = 15,
+    KX_R_SIG_ALG_OID = 16
+};
 
 typedef struct {
     const unsigned char *p;
@@ -99,6 +116,8 @@ typedef struct {
     kx_cert *cert;
     const unsigned char *data;
     size_t len;
+    const unsigned char *data2;
+    size_t len2;
     ks_limits lim;
     int encoding;
     unsigned long a, b;
@@ -1030,6 +1049,562 @@ static void kx_run_query(kx_args *a) {
     a->status = rc;
 }
 
+
+/* ------------------------------------------------------------------ builders */
+
+#define KX_MAX_BUILD_ITEMS 1024u
+#define KX_MAX_BUILD_SIZE 0x7FFFFFF0u
+
+static int kx_tlv_emit(kx_args *a, int tag, const unsigned char *content, size_t len) {
+    unsigned char hdr[8];
+    size_t n = 0, i, nbytes = 0;
+    ks_buf *b;
+    if (len > KX_MAX_BUILD_SIZE) return KS_LIMIT;
+    hdr[n++] = (unsigned char)tag;
+    if (len < 0x80) {
+        hdr[n++] = (unsigned char)len;
+    } else {
+        size_t v = len;
+        while (v) {
+            ++nbytes;
+            v >>= 8;
+        }
+        hdr[n++] = (unsigned char)(0x80 | nbytes);
+        for (i = 0; i < nbytes; ++i) hdr[n++] = (unsigned char)(len >> (8 * (nbytes - 1 - i)));
+    }
+    b = malloc(sizeof(*b));
+    if (!b) return KS_FAILURE;
+    ks_buf_init(b);
+    if (!ks_buf_append(b, hdr, n) || (len && !ks_buf_append(b, content, len))) {
+        __k_ser_buf_release(b);
+        return KS_FAILURE;
+    }
+    a->buf = b;
+    return KS_OK;
+}
+
+static size_t kx_base128(unsigned char *out, unsigned long long v) {
+    unsigned char tmp[10];
+    size_t n = 0, i;
+    do {
+        tmp[n++] = (unsigned char)(v & 0x7F);
+        v >>= 7;
+    } while (v);
+    for (i = 0; i < n; ++i) out[i] = (unsigned char)(tmp[n - 1 - i] | (i + 1 < n ? 0x80 : 0));
+    return n;
+}
+
+/* Dotted-decimal text to OID content octets, strict: no empty or zero-padded arcs. */
+static int kx_oid_encode(const unsigned char *text, size_t len, unsigned char *out, size_t *outlen) {
+    unsigned long long first = 0, arc;
+    size_t pos = 0, n = 0, count = 0, digits;
+    if (len == 0 || len > 512) return KS_INVALID;
+    while (pos <= len) {
+        arc = 0;
+        digits = 0;
+        while (pos < len && text[pos] >= '0' && text[pos] <= '9') {
+            if (arc > (ULLONG_MAX - 9) / 10) return KS_INVALID;
+            arc = arc * 10 + (unsigned long long)(text[pos] - '0');
+            ++digits;
+            ++pos;
+        }
+        if (digits == 0 || (digits > 1 && text[pos - digits] == '0')) return KS_INVALID;
+        if (pos < len && text[pos] != '.') return KS_INVALID;
+        if (count == 0) {
+            if (arc > 2) return KS_INVALID;
+            first = arc;
+        } else if (count == 1) {
+            if (first < 2 && arc > 39) return KS_INVALID;
+            if (arc > ULLONG_MAX - 80) return KS_INVALID;
+            if (n + 10 > KX_MAX_OID_CONTENT) return KS_LIMIT;
+            n += kx_base128(out + n, first * 40 + arc);
+        } else {
+            if (n + 10 > KX_MAX_OID_CONTENT) return KS_LIMIT;
+            n += kx_base128(out + n, arc);
+        }
+        ++count;
+        if (pos == len) break;
+        ++pos;
+        if (pos == len) return KS_INVALID;
+    }
+    if (count < 2) return KS_INVALID;
+    *outlen = n;
+    return KS_OK;
+}
+
+static void kx_civil_from_days(long long z, int *y, int *m, int *d) {
+    long long era, doe, yoe, doy, mp, yy;
+    z += 719468;
+    era = (z >= 0 ? z : z - 146096) / 146097;
+    doe = z - era * 146097;
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    yy = yoe + era * 400;
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp = (5 * doy + 2) / 153;
+    *d = (int)(doy - (153 * mp + 2) / 5 + 1);
+    *m = (int)(mp < 10 ? mp + 3 : mp - 9);
+    *y = (int)(yy + (*m <= 2));
+}
+
+static int kx_build_time(kx_args *a, long long secs) {
+    long long days = secs >= 0 ? secs / 86400 : -((-secs + 86399) / 86400);
+    long long rem = secs - days * 86400;
+    int y, m, d;
+    char text[20];
+    int n;
+    kx_civil_from_days(days, &y, &m, &d);
+    if (y < 1 || y > 9999) return KS_INVALID;
+    if (y >= 1950 && y < 2050) {
+        n = snprintf(text, sizeof(text), "%02d%02d%02d%02d%02d%02dZ", y % 100, m, d,
+                     (int)(rem / 3600), (int)(rem % 3600 / 60), (int)(rem % 60));
+        return kx_tlv_emit(a, 0x17, (const unsigned char *)text, (size_t)n);
+    }
+    n = snprintf(text, sizeof(text), "%04d%02d%02d%02d%02d%02dZ", y, m, d, (int)(rem / 3600),
+                 (int)(rem % 3600 / 60), (int)(rem % 60));
+    return kx_tlv_emit(a, 0x18, (const unsigned char *)text, (size_t)n);
+}
+
+static int kx_set_less(const kx_tlv *x, const kx_tlv *y) {
+    size_t n = x->total < y->total ? x->total : y->total;
+    int c = memcmp(x->start, y->start, n);
+    return c != 0 ? c < 0 : x->total < y->total;
+}
+
+static int kx_build_set_sort(kx_args *a) {
+    const unsigned char *p = a->data, *end = a->data + a->len;
+    kx_tlv *items;
+    size_t count = 0, i, j, total = 0;
+    unsigned char *content, *w;
+    int rc;
+    items = calloc(KX_MAX_BUILD_ITEMS, sizeof(*items));
+    if (!items) return KS_FAILURE;
+    while (p < end) {
+        kx_tlv t;
+        if (count == KX_MAX_BUILD_ITEMS) {
+            free(items);
+            return KS_LIMIT;
+        }
+        if (!kx_next(&p, end, &t)) {
+            free(items);
+            return KS_INVALID;
+        }
+        items[count++] = t;
+    }
+    for (i = 1; i < count; ++i) {
+        kx_tlv key = items[i];
+        j = i;
+        while (j > 0 && kx_set_less(&key, &items[j - 1])) {
+            items[j] = items[j - 1];
+            --j;
+        }
+        items[j] = key;
+    }
+    for (i = 0; i < count; ++i) total += items[i].total;
+    content = malloc(total ? total : 1);
+    if (!content) {
+        free(items);
+        return KS_FAILURE;
+    }
+    w = content;
+    for (i = 0; i < count; ++i) {
+        memcpy(w, items[i].start, items[i].total);
+        w += items[i].total;
+    }
+    rc = kx_tlv_emit(a, 0x31, content, total);
+    free(content);
+    free(items);
+    return rc;
+}
+
+static int kx_printable_char(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ' ' ||
+           c == '\'' || c == '(' || c == ')' || c == '+' || c == ',' || c == '-' || c == '.' ||
+           c == '/' || c == ':' || c == '=' || c == '?';
+}
+
+static int kx_build_string(kx_args *a) {
+    size_t i;
+    int tag = (int)a->num;
+    if (a->len == 0 || a->len > 65535) return KS_INVALID;
+    for (i = 0; i < a->len; ++i)
+        if (a->data[i] == 0) return KS_INVALID;
+    if (tag == 0x0C) {
+        if (!kx_utf8_valid(a->data, a->len)) return KS_INVALID;
+    } else if (tag == 0x13) {
+        for (i = 0; i < a->len; ++i)
+            if (!kx_printable_char(a->data[i])) return KS_INVALID;
+    } else if (tag == 0x16) {
+        for (i = 0; i < a->len; ++i)
+            if (a->data[i] >= 0x80) return KS_INVALID;
+    } else {
+        return KS_INVALID;
+    }
+    return kx_tlv_emit(a, tag, a->data, a->len);
+}
+
+/* BIT STRING content of a SubjectPublicKeyInfo, without the unused-bits octet. */
+static int kx_spki_key_bits(const unsigned char *der, size_t len, kx_span *bits) {
+    const unsigned char *p = der, *end = der + len, *ip;
+    kx_tlv spki, alg, key;
+    if (!kx_expect(&p, end, 0x30, &spki) || p != end) return KS_INVALID;
+    ip = spki.val;
+    if (!kx_expect(&ip, spki.val + spki.len, 0x30, &alg)) return KS_INVALID;
+    if (!kx_expect(&ip, spki.val + spki.len, 0x03, &key) || ip != spki.val + spki.len) return KS_INVALID;
+    if (key.len < 1 || key.val[0] != 0) return KS_INVALID;
+    bits->p = key.val + 1;
+    bits->n = key.len - 1;
+    return KS_OK;
+}
+
+static int kx_build_ext_has_oid(kx_args *a) {
+    unsigned char oid[KX_MAX_OID_CONTENT];
+    size_t oidlen = 0, count = 0;
+    const unsigned char *p = a->data, *end = a->data + a->len;
+    int rc = kx_oid_encode(a->data2, a->len2, oid, &oidlen);
+    if (rc != KS_OK) return rc;
+    a->num = 0;
+    while (p < end) {
+        kx_tlv ext, id;
+        const unsigned char *ip;
+        if (++count > KX_MAX_BUILD_ITEMS) return KS_LIMIT;
+        if (!kx_expect(&p, end, 0x30, &ext)) return KS_INVALID;
+        ip = ext.val;
+        if (!kx_expect(&ip, ext.val + ext.len, 0x06, &id)) return KS_INVALID;
+        if (id.len == oidlen && memcmp(id.val, oid, oidlen) == 0) a->num = 1;
+    }
+    return KS_OK;
+}
+
+static void kx_run_build(kx_args *a) {
+    unsigned char tmp[KX_MAX_OID_CONTENT + 4];
+    size_t n = 0, i;
+    kx_span bits;
+    int rc = KS_INVALID;
+    switch (a->op) {
+    case KX_B_TLV:
+        if (a->num < 0 || a->num > 0xFF || (a->num & 0x1F) == 0x1F) break;
+        rc = kx_tlv_emit(a, (int)a->num, a->data, a->len);
+        break;
+    case KX_B_INT_UNSIGNED: {
+        unsigned char *c;
+        size_t skip = 0;
+        while (skip < a->len && a->data[skip] == 0) ++skip;
+        if (a->len - skip > 4096) { rc = KS_LIMIT; break; }
+        c = malloc(a->len - skip + 2);
+        if (!c) { rc = KS_FAILURE; break; }
+        if (skip == a->len) {
+            c[n++] = 0;
+        } else {
+            if (a->data[skip] & 0x80) c[n++] = 0;
+            memcpy(c + n, a->data + skip, a->len - skip);
+            n += a->len - skip;
+        }
+        rc = kx_tlv_emit(a, 0x02, c, n);
+        free(c);
+        break;
+    }
+    case KX_B_INT_LONG: {
+        unsigned char c[9];
+        unsigned long long v;
+        if (a->num < 0) break;
+        v = (unsigned long long)a->num;
+        for (i = 0; i < 8; ++i) c[1 + i] = (unsigned char)(v >> (8 * (7 - i)));
+        c[0] = 0;
+        for (n = 0; n < 8 && c[n + 1] == 0; ++n) {}
+        if (n == 8) n = 7;
+        if (c[n + 1] & 0x80) {
+            rc = kx_tlv_emit(a, 0x02, c + n, 9 - n);
+        } else {
+            rc = kx_tlv_emit(a, 0x02, c + n + 1, 8 - n);
+        }
+        break;
+    }
+    case KX_B_OID_TLV:
+    case KX_B_OID_CONTENT:
+        rc = kx_oid_encode(a->data, a->len, tmp, &n);
+        if (rc != KS_OK) break;
+        if (a->op == KX_B_OID_TLV) rc = kx_tlv_emit(a, 0x06, tmp, n);
+        else rc = kx_emit(a, tmp, n, 0);
+        break;
+    case KX_B_TIME:
+        rc = kx_build_time(a, a->num);
+        break;
+    case KX_B_BITSTRING: {
+        unsigned char *c;
+        if (a->num < 0 || a->num > 7 || a->len > 4096 || (a->len == 0 && a->num != 0)) break;
+        if (a->num > 0 && (a->data[a->len - 1] & ((1u << a->num) - 1)) != 0) break;
+        c = malloc(a->len + 1);
+        if (!c) { rc = KS_FAILURE; break; }
+        c[0] = (unsigned char)a->num;
+        if (a->len) memcpy(c + 1, a->data, a->len);
+        rc = kx_tlv_emit(a, 0x03, c, a->len + 1);
+        free(c);
+        break;
+    }
+    case KX_B_SET_SORT: rc = kx_build_set_sort(a); break;
+    case KX_B_STRING: rc = kx_build_string(a); break;
+    case KX_B_SPKI_KEY_BITS:
+        rc = kx_spki_key_bits(a->data, a->len, &bits);
+        if (rc == KS_OK) rc = kx_emit_span(a, bits, 0);
+        break;
+    case KX_B_SKI_SHA1: {
+        unsigned char md[EVP_MAX_MD_SIZE];
+        unsigned int mdlen = 0;
+        rc = kx_spki_key_bits(a->data, a->len, &bits);
+        if (rc != KS_OK) break;
+        if (EVP_Digest(bits.p, bits.n, md, &mdlen, EVP_sha1(), NULL) != 1) { rc = KS_FAILURE; break; }
+        rc = kx_emit(a, md, mdlen, 0);
+        break;
+    }
+    case KX_B_IP_PARSE: {
+        char text[64];
+        unsigned char addr[16];
+        int family;
+        if (a->len == 0 || a->len >= sizeof(text)) break;
+        memcpy(text, a->data, a->len);
+        text[a->len] = 0;
+        if (strlen(text) != a->len) break;
+        family = memchr(text, ':', a->len) ? AF_INET6 : AF_INET;
+        if (inet_pton(family, text, addr) != 1) break;
+        rc = kx_emit(a, addr, family == AF_INET6 ? 16 : 4, 0);
+        break;
+    }
+    case KX_B_EXT_HAS_OID: rc = kx_build_ext_has_oid(a); break;
+    default: break;
+    }
+    a->status = rc;
+}
+
+/* ------------------------------------------------------- certification requests */
+
+typedef struct {
+    kx_span info, sig_alg, sig, subject, spki, attrs;
+} kx_csr;
+
+/* Attribute ::= SEQUENCE { type OID, values SET SIZE (1..MAX) }; fills the entry at index want. */
+static int kx_csr_attrs(const kx_csr *c, size_t want, kx_tlv *oid, kx_tlv *set, size_t *count) {
+    const unsigned char *p = c->attrs.p, *end = c->attrs.p + c->attrs.n;
+    size_t i = 0;
+    while (p < end) {
+        kx_tlv attr, o, s, v;
+        const unsigned char *x, *xe, *vp, *ve;
+        if (!kx_expect(&p, end, 0x30, &attr)) return KS_MALFORMED;
+        x = attr.val;
+        xe = attr.val + attr.len;
+        if (!kx_expect(&x, xe, 0x06, &o) || o.len == 0 || !kx_expect(&x, xe, 0x31, &s) || x != xe || s.len == 0)
+            return KS_MALFORMED;
+        vp = s.val;
+        ve = s.val + s.len;
+        while (vp < ve)
+            if (!kx_next(&vp, ve, &v)) return KS_MALFORMED;
+        if (++i > KX_MAX_EXTENSIONS) return KS_LIMIT;
+        if (i - 1 == want) {
+            *oid = o;
+            *set = s;
+        }
+    }
+    *count = i;
+    return KS_OK;
+}
+
+static int kx_csr_walk(const unsigned char *der, size_t len, kx_csr *c) {
+    const unsigned char *p = der, *end = der + len, *q, *qe;
+    kx_tlv req, info, alg, sig, t, subject, spki, attrs, oid, set;
+    size_t count;
+    int rc;
+    memset(c, 0, sizeof(*c));
+    if (!kx_expect(&p, end, 0x30, &req) || p != end) return KS_MALFORMED;
+    q = req.val;
+    qe = req.val + req.len;
+    if (!kx_expect(&q, qe, 0x30, &info) || !kx_expect(&q, qe, 0x30, &alg) || !kx_expect(&q, qe, 0x03, &sig) ||
+        q != qe)
+        return KS_MALFORMED;
+    if (kx_check_alg(&alg) != KS_OK || sig.len < 1 || sig.val[0] != 0) return KS_MALFORMED;
+    c->info = kx_span_of(&info);
+    c->sig_alg = kx_span_of(&alg);
+    c->sig.p = sig.val + 1;
+    c->sig.n = sig.len - 1;
+    q = info.val;
+    qe = info.val + info.len;
+    if (!kx_expect(&q, qe, 0x02, &t) || t.len != 1 || t.val[0] != 0) return KS_MALFORMED;
+    if (!kx_expect(&q, qe, 0x30, &subject)) return KS_MALFORMED;
+    rc = kx_name_scan(subject.start, subject.total, (size_t)-1, 0, NULL, NULL, NULL, NULL, NULL);
+    if (rc != KS_OK) return rc;
+    c->subject = kx_span_of(&subject);
+    if (!kx_expect(&q, qe, 0x30, &spki) || kx_check_spki(&spki) != KS_OK) return KS_MALFORMED;
+    c->spki = kx_span_of(&spki);
+    if (!kx_expect(&q, qe, 0xA0, &attrs) || q != qe) return KS_MALFORMED;
+    c->attrs = kx_content_of(&attrs);
+    return kx_csr_attrs(c, (size_t)-1, &oid, &set, &count);
+}
+
+static const unsigned char kx_ext_request_oid[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x0E};
+
+/* Requested extensions of the single extensionRequest attribute (none when absent). */
+static int kx_csr_exts(const kx_csr *c, kx_cert *tmp) {
+    size_t count = 0, i, j;
+    kx_tlv o, s, found_set;
+    int found = 0, rc;
+    memset(&found_set, 0, sizeof(found_set));
+    rc = kx_csr_attrs(c, (size_t)-1, &o, &s, &count);
+    if (rc != KS_OK) return rc;
+    for (i = 0; i < count; ++i) {
+        size_t n;
+        rc = kx_csr_attrs(c, i, &o, &s, &n);
+        if (rc != KS_OK) return rc;
+        if (o.len == sizeof(kx_ext_request_oid) && memcmp(o.val, kx_ext_request_oid, o.len) == 0) {
+            if (found) return KS_MALFORMED;
+            found = 1;
+            found_set = s;
+        }
+    }
+    if (!found) return KS_OK;
+    rc = kx_parse_extensions(tmp, &found_set);
+    if (rc != KS_OK) return rc;
+    for (i = 0; i < tmp->ext_count; ++i)
+        for (j = i + 1; j < tmp->ext_count; ++j)
+            if (tmp->ext[i].oid.n == tmp->ext[j].oid.n &&
+                memcmp(tmp->ext[i].oid.p, tmp->ext[j].oid.p, tmp->ext[i].oid.n) == 0)
+                return KS_MALFORMED;
+    return KS_OK;
+}
+
+static int kx_csr_load(kx_args *a) {
+    ks_buf der;
+    const unsigned char *data = a->data, *p;
+    size_t len = a->len;
+    int encoding = a->encoding, rc;
+    kx_csr c;
+    X509_REQ *req;
+
+    ks_buf_init(&der);
+    if (!data || len == 0) return KS_MALFORMED;
+    if (len > a->lim.v[KS_LIM_MAX_INPUT]) return KS_LIMIT;
+    if (encoding == KS_ENC_AUTO) {
+        size_t i = 0;
+        while (i < len && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n')) ++i;
+        encoding = (i < len && data[i] == '-') ? KS_ENC_PEM : KS_ENC_DER;
+    }
+    if (encoding == KS_ENC_PEM) {
+        char label[64];
+        rc = ks_pem_decode(data, len, a->lim.v[KS_LIM_MAX_DECODED], label, sizeof(label), &der);
+        if (rc != KS_OK) goto done;
+        if (strcmp(label, "CERTIFICATE REQUEST") != 0 && strcmp(label, "NEW CERTIFICATE REQUEST") != 0) {
+            rc = KS_UNSUPPORTED;
+            goto done;
+        }
+        data = der.data;
+        len = der.len;
+    } else if (encoding != KS_ENC_DER) {
+        rc = KS_INVALID;
+        goto done;
+    }
+    if (len > a->lim.v[KS_LIM_MAX_DECODED]) {
+        rc = KS_LIMIT;
+        goto done;
+    }
+    rc = ks_der_check(data, len, a->lim.v[KS_LIM_MAX_DEPTH]);
+    if (rc != KS_OK) goto done;
+    rc = kx_csr_walk(data, len, &c);
+    if (rc != KS_OK) goto done;
+    p = data;
+    req = d2i_X509_REQ(NULL, &p, (long)len);
+    if (!req || p != data + len) rc = KS_MALFORMED;
+    X509_REQ_free(req);
+    if (rc == KS_OK) rc = kx_emit(a, data, len, 0);
+done:
+    ks_buf_free(&der);
+    return rc;
+}
+
+static int kx_csr_verify(kx_args *a) {
+    const unsigned char *p = a->data;
+    X509_REQ *req = d2i_X509_REQ(NULL, &p, (long)a->len);
+    EVP_PKEY *key;
+    if (!req || p != a->data + a->len) {
+        X509_REQ_free(req);
+        return KS_MALFORMED;
+    }
+    key = X509_REQ_get0_pubkey(req);
+    a->num = key != NULL && X509_REQ_verify(req, key) == 1;
+    X509_REQ_free(req);
+    return KS_OK;
+}
+
+static void kx_run_csr(kx_args *a) {
+    kx_csr c;
+    kx_cert tmp;
+    kx_tlv oid, set, alg, aoid;
+    const kx_ext *e;
+    const unsigned char *p;
+    size_t count = 0;
+    int rc;
+
+    a->num = 0;
+    if (a->op == KX_R_LOAD) {
+        a->status = kx_csr_load(a);
+        return;
+    }
+    memset(&tmp, 0, sizeof(tmp));
+    rc = kx_csr_walk(a->data, a->len, &c);
+    if (rc != KS_OK) goto done;
+    switch (a->op) {
+    case KX_R_INFO: rc = kx_emit_span(a, c.info, 0); break;
+    case KX_R_SIG_ALG_DER: rc = kx_emit_span(a, c.sig_alg, 0); break;
+    case KX_R_SIGNATURE: rc = kx_emit_span(a, c.sig, 0); break;
+    case KX_R_SUBJECT: rc = kx_emit_span(a, c.subject, 0); break;
+    case KX_R_SPKI: rc = kx_emit_span(a, c.spki, 0); break;
+    case KX_R_SIG_ALG_OID:
+        p = c.sig_alg.p;
+        if (!kx_next(&p, c.sig_alg.p + c.sig_alg.n, &alg)) { rc = KS_MALFORMED; break; }
+        p = alg.val;
+        if (!kx_expect(&p, alg.val + alg.len, 0x06, &aoid)) { rc = KS_MALFORMED; break; }
+        rc = kx_oid_text(a, aoid.val, aoid.len);
+        break;
+    case KX_R_ATTR_COUNT:
+        rc = kx_csr_attrs(&c, (size_t)-1, &oid, &set, &count);
+        a->num = (long)count;
+        break;
+    case KX_R_ATTR_OID:
+    case KX_R_ATTR_VALUES:
+        rc = kx_csr_attrs(&c, (size_t)a->a, &oid, &set, &count);
+        if (rc != KS_OK) break;
+        if (a->a >= count) { rc = KS_INVALID; break; }
+        if (a->op == KX_R_ATTR_OID) rc = kx_oid_text(a, oid.val, oid.len);
+        else rc = kx_emit(a, set.val, set.len, 0);
+        break;
+    case KX_R_PEM: {
+        ks_buf *b = malloc(sizeof(*b));
+        if (!b) { rc = KS_FAILURE; break; }
+        ks_buf_init(b);
+        rc = ks_pem_encode("CERTIFICATE REQUEST", a->data, a->len, b);
+        if (rc != KS_OK) __k_ser_buf_release(b);
+        else a->buf = b;
+        break;
+    }
+    case KX_R_VERIFY: rc = kx_csr_verify(a); break;
+    case KX_R_EXT_COUNT:
+    case KX_R_EXT_OID:
+    case KX_R_EXT_CRITICAL:
+    case KX_R_EXT_VALUE:
+    case KX_R_EXT_DER:
+        rc = kx_csr_exts(&c, &tmp);
+        if (rc != KS_OK) break;
+        if (a->op == KX_R_EXT_COUNT) { a->num = (long)tmp.ext_count; break; }
+        e = kx_ext_at(&tmp, a->a);
+        if (!e) { rc = KS_INVALID; break; }
+        if (a->op == KX_R_EXT_OID) rc = kx_oid_text(a, e->oid.p, e->oid.n);
+        else if (a->op == KX_R_EXT_CRITICAL) a->num = e->critical;
+        else if (a->op == KX_R_EXT_VALUE) rc = kx_emit_span(a, e->value, 0);
+        else rc = kx_emit_span(a, e->whole, 0);
+        break;
+    default: rc = KS_INVALID; break;
+    }
+done:
+    free(tmp.ext);
+    a->status = rc;
+}
+
 /* -------------------------------------------------------------- entry points */
 
 static void kx_run(void *p) {
@@ -1038,6 +1613,8 @@ static void kx_run(void *p) {
     switch (a->family) {
     case KX_OP_PARSE: kx_run_parse(a); break;
     case KX_OP_CERT: kx_run_cert(a); break;
+    case KX_OP_BUILD: kx_run_build(a); break;
+    case KX_OP_CSR: kx_run_csr(a); break;
     default: kx_run_query(a); break;
     }
     ks_err_end(marked, a->status);
@@ -1119,6 +1696,50 @@ ks_buf *__k_x509_query(int op, const unsigned char *data, unsigned long len,
     kx_exec(&a);
     *num = a.num;
     *num2 = a.num2;
+    *status = a.status;
+    if (a.status != KS_OK) {
+        kx_undo(&a);
+        return NULL;
+    }
+    return a.buf;
+}
+
+/* DER construction primitives (see KX_B_*). Output is empty on failure with *status set. */
+ks_buf *__k_x509_build(int op, const unsigned char *data, unsigned long len, const unsigned char *data2,
+                       unsigned long len2, long n, long *num, int *status) {
+    kx_args a;
+    memset(&a, 0, sizeof(a));
+    a.family = KX_OP_BUILD;
+    a.op = op;
+    a.data = data;
+    a.len = (size_t)len;
+    a.data2 = data2;
+    a.len2 = (size_t)len2;
+    a.num = n;
+    kx_exec(&a);
+    *num = a.num;
+    *status = a.status;
+    if (a.status != KS_OK) {
+        kx_undo(&a);
+        return NULL;
+    }
+    return a.buf;
+}
+
+/* Certification request operations (see KX_R_*). Scalars come back through *num. */
+ks_buf *__k_x509_csr(int op, const unsigned char *data, unsigned long len, int encoding,
+                     const unsigned long *limits, unsigned long a1, long *num, int *status) {
+    kx_args a;
+    memset(&a, 0, sizeof(a));
+    a.family = KX_OP_CSR;
+    a.op = op;
+    a.data = data;
+    a.len = (size_t)len;
+    a.encoding = encoding;
+    a.a = a1;
+    ks_limits_from_array(&a.lim, limits);
+    kx_exec(&a);
+    *num = a.num;
     *status = a.status;
     if (a.status != KS_OK) {
         kx_undo(&a);

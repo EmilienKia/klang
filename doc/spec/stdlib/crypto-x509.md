@@ -1,10 +1,12 @@
-# X.509 certificate parsing and inspection
+# X.509 certificate parsing, inspection, creation and requests
 
 `k::crypto` provides immutable X.509 (RFC 5280) certificate parsing and
-inspection. This stage reads certificates only. It must not be used as
-signature verification, validity checking against a clock, revocation checking,
-name checking or chain validation, and it makes no trust decision. A
-successfully loaded certificate is structurally well-formed, nothing more.
+inspection, and v3 certificate creation (see [Creating certificates](#creating-certificates)) and PKCS#10 certification
+requests (see [Certification requests](#certification-requests)).
+Parsing must not be used as signature verification, validity checking against a
+clock, revocation checking, name checking or chain validation, and it makes no
+trust decision. A successfully loaded certificate is structurally well-formed,
+nothing more.
 
 ## Loading
 
@@ -91,11 +93,130 @@ exposed raw only.
 equal to the tag number), raw `value(i)`, `text(i)` (RFC 822, DNS, URI, IP,
 registered ID, directory name) and `directoryName(i)`.
 
+## Creating certificates
+
+`X509NameBuilder`, `X509GeneralNamesBuilder` and `X509CertificateBuilder` build
+DER structures and return the same immutable types the parser produces
+(`X509Name`, `X509GeneralNames`, `X509Certificate`). Setters return the builder
+for chaining and throw `CryptoInvalidInputException` for refused values;
+builders are non-copyable. The signed certificate is re-parsed through
+`X509Certificate::load` before it is returned.
+
+**Names.** `add(oid, text)` starts a new RDN; `addToCurrentRdn` makes the last
+RDN multi-valued (a DER SET OF sorted by encoding). `country`, `organization`,
+`organizationalUnit` and `commonName` are shortcuts. Text is UTF8String, except
+countryName (exactly 2 characters), serialNumber and dnQualifier
+(PrintableString) and domainComponent (IA5String); values the string type
+cannot represent and empty values are refused. `addRaw` /
+`addRawToCurrentRdn` take an explicit string tag and raw content octets without
+transcoding. `build()` may return the empty Name.
+
+**General names.** `addDns`, `addEmail`, `addUri` (non-empty ASCII), `addIp`
+(IPv4/IPv6 text), `addIpOctets` (4 or 16 octets), `addRegisteredId`,
+`addDirectoryName` and `addOtherName`; `build()` requires one entry.
+
+**Certificates.** Configure `subject`, `validity(notBefore, notAfter)` (epoch
+seconds; UTCTime for 1950-2049, otherwise GeneralizedTime), `subjectPublicKey`,
+`certificateAuthority([pathLength])` or `endEntity`, `keyUsage`,
+`addExtendedKeyUsage`, `subjectKeyIdentifier(bool)`, `subjectAltNames`,
+`issuerAltNames` and opaque `addExtension(oid, critical, value)`, then sign.
+
+| Signing | Methods |
+|---|---|
+| Self-signed | `selfSignEdDsa(key)`, `selfSignEcdsa(key, digest)`, `selfSignRsaPss(key, digest)` |
+| Issued by a CA certificate | `signEdDsa(issuer, key)`, `signEcdsa(issuer, key, digest)`, `signRsaPss(issuer, key, digest)` |
+
+Algorithms: Ed25519, Ed448, ECDSA with SHA-224/256/384/512 and RSASSA-PSS with
+SHA-224/256/384/512 (MGF1 with the same digest, salt length equal to the digest
+size, parameters encoded explicitly). Other digests throw
+`CryptoUnsupportedException`.
+
+Defaults and checks:
+
+- The serial is 158 random bits (20 octets, positive, never zero) unless
+  `serial(magnitude)` gives 1 to 20 non-zero octets.
+- A subjectKeyIdentifier (SHA-1 of the key bits) is added unless disabled;
+  issued certificates carry an authorityKeyIdentifier with the issuer key id
+  only.
+- CA certificates get a critical basicConstraints. keyUsage is critical, never
+  empty, and contains keyCertSign exactly for CA certificates.
+- An empty subject requires a critical subjectAltName.
+- The signing key must match the subject key (self-signed; an explicit
+  `subjectPublicKey` must equal it) or the issuer certificate key, otherwise
+  `CryptoKeyMismatchException`. An issuer must carry basicConstraints cA,
+  keyCertSign when it has keyUsage, and a pathLenConstraint of 0 forbids CA
+  subjects. Issuing requires an explicit `subjectPublicKey`.
+- Extensions are never duplicated; opaque extensions cannot reuse the OIDs the
+  builder manages (basicConstraints, keyUsage, extendedKeyUsage, SKI, AKI,
+  subjectAltName, issuerAltName).
+
+Creation does not validate chains, compare issuer and subject validity
+periods, consult a clock, or enforce name constraints or policies.
+`X509KeyUsage::none()` and `with(bit)` build the keyUsage value.
+
+## Certification requests
+
+`X509CertificateRequest` (RFC 2986) is an immutable, parsed PKCS#10 request.
+`load(bytes)` / `load(bytes, encoding, policy)` accept one strict DER request or one PEM
+block labelled `CERTIFICATE REQUEST` (or `NEW CERTIFICATE REQUEST`); another label throws
+`CryptoUnsupportedException`. Version 0 is the only version, and the subject, key info,
+attributes and the extensionRequest are validated. More than one extensionRequest
+attribute, or a duplicated requested extension, is `CryptoMalformedInputException`.
+
+Accessors: `der()`, `pem()`, `infoDer()`, `subject()`/`subjectDer()`,
+`subjectPublicKeyInfoDer()`, `publicKey()`, `signatureAlgorithmOid()`/`Der()`,
+`signature()`, raw attributes (`attributeCount/Oid/Values`) and the requested extensions
+(`requestedExtensionCount/Oid/IsCritical/Value/Der`, `indexOfRequestedExtension`, and typed
+`requestedBasicConstraints`, `requestedKeyUsage`, `requestedExtendedKeyUsage*`,
+`requestedSubjectAltNames`).
+
+`verifySignature()` checks the signature over the CertificationRequestInfo with the key the
+request carries and returns `false` for a wrong signature. It is a proof of possession of
+that key, nothing more: it neither identifies the requester nor approves anything requested.
+
+`X509CertificateRequestBuilder` sets `subject`, `certificateAuthority` / `endEntity`,
+`keyUsage`, `addExtendedKeyUsage`, `subjectAltNames` and opaque `addExtension`, then signs
+with `signEdDsa(key)`, `signEcdsa(key, digest)` or `signRsaPss(key, digest)` (the algorithm
+encodings of the certificate builder). The signing key is the requested subject key. The
+request is loaded back and verified before it is returned; an empty subject requires a
+subjectAltName, and the typed extension OIDs cannot be added as opaque extensions.
+
+### Issuing from a request
+
+`X509CertificateBuilder::fromRequest(request, policy)` takes the key of a request whose
+signature verifies (`CryptoAuthenticationException` otherwise). Requested data is never
+trusted: with a default `X509CertificateRequestPolicy` nothing but the key is used, and
+every request for anything else is refused with `CryptoInvalidInputException`:
+
+| Requested | Granted only when the policy |
+|-----------|------------------------------|
+| subject | `copySubject(true)` |
+| subjectAltName entries | `allowSubjectAltName(kind)` for each entry kind |
+| basicConstraints cA | `allowCertificateAuthority(maxPathLength)` or `allowCertificateAuthorityWithoutPathLimit()`; a longer path is refused, an absent one is capped to the maximum |
+| keyUsage | every bit is in `allowKeyUsage(bit)` |
+| extendedKeyUsage | every purpose is in `allowExtendedKeyUsage(oid)` |
+| other extension | `allowExtension(oid)`; copied unchanged with its criticality |
+
+Requested subjectKeyIdentifier, authorityKeyIdentifier and issuerAltName are always refused
+(the builder computes its own), as are reserved OIDs in `allowExtension`. Validation is
+two-pass: a refusal leaves the builder unchanged. Other request attributes (for example
+challengePassword) are ignored. Signing still applies every builder rule: the signing key
+must match the issuer (`CryptoKeyMismatchException`), the issuer must be a CA with
+keyCertSign and a path length allowing the subject, a CA subject needs keyCertSign, and an
+empty subject needs a critical subjectAltName. The subject, validity and serial remain the
+caller's choice (set the subject yourself unless `copySubject` is granted).
+
+Limitations: no SHA-1 or RSA PKCS#1 v1.5 request creation (a loaded request is verified by
+OpenSSL, which may accept more algorithms than the builder produces); only the
+extensionRequest attribute is interpreted; no trust, chain or subject-name policy beyond
+the table above.
+
 ## Limitations
 
-Not provided in this stage: signature verification, chain building, trust
-stores, hostname checks, revocation (CRL/OCSP), certificate creation or
-self-signing, CSRs, PKCS#12 certificate bags, PEM bundles (one certificate per
+Not provided: signature verification, chain building, trust
+stores, hostname checks, revocation (CRL/OCSP), SCEP/EST/ACME enrollment,
+RSA PKCS#1 v1.5 and SHA-1/SHA-3 signature algorithms, name constraints and
+policy extensions as typed builders (use `addExtension`), PKCS#12 certificate bags, PEM bundles (one certificate per
 input), fingerprints (hash `der()` instead), name canonicalization and
 internationalized-name processing.
 

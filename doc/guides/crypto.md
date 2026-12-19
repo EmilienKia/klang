@@ -758,3 +758,45 @@ key: PublicKey! = cert.publicKey();
 
 Parsing does not verify the signature, the validity period against a clock, any
 chain or any name; see the [X.509 specification](../spec/stdlib/crypto-x509.md).
+
+### Creating and self-signing a certificate
+
+```k
+names: X509NameBuilder;
+names.commonName(String("Example CA"));
+subject: X509Name! = names.build();
+
+builder: X509CertificateBuilder;
+builder.subject(subject);
+builder.validity(1700000000L, 2000000000L);
+builder.certificateAuthority(0u);
+builder.keyUsage(X509KeyUsage::none().with(X509KeyUsageBit::KeyCertSign));
+root: X509Certificate! = builder.selfSignEdDsa(key);
+```
+
+Use `signEdDsa(issuer, key)` (or the ECDSA / RSA-PSS variants) with
+`subjectPublicKey(...)` to issue a certificate from a CA. The builder enforces
+key matching and CA constraints but does not validate chains; see the
+[X.509 specification](../spec/stdlib/crypto-x509.md#creating-certificates).
+
+### Certification requests and issuing from them
+
+```k
+request: X509CertificateRequestBuilder;
+request.subject(subject);
+request.endEntity();
+csr: X509CertificateRequest! = request.signEdDsa(leafKey);   // proof of possession
+
+if (csr.verifySignature()) {
+    policy: X509CertificateRequestPolicy;       // denies everything by default
+    policy.copySubject(true);
+    issued: X509CertificateBuilder;
+    issued.fromRequest(csr, policy);            // refuses anything the policy does not grant
+    issued.validity(notBefore, notAfter);
+    cert: X509Certificate! = issued.signEdDsa(root, caKey);
+}
+```
+
+A request signature only proves the requester holds the key. Names, usages, CA status and
+extensions are granted solely by the policy; see
+[Certification requests](../spec/stdlib/crypto-x509.md#certification-requests).

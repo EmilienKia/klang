@@ -2240,9 +2240,10 @@ order. Preserve the shared source API and distinguish simulation from crypto use
 - [x] X.509 certificate parsing and inspection (`X509Certificate`): strict PEM/DER
   loading, lossless names and extensions, typed common extensions; no
   verification, chains or trust (see `doc/spec/stdlib/crypto-x509.md`).
-- [ ] X.509 certificate creation, extensions, and self-signing.
-- [ ] Certificate signing requests: creation, signing, parsing, and verification.
-- [ ] CA signing and issuance of certificates from signing requests.
+- [x] X.509 certificate creation, extensions, and self-signing (`X509CertificateBuilder`,
+  name and general-name builders; see `doc/spec/stdlib/crypto-x509.md`).
+- [x] Certificate signing requests: creation, signing, parsing, and verification.
+- [x] CA signing and issuance of certificates from signing requests.
 - [ ] Certificate and chain validation, trust stores, and hostname checks.
 - [ ] Certificate revocation checks using CRLs and OCSP.
 - [ ] PKCS#12 certificate-chain import/export; certificate bags are currently

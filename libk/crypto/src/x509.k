@@ -212,6 +212,13 @@ private:
 public:
     X509KeyUsage(mask: unsigned int) : _mask(mask) {}
     const mask() : unsigned int { return _mask; }
+    /** A usage with no bit set. */
+    static none() : X509KeyUsage { return X509KeyUsage(0u); }
+    /** A copy with one more bit set. */
+    const with(bit: X509KeyUsageBit) : X509KeyUsage {
+        position: int = x509KeyUsageIndex(bit);
+        return X509KeyUsage(_mask | (1u << (unsigned int) position));
+    }
     const has(bit: X509KeyUsageBit) : bool {
         position: int = x509KeyUsageIndex(bit);
         return ((_mask >> (unsigned int) position) & 1u) != 0u;
