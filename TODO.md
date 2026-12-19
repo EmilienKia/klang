@@ -2190,7 +2190,18 @@ order. Preserve the shared source API and distinguish simulation from crypto use
     guide changes, including the union owner-array regression.
   - [x] Synchronized the language and crypto documentation and removed the PRK
     ownership warning.
-- [ ] Password-based key derivation: Argon2id, scrypt, and PBKDF2 compatibility.
+- [x] Password-based key derivation: Argon2id, scrypt, and PBKDF2 compatibility.
+  - Provider-backed, bounded password derivation, symmetric-key integration,
+    capability discovery and documentation. Argon2id requires an available
+    OpenSSL 3.2+ provider; OpenSSL 3.0 retains scrypt and PBKDF2 support.
+- [ ] Password-based KDF follow-ups:
+  - [ ] Password verification with encoded records, constant-time comparison,
+    and rehashing when parameters change.
+  - [ ] Safer storage for passwords and derived bytes, with optional pepper
+    management.
+  - [ ] Parameter calibration, concurrency controls, and cancellation.
+  - [ ] Test additional providers, including FIPS; retain explicit availability
+    handling for Argon2id.
 - [ ] Asymmetric key pairs: generation, public/private keys, and metadata.
 - [ ] Digital signatures and verification: Ed25519, ECDSA, and RSA-PSS.
 - [ ] Key agreement: X25519 and ECDH, with HKDF integration.

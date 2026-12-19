@@ -1,8 +1,9 @@
 # Cryptography with libk
 
 This guide covers the current `k::crypto` and `k::io::crypto` APIs: message
-digests, HMAC, HKDF, capability discovery, symmetric keys and ciphers, encryption
-sessions, and stream adapters. See the [crypto reference](../spec/stdlib/crypto.md)
+digests, HMAC, HKDF, password-based KDFs, capability discovery, symmetric keys
+and ciphers, encryption sessions, and stream adapters.
+See the [crypto reference](../spec/stdlib/crypto.md)
 for the complete API and parameter rules.
 
 The examples are module-level functions. Place them in a K module with this
@@ -238,7 +239,8 @@ only when its key-management protocol permits that purpose.
 protect any secret byte arrays independently of the library's internal
 clearing. HKDF output is limited to 255 times the digest size. Providers may
 impose additional limits: the standard OpenSSL HKDF provider limits `info` to
-1024 bytes. Failures are reported rather than silently truncating `info`.
+1024 bytes on OpenSSL 3.0 and 32768 bytes on OpenSSL 3.5. Other providers and
+versions may differ. Failures are reported rather than silently truncating `info`.
 HKDF factory, PRK import, extract, derive, and expand calls must not run inside
 an active OpenSSL `ASYNC_JOB`; valid calls throw `CryptoOperationException`.
 Keep the OpenSSL context alive until the descriptors, PRKs, and their operations
@@ -308,6 +310,9 @@ policies validated with ciphers. HMAC digest names are separately probed with
 a fixed test key; a provider may impose different restrictions on other keys.
 `hkdfConfigurations()` reports which HKDF modes were witnessed for each digest;
 it does not guarantee that a later operation or different inputs will succeed.
+`passwordKdfConfigurations()` similarly reports algorithm/digest/version
+combinations and PBKDF2 validation modes witnessed with low-cost public inputs,
+not a list of recommended or universally usable cost settings.
 
 ## 5. Selecting a symmetric cipher
 
@@ -361,6 +366,79 @@ same key, use a separate key from ChaCha20-Poly1305, and supply independent
 authentication when integrity is needed. A session's `maxDataSize()` accounts
 for its initial counter and the API's representable size limit.
 
+## Password-based key derivation
+
+Use `PasswordKdf` for password-encrypted data. Prefer Argon2id for a new
+format; select scrypt or PBKDF2 explicitly when interoperability or provider
+policy requires it. There is no automatic fallback. Argon2id requires an
+OpenSSL 3.2+ backend; an unavailable factory returns null.
+
+```k
+passwordSalt() : unsigned byte[]! throws(k::crypto::CryptoException) {
+    random: k::crypto::SecureRandom;
+    return random.bytesCrypto(16u);
+}
+
+passwordAesKey(password: const unsigned byte[], salt: const unsigned byte[])
+        : k::crypto::SymmetricKey! throws(k::crypto::CryptoException) {
+    options: k::crypto::Argon2idOptions =
+        k::crypto::Argon2idOptions::profileV1();
+    kdf: k::crypto::PasswordKdf! = k::crypto::PasswordKdf::Argon2id(options);
+    cipher: k::crypto::SymmetricCipher! =
+        k::crypto::SymmetricCipher::AES256GCM();
+    if (kdf == null || cipher == null) return null;
+    return kdf.deriveSymmetricKey(password, salt, cipher);
+}
+```
+
+Handle null explicitly; do not silently switch algorithms. Generate a new
+salt when creating an encrypted object, and reuse its stored salt when
+opening it. Store the format version, exact KDF algorithm, Argon2 version or
+PBKDF2 digest, cost values, salt and derived length with the ciphertext.
+Authenticate that metadata as AEAD associated data, but enforce resource
+limits before deriving: authentication happens too late to prevent malicious
+cost parameters exhausting resources. Manage cipher nonces separately.
+
+The version-one profiles are Argon2id with 64 MiB, three passes and one lane;
+scrypt with `N=131072, r=8, p=1`; and PBKDF2 with 600000 iterations, intended
+for SHA-256. Use `ScryptOptions::profileV1()` or
+`Pbkdf2Options::profileV1()` with the corresponding factory. Named profiles
+are stable starting points, not automatic calibration. Measure your
+deployment before choosing higher costs.
+
+PBKDF2's default `Standard` mode enables compliance parameter checks.
+Use `Pbkdf2Validation::Compatibility` only to read explicit legacy formats
+that require weaker parameters or SHA-1. SHA-256 and SHA-512 are supported;
+MD5 is not. PBKDF2 does not itself guarantee FIPS compliance.
+
+Passwords are binary inputs. Choose a text encoding in your application and
+do not change it when recovering an existing key. The library does not
+normalize Unicode, pre-hash, truncate or treat NUL as a terminator. A wrong
+password produces a different key; detect it with authenticated decryption,
+not by expecting the KDF to throw.
+
+`derive(password, salt, length)` returns raw owned bytes.
+`deriveSymmetricKey` clears its temporary import bytes, but ordinary array
+ownership does not erase your password or raw output copies. Protect and
+clear those separately. Keep the original derived length: Argon2id does not
+have HKDF's prefix property.
+
+For multiple keys, derive a 32-byte master secret, then use the existing HKDF
+API with distinct, versioned `info` labels for each purpose. Never reuse
+one set of bytes as both an encryption key and an unrelated authentication
+key. Password-verifier records, verification and pepper management are not
+part of this API.
+
+All factories accept an optional `PasswordKdfLimits` value. Its defaults
+bound input, output, working memory and abstract CPU work; use its
+`withMax*` methods to select explicit application limits. They are not
+timeouts or process-wide memory limits. Limit concurrent derivations too.
+Descriptors can be shared for concurrent calls, but must remain alive until
+all calls finish. Active OpenSSL ASYNC jobs are unsupported, and the creating
+context must outlive the descriptor and its operations.
+`CryptoCapabilities::passwordKdfConfigurations()` provides a low-cost
+provider-aware snapshot, not a guarantee for every parameter combination.
+
 ## 6. Creating and handling symmetric keys
 
 For salts, security tokens, or application-managed nonce bytes, use
@@ -388,7 +466,7 @@ loadKey(cipher: const k::crypto::SymmetricCipher&, bytes: const unsigned byte[])
 
 Use a key-management system or other protected storage for long-lived keys;
 do not hard-code them in a program or treat a password as a cipher key. The
-current API does not provide a password-based key derivation facility. Keep
+`PasswordKdf` API above derives keys without treating passwords as raw keys. Keep
 import buffers and key owners alive only as long as needed, avoid logging
 them, and arrange secure storage and rotation separately. The key object
 clears its internal bytes on destruction; that does not erase every copy an

@@ -37,6 +37,22 @@ private struct NativeSymmetricCapabilities {}
     index: unsigned int, field: int) : unsigned int;
 @ffi::Extern("C") private __k_cap_symmetric_free(catalog: NativeSymmetricCapabilities*);
 
+private struct NativePasswordKdfCapabilities {}
+
+@ffi::Extern("C") private __k_cap_pwkdf_new(status: int*) : NativePasswordKdfCapabilities*;
+@ffi::Extern("C") private __k_cap_pwkdf_count(catalog: const NativePasswordKdfCapabilities*) : unsigned int;
+@ffi::Extern("C") private __k_cap_pwkdf_kind(catalog: const NativePasswordKdfCapabilities*,
+    index: unsigned int) : int;
+@ffi::Extern("C") private __k_cap_pwkdf_compatibility(catalog: const NativePasswordKdfCapabilities*,
+    index: unsigned int) : int;
+@ffi::Extern("C") private __k_cap_pwkdf_version(catalog: const NativePasswordKdfCapabilities*,
+    index: unsigned int) : unsigned int;
+@ffi::Extern("C") private __k_cap_pwkdf_digest_size(catalog: const NativePasswordKdfCapabilities*,
+    index: unsigned int) : unsigned int;
+@ffi::Extern("C") private __k_cap_pwkdf_digest_copy(catalog: const NativePasswordKdfCapabilities*,
+    index: unsigned int, out: unsigned byte*);
+@ffi::Extern("C") private __k_cap_pwkdf_free(catalog: NativePasswordKdfCapabilities*);
+
 private capabilityDigestName(catalog: const NativeDigestCapabilities*, index: unsigned int)
         : String throws(CryptoException) {
     size: unsigned int = __k_cap_digest_size(catalog, index);
@@ -91,6 +107,87 @@ public:
     const supportsExtract() : bool { return _extract; }
     const supportsExpand() : bool { return _expand; }
     const supportsDerive() : bool { return _derive; }
+}
+
+/**
+ * A password KDF configuration witnessed with a tiny, low-cost derivation of
+ * non-secret inputs; it is never a production cost. digestAlgorithm() is the
+ * PBKDF2 digest and empty for other algorithms. version() is 0x13 for Argon2id
+ * and 0 otherwise. validation() is meaningful for PBKDF2 only (Standard
+ * elsewhere). Provider changes can make later operations unavailable.
+ */
+public final struct PasswordKdfConfiguration {
+    friend CryptoCapabilities;
+private:
+    _algorithm: PasswordKdfAlgorithm;
+    _digest: MessageDigestAlgorithm;
+    _version: unsigned int;
+    _validation: Pbkdf2Validation;
+
+    PasswordKdfConfiguration(algorithm: PasswordKdfAlgorithm,
+            digest: const MessageDigestAlgorithm&, version: unsigned int,
+            validation: Pbkdf2Validation)
+        : _algorithm(algorithm), _digest(digest), _version(version), _validation(validation) {}
+public:
+    PasswordKdfConfiguration(other: const PasswordKdfConfiguration&)
+        : _algorithm(other._algorithm), _digest(other._digest), _version(other._version),
+          _validation(other._validation) {}
+
+    const algorithm() : PasswordKdfAlgorithm { return _algorithm; }
+    const digestAlgorithm() : MessageDigestAlgorithm { return String(_digest); }
+    const version() : unsigned int { return _version; }
+    const validation() : Pbkdf2Validation { return _validation; }
+}
+
+private struct PasswordKdfCapabilityNode {
+public:
+    value: PasswordKdfConfiguration;
+    next: PasswordKdfCapabilityNode! = null;
+    PasswordKdfCapabilityNode(configuration: const PasswordKdfConfiguration&)
+        : value(configuration) {}
+}
+
+private class PasswordKdfCapabilityIterator : public ConstIterator<PasswordKdfConfiguration> {
+    current: const PasswordKdfCapabilityNode*;
+public:
+    PasswordKdfCapabilityIterator(first: const PasswordKdfCapabilityNode*) : current(first) {}
+    override next() : OptionalConstRef<PasswordKdfConfiguration> {
+        result: OptionalConstRef<PasswordKdfConfiguration>;
+        if (current != null) {
+            result.set(current->value);
+            current = current->next;
+        }
+        return result;
+    }
+}
+
+private class PasswordKdfCapabilitySequence : public Sequence<PasswordKdfConfiguration> {
+    head: PasswordKdfCapabilityNode! = null;
+    tail: PasswordKdfCapabilityNode* = null;
+public:
+    PasswordKdfCapabilitySequence() -> default;
+    PasswordKdfCapabilitySequence(other: const PasswordKdfCapabilitySequence&) -> delete;
+    operator =(other: const PasswordKdfCapabilitySequence&) -> delete;
+    ~PasswordKdfCapabilitySequence() {
+        while (head != null) {
+            next: PasswordKdfCapabilityNode! = head.next;
+            head = next;
+        }
+        tail = null;
+    }
+    append(configuration: const PasswordKdfConfiguration&) {
+        node: PasswordKdfCapabilityNode! = new PasswordKdfCapabilityNode(configuration);
+        if (tail == null) {
+            tail = node;
+            head = node;
+        } else {
+            tail->next = node;
+            tail = tail->next;
+        }
+    }
+    override const constIterator() : ConstIterator<PasswordKdfConfiguration>! {
+        return new PasswordKdfCapabilityIterator(head);
+    }
 }
 
 private struct HkdfCapabilityNode {
@@ -241,6 +338,7 @@ private:
     _hmacDigests: Vector<String>;
     _hkdfConfigurations: HkdfCapabilitySequence;
     _configurations: CapabilityConfigurationSequence;
+    _passwordKdfConfigurations: PasswordKdfCapabilitySequence;
 
     CryptoCapabilities() -> default;
     CryptoCapabilities(other: const CryptoCapabilities&) -> delete;
@@ -253,6 +351,7 @@ public:
         hmacDigests: NativeDigestCapabilities* = null;
         hkdf: NativeDigestCapabilities* = null;
         symmetric: NativeSymmetricCapabilities* = null;
+        passwordKdf: NativePasswordKdfCapabilities* = null;
         try {
             status: int = 0;
             digests = __k_cap_digest_new(&status);
@@ -266,6 +365,9 @@ public:
             status = 0;
             symmetric = __k_cap_symmetric_new(&status);
             if (status != 0 || symmetric == null) throw CryptoOperationException();
+            status = 0;
+            passwordKdf = __k_cap_pwkdf_new(&status);
+            if (status != 0 || passwordKdf == null) throw CryptoOperationException();
 
             count: unsigned int = __k_cap_digest_count(digests);
             i: unsigned int = 0u;
@@ -309,8 +411,29 @@ public:
                 result._configurations.append(configuration);
                 ++i;
             }
+
+            count = __k_cap_pwkdf_count(passwordKdf);
+            i = 0u;
+            while (i < count) {
+                kind: int = __k_cap_pwkdf_kind(passwordKdf, i);
+                algorithm: PasswordKdfAlgorithm = PasswordKdfAlgorithm::Pbkdf2;
+                if (kind == 1) algorithm = PasswordKdfAlgorithm::Argon2id;
+                else if (kind == 2) algorithm = PasswordKdfAlgorithm::Scrypt;
+                validation: Pbkdf2Validation = Pbkdf2Validation::Standard;
+                if (__k_cap_pwkdf_compatibility(passwordKdf, i) != 0)
+                    validation = Pbkdf2Validation::Compatibility;
+                digestSize: unsigned int = __k_cap_pwkdf_digest_size(passwordKdf, i);
+                digestBytes: unsigned byte[]! = new unsigned byte[digestSize + 1u];
+                __k_cap_pwkdf_digest_copy(passwordKdf, i, &digestBytes[0u]);
+                digest: String = String(digestBytes);
+                configuration: PasswordKdfConfiguration = PasswordKdfConfiguration(
+                    algorithm, digest, __k_cap_pwkdf_version(passwordKdf, i), validation);
+                result._passwordKdfConfigurations.append(configuration);
+                ++i;
+            }
             return result;
         } finally {
+            if (passwordKdf != null) __k_cap_pwkdf_free(passwordKdf);
             if (symmetric != null) __k_cap_symmetric_free(symmetric);
             if (hkdf != null) __k_cap_digest_free(hkdf);
             if (hmacDigests != null) __k_cap_digest_free(hmacDigests);
@@ -364,6 +487,22 @@ public:
         result: HkdfCapabilitySequence! = new HkdfCapabilitySequence();
         it: ConstIterator<HkdfConfiguration>! = _hkdfConfigurations.constIterator();
         current: OptionalConstRef<HkdfConfiguration> = it.next();
+        while (current.hasValue()) {
+            result.append(current.get());
+            current = it.next();
+        }
+        return result;
+    }
+
+    /**
+     * Independently owned password KDF configurations witnessed at snapshot
+     * acquisition with low-cost probes (PBKDF2 SHA-256 and SHA-512 Standard,
+     * PBKDF2 SHA-1 Compatibility, scrypt, and Argon2id when available).
+     */
+    const passwordKdfConfigurations() : Sequence<PasswordKdfConfiguration>! {
+        result: PasswordKdfCapabilitySequence! = new PasswordKdfCapabilitySequence();
+        it: ConstIterator<PasswordKdfConfiguration>! = _passwordKdfConfigurations.constIterator();
+        current: OptionalConstRef<PasswordKdfConfiguration> = it.next();
         while (current.hasValue()) {
             result.append(current.get());
             current = it.next();

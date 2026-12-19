@@ -1,7 +1,8 @@
 # `k::crypto`
 
 The separately built `libk-crypto` library provides incremental message
-digests, HMAC, HKDF, secure random bytes, and symmetric encryption. Programs using it must import `k::crypto`
+digests, HMAC, HKDF, password-based key derivation, secure random bytes, and
+symmetric encryption. Programs using it must import `k::crypto`
 and link the crypto library.
 
 ## Secure random sources
@@ -217,8 +218,9 @@ and key lengths. Output with identical PRK and `info` shares a prefix across
 different requested lengths. HKDF does not authenticate data, increase weak
 input entropy, or replace a password-based KDF.
 
-The standard OpenSSL HKDF provider limits `info` to 1024 bytes. Other
-providers may differ. Inputs are never silently truncated, hashed, or
+HKDF `info` limits depend on the provider and its version: the OpenSSL 3.0
+default provider permits 1024 bytes, while OpenSSL 3.5 permits 32768 bytes.
+Inputs are never silently truncated, hashed, or
 processed by a different implementation to bypass this limit. A provider
 failure is reported explicitly. The OpenSSL library context used to create a
 descriptor must outlive it, its PRKs, and their operations; incompatible
@@ -233,6 +235,105 @@ frees the context. Provider operations normally execute on the calling thread
 when its OpenSSL error queue is empty. Existing caller errors may force
 execution on a worker to preserve the queue and marks; a thread-affine provider
 may then reject the operation.
+
+## Password-based key derivation
+
+`PasswordKdf` selects provider-backed Argon2id, scrypt or PBKDF2-HMAC.
+`Argon2id(options)`, `Scrypt(options)` and `Pbkdf2(digest, options)` use
+default execution limits; each factory also accepts a `PasswordKdfLimits`.
+A factory returns null only when the requested algorithm or permitted digest
+is unavailable. Invalid configuration must throw `CryptoInvalidInputException`;
+operational failures must throw `CryptoOperationException`. Algorithms must
+not be substituted automatically.
+
+The immutable option values and their versioned profiles are:
+
+| Options | Parameters | `profileV1()` |
+|---|---|---|
+| `Argon2idOptions` | `memoryKiB`, `iterations`, `lanes` | 65536 KiB, 3 passes, 1 lane |
+| `ScryptOptions` | `n`, `r`, `p` | 131072, 8, 1 |
+| `Pbkdf2Options` | `iterations`, `validation` | 600000, `Standard` |
+
+Profile values must remain stable. Applications should measure their workloads
+and select explicit stronger costs when appropriate. Options are copied into
+the descriptor and validated at factory time.
+
+Argon2id uses version `0x13`. Memory must be at least eight KiB blocks per lane;
+the requested memory parameter is preserved even when the algorithm rounds
+its internal allocation down to a multiple of four blocks per lane. Lanes
+affect the result, but execution uses one computational thread. The standard
+backend requires OpenSSL 3.2 or newer for Argon2id. Builds with OpenSSL 3.0
+retain scrypt and PBKDF2 and report Argon2id as unavailable.
+
+scrypt requires a power-of-two `n` greater than one, positive `r` and `p`,
+`n < 2^(16*r)` and `r*p < 2^30`. Integer overflow and excess memory or work
+costs must be rejected before derivation. The backend additionally requires
+`128*r*p <= INT_MAX`.
+
+PBKDF2 permits SHA-256 and SHA-512. `Pbkdf2Validation::Standard`, the default,
+enables SP800-132 parameter checks: at least 1000 iterations, 16 salt bytes,
+and 14 output bytes. `Compatibility` explicitly permits lower positive
+iteration counts, shorter salts and outputs, and SHA-1 for legacy data.
+Other digests, including MD5, are invalid input. Selecting PBKDF2 alone does
+not establish FIPS compliance; deployed provider configuration matters.
+
+`PasswordKdfLimits::defaults()` limits passwords to 1 MiB, salts and outputs
+to 1 KiB each, memory to 256 MiB, and CPU cost to 20000000 abstract units.
+The CPU cost is `iterations * memoryKiB` for Argon2id, `n * r * p` for
+scrypt, and `iterations * ceil(outputSize / digestSize)` for PBKDF2.
+These costs are not elapsed-time guarantees. The memory budget accounts for
+algorithm working memory and input/output byte sizes, not total process
+resident memory. The `withMaxPasswordSize`, `withMaxSaltSize`,
+`withMaxOutputSize`, `withMaxMemory`, `withMaxThreads` and `withMaxCpuCost`
+methods return modified copies. A thread limit below one is invalid.
+
+`derive(password, salt, outputSize)` returns caller-owned key bytes.
+`deriveSymmetricKey(password, salt, cipher)` derives exactly
+`cipher.keySize()` bytes, imports the key and clears the temporary bytes on
+success or failure. Inputs are borrowed, never retained or overwritten.
+Passwords are byte sequences: empty passwords and embedded zero bytes are
+accepted where the selected algorithm/provider permits them. The library
+must not normalize, encode, pre-hash or truncate passwords implicitly.
+
+Output must be nonempty. Argon2id additionally requires at least eight salt
+bytes and four output bytes. The low-level scrypt API permits empty salts;
+PBKDF2 salt requirements depend on its explicit validation mode. New
+applications should generate at least 16 random salt bytes with
+`SecureRandom::bytesCrypto` and store them with the exact algorithm, version,
+digest, costs and output length. Salt is public and does not replace a cipher
+nonce. Argon2id output lengths are part of the derivation identity: a shorter
+output is not generally a prefix of a longer one.
+
+The descriptor is non-copyable and immutable. Concurrent operations may share
+it, but destruction must wait until all operations finish. Each derivation
+uses independent native state. Valid calls inside an active OpenSSL
+`ASYNC_JOB` throw `CryptoOperationException`. Provider changes must cause
+failure rather than silent algorithm substitution. The creating OpenSSL
+context must outlive the descriptor and all operations; nondefault contexts
+require the per-thread cleanup described for HKDF.
+
+`algorithm()` returns a `PasswordKdfAlgorithm` value. `version()` is `0x13`
+for Argon2id and zero for scrypt and PBKDF2. `digestAlgorithm()` is valid only
+for PBKDF2. `argon2idOptions()`, `scryptOptions()` and `pbkdf2Options()` return
+copies of the matching options; a mismatched accessor must throw
+`CryptoInvalidInputException`. `limits()` returns a copy of the execution limits.
+
+The API is synchronous and offers no hard deadline or cancellation guarantee.
+Applications must enforce concurrency limits and validate untrusted recorded
+costs before expensive work. A wrong password is not a KDF error; the
+application detects it through subsequent authenticated decryption.
+Caller-owned password and derived-byte arrays are not automatically erased.
+For several purpose-specific keys, derive a master secret and use HKDF with
+distinct versioned `info` values.
+
+`CryptoCapabilities::passwordKdfConfigurations()` returns independently owned
+algorithm/digest/version configurations witnessed with low-cost, non-secret
+inputs at snapshot acquisition. PBKDF2 validation mode is part of a
+configuration. Discovery does not promise that arbitrary costs or inputs
+will succeed later. `PasswordKdfConfiguration` exposes `algorithm()`,
+`digestAlgorithm()`, `version()` and `validation()`. Unlike the descriptor's
+digest accessor, the configuration digest is an empty string for non-PBKDF2
+algorithms; their validation accessor returns `Standard`.
 
 ## Symmetric encryption
 
@@ -415,7 +516,8 @@ authentication, `CryptoOperationException` reports operation failures, and
 ## Capability discovery
 
 `CryptoCapabilities::snapshot()` discovers available digests, HMAC and HKDF
-digests, and symmetric ciphers and returns an owned snapshot. Its `digestAlgorithms()`,
+digests, password KDF configurations, and symmetric ciphers and returns an
+owned snapshot. Its `digestAlgorithms()`,
 `symmetricAlgorithms()`, `symmetricModes()` and `symmetricPaddings()` methods
 return owned `Sequence` values containing the corresponding string aliases.
 Names may include supported extensions that have no entry in the standard enums.
@@ -426,6 +528,10 @@ was witnessed. `hkdfConfigurations()` returns `HkdfConfiguration` values with
 `algorithm()`, `hashSize()`, `supportsExtract()`, `supportsExpand()`, and
 `supportsDerive()` accessors. Each mode is independently probed with fixed
 non-secret inputs; other inputs and subsequent provider settings can differ.
+`passwordKdfConfigurations()` returns password-KDF algorithm/digest/version
+combinations and PBKDF2 validation modes witnessed with low-cost public inputs.
+It does not enumerate cost values or claim that profiles are universally
+available. Each returned sequence owns its configuration values independently.
 With an empty caller OpenSSL error queue, discovery normally uses the calling
 thread. Existing errors may force worker execution to preserve the queue and
 its marks, which can cause discovery to fail for thread-affine providers.
