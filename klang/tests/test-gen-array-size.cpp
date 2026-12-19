@@ -329,3 +329,109 @@ TEST_CASE("Array size literals are range checked",
         )SRC"), k::log::compiler_error);
     }
 }
+
+TEST_CASE("Array .size - default nested fixed arrays publish inner counts",
+          "[gen][array-size][array][regression]") {
+    const bool optimize = GENERATE(false, true);
+    auto jit = gen_jit(R"SRC(
+        module gen_array_size_nested_default_2d;
+
+        run() : int {
+            grid : int[2][3];
+            if (grid.size != 3u) return 1;
+            if (grid[0].size != 2u) return 2;
+            if (grid[1].size != 2u) return 3;
+            if (grid[2].size != 2u) return 4;
+            if (grid[0][0] != 0 || grid[1][1] != 0 || grid[2][1] != 0) return 5;
+            grid[0][0] = 1;
+            grid[1][1] = 4;
+            grid[2][1] = 9;
+            if (grid.size != 3u || grid[2].size != 2u) return 6;
+            return grid[0][0] + grid[1][1] + grid[2][1] == 14 ? 0 : 7;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int (*)()>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run() == 0);
+}
+
+TEST_CASE("Array .size - default deeper nested fixed arrays keep unequal extents",
+          "[gen][array-size][array][regression]") {
+    const bool optimize = GENERATE(false, true);
+    auto jit = gen_jit(R"SRC(
+        module gen_array_size_nested_default_3d;
+
+        run() : int {
+            cube : int[4][3][2];
+            if (cube.size != 2u) return 1;
+            i : int = 0;
+            while (i < 2) {
+                if (cube[i].size != 3u) return 2;
+                j : int = 0;
+                while (j < 3) {
+                    if (cube[i][j].size != 4u) return 3;
+                    ++j;
+                }
+                ++i;
+            }
+
+            unit : int[1][5];
+            if (unit.size != 5u || unit[4].size != 1u) return 4;
+            column : int[5][1];
+            if (column.size != 1u || column[0].size != 5u) return 5;
+
+            cube[1][2][3] = 42;
+            if (cube[1][2].size != 4u || cube[0][0].size != 4u) return 6;
+            return cube[1][2][3] == 42 && cube[0][2][3] == 0 ? 0 : 7;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int (*)()>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run() == 0);
+}
+
+TEST_CASE("Array .size - nested fixed array members and globals publish inner counts",
+          "[gen][array-size][array][regression]") {
+    const bool optimize = GENERATE(false, true);
+    auto jit = gen_jit(R"SRC(
+        module gen_array_size_nested_default_storage;
+
+        created : int = 0;
+        destroyed : int = 0;
+        table : int[2][3];
+
+        class Cell {
+            public tag : int;
+            public grid : int[2][3];
+            public Cell() : tag(7) { ++created; }
+            public ~Cell() { ++destroyed; }
+        }
+
+        run() : int {
+            if (table.size != 3u || table[2].size != 2u) return 1;
+            result : int = 0;
+            {
+                cells : Cell[2];
+                if (created != 2) return 2;
+                i : int = 0;
+                while (i < 2) {
+                    if (cells[i].tag != 7) return 3;
+                    if (cells[i].grid.size != 3u) return 4;
+                    if (cells[i].grid[0].size != 2u || cells[i].grid[2].size != 2u) return 5;
+                    ++i;
+                }
+                cells[1].grid[2][1] = 5;
+                if (cells[1].grid[2][1] != 5 || cells[0].grid[2][1] != 0) return 6;
+                result = cells[1].grid[2][1];
+            }
+            return created == 2 && destroyed == 2 ? result : 7;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int (*)()>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run() == 5);
+}
+

@@ -65,6 +65,7 @@ class ns;
 
 class aggregate;
 class structure;
+class union_type_def;
 
 class null_type;
 class reference_type;
@@ -83,6 +84,10 @@ class enum_type;
 class enumeration;
 class alias_type;
 class alias_definition;
+class type;
+
+/** Declaration-owned types replaced by their concrete clones, keyed by identity. */
+using type_rebinding_map = std::unordered_map<const type*, std::shared_ptr<type>>;
 
 /**
  * Base type class
@@ -371,10 +376,12 @@ public:
      * Create a clone composing model-level template argument overrides with @p subst.
      * Existing non-null overrides are recursively substituted and retained; only
      * unbound slots are derived from their AST argument. Returns nullptr if no
-     * model argument changes.
+     * model argument changes. Identity rebinding preserves the declaration namespace
+     * and only replaces existing bound model arguments.
      */
     std::shared_ptr<unresolved_type> clone_with_substituted_model_args(
-        const std::unordered_map<std::string, std::shared_ptr<type>>& subst) const;
+        const std::unordered_map<std::string, std::shared_ptr<type>>& subst,
+        const type_rebinding_map& rebound_types = {}) const;
     std::shared_ptr<unresolved_type> clone_with_model_args(
         std::vector<std::shared_ptr<type>> args) const;
 
@@ -815,6 +822,13 @@ public:
 
     std::shared_ptr<sized_array_type> with_size(unsigned long size) override;
 
+    // Aggregate leaves retain constructor-driven progressive counts.
+    std::shared_ptr<sized_array_type> get_default_nested_array() const;
+
+    std::shared_ptr<struct_type> get_aggregate_leaf() const;
+
+    bool has_zero_extent() const;
+
     /**
      * Returns the LLVM struct type { i32, [N x T] } for this sized array.
      * Field 0: i32 (element count / capacity)
@@ -877,6 +891,7 @@ protected:
     std::vector<field> _fields;
 
     std::weak_ptr<k::model::aggregate> _struct;
+    std::weak_ptr<union_type_def> _union;
 
     llvm::Constant* _default_init_constant = nullptr;
 
@@ -894,6 +909,8 @@ public:
 
     std::string to_string() const override;
     std::shared_ptr<aggregate> get_struct() const;
+    std::shared_ptr<union_type_def> get_union() const { return _union.lock(); }
+    void set_union(const std::shared_ptr<union_type_def>& definition) { _union = definition; }
 
     /**
      * Rebind the owning aggregate of this struct_type.
@@ -1025,12 +1042,14 @@ public:
      * Build a callable that shares @p proto's addresser and LLVM representation but
      * carries the given prototype components. Used by template type substitution,
      * which has no `context` at hand; the resulting type is *not* interned.
+     * A supplied member owner replaces the original unbound callable's owner.
      */
     static std::shared_ptr<callable_type> make_like(
         const callable_type& proto,
         const std::shared_ptr<type>& ret,
         const std::vector<std::shared_ptr<type>>& params,
-        const std::vector<std::shared_ptr<type>>& throws);
+        const std::vector<std::shared_ptr<type>>& throws,
+        const std::shared_ptr<aggregate>& member_of = nullptr);
 
     /** Nominal: same return type, parameter types and throws set (addresser ignored). */
     bool signature_equal(const callable_type& other) const;
@@ -1255,6 +1274,7 @@ protected:
 
     /** Fully-qualified K name of the alias, kept for diagnostics and KDI export. */
     std::string _fq_name;
+    std::vector<std::shared_ptr<type>> _template_arguments;
 
     alias_type(std::weak_ptr<alias_definition> alias, std::shared_ptr<type> underlying,
                std::string fq_name)
@@ -1271,6 +1291,7 @@ public:
     std::shared_ptr<type> get_underlying() const { return _underlying; }
     std::shared_ptr<alias_definition> get_alias() const { return _alias.lock(); }
     const std::string& get_fq_name() const { return _fq_name; }
+    const std::vector<std::shared_ptr<type>>& get_template_arguments() const { return _template_arguments; }
 
     llvm::Type* get_llvm_type() const override {
         return _underlying ? _underlying->get_llvm_type() : nullptr;
@@ -1308,8 +1329,18 @@ inline bool type::are_equal(const std::shared_ptr<type>& type1, const std::share
             if (!al1 || !al2) return false;
             auto d1 = al1->get_alias();
             auto d2 = al2->get_alias();
-            if (d1 && d2) return d1 == d2;
-            return al1->get_fq_name() == al2->get_fq_name();
+            if (d1 || d2) {
+                if (d1 != d2) return false;
+            } else if (al1->get_fq_name() != al2->get_fq_name()) {
+                return false;
+            }
+            const auto& args1 = al1->get_template_arguments();
+            const auto& args2 = al2->get_template_arguments();
+            if (args1.size() != args2.size()) return false;
+            for (size_t i = 0; i < args1.size(); ++i) {
+                if (!are_equal(args1[i], args2[i])) return false;
+            }
+            return true;
         }
     }
 
@@ -1379,6 +1410,8 @@ inline bool type::are_equal(const std::shared_ptr<type>& type1, const std::share
     if (auto s1 = std::dynamic_pointer_cast<struct_type>(type1)) {
         auto s2 = std::dynamic_pointer_cast<struct_type>(type2);
         if (!s2) return false;
+        // Unions have a canonical struct_type but no aggregate owner. Distinct
+        // ownerless nodes must not become equal because both owners are null.
         auto agg1 = s1->get_struct();
         auto agg2 = s2->get_struct();
         return agg1 && agg1 == agg2;
@@ -1534,11 +1567,15 @@ void set_type_definition_namespace(const std::shared_ptr<type>& t, const std::sh
  * the concrete type from the map is returned.  For wrapper types
  * (pointer, reference, const, owner, view, link, drain, array) the
  * inner type is substituted and the wrapper is rebuilt on the new inner
- * type.  All other types are returned unchanged.
+ * type. Callable components and explicit model-level template arguments are
+ * substituted recursively. The optional identity map rebinds declaration-owned
+ * types to their clones without matching names or canonicalizing nominal aliases.
+ * All other types are returned unchanged.
  */
 std::shared_ptr<type> substitute_type(
     const std::shared_ptr<type>& t,
-    const type_substitution_map& subst);
+    const type_substitution_map& subst,
+    const type_rebinding_map& rebound_types = {});
 
 } // namespace k::model
 #endif //KLANG_TYPE_HPP

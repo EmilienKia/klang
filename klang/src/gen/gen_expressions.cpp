@@ -18,6 +18,7 @@
 #include "resolvers.hpp"
 #include "generators.hpp"
 #include "gen_helpers.hpp"
+#include "gen_redirect.hpp"
 #include "../model/expressions.hpp"
 #include "../model/integer_literals.hpp"
 #include "../model/statements.hpp"
@@ -401,8 +402,8 @@ void type_reference_resolver::visit_symbol_expression(symbol_expression& symbol)
         }
         // If the variable is declared const (flag), propagate const-ness through the type system.
         // For primitive/struct types: wrap in const_type → "const int", "const MyStruct".
-        // For indirection types (link, pointer, view): apply const to the pointed-at subtype
-        // → "link(const int)", "pointer(const int)", "view(const int)".
+        // For indirection types (link, pointer, view, owner): apply const to the pointed-at subtype
+        // → "link(const int)", "pointer(const int)", "view(const int)", "owner(const int)".
         // References are immutable by design; const on a reference applies to its subtype too.
         // This ensures that "const x : int~" and "x : const int~" are truly identical.
         if (var_def->is_const() && !type::is_const(var_type)) {
@@ -417,6 +418,8 @@ void type_reference_resolver::visit_symbol_expression(symbol_expression& symbol)
                     var_type = const_sub->get_pointer();
                 } else if (type::is_view(var_type)) {
                     var_type = const_sub->get_view();
+                } else if (type::is_owner(var_type)) {
+                    var_type = const_sub->get_owner();
                 } else { // reference
                     var_type = const_sub->get_reference();
                 }
@@ -495,6 +498,7 @@ void type_reference_resolver::visit_symbol_expression(symbol_expression& symbol)
             if (namespace_owner && namespace_owner->get_short_name().starts_with("__kdi_private_"))
                 check_function_visibility(*func, symbol);
 
+            if (has_redirect_contract(*func)) func->accept(*this);
             // Build the callable_type for this function.
             callable_type_builder builder(_context);
             builder.addresser(callable_type::addresser::link);
@@ -520,14 +524,19 @@ void type_reference_resolver::visit_symbol_expression(symbol_expression& symbol)
                 auto param_type = concrete_signature ? concrete_params[i]
                                                      : (p ? p->get_type() : nullptr);
                 if (p && param_type) {
-                    builder.append_parameter_type(param_type);
+                    auto receiver = i == 0 && (!func->is_member() || func->is_static())
+                        && has_redirect_contract(*func) ? implementation_receiver_type(*func) : nullptr;
+                    builder.append_parameter_type(receiver ? receiver : param_type);
                 }
             }
             // Owner struct (member function)
             auto owner_st = func->parent<aggregate>();
+            if (has_redirect_contract(*func) && owner_st && !func->is_static())
+                owner_st = implementation_receiver_owner(*func);
             if (owner_st && !func->is_static()) {
-                auto owner_struct = std::dynamic_pointer_cast<structure>(owner_st);
-                if (owner_struct) builder.member_of(owner_struct);
+                if (has_redirect_contract(*func)) builder.member_of(owner_st);
+                else if (auto owner_struct = std::dynamic_pointer_cast<structure>(owner_st))
+                    builder.member_of(owner_struct);
             }
             auto fn_ref_type = builder.build();
             // Keep fn_ref_type alive for the duration of type resolution.
@@ -689,17 +698,34 @@ void implementation_generator::visit_symbol_expression(symbol_expression &symbol
                     std::function<bool(std::shared_ptr<aggregate>, llvm::Value*)> walk_bases;
                     walk_bases = [&](std::shared_ptr<aggregate> cur_agg, llvm::Value* cur_ptr) -> bool {
                         for (auto& bs : cur_agg->get_bases()) {
-                            if (!bs.base || bs.is_virtual) continue;
-                            std::string field_name = "__base_" + bs.sanitised_name() + "__";
+                            if (!bs.base) continue;
                             auto cur_st = cur_agg->get_struct_type();
-                            auto field = cur_st->get_member(field_name);
-                            if (!field) continue;
-                            llvm::Value* base_ptr = _builder->CreateStructGEP(
-                                    _context->get_llvm_type(cur_st),
-                                    cur_ptr,
-                                    (unsigned)field->index,
-                                    "base_" + bs.sanitised_name() + "_ptr"
-                            );
+                            llvm::Value* base_ptr = nullptr;
+                            if (bs.is_virtual) {
+                                // The wired link reaches the live shared copy; the owned
+                                // __vbase_X__ is only the storage of the complete object.
+                                auto vbptr = cur_st->get_member("__vbptr_" + bs.base->get_short_name() + "__");
+                                if (vbptr) {
+                                    auto* vbptr_addr = _builder->CreateStructGEP(
+                                        _context->get_llvm_type(cur_st), cur_ptr, (unsigned)vbptr->index,
+                                        "vbptr_" + bs.sanitised_name() + "_addr");
+                                    base_ptr = _builder->CreateLoad(
+                                        llvm::PointerType::get(_context->llvm_context(), 0), vbptr_addr,
+                                        "vbase_" + bs.sanitised_name() + "_ptr");
+                                } else if (auto vbase = cur_st->get_member("__vbase_" + bs.sanitised_name() + "__")) {
+                                    base_ptr = _builder->CreateStructGEP(
+                                        _context->get_llvm_type(cur_st), cur_ptr, (unsigned)vbase->index,
+                                        "vbase_" + bs.sanitised_name() + "_ptr");
+                                }
+                            } else if (auto field = cur_st->get_member("__base_" + bs.sanitised_name() + "__")) {
+                                base_ptr = _builder->CreateStructGEP(
+                                        _context->get_llvm_type(cur_st),
+                                        cur_ptr,
+                                        (unsigned)field->index,
+                                        "base_" + bs.sanitised_name() + "_ptr"
+                                );
+                            }
+                            if (!base_ptr) continue;
                             bool same_owner = (bs.base.get() == member_owner.get());
                             if (!same_owner && bs.base && member_owner) {
                                 same_owner = (bs.base->get_fq_name() == member_owner->get_fq_name());

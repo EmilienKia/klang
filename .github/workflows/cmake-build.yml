@@ -27,6 +27,14 @@ jobs:
       # ── Dependencies ────────────────────────────────────────────────────────
       - name: Install system dependencies
         run: |
+          # This job only needs Ubuntu repositories. The runner's optional
+          # Microsoft repository can reject metadata requests with HTTP 403.
+          for source in /etc/apt/sources.list.d/microsoft-prod.{list,sources}; do
+            if [[ -f "$source" ]]; then
+              sudo mv --no-clobber "$source" "$source.disabled"
+              test ! -e "$source"
+            fi
+          done
           sudo apt-get update -y
           sudo apt-get install -y \
             cmake \

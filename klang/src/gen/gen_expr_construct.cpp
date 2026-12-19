@@ -163,9 +163,7 @@ void type_reference_resolver::visit_constructor_invocation_expression(constructo
             }
         }
     } else if (auto array = std::dynamic_pointer_cast<sized_array_type>(var_type)) {
-        auto element_struct = std::dynamic_pointer_cast<struct_type>(
-            type::canonical(type::remove_const(array->get_subtype())));
-        if (expr.empty() && array->get_size() != 0 && element_struct && element_struct->get_struct()) {
+        if (expr.empty() && array->get_size() != 0 && array->get_aggregate_leaf()) {
             auto default_init = array_init_expression::make_uniform_shared(var_def, {}, array->get_size());
             // Preserve the constructor's lexical context until the caller attaches the replacement.
             default_init->set_parent_expression(expr.shared_as<expression>());
@@ -179,17 +177,75 @@ void type_reference_resolver::visit_constructor_invocation_expression(constructo
         // Union types: no constructors; default construction sets discriminant = 0.
         // The implementation_generator handles the actual code emission.
         if (!st) {
-            // This is a union type (struct_type with no owning aggregate).
-            // Mark the constructor invocation as null (no real constructor to call).
+            if (ctor_args.size() > 1) {
+                throw_error(static_cast<unsigned int>(k::diag::type_diag::ERR_NEW_CTOR_ARG_MISMATCH),
+                    expr.first_lexeme(), "Union construction accepts at most one argument");
+            }
+            if (ctor_args.size() == 1) {
+                auto source = ctor_args.front();
+                auto source_type = unqualified_nominal_type(source->get_type());
+                auto source_value_type = type::is_reference(source_type) || type::is_drain(source_type)
+                    ? unqualified_nominal_type(source_type->get_subtype()) : source_type;
+                if (same_union_declaration(source_value_type, st_type)) {
+                    if (type::is_reference(source_type) && value_type_is_move_only(st_type)
+                        && !std::dynamic_pointer_cast<temporary_construction_expression>(source)) {
+                        throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                            expr.first_lexeme(), "Union '{}' is not copyable: owned payloads require a drain",
+                            {st_type->to_string()});
+                    }
+                } else {
+                    auto definition = st_type->get_union();
+                    std::shared_ptr<expression> adapted;
+                    const union_alternative* chosen = nullptr;
+                    cast_weight best_weight = CAST_IMPOSSIBLE;
+                    const auto* exact_alternative = definition
+                        ? find_union_alternative_for_argument(*definition, source_type) : nullptr;
+                    if (definition) for (const auto* alternative : definition->all_alternatives_ptrs()) {
+                        if (exact_alternative && alternative != exact_alternative) continue;
+                        auto weight = compute_cast_weight(source, alternative->resolved_type);
+                        if (weight == CAST_IMPOSSIBLE || weight >= best_weight) continue;
+                        auto candidate = type::is_drain(source_type)
+                            && type::is_sized_array(alternative->resolved_type)
+                            && type::are_equal(source_value_type, alternative->resolved_type)
+                            ? source : adapt_type(source, alternative->resolved_type);
+                        if (candidate) { adapted = candidate; best_weight = weight; chosen = alternative; }
+                    }
+                    if (!adapted) {
+                        throw_error(static_cast<unsigned int>(k::diag::type_diag::ERR_NEW_CTOR_ARG_MISMATCH),
+                            expr.first_lexeme(), "No union alternative in '{}' can be constructed from '{}'",
+                            {st_type->to_string(), source_type ? source_type->to_string() : "?"});
+                    }
+                    // The adapted payload hides the reference source, so check the copy contract here.
+                    if (auto load = std::dynamic_pointer_cast<load_value_expression>(adapted)) {
+                        if (auto selected = load->get_value_constructor())
+                            check_union_lifecycle_constructor_contract(*selected, expr.first_lexeme());
+                    }
+                    if (chosen && type::is_reference(source_type) && !type::is_drain(source_type)
+                        && type::is_sized_array(type::canonical(type::remove_const(chosen->resolved_type)))
+                        && type::are_equal(source_value_type, chosen->resolved_type)) {
+                        check_union_payload_copy_contract(chosen->resolved_type,
+                            type::is_const(source_type->get_subtype()), expr.first_lexeme());
+                    }
+                    ctor_args[0] = adapted;
+                }
+            }
             expr.set_constructor(nullptr);
             if (ctor_args.size() == 1 && ctor_args[0]
                 && !std::dynamic_pointer_cast<temporary_construction_expression>(ctor_args[0])) {
                 auto source = type::canonical(type::remove_const(ctor_args[0]->get_type()));
                 const bool by_reference = type::is_reference(source) || type::is_drain(source);
+                const bool moved = type::is_drain(source);
                 const bool source_const = by_reference && type::is_const(source->get_subtype());
                 if (by_reference) source = type::canonical(type::remove_const(source->get_subtype()));
-                if (source && type::are_equal(source, st_type))
+                if (source && type::are_equal(source, st_type)) {
                     check_union_payload_copy_contract(st_type, source_const, expr.first_lexeme());
+                    if (!moved && find_class_without_copy(st_type, _unit.get_root_namespace())) {
+                        throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                            expr.first_lexeme(),
+                            "Type '{}' is not copyable: a copy requires a copy constructor{}",
+                            {st_type->to_string(), class_copy_opt_in_advice(st_type, _unit.get_root_namespace())});
+                    }
+                }
             }
             if (ctor_args.size() == 1 && ctor_args[0] &&
                 (type::is_reference(ctor_args[0]->get_type()) || type::is_drain(ctor_args[0]->get_type()))) {
@@ -223,34 +279,8 @@ void type_reference_resolver::visit_constructor_invocation_expression(constructo
             return;
         }
 
-        // For non-static inner structs: auto-inject __parent__ if constructing from the outer struct context
-        if (st && st->is_inner()) {
-            auto outer_struct = st->get_enclosing_structure();
-            auto var_elem = dynamic_cast<const element*>(var_def.get());
-            bool in_outer_method = false;
-            if (var_elem) {
-                auto enclosing_func = var_elem->ancestor<function>();
-                if (enclosing_func && enclosing_func->is_member() && !enclosing_func->is_static()) {
-                    if (enclosing_func->get_owner() == outer_struct) in_outer_method = true;
-                }
-            }
-            if (in_outer_method) {
-                bool needs_inject = true;
-                if (!st->constructors().empty()) {
-                    if (ctor_args.size() == st->constructors()[0]->parameters().size()) needs_inject = false;
-                }
-                if (needs_inject) {
-                    auto this_sym = symbol_expression::from_identifier(k::name("this"));
-                    auto enclosing_func = var_elem->ancestor<function>();
-                    if (enclosing_func && enclosing_func->get_this_parameter()) {
-                        this_sym->set_target(std::const_pointer_cast<parameter>(enclosing_func->get_this_parameter()));
-                        this_sym->set_type(enclosing_func->get_this_parameter()->get_type());
-                    }
-                    ctor_args.insert(ctor_args.begin(), this_sym);
-                    expr.arguments(ctor_args);
-                }
-            }
-        }
+        ctor_args = bind_inner_constructor_arguments(st, std::move(ctor_args), expr);
+        expr.arguments(ctor_args);
 
         // ── Direct struct copy: if single arg has the same struct type (by value or by ref),
         //    allow direct aggregate copy without a constructor.
@@ -270,14 +300,16 @@ void type_reference_resolver::visit_constructor_invocation_expression(constructo
                 auto ref_sub = type::canonical(type::remove_const(std::dynamic_pointer_cast<reference_type>(arg_type_nc)->get_subtype()));
                 if (type::are_equal(ref_sub, st_type)) {
                     is_direct_copy = true;
-                    is_lvalue_copy = true;
+                    // Constructed prvalues are addressable ref<T> expressions,
+                    // not lvalues requiring a copy constructor.
+                    is_lvalue_copy = !std::dynamic_pointer_cast<temporary_construction_expression>(ctor_args[0]);
                 }
             }
             if (is_direct_copy) {
                 // For lvalue copies: reject non-trivial structs that have no copy constructor.
                 if (is_lvalue_copy && st) {
                     auto copy_ctor = st->get_copy_constructor();
-                    if (copy_ctor && !copy_ctor->is_generated_bytewise_copy()) {
+                    if (copy_constructors_require_binding_checks(*st)) {
                         auto [selected, adapted] = get_best_matching_constructor(
                             copy_constructors_of(*st), ctor_args, true, expr.first_lexeme());
                         check_constructor_visibility(*selected, expr);
@@ -298,11 +330,13 @@ void type_reference_resolver::visit_constructor_invocation_expression(constructo
                     // Check for a resource-referencing field (owner/pointer/link/view,
                     // recursively through nested struct members) — such a field makes
                     // shallow copy unsafe even without a direct owner-typed field.
-                    if (!has_cc && !is_prvalue_init && aggregate_type_has_resource_field(st_type)) {
+                    if (!has_cc && !is_prvalue_init
+                        && (aggregate_type_has_resource_field(st_type)
+                            || find_class_without_copy(st_type, _unit.get_root_namespace()))) {
                         throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
                             expr.first_lexeme(),
-                            "Type '{}' is not copyable: variable initialisation from a lvalue requires a copy constructor",
-                            {st_type->to_string()});
+                            "Type '{}' is not copyable: variable initialisation from a lvalue requires a copy constructor{}",
+                            {st_type->to_string(), class_copy_opt_in_advice(st_type, _unit.get_root_namespace())});
                     }
                 }
                 // Direct copy: null constructor signals aggregate store in impl_gen
@@ -398,23 +432,36 @@ void type_reference_resolver::visit_temporary_construction_expression(temporary_
         }
 
         auto src = expr.argument(0);
-        auto source_type = src ? type::canonical(type::remove_const(src->get_type())) : nullptr;
-        if (type::is_reference(source_type) || type::is_drain(source_type))
-            source_type = type::canonical(type::remove_const(source_type->get_subtype()));
-        if (source_type && type::are_equal(source_type, st_type)) {
+        auto source_type = unqualified_nominal_type(src->get_type());
+        auto source_value_type = type::is_reference(source_type) || type::is_drain(source_type)
+            ? unqualified_nominal_type(source_type->get_subtype()) : source_type;
+        if (same_union_declaration(source_value_type, st_type)) {
             if (!std::dynamic_pointer_cast<temporary_construction_expression>(src)) {
+                if (type::is_reference(source_type) && value_type_is_move_only(st_type)) {
+                    throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                        expr.first_lexeme(), "Union '{}' is not copyable: owned payloads require a drain",
+                        {st_type->to_string()});
+                }
                 auto source = type::canonical(type::remove_const(src->get_type()));
                 const bool source_const = (type::is_reference(source) || type::is_drain(source))
                     && type::is_const(source->get_subtype());
                 check_union_payload_copy_contract(st_type, source_const, expr.first_lexeme());
+                if (!type::is_drain(source) && find_class_without_copy(st_type, _unit.get_root_namespace())) {
+                    throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                        expr.first_lexeme(),
+                        "Type '{}' is not copyable: a copy requires a copy constructor{}",
+                        {st_type->to_string(), class_copy_opt_in_advice(st_type, _unit.get_root_namespace())});
+                }
             }
             expr.set_type(st_type->get_reference());
             return;
         }
         const union_alternative* matched_alt = nullptr;
         std::vector<std::pair<cast_weight, const union_alternative*>> alternatives;
+        const auto* exact_alternative = find_union_alternative_for_argument(*union_def, source_type);
         for (const auto* alt : union_def->all_alternatives_ptrs()) {
             if (!alt || !alt->resolved_type) continue;
+            if (exact_alternative && alt != exact_alternative) continue;
             auto w = compute_cast_weight(src, alt->resolved_type);
             if (w == CAST_IMPOSSIBLE) continue;
             alternatives.emplace_back(w, alt);
@@ -497,8 +544,14 @@ void type_reference_resolver::visit_temporary_construction_expression(temporary_
         if (is_direct_copy) {
             if (type::is_reference(arg_type) &&
                 !std::dynamic_pointer_cast<temporary_construction_expression>(expr.argument(0))) {
+                if (find_class_without_copy(st_type, _unit.get_root_namespace())) {
+                    throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                        expr.first_lexeme(),
+                        "Type '{}' is not copyable: a copy requires a copy constructor{}",
+                        {st_type->to_string(), class_copy_opt_in_advice(st_type, _unit.get_root_namespace())});
+                }
                 auto copy_ctor = st->get_copy_constructor();
-                if (copy_ctor && !copy_ctor->is_generated_bytewise_copy()) {
+                if (copy_constructors_require_binding_checks(*st)) {
                     auto [selected, adapted] = get_best_matching_constructor(
                         copy_constructors_of(*st), expr.arguments(), true, expr.first_lexeme());
                     check_constructor_visibility(*selected, expr);
@@ -528,8 +581,9 @@ void type_reference_resolver::visit_temporary_construction_expression(temporary_
             {st->get_short_name(), std::to_string(expr.size())});
     }
 
+    auto bound_arguments = bind_inner_constructor_arguments(st, expr.arguments(), expr);
     auto [best_constructor, adapted_args] = get_best_matching_constructor(
-        constructors, expr.arguments(), false, expr.first_lexeme(), true);
+        constructors, bound_arguments, false, expr.first_lexeme(), true);
     if (!best_constructor) {
         throw_error(static_cast<unsigned int>(k::diag::type_diag::ERR_NEW_CTOR_ARG_MISMATCH), expr.first_lexeme(),
             "No matching constructor found for temporary construction of '{}' with {} argument(s)",
@@ -565,6 +619,13 @@ void implementation_generator::visit_constructor_invocation_expression(construct
             "this indicates a compiler bug — the constructed symbol must be a variable");
     }
     const int uncaught = std::uncaught_exceptions();
+    // The base-object constructor relies on the complete-object constructor having
+    // built the shared virtual bases first.
+    if (current_variant() == ctor_variant_mode::base_object
+        && var_def->get_short_name().rfind("__vbase_", 0) == 0) {
+        _value = nullptr;
+        return;
+    }
     auto mark_member_constructed = k::make_scope_exit([&]() {
         if (std::uncaught_exceptions() != uncaught) return;
         auto flag = _constructor_member_dtor_flags.find(var_def);
@@ -668,12 +729,11 @@ void implementation_generator::visit_constructor_invocation_expression(construct
             } else {
                 bool is_union_copy = false;
                 auto arg_type = expr.argument(0)->get_type();
-                auto arg_type_nc = type::canonical(type::remove_const(arg_type));
-                if (type::is_reference(arg_type_nc)) {
-                    arg_type_nc = type::canonical(type::remove_const(
-                        std::dynamic_pointer_cast<reference_type>(arg_type_nc)->get_subtype()));
+                auto arg_type_nc = unqualified_nominal_type(arg_type);
+                if (type::is_reference(arg_type_nc) || type::is_drain(arg_type_nc)) {
+                    arg_type_nc = unqualified_nominal_type(arg_type_nc->get_subtype());
                 }
-                if (type::are_equal(arg_type_nc, st_type)) {
+                if (same_union_declaration(arg_type_nc, st_type)) {
                     is_union_copy = true;
                 }
 
@@ -685,8 +745,22 @@ void implementation_generator::visit_constructor_invocation_expression(construct
                     if (src_val && src_val != object_ref) {
                         const bool source_const = type::is_reference(arg_type)
                             && type::is_const(arg_type->get_subtype());
-                        emit_value_copy_or_move(object_ref, src_val, st_type, false,
-                            expr.first_lexeme(), "copy", false, true, nullptr, source_const);
+                        const bool move = type::is_drain(arg_type) || !type::is_reference(arg_type)
+                            || is_expression_temporary(src_val)
+                            || is_struct_prvalue_expression(expr.argument(0));
+                        if (move) {
+                            // The whole header (tag and live word) moves with the payload.
+                            if (src_val->getType()->isPointerTy()) {
+                                _builder->CreateStore(_builder->CreateLoad(llvm_struct_ty, src_val), object_ref);
+                                emit_transferred_value_reset(_builder.get(), src_val, st_type);
+                                cancel_temporary_cleanup(src_val);
+                            } else {
+                                _builder->CreateStore(src_val, object_ref);
+                            }
+                        } else {
+                            emit_value_copy_or_move(object_ref, src_val, st_type, false,
+                                expr.first_lexeme(), "copy", false, true, nullptr, source_const);
+                        }
                     }
                     _value = object_ref;
                     return;
@@ -706,27 +780,14 @@ void implementation_generator::visit_constructor_invocation_expression(construct
                 llvm::Value* init_val = _value;
 
                 if (init_val) {
-                    // Find the matching alternative by type
-                    // For now, match by the first alternative with a compatible LLVM type
                     std::shared_ptr<union_type_def> union_def;
                     auto root_ns = _unit.get_root_namespace();
                     if (root_ns) {
                         union_def = find_union_by_struct_type(root_ns, st_type);
                     }
 
-                    const union_alternative* selected_alt = nullptr;
-                    if (union_def) {
-                        auto arg_type = type::canonical(type::remove_const(expr.argument(0)->get_type()));
-                        if (type::is_reference(arg_type) || type::is_drain(arg_type))
-                            arg_type = type::canonical(type::remove_const(arg_type->get_subtype()));
-                        for (const auto* alt_ptr : union_def->all_alternatives_ptrs()) {
-                            if (alt_ptr && alt_ptr->resolved_type &&
-                                type::are_equal(type::canonical(type::remove_const(alt_ptr->resolved_type)), arg_type)) {
-                                selected_alt = alt_ptr;
-                                break;
-                            }
-                        }
-                    }
+                    const auto* selected_alt = union_def
+                        ? find_union_alternative_for_argument(*union_def, expr.argument(0)->get_type()) : nullptr;
                     if (!selected_alt) {
                         auto arg_type = expr.argument(0)->get_type();
                         throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F02C), expr.first_lexeme(),
@@ -737,50 +798,61 @@ void implementation_generator::visit_constructor_invocation_expression(construct
 
                     // Store discriminant
                     auto* disc_ptr = _builder->CreateStructGEP(llvm_struct_ty, object_ref, 0, "union_disc");
-                    _builder->CreateStore(
-                        llvm::ConstantInt::get(llvm::Type::getInt32Ty(_builder->getContext()), disc_value),
-                        disc_ptr);
+                    _builder->CreateStore(_builder->getInt32(-1), disc_ptr);
 
                     // Store value in storage
                     auto* storage_ptr = _builder->CreateStructGEP(llvm_struct_ty, object_ref, 1, "union_storage");
-                    // Load addressable values, but not pointer-valued alternatives.
-                    if (union_def) {
-                        const auto* alt_ptr = union_def->get_alternative_by_global_index(disc_value);
-                        if (alt_ptr && type::is_sized_array(type::remove_const(alt_ptr->resolved_type))) {
-                            auto* source = init_val;
-                            if (!source->getType()->isPointerTy()) {
-                                auto* fn = _builder->GetInsertBlock()->getParent();
-                                llvm::IRBuilder<> entry(&fn->getEntryBlock(), fn->getEntryBlock().begin());
-                                source = entry.CreateAlloca(_context->get_llvm_type(alt_ptr->resolved_type),
-                                                            nullptr, "union_array_source");
-                                _builder->CreateStore(init_val, source);
-                            }
-                            _builder->CreateStore(_builder->getInt32(-1), disc_ptr);
-                            const bool source_const = type::is_reference(expr.argument(0)->get_type())
-                                && type::is_const(expr.argument(0)->get_type()->get_subtype());
-                            if (emit_union_payload_copy(storage_ptr, source, alt_ptr->resolved_type, source_const)) {
-                                _builder->CreateStore(_builder->getInt32(disc_value), disc_ptr);
-                                set_union_live_state(object_ref, *union_def, true);
-                            }
-                            _value = object_ref;
-                            return;
+                    const auto payload = type::remove_const(type::canonical(selected_alt->resolved_type));
+                    const auto argument_type = expr.argument(0)->get_type();
+                    const bool source_const = type::is_reference(argument_type)
+                        && type::is_const(argument_type->get_subtype());
+                    if (type::is_sized_array(payload)) {
+                        auto* source = init_val;
+                        if (!source->getType()->isPointerTy()) {
+                            auto* fn = _builder->GetInsertBlock()->getParent();
+                            llvm::IRBuilder<> entry(&fn->getEntryBlock(), fn->getEntryBlock().begin());
+                            source = entry.CreateAlloca(_context->get_llvm_type(selected_alt->resolved_type),
+                                                        nullptr, "union_array_source");
+                            _builder->CreateStore(init_val, source);
                         }
-                        if (alt_ptr && alt_ptr->resolved_type &&
-                            (type::is_reference(expr.argument(0)->get_type())
-                             || (init_val->getType()->isPointerTy()
-                                 && type::is_struct(type::remove_const(alt_ptr->resolved_type))))) {
-                            auto* val_type = alt_ptr->resolved_type->get_llvm_type();
-                            if (val_type) {
-                                if (std::dynamic_pointer_cast<temporary_construction_expression>(expr.argument(0))
-                                    || !type::is_reference(expr.argument(0)->get_type())) {
-                                    cancel_temporary_cleanup(init_val);
-                                }
+                        bool activated = true;
+                        if (type::is_drain(argument_type)) {
+                            _builder->CreateStore(_builder->CreateLoad(
+                                selected_alt->resolved_type->get_llvm_type(), source), storage_ptr);
+                            emit_transferred_value_reset(_builder.get(), source, payload);
+                        } else {
+                            activated = emit_union_payload_copy(
+                                storage_ptr, source, selected_alt->resolved_type, source_const);
+                        }
+                        if (activated) {
+                            _builder->CreateStore(_builder->getInt32(disc_value), disc_ptr);
+                            set_union_live_state(object_ref, *union_def, true);
+                        }
+                        _value = object_ref;
+                        return;
+                    }
+                    bool stored_payload = false;
+                    if (auto* val_type = selected_alt->resolved_type->get_llvm_type();
+                        val_type && !type::is_reference(unqualified_nominal_type(selected_alt->resolved_type))
+                        && (type::is_reference(argument_type) || type::is_drain(argument_type)
+                            || (init_val->getType()->isPointerTy() && type::is_struct(payload)))) {
+                        if (type::is_struct(payload)) {
+                            // Copy constructors and moves of struct payloads run through the value helper.
+                            if (type::is_reference(argument_type) || type::is_drain(argument_type)) {
+                                emit_value_copy_or_move(storage_ptr, init_val, payload, false,
+                                    expr.first_lexeme(), "union construction", false, true, nullptr, source_const);
+                                stored_payload = true;
+                            } else {
+                                cancel_temporary_cleanup(init_val);
                                 init_val = _builder->CreateLoad(val_type, init_val, "init_load");
                             }
+                        } else {
+                            init_val = _builder->CreateLoad(val_type, init_val, "init_load");
                         }
                     }
-                    _builder->CreateStore(init_val, storage_ptr);
-                    if (union_def) set_union_live_state(object_ref, *union_def, true);
+                    if (!stored_payload) _builder->CreateStore(init_val, storage_ptr);
+                    _builder->CreateStore(_builder->getInt32(disc_value), disc_ptr);
+                    set_union_live_state(object_ref, *union_def, true);
                 }
             }
             _value = object_ref;
@@ -806,7 +878,8 @@ void implementation_generator::visit_constructor_invocation_expression(construct
                     // This handles lvalue copy-ctor calls and prvalue move (cancel cleanup).
                     emit_value_copy_or_move(object_ref, _value, st_type, /*destroy_dest_first=*/false,
                         expr.first_lexeme(), "variable initialisation", false, true, nullptr,
-                        type::is_reference(arg_type) && type::is_const(arg_type->get_subtype()));
+                        type::is_reference(arg_type) && type::is_const(arg_type->get_subtype()),
+                        is_struct_prvalue_expression(expr.argument(0)));
                 } else {
                     // Source is an immediate aggregate value (e.g. template aggregate constant):
                     // store directly without going through memcpy.
@@ -860,7 +933,19 @@ void implementation_generator::visit_constructor_invocation_expression(construct
                 "this indicates a compiler bug in the declaration pass",
                 {st_type->to_string()});
         }
-        _value = create_call_or_invoke(llvm_func->getFunctionType(), llvm_func, args);
+        // Base and virtual-base subobjects are built by their base-object constructor.
+        if (st && needs_base_object_variants(*st)
+            && (var_def->get_short_name().rfind("__base_", 0) == 0
+                || var_def->get_short_name().rfind("__vbase_", 0) == 0)) {
+            llvm_func = ensure_base_object_function(*_context, function->shared_as<k::model::function>());
+            if (!llvm_func) {
+                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031), expr.first_lexeme(),
+                    "The base-object constructor of '{}' is not available; "
+                    "rebuild the library that provides it",
+                    {st_type->to_string()});
+            }
+        }
+        _value = create_constructor_call(*function, llvm_func, args);
 
     } else if (type::is_owner(var_type)) {
         // Owner type member init: _buf(buf) — move the owner pointer.
@@ -1206,6 +1291,7 @@ void implementation_generator::visit_constructor_invocation_expression(construct
             llvm::ConstantInt::get(llvm::Type::getInt32Ty(_builder->getContext()),
                 sized_arr_type->get_size(), false),
             size_field_ptr);
+        emit_nested_sized_array_default_headers(_builder.get(), object_ref, sized_arr_type);
         // Field 1 (data) is now zeroed — primitives are ready.
         // TODO: call default constructors for struct element types.
     } else if (type::is_callable(type::remove_const(var_type))) {
@@ -1304,14 +1390,21 @@ void implementation_generator::visit_temporary_construction_expression(temporary
 
         // Default union temporary: discriminant/storage zeroed.
         _builder->CreateStore(llvm::ConstantAggregateZero::get(union_llvm_ty), temp_alloca);
+        auto register_cleanup = [&]() {
+            if (value_type_needs_cleanup(st_type)
+                && (!_sret_destination || temp_alloca != _sret_destination)) {
+                if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(temp_alloca))
+                    _expression_temporaries.push_back({alloca, nullptr, nullptr, union_def});
+            }
+        };
 
         if (expr.size() == 1) {
             auto* saved_sret = _sret_destination;
             _sret_destination = nullptr;
             _value = nullptr;
             expr.argument(0)->accept(*this);
-            llvm::Value* init_val = _value;
             _sret_destination = saved_sret;
+            llvm::Value* init_val = _value;
             if (!init_val) {
                 throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F030), expr.first_lexeme(),
                     "Internal error: union temporary '{}' argument produced no LLVM value",
@@ -1320,26 +1413,35 @@ void implementation_generator::visit_temporary_construction_expression(temporary
 
             auto arg_type = expr.argument(0)->get_type();
             bool arg_is_ref = type::is_reference(arg_type) || type::is_drain(arg_type);
-            auto arg_nc = type::remove_const(arg_type);
+            auto arg_nc = unqualified_nominal_type(arg_type);
             if (type::is_reference(arg_nc) || type::is_drain(arg_nc)) {
-                arg_nc = type::remove_const(arg_nc->get_subtype());
+                arg_nc = unqualified_nominal_type(arg_nc->get_subtype());
             }
-            if (type::are_equal(type::canonical(arg_nc), type::canonical(st_type))) {
-                const bool source_const = arg_is_ref && type::is_const(arg_type->get_subtype());
-                emit_value_copy_or_move(temp_alloca, init_val, st_type, false,
-                    expr.first_lexeme(), "union temporary", false, true, nullptr, source_const);
-                if ((!_sret_destination || temp_alloca != _sret_destination)
-                    && union_def->has_nontrivial_destructor_alternative()) {
-                    if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(temp_alloca))
-                        _expression_temporaries.push_back({alloca, nullptr, nullptr, union_def});
+            if (same_union_declaration(arg_nc, st_type)) {
+                const bool move = type::is_drain(arg_type) || !type::is_reference(arg_type)
+                    || is_expression_temporary(init_val)
+                    || is_struct_prvalue_expression(expr.argument(0));
+                if (move) {
+                    if (init_val->getType()->isPointerTy()) {
+                        _builder->CreateStore(_builder->CreateLoad(union_llvm_ty, init_val), temp_alloca);
+                        emit_transferred_value_reset(_builder.get(), init_val, st_type);
+                        cancel_temporary_cleanup(init_val);
+                    } else {
+                        _builder->CreateStore(init_val, temp_alloca);
+                    }
+                } else {
+                    const bool source_const = arg_is_ref && type::is_const(arg_type->get_subtype());
+                    emit_value_copy_or_move(temp_alloca, init_val, st_type, false,
+                        expr.first_lexeme(), "union temporary construction", false, true, nullptr, source_const);
                 }
+                register_cleanup();
                 _value = temp_alloca;
                 return;
             }
 
             const auto* selected_alt = expr._union_alternative_index
                 ? union_def->get_alternative_by_global_index(*expr._union_alternative_index)
-                : nullptr;
+                : find_union_alternative_for_argument(*union_def, arg_type);
             if (!selected_alt || !selected_alt->resolved_type) {
                 throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F02C), expr.first_lexeme(),
                     "Internal error: union '{}' has no resolved alternative for argument type '{}'",
@@ -1347,14 +1449,13 @@ void implementation_generator::visit_temporary_construction_expression(temporary
             }
 
             auto* disc_ptr = _builder->CreateStructGEP(union_llvm_ty, temp_alloca, 0, "union_disc");
-            _builder->CreateStore(
-                llvm::ConstantInt::get(llvm::Type::getInt32Ty(_builder->getContext()),
-                    static_cast<uint32_t>(selected_alt->index)),
-                disc_ptr);
+            _builder->CreateStore(_builder->getInt32(-1), disc_ptr);
 
             auto* storage_ptr = _builder->CreateStructGEP(union_llvm_ty, temp_alloca, 1, "union_storage");
             llvm::Type* alt_llvm_type = _context->get_llvm_type(selected_alt->resolved_type);
-            if (type::is_sized_array(type::remove_const(selected_alt->resolved_type))) {
+            const auto payload = type::remove_const(type::canonical(selected_alt->resolved_type));
+            const bool source_const = arg_is_ref && type::is_const(arg_type->get_subtype());
+            if (type::is_sized_array(payload)) {
                 auto* source = init_val;
                 if (!source->getType()->isPointerTy()) {
                     auto* fn = _builder->GetInsertBlock()->getParent();
@@ -1362,44 +1463,46 @@ void implementation_generator::visit_temporary_construction_expression(temporary
                     source = entry.CreateAlloca(alt_llvm_type, nullptr, "union_array_source");
                     _builder->CreateStore(init_val, source);
                 }
-                _builder->CreateStore(_builder->getInt32(-1), disc_ptr);
-                const bool source_const = arg_is_ref && type::is_const(arg_type->get_subtype());
-                if (emit_union_payload_copy(storage_ptr, source, selected_alt->resolved_type, source_const)) {
+                bool activated = true;
+                if (type::is_drain(arg_type)) {
+                    _builder->CreateStore(_builder->CreateLoad(alt_llvm_type, source), storage_ptr);
+                    emit_transferred_value_reset(_builder.get(), source, payload);
+                } else {
+                    activated = emit_union_payload_copy(storage_ptr, source, selected_alt->resolved_type, source_const);
+                }
+                if (activated) {
                     _builder->CreateStore(_builder->getInt32(selected_alt->index), disc_ptr);
                     set_union_live_state(temp_alloca, *union_def, true);
                 }
-                if ((!_sret_destination || temp_alloca != _sret_destination)
-                    && union_def->has_nontrivial_destructor_alternative()) {
-                    if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(temp_alloca))
-                        _expression_temporaries.push_back({alloca, nullptr, nullptr, union_def});
+            } else {
+                bool stored_payload = false;
+                if (!type::is_reference(unqualified_nominal_type(selected_alt->resolved_type))
+                    && (arg_is_ref || (init_val->getType()->isPointerTy() && type::is_struct(payload)))) {
+                    if (type::is_struct(payload)) {
+                        if (arg_is_ref) {
+                            emit_value_copy_or_move(storage_ptr, init_val, payload, false,
+                                expr.first_lexeme(), "union temporary construction", false, true, nullptr,
+                                source_const);
+                            stored_payload = true;
+                        } else {
+                            cancel_temporary_cleanup(init_val);
+                            init_val = _builder->CreateLoad(alt_llvm_type, init_val, "union_tmp_init_load");
+                        }
+                    } else {
+                        init_val = _builder->CreateLoad(alt_llvm_type, init_val, "union_tmp_init_load");
+                    }
                 }
-                _value = temp_alloca;
-                return;
+                if (!stored_payload) _builder->CreateStore(init_val, storage_ptr);
+                _builder->CreateStore(_builder->getInt32(selected_alt->index), disc_ptr);
+                set_union_live_state(temp_alloca, *union_def, true);
             }
-            if (arg_is_ref || (init_val->getType()->isPointerTy()
-                && type::is_struct(type::remove_const(selected_alt->resolved_type)))) {
-                if (std::dynamic_pointer_cast<temporary_construction_expression>(expr.argument(0))
-                    || !type::is_reference(arg_type)) {
-                    cancel_temporary_cleanup(init_val);
-                }
-                init_val = _builder->CreateLoad(alt_llvm_type, init_val, "union_tmp_init_load");
-            }
-            auto* typed_storage_ptr = _builder->CreateBitCast(
-                storage_ptr, llvm::PointerType::get(alt_llvm_type->getContext(), 0),
-                "union_storage_typed");
-            _builder->CreateStore(init_val, typed_storage_ptr);
-            set_union_live_state(temp_alloca, *union_def, true);
         } else if (!expr.empty()) {
             throw_error(static_cast<unsigned int>(k::diag::type_diag::ERR_NEW_CTOR_ARG_MISMATCH), expr.first_lexeme(),
                 "Union temporary construction of '{}' accepts at most one argument, but {} were provided",
                 {st_type->to_string(), std::to_string(expr.size())});
         }
 
-        if ((!_sret_destination || temp_alloca != _sret_destination)
-            && union_def->has_nontrivial_destructor_alternative()) {
-            if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(temp_alloca))
-                _expression_temporaries.push_back({alloca, nullptr, nullptr, union_def});
-        }
+        register_cleanup();
         _value = temp_alloca;
         return;
     }
@@ -1413,7 +1516,7 @@ void implementation_generator::visit_temporary_construction_expression(temporary
         // Direct struct copy/move from a single argument.
         _value = nullptr;
         expr.argument(0)->accept(*this);
-        if (_value) {
+        if (_value && _value != temp_alloca) {
             if (_value->getType()->isPointerTy()) {
                 // Move the argument into the freshly materialised temporary when it
                 // is a prvalue temporary (transfers ownership + cancels the source's
@@ -1425,7 +1528,8 @@ void implementation_generator::visit_temporary_construction_expression(temporary
                                         /*destroy_dest_first=*/false,
                                         expr.first_lexeme(), "temporary construction", false, true, nullptr,
                                         type::is_reference(expr.argument(0)->get_type())
-                                            && type::is_const(expr.argument(0)->get_type()->get_subtype()));
+                                            && type::is_const(expr.argument(0)->get_type()->get_subtype()),
+                                        is_struct_prvalue_expression(expr.argument(0)));
             } else {
                 // Already a loaded scalar/aggregate value: store directly.
                 _builder->CreateStore(_value, temp_alloca);
@@ -1468,7 +1572,7 @@ void implementation_generator::visit_temporary_construction_expression(temporary
                 "Internal error: LLVM constructor function object is null for type '{}'",
                 {st_type->to_string()});
         }
-        create_call_or_invoke(llvm_ctor->getFunctionType(), llvm_ctor, args, "");
+        create_constructor_call(*ctor, llvm_ctor, args);
     }
 
     // Register the temporary for destructor cleanup at full-expression boundary,

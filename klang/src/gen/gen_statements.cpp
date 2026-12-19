@@ -21,6 +21,7 @@
 #include "gen_helpers.hpp"
 #include "gen_callable_helpers.hpp"
 #include "resolvers_scope_lookup.hpp"
+#include "gen_redirect.hpp"
 
 #include "../model/imported.hpp"
 #include "../model/mangler.hpp"
@@ -29,6 +30,7 @@
 #include "../errors.hpp"
 
 #include <llvm/ADT/SmallString.h>
+#include <algorithm>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -108,6 +110,33 @@ llvm::Value* implementation_generator::create_call_or_invoke(
     }
     // No exception context: plain call
     return _builder->CreateCall(fn_type, callee, args, name);
+}
+
+llvm::Value* implementation_generator::create_constructor_call(
+    const constructor& ctor, llvm::Function* callee,
+    llvm::ArrayRef<llvm::Value*> arguments, const llvm::Twine& name) {
+    std::vector<llvm::Value*> args(arguments.begin(), arguments.end());
+    if (args.size() == 2 && ctor.argument_parameter_offset(1)) {
+        auto owner = ctor.get_owner();
+        auto st = owner ? owner->get_struct_type() : nullptr;
+        auto field = st ? st->get_member("__parent__") : std::nullopt;
+        if (!field || !args[1]->getType()->isPointerTy()) {
+            throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F030),
+                ctor.get_first_lexeme(), "Cannot bind enclosing instance for copy constructor '{}'",
+                {ctor.get_fq_name()});
+        }
+        auto* address = _builder->CreateStructGEP(_context->get_llvm_type(st), args[1],
+                                                field->index, "copy_parent_slot");
+        auto* parent = _builder->CreateLoad(
+            _context->get_llvm_type(ctor.parameters().front()->get_type()), address, "copy_parent");
+        args.insert(args.begin() + 1, parent);
+    }
+    auto* value = create_call_or_invoke(callee->getFunctionType(), callee, args, name);
+    if (auto* call = llvm::dyn_cast<llvm::CallBase>(value)) {
+        call->setCallingConv(callee->getCallingConv());
+        call->setAttributes(callee->getAttributes());
+    }
+    return value;
 }
 
 llvm::Value* implementation_generator::create_call_or_invoke(
@@ -295,10 +324,27 @@ void implementation_generator::emit_expression_temporaries_cleanup(const lex::op
         set_debug_location(anchor_lexeme);
     }
 
-    // Destroy in reverse creation order
-    for (auto it = _expression_temporaries.rbegin(); it != _expression_temporaries.rend(); ++it)
-        emit_expression_temporary_cleanup(*it);
+    auto temporaries = std::move(_expression_temporaries);
     _expression_temporaries.clear();
+    {
+        // A throwing destructor must still destroy the earlier temporaries, once.
+        const bool protect = temporaries.size() > 1
+            || std::any_of(temporaries.begin(), temporaries.end(),
+                [](const auto& temporary) { return temporary.array_type != nullptr; });
+        call_argument_cleanup_scope pending(*this, protect);
+        std::vector<llvm::AllocaInst*> live;
+        if (protect)
+            for (const auto& temporary : temporaries)
+                live.push_back(pending.track_temporary(temporary));
+        for (size_t i = temporaries.size(); i > 0; --i) {
+            const auto& temporary = temporaries[i - 1];
+            auto* flag = protect ? live[i - 1] : nullptr;
+            const bool pending = temporary.array_type != nullptr;
+            if (flag && !pending) _builder->CreateStore(_builder->getFalse(), flag);
+            emit_expression_temporary_cleanup(temporary);
+            if (flag && pending) _builder->CreateStore(_builder->getFalse(), flag);
+        }
+    }
 
     _builder->SetCurrentDebugLocation(previous_debug_loc);
 }
@@ -322,7 +368,7 @@ void implementation_generator::emit_scope_variable_cleanup(
         if (var_it == _context->_variables.end()) continue;
         llvm::AllocaInst* alloca = var_it->second;
 
-        auto vt = type::canonical(type::remove_const(var_stmt->get_type()));
+        auto vt = type::canonical(type::remove_const(type::canonical(var_stmt->get_type())));
         if (auto st_type = std::dynamic_pointer_cast<struct_type>(vt)) {
             if (auto agg = st_type->get_struct()) {
                 auto dtor = agg->get_destructor();
@@ -433,10 +479,11 @@ void implementation_generator::emit_early_exit_cleanup(
             else vars.push_back(var);
         }
         {
-            const bool protect_result = _pending_return_result
-                && _dtor_flags.count(_pending_return_result);
+            const bool protect_result = (_pending_return_result
+                && _dtor_flags.count(_pending_return_result)) || _pending_return_storage;
             call_argument_cleanup_scope guard(*this, protect_result);
             guard.track_variable(_pending_return_result);
+            guard.track_storage(_pending_return_storage_type, _pending_return_storage);
             emit_scope_variable_cleanup(vars, owner_cleanup_name, true);
         }
         _cleanup_vars_stack.pop();
@@ -465,10 +512,11 @@ void implementation_generator::emit_early_exit_cleanup(
         }
         if (ctx.finally_body) {
             {
-                const bool protect_result = _pending_return_result
-                    && _dtor_flags.count(_pending_return_result);
+                const bool protect_result = (_pending_return_result
+                    && _dtor_flags.count(_pending_return_result)) || _pending_return_storage;
                 call_argument_cleanup_scope guard(*this, protect_result);
                 guard.track_variable(_pending_return_result);
+                guard.track_storage(_pending_return_storage_type, _pending_return_storage);
                 ctx.finally_body->accept(*this);
             }
             if (_builder->GetInsertBlock()->getTerminator()) return;
@@ -593,10 +641,11 @@ void implementation_generator::emit_active_parameter_cleanup(const std::string& 
             auto& param = *it;
             auto param_it = _context->_parameter_variables.find(param);
             if (param_it == _context->_parameter_variables.end()) continue;
-            if (auto own_type = std::dynamic_pointer_cast<owner_type>(param->get_type())) {
+            auto owned_type = by_value_parameter_type(param->get_type());
+            if (auto own_type = std::dynamic_pointer_cast<owner_type>(owned_type)) {
                 emit_owner_cleanup_if_nonnull(_builder.get(), get_module(), _context->_functions,
                     param_it->second, own_type->get_owned_type(), owner_cleanup_name, make_virtual_call_emitter());
-            } else if (auto call_type = std::dynamic_pointer_cast<callable_type>(param->get_type())) {
+            } else if (auto call_type = std::dynamic_pointer_cast<callable_type>(owned_type)) {
                 if (call_type->is_owner()) {
                     emit_owned_callable_cleanup_if_nonnull(_builder.get(), get_module(),
                         param_it->second, _context->get_or_create_callable_llvm_type(),
@@ -610,12 +659,13 @@ void implementation_generator::emit_active_parameter_cleanup(const std::string& 
         auto& params = _struct_params_stack.top();
         for (auto it = params.rbegin(); it != params.rend(); ++it) {
             auto& param = *it;
-            auto st_type = std::dynamic_pointer_cast<struct_type>(param->get_type());
+            auto st_type = std::dynamic_pointer_cast<struct_type>(
+                type::remove_const(type::canonical(param->get_type())));
             if (!st_type) continue;
             auto agg = st_type->get_struct();
             auto un = agg ? nullptr : find_union_for_struct_type(_unit, st_type);
             auto dtor = agg ? agg->get_destructor() : nullptr;
-            if (!dtor && !un) continue;
+            if (!dtor && !(un && value_type_needs_cleanup(st_type))) continue;
             auto param_it = _context->_parameter_variables.find(param);
             if (param_it == _context->_parameter_variables.end()) continue;
             auto* fn = _builder->GetInsertBlock()->getParent();
@@ -739,7 +789,7 @@ void implementation_generator::visit_block(block& blk) {
             else break;
         }
         if (auto var_stmt = std::dynamic_pointer_cast<variable_statement>(stmt)) {
-            auto vt = type::canonical(type::remove_const(var_stmt->get_type()));
+            auto vt = type::canonical(type::remove_const(type::canonical(var_stmt->get_type())));
             // Struct with destructor
             if (auto st_type = std::dynamic_pointer_cast<struct_type>(vt)) {
                 auto agg = st_type->get_struct();
@@ -1154,6 +1204,17 @@ void implementation_generator::visit_return_statement(return_statement& stmt) {
     auto return_lexeme = get_statement_debug_lexeme(stmt);
     auto transferred_var = named_ret_var;
 
+    std::shared_ptr<sized_array_type> result_array;
+    if (_sret_ptr && func && !named_ret_var && func->get_return_type()) {
+        auto result_type = type::canonical(type::remove_const(type::canonical(func->get_return_type())));
+        result_array = std::dynamic_pointer_cast<sized_array_type>(result_type);
+        if (result_array && !value_type_needs_cleanup(result_array)) result_array = nullptr;
+    }
+    auto previous_pending_storage = std::make_pair(_pending_return_storage, _pending_return_storage_type);
+    auto restore_pending_storage = k::make_scope_exit([&]() {
+        std::tie(_pending_return_storage, _pending_return_storage_type) = previous_pending_storage;
+    });
+
     // Evaluate the return expression first (before any destructor calls)
     llvm::Value* ret_value = nullptr;
     if (auto expr = stmt.get_expression()) {
@@ -1224,33 +1285,73 @@ void implementation_generator::visit_return_statement(return_statement& stmt) {
                 _sret_destination = _sret_ptr;
             }
 
-            expr->accept(*this);
-            ret_value = _value;
-            _value = nullptr;
-
-            // Reset destination (may have been consumed by a function call)
-            _sret_destination = nullptr;
-
-            if (_sret_ptr && ret_value) {
-                // For sret: store the result into the sret pointer
-                // (unless already written there by a nested sret call)
-                if (ret_value != _sret_ptr) {
-                    // If ret_value is a pointer (alloca from materialized struct or local var),
-                    // load the aggregate and store into sret
-                    if (llvm::isa<llvm::AllocaInst>(ret_value) || llvm::isa<llvm::GetElementPtrInst>(ret_value)) {
-                        auto func_model = stmt.get_block()->get_function();
-                        auto ret_type = func_model->get_return_type();
-                        llvm::Type* llvm_ret_type = _context->get_llvm_type(ret_type);
-                        llvm::Value* loaded = _builder->CreateLoad(llvm_ret_type, ret_value, "sret_load");
-                        _builder->CreateStore(loaded, _sret_ptr);
-                    } else {
-                        // Raw aggregate value
-                        _builder->CreateStore(ret_value, _sret_ptr);
-                    }
+            // Transfer local/drained storage; copy other lvalues under the ordinary copy contract.
+            std::shared_ptr<expression> array_source;
+            if (result_array) {
+                if (auto load = std::dynamic_pointer_cast<load_value_expression>(expr)) {
+                    auto candidate = load->sub_expr();
+                    auto candidate_type = candidate ? candidate->get_type() : nullptr;
+                    auto candidate_array = candidate_type && (type::is_reference(candidate_type) || type::is_drain(candidate_type))
+                        ? std::dynamic_pointer_cast<sized_array_type>(type::canonical(type::remove_const(
+                              type::canonical(candidate_type->get_subtype())))) : nullptr;
+                    if (candidate_array && candidate_array->get_size() == result_array->get_size()
+                        && !std::dynamic_pointer_cast<temporary_construction_expression>(candidate))
+                        array_source = candidate;
                 }
-            } else if (ret_value && _retval_alloca) {
-                // Non-sret: store the return value so we can load it after destructor calls
-                _builder->CreateStore(ret_value, _retval_alloca);
+            }
+            if (array_source) {
+                _sret_destination = nullptr;
+                auto source_type = array_source->get_type();
+                auto operand = evaluate_expression(*array_source);
+                auto source = require_place(operand, *array_source);
+                auto symbol = std::dynamic_pointer_cast<symbol_expression>(array_source);
+                auto local = symbol && symbol->is_variable_def()
+                    ? std::dynamic_pointer_cast<variable_statement>(symbol->get_variable_def()) : nullptr;
+                const bool hands_over = type::is_drain(source_type)
+                    || (local && local->get_type() && !type::is_reference(local->get_type()));
+                if (hands_over) {
+                    _builder->CreateStore(_builder->CreateLoad(_context->get_llvm_type(result_array),
+                                                               source.address, "array_result_load"), _sret_ptr);
+                    _builder->CreateStore(_builder->getInt32(0), _builder->CreateStructGEP(
+                        result_array->get_llvm_struct_type(), source.address, sized_array_type::FIELD_SIZE));
+                } else {
+                    emit_value_copy_or_move(_sret_ptr, source.address, result_array, false, return_lexeme,
+                        "return", false, false, nullptr,
+                        source_type->get_subtype() && type::is_const(source_type->get_subtype()));
+                }
+            } else {
+                expr->accept(*this);
+                ret_value = _value;
+                _value = nullptr;
+
+                // Reset destination (may have been consumed by a function call)
+                _sret_destination = nullptr;
+
+                if (_sret_ptr && ret_value) {
+                    // For sret: store the result into the sret pointer
+                    // (unless already written there by a nested sret call)
+                    if (ret_value != _sret_ptr) {
+                        // If ret_value is a pointer (alloca from materialized struct or local var),
+                        // load the aggregate and store into sret
+                        if (llvm::isa<llvm::AllocaInst>(ret_value) || llvm::isa<llvm::GetElementPtrInst>(ret_value)) {
+                            auto func_model = stmt.get_block()->get_function();
+                            auto ret_type = func_model->get_return_type();
+                            llvm::Type* llvm_ret_type = _context->get_llvm_type(ret_type);
+                            llvm::Value* loaded = _builder->CreateLoad(llvm_ret_type, ret_value, "sret_load");
+                            _builder->CreateStore(loaded, _sret_ptr);
+                        } else {
+                            // Raw aggregate value
+                            _builder->CreateStore(ret_value, _sret_ptr);
+                        }
+                        // Disarm the cleanup of the transferred temporary.
+                        if (result_array && cancel_temporary_cleanup(ret_value))
+                            _builder->CreateStore(_builder->getInt32(0), _builder->CreateStructGEP(
+                                result_array->get_llvm_struct_type(), ret_value, sized_array_type::FIELD_SIZE));
+                    }
+                } else if (ret_value && _retval_alloca) {
+                    // Non-sret: store the return value so we can load it after destructor calls
+                    _builder->CreateStore(ret_value, _retval_alloca);
+                }
             }
         } else {
             // Full NRVO return: after the RAUW pass in visit_function, the NRVO
@@ -1261,7 +1362,19 @@ void implementation_generator::visit_return_statement(return_statement& stmt) {
 
         // Step 1: Evaluate the return expression (if any)
         // Destroy any struct temporaries created during the return expression evaluation
-        emit_expression_temporaries_cleanup(return_lexeme);
+        if (result_array) {
+            _pending_return_storage = _sret_ptr;
+            _pending_return_storage_type = result_array;
+        }
+        if (result_array && !_expression_temporaries.empty()) {
+            {
+                call_argument_cleanup_scope published(*this, true);
+                published.track_storage(result_array, _sret_ptr);
+                emit_expression_temporaries_cleanup(return_lexeme);
+            }
+        } else {
+            emit_expression_temporaries_cleanup(return_lexeme);
+        }
         } // end else (non-named-return expression handling)
     }
 
@@ -1292,8 +1405,9 @@ void implementation_generator::visit_return_statement(return_statement& stmt) {
             _landing_pad_stack.pop();
         const auto pending_result = _sret_ptr && transferred_var
             && _dtor_flags.count(transferred_var) ? transferred_var : _pending_return_result;
-        call_argument_cleanup_scope guard(*this, pending_result != nullptr);
+        call_argument_cleanup_scope guard(*this, pending_result != nullptr || _pending_return_storage != nullptr);
         guard.track_variable(pending_result);
+        guard.track_storage(_pending_return_storage_type, _pending_return_storage);
         emit_active_parameter_cleanup("ret_param");
     }
 
@@ -1679,30 +1793,54 @@ void implementation_generator::visit_throw_statement(throw_statement& stmt) {
     llvm::Type* llvm_exc_type = _context->get_llvm_type(obj_type);
     uint64_t exc_size = mod.getDataLayout().getTypeAllocSize(llvm_exc_type);
 
-    // 1. __cxa_allocate_exception(size_t) -> void*
-    auto cxa_alloc = mod.getOrInsertFunction("__cxa_allocate_exception",
-        llvm::FunctionType::get(ptr_ty, {i64_ty}, false));
-    llvm::Value* exc_mem = _builder->CreateCall(cxa_alloc,
-        {llvm::ConstantInt::get(i64_ty, exc_size)}, "exc_mem");
-
-    // 2. Copy the exception value into the allocated memory
-    if (llvm_exc_type->isAggregateType()) {
-        // For struct types, use memcpy
-        // If throw_val is a pointer/alloca, load from it; if it's a value, store then copy
-        if (throw_val->getType()->isPointerTy()) {
-            // Source is a pointer — memcpy from it
-            _builder->CreateMemCpy(exc_mem, llvm::MaybeAlign(1),
-                                   throw_val, llvm::MaybeAlign(1), exc_size);
-        } else {
-            // Have an aggregate value — store to temporary, then memcpy
-            auto* tmp = _builder->CreateAlloca(llvm_exc_type, nullptr, "exc_tmp");
-            _builder->CreateStore(throw_val, tmp);
-            _builder->CreateMemCpy(exc_mem, llvm::MaybeAlign(1),
-                                   tmp, llvm::MaybeAlign(1), exc_size);
+    // A throw never reaches the full-expression boundary, so the operand temporaries must be
+    // destroyed here, before the exception is allocated and published (an operand destructor
+    // may throw: nothing is then leaked and the active exception state is untouched). The
+    // thrown prvalue's own temporary is detached and kept protected until it is moved into
+    // the exception object: if an operand destructor throws, the unwinding destroys it.
+    std::optional<expression_temporary_cleanup> thrown_source;
+    for (auto it = _expression_temporaries.rbegin(); it != _expression_temporaries.rend(); ++it) {
+        if (it->alloca == throw_val) {
+            thrown_source = *it;
+            _expression_temporaries.erase(std::next(it).base());
+            break;
         }
-    } else {
-        // For primitive types, store directly
-        _builder->CreateStore(throw_val, exc_mem);
+    }
+
+    llvm::Value* exc_mem = nullptr;
+    {
+        call_argument_cleanup_scope source_guard(*this, thrown_source.has_value());
+        llvm::AllocaInst* source_live = thrown_source ? source_guard.track_temporary(*thrown_source) : nullptr;
+        emit_expression_temporaries_cleanup(get_statement_debug_lexeme(stmt));
+
+        // 1. __cxa_allocate_exception(size_t) -> void*
+        auto cxa_alloc = mod.getOrInsertFunction("__cxa_allocate_exception",
+            llvm::FunctionType::get(ptr_ty, {i64_ty}, false));
+        exc_mem = _builder->CreateCall(cxa_alloc,
+            {llvm::ConstantInt::get(i64_ty, exc_size)}, "exc_mem");
+
+        // 2. Copy the exception value into the allocated memory
+        if (llvm_exc_type->isAggregateType()) {
+            // For struct types, use memcpy
+            // If throw_val is a pointer/alloca, load from it; if it's a value, store then copy
+            if (throw_val->getType()->isPointerTy()) {
+                // Source is a pointer — memcpy from it
+                _builder->CreateMemCpy(exc_mem, llvm::MaybeAlign(1),
+                                       throw_val, llvm::MaybeAlign(1), exc_size);
+            } else {
+                // Have an aggregate value — store to temporary, then memcpy
+                auto* tmp = _builder->CreateAlloca(llvm_exc_type, nullptr, "exc_tmp");
+                _builder->CreateStore(throw_val, tmp);
+                _builder->CreateMemCpy(exc_mem, llvm::MaybeAlign(1),
+                                       tmp, llvm::MaybeAlign(1), exc_size);
+            }
+        } else {
+            // For primitive types, store directly
+            _builder->CreateStore(throw_val, exc_mem);
+        }
+
+        // The exception object took over the thrown prvalue: its temporary must not be destroyed.
+        if (source_live) _builder->CreateStore(_builder->getFalse(), source_live);
     }
 
     // 3. Build or retrieve the typeinfo global for this exception type.
@@ -2802,11 +2940,96 @@ std::vector<std::shared_ptr<type>> type_reference_resolver::resolve_raw_function
     return exceptions;
 }
 
+void type_reference_resolver::analyse_generated_copy_throws(constructor& copy) {
+    copy.set_analysing_copy_throws(true);
+    auto finish = k::make_scope_exit([&copy] { copy.set_analysing_copy_throws(false); });
+
+    std::vector<std::shared_ptr<type>> effect;
+    bool unknown = false;
+    auto owner = copy.get_owner();
+    // The generated copy applies the leaf constructors its plan selected, exactly as emission does.
+    plan_generated_copy(copy.shared_as<constructor>());
+    promote_generated_copy_plan(copy.shared_as<constructor>());
+    const auto plan_it = _context->_generated_copy_plans.find(&copy);
+    for (const auto& step : owner ? memberwise_copy_steps(*owner) : std::vector<memberwise_copy_step>{}) {
+        if (!step.construct || plan_it == _context->_generated_copy_plans.end()) continue;
+        auto leaf_plan = plan_it->second.find(step.key);
+        auto callee = leaf_plan != plan_it->second.end() ? leaf_plan->second.callee : nullptr;
+        if (!callee || callee->is_deleted()) continue;
+        infer_generated_copy_throws(*callee);
+        unknown = unknown || callee->is_throws_spec_unknown();
+        auto thrown = callee->get_throws_spec();
+        if (callee->get_throws_spec_raw().size() > thrown.size()) {
+            auto raw = resolve_raw_function_throws(*callee, std::nullopt);
+            thrown.insert(thrown.end(), raw.begin(), raw.end());
+        }
+        for (const auto& exception : thrown) {
+            const bool known = std::any_of(effect.begin(), effect.end(), [&](const auto& other) {
+                return type::are_equal(type::canonical(other), type::canonical(exception));
+            });
+            if (!known) effect.push_back(exception);
+        }
+    }
+
+    if (!copy.copy_throws_declared()) {
+        copy.set_throws_spec(std::move(effect));
+        copy.set_throws_spec_unknown(unknown);
+    } else if (!copy.is_throws_spec_unknown()) {
+        // An explicit clause is authoritative: the copies it emits must be covered by it.
+        auto declared = copy.get_throws_spec();
+        if (copy.get_throws_spec_raw().size() > declared.size()) {
+            auto raw = resolve_raw_function_throws(copy, owner ? owner->get_first_lexeme() : lex::opt_any_lexeme{});
+            declared.insert(declared.end(), raw.begin(), raw.end());
+        }
+        for (const auto& exception : effect) {
+            auto exception_agg = get_exception_aggregate(type::canonical(exception));
+            if (exception_agg && is_exception_type_covered(exception_agg, declared)) continue;
+            throw_error(static_cast<unsigned int>(k::diag::exception_diag::ERR_UNCAUGHT_EXCEPTION),
+                owner ? owner->get_first_lexeme() : lex::opt_any_lexeme{},
+                "Generated copy constructor of '{}' may throw '{}' which is not declared in its throws clause",
+                {owner ? owner->get_short_name() : std::string{},
+                 exception_agg ? exception_agg->get_short_name() : exception->to_string()});
+        }
+    }
+    copy.set_copy_throws_analysed(true);
+}
+
+void type_reference_resolver::infer_generated_copy_throws(const function& called_func) {
+    std::shared_ptr<constructor> copy;
+    std::shared_ptr<function> assignment;
+    if (auto ctor = dynamic_cast<const constructor*>(&called_func)) {
+        if (!ctor->analyses_copy_throws()) return;
+        copy = std::const_pointer_cast<constructor>(
+            std::static_pointer_cast<const constructor>(ctor->shared_as<const element>()));
+    } else if (called_func.is_compiler_generated() && called_func.get_short_name() == "__operator_aS_") {
+        auto owner = called_func.get_owner();
+        copy = owner ? generated_assignment_copy_source(*owner, called_func) : nullptr;
+        if (!copy || !copy->analyses_copy_throws()) return;
+        assignment = std::const_pointer_cast<function>(
+            std::static_pointer_cast<const function>(called_func.shared_as<const element>()));
+    } else {
+        return;
+    }
+    if (copy->is_analysing_copy_throws()) return;
+    if (!copy->copy_throws_analysed()) analyse_generated_copy_throws(*copy);
+    // The generated assignment emits exactly this constructor, so it carries the same contract.
+    if (assignment) {
+        auto contract = copy->get_throws_spec();
+        if (copy->get_throws_spec_raw().size() > contract.size()) {
+            auto raw = resolve_raw_function_throws(*copy, std::nullopt);
+            contract.insert(contract.end(), raw.begin(), raw.end());
+        }
+        assignment->set_throws_spec(std::move(contract));
+        assignment->set_throws_spec_unknown(copy->is_throws_spec_unknown());
+    }
+}
+
 void type_reference_resolver::check_call_contract(
     const function& called_func,
     const lex::opt_any_lexeme& lexeme,
     const element* use_site)
 {
+    infer_generated_copy_throws(called_func);
     if (check_imported_generic_constructor_contract(called_func, lexeme, use_site)) return;
     if (_function_stack.empty()) return;
     auto& current_func = _function_stack.back();
@@ -2869,6 +3092,7 @@ void type_reference_resolver::check_call_exception_types(
 
 void type_reference_resolver::check_union_lifecycle_constructor_contract(
     const constructor& ctor, const lex::opt_any_lexeme& lexeme) {
+    infer_generated_copy_throws(ctor);
     if (ctor.is_throws_spec_unknown()) {
         throw_error(static_cast<unsigned int>(k::diag::exception_diag::ERR_UNCAUGHT_EXCEPTION),
             lexeme, "Union lifecycle constructor '{}' has an unknown exception contract; regenerate its KDI descriptor",
@@ -2879,11 +3103,16 @@ void type_reference_resolver::check_union_lifecycle_constructor_contract(
 
 void type_reference_resolver::check_union_payload_copy_contract(
     const std::shared_ptr<type>& payload, bool source_const,
-    const lex::opt_any_lexeme& lexeme) {
+    const lex::opt_any_lexeme& lexeme,
+    const std::shared_ptr<function>& access_context,
+    bool enforce_contract) {
     std::set<const struct_type*> visited_mutable;
     std::set<const struct_type*> visited_const;
     std::function<void(const std::shared_ptr<type>&, bool)> check =
         [&](const auto& value, bool value_const) {
+        // A const qualifier at any level (array, element, alternative) makes the source const
+        // for everything below it: a const source never reaches a mutable-only copy.
+        value_const = value_const || type::is_const(value) || type::is_const(type::canonical(value));
         auto bare = type::canonical(type::remove_const(type::canonical(value)));
         if (auto array = std::dynamic_pointer_cast<sized_array_type>(bare)) {
             check(array->get_subtype(), value_const);
@@ -2906,6 +3135,7 @@ void type_reference_resolver::check_union_payload_copy_contract(
             return;
         }
 
+        ensure_template_type_ready(st, *agg);
         auto wrapper_copy = agg->get_copy_constructor();
         if ((!wrapper_copy || wrapper_copy->is_compiler_generated())) {
             if (auto un = scalar_union_wrapper(agg, _unit.get_root_namespace())) {
@@ -2914,27 +3144,21 @@ void type_reference_resolver::check_union_payload_copy_contract(
             }
         }
 
-        std::shared_ptr<constructor> selected;
-        bool selected_const = true;
-        for (const auto& ctor : agg->constructors()) {
-            if (!ctor || !agg->is_copy_constructor(*ctor) || ctor->get_parameter_size() != 1
-                || !ctor->get_parameter(0)) continue;
-            auto param = type::canonical(ctor->get_parameter(0)->get_type());
-            if (!type::is_reference(param)) continue;
-            const bool param_const = type::is_const(param->get_subtype());
-            if (value_const && !param_const) continue;
-            if (!selected || (selected_const && !param_const)) {
-                selected = ctor;
-                selected_const = param_const;
-            }
-        }
+        // The selection is shared with the emission and never depends on which recipes were
+        // materialized; the candidate is only promoted (its body typed) when this edge reaches it.
+        const auto selected = plan_union_payload_copy(agg, value_const).callee;
         if (!selected || selected->is_deleted()) return;
         std::vector<std::shared_ptr<function>> access_stack;
-        if (!_function_stack.empty() && _function_stack.back())
+        if (access_context) access_stack.push_back(access_context);
+        else if (!_function_stack.empty() && _function_stack.back())
             access_stack.push_back(_function_stack.back());
         if (!scope_lookup::is_struct_member_accessible(selected->get_visibility(), *agg, agg, access_stack)
             && !scope_lookup::is_friend_of(*agg, access_stack, _unit)) return;
-        check_union_lifecycle_constructor_contract(*selected, lexeme);
+        promote_union_payload_copy(agg, value_const);
+        if (enforce_contract)
+            check_union_lifecycle_constructor_contract(
+                *_context->_union_payload_copy_plans.at(std::make_pair(static_cast<const aggregate*>(agg.get()), value_const)).callee,
+                lexeme);
     };
     check(payload, source_const);
 }
@@ -3346,8 +3570,10 @@ void implementation_generator::visit_if_else_statement(if_else_statement& stmt) 
                     auto cast_fn = funcs[0];
                     auto fn_it = _context->_functions.find(cast_fn);
                     if(fn_it != _context->_functions.end()) {
+                        auto receiver = project_redirect_receiver(*_builder, alloca, *cast_fn,
+                            _context->module().getDataLayout());
                         test_value = create_call_or_invoke(
-                            fn_it->second->getFunctionType(), fn_it->second, {alloca}, "if_cond_bool_cast");
+                            fn_it->second->getFunctionType(), fn_it->second, {receiver}, "if_cond_bool_cast");
                     }
                 }
             }
@@ -5778,8 +6004,7 @@ void implementation_generator::visit_variable_statement(variable_statement& var)
     set_debug_location(var_lexeme);
 
     // Create the alloca at beginning of the function ...
-    auto var_func = var.get_function();
-    auto func = _context->_functions[var_func];
+    auto* func = _builder->GetInsertBlock()->getParent();
     llvm::IRBuilder<> build(&func->getEntryBlock(),func->getEntryBlock().begin());
 
     // Aliases are pure renamings with no representation of their own: code
@@ -5811,12 +6036,16 @@ void implementation_generator::visit_variable_statement(variable_statement& var)
             llvm::ConstantPointerNull::get(llvm::PointerType::get(build.getContext(), 0)),
             alloca);
     } else if (auto ct = std::dynamic_pointer_cast<callable_type>(var_type)) {
-        build.CreateStore(
-            llvm::ConstantAggregateZero::get(_context->get_or_create_callable_llvm_type()),
-            alloca);
+        // A fat callable slot is `{ ptr, ptr }`, an unbound member reference is a
+        // bare `ptr`: zero exactly the slot's allocated type.
+        build.CreateStore(llvm::Constant::getNullValue(type), alloca);
     } else if (k::model::type::is_sized_array(var_type)) {
         // Unwinding before the declaration must see an empty constructed prefix.
         build.CreateStore(llvm::ConstantAggregateZero::get(type), alloca);
+    } else if (auto st = std::dynamic_pointer_cast<struct_type>(var_type); st && st->get_union()) {
+        build.CreateStore(llvm::ConstantAggregateZero::get(type), alloca);
+        auto* discriminant = build.CreateStructGEP(type, alloca, 0);
+        build.CreateStore(build.getInt32(-1), discriminant);
     }
 
     // Create construction flags before any exception can reach this scope.
@@ -5850,7 +6079,7 @@ void implementation_generator::visit_variable_statement(variable_statement& var)
             _value = nullptr;
             init->accept(*this);
             if (_value) {
-                auto init_type = init->get_type();
+                auto init_type = k::model::type::canonical(init->get_type());
                 llvm::Value* addr_val = _value;
                 if (k::model::type::is_reference(init_type)) {
                     auto sub = std::dynamic_pointer_cast<k::model::reference_type>(init_type);
@@ -5914,6 +6143,7 @@ void implementation_generator::visit_variable_statement(variable_statement& var)
             llvm::ConstantInt::get(llvm::Type::getInt32Ty(_builder->getContext()),
                 sized_arr->get_size(), false),
             size_ptr);
+        emit_nested_sized_array_default_headers(_builder.get(), alloca, sized_arr);
     } else {
         throw_error(static_cast<unsigned int>(k::diag::statement_diag::ERR_LOCAL_VAR_TYPE_UNRESOLVED), var_lexeme,
             "Variable '{}' has no initialisation expression; "
@@ -6240,6 +6470,7 @@ void implementation_generator::emit_union_cleanup(llvm::Value* storage, union_ty
 
 void implementation_generator::emit_union_cleanup_on_reassign(llvm::Value* union_base, union_type_def& udef, size_t new_alt_idx) {
     if (!udef.has_nontrivial_destructor_alternative()) return;
+    // An already-active object is assigned in place by the caller.
     auto* union_llvm_type = udef.get_struct_type()->get_llvm_type();
     auto* disc_ptr = _builder->CreateStructGEP(union_llvm_type, union_base, 0, "union_reassign_disc_ptr");
     auto* disc_val = _builder->CreateLoad(llvm::Type::getInt32Ty(**_context), disc_ptr, "union_reassign_disc");

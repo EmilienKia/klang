@@ -24,6 +24,7 @@
 #include "helpers.hpp"
 
 #include <set>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // unit_name_to_lib_base — pure utility
@@ -464,6 +465,190 @@ TEST_CASE("check-symbols: convenience overload (path) works end-to-end", "[prod-
     INFO( "Missing symbols:" );
     for (auto& m : result.missing) INFO( "  [" << m.context << "] " << m.mangled_name );
     REQUIRE( result.is_ok() );
+
+    std::filesystem::remove(so_path);
+    std::filesystem::remove(kdi_p);
+}
+
+namespace {
+
+void collect_kdi_aggregates(const kdi::kdi_aggregate& agg, std::vector<const kdi::kdi_aggregate*>& out) {
+    out.push_back(&agg);
+    for (const auto& nested : agg.nested) collect_kdi_aggregates(nested, out);
+}
+
+void collect_kdi_aggregates(const kdi::kdi_namespace& ns, std::vector<const kdi::kdi_aggregate*>& out) {
+    for (const auto& agg : ns.aggregates) collect_kdi_aggregates(agg, out);
+    for (const auto& child : ns.namespaces) collect_kdi_aggregates(child, out);
+}
+
+} // namespace
+
+// A non-empty C2/D2 entry advertises a distinct exported base-subobject body:
+// it must exist in the binary. CHECK is used so every missing variant is reported.
+TEST_CASE("check-symbols: advertised constructor and destructor variants exist in the .so",
+          "[prod-lib][check-symbols][so][ctor-variants]") {
+    std::string so_path;
+    REQUIRE_NOTHROW(so_path = build_shared_library(R"SRC(
+        module chksym_variants;
+        public:
+        struct Counter {
+            value : int;
+            Counter() {}
+            Counter(start : int) : value(start) {}
+            ~Counter() {}
+        }
+        struct Host {
+            marker : int;
+            Host() {}
+            ~Host() {}
+            static struct Inner {
+                value : int;
+                Inner(start : int) : value(start) {}
+                ~Inner() {}
+            }
+        }
+    )SRC"));
+
+    REQUIRE( std::filesystem::exists(so_path) );
+    auto kdi_p = kdi_path_for(so_path);
+    REQUIRE( std::filesystem::exists(kdi_p) );
+
+    kdi::kdi_file kdi_file;
+    REQUIRE_NOTHROW( kdi_file = kdi::kdi_read_cbor_file(kdi_p.string()) );
+    std::set<std::string> binary_syms;
+    REQUIRE_NOTHROW( binary_syms = kdi::kdi_collect_binary_symbols(so_path) );
+
+    std::vector<const kdi::kdi_aggregate*> aggregates;
+    collect_kdi_aggregates(kdi_file.unit.root_ns, aggregates);
+
+    auto find_aggregate = [&](const std::string& name) -> const kdi::kdi_aggregate* {
+        for (const auto* agg : aggregates) if (agg->name == name) return agg;
+        return nullptr;
+    };
+    const auto* counter = find_aggregate("Counter");
+    const auto* host = find_aggregate("Host");
+    const auto* inner = find_aggregate("Inner");
+    REQUIRE( counter );
+    REQUIRE( host );
+    REQUIRE( inner );
+    CHECK( counter->constructors.size() >= 2 );
+    CHECK( host->constructors.size() >= 1 );
+    CHECK( inner->constructors.size() >= 1 );
+    for (const auto* agg : {counter, host, inner}) {
+        REQUIRE( agg->destructor );
+        CHECK_FALSE( agg->destructor->is_compiler_generated );
+    }
+
+    for (const auto* agg : aggregates) {
+        for (const auto& ctor : agg->constructors) {
+            INFO( "constructor of " << agg->fq_name << " C1=" << ctor.mangled_name
+                  << " C2=" << ctor.mangled_name_c2 );
+            CHECK_FALSE( ctor.mangled_name.empty() );
+            CHECK_FALSE( ctor.llvm_def.empty() );
+            CHECK( binary_syms.count(ctor.mangled_name) == 1 );
+            if (!ctor.mangled_name_c2.empty()) CHECK( binary_syms.count(ctor.mangled_name_c2) == 1 );
+        }
+        if (agg->destructor) {
+            const auto& dtor = *agg->destructor;
+            INFO( "destructor of " << agg->fq_name << " D1=" << dtor.mangled_name
+                  << " D2=" << dtor.mangled_name_d2 );
+            CHECK_FALSE( dtor.mangled_name.empty() );
+            CHECK_FALSE( dtor.llvm_def.empty() );
+            CHECK( binary_syms.count(dtor.mangled_name) == 1 );
+            if (!dtor.mangled_name_d2.empty()) CHECK( binary_syms.count(dtor.mangled_name_d2) == 1 );
+        }
+    }
+
+    auto result = kdi::kdi_check_symbols(kdi_file, binary_syms);
+    std::string missing;
+    for (auto& m : result.missing) missing += "\n  [" + m.context + "] " + m.mangled_name;
+    INFO( "Missing symbols:" << missing );
+    CHECK( result.is_ok() );
+
+    auto validation = kdi::kdi_validate(kdi_file);
+    std::string validation_errors;
+    for (auto& e : validation.errors) validation_errors += "\n  " + e.path + ": " + e.message;
+    INFO( "KDI validation errors:" << validation_errors );
+    CHECK( validation.is_valid() );
+
+    std::filesystem::remove(so_path);
+    std::filesystem::remove(kdi_p);
+}
+
+// A class with a virtual-base closure advertises distinct, really exported base-object
+// bodies; a class without one advertises none (C1/D1 serve both roles).
+TEST_CASE("check-symbols: virtual-closure classes export base-object constructor and destructor bodies",
+          "[prod-lib][check-symbols][so][ctor-variants][virtual-lifecycle]") {
+    std::string so_path;
+    REQUIRE_NOTHROW(so_path = build_shared_library(R"SRC(
+        module chksym_virtual_variants;
+        public:
+        class Base {
+        public:
+            n : int;
+            Base() : n(11) {}
+            ~Base() {}
+        }
+        class Leaf : public Base {
+        public:
+            Leaf() : Base() {}
+            ~Leaf() {}
+        }
+        class Sibling : public Base {
+        public:
+            Sibling() : Base() {}
+            ~Sibling() {}
+        }
+        class Diamond : public Leaf, public Sibling {
+        public:
+            Diamond() : Base() {}
+            ~Diamond() {}
+        }
+    )SRC"));
+    REQUIRE( std::filesystem::exists(so_path) );
+    auto kdi_p = kdi_path_for(so_path);
+    REQUIRE( std::filesystem::exists(kdi_p) );
+
+    kdi::kdi_file kdi_file;
+    REQUIRE_NOTHROW( kdi_file = kdi::kdi_read_cbor_file(kdi_p.string()) );
+    std::set<std::string> binary_syms;
+    REQUIRE_NOTHROW( binary_syms = kdi::kdi_collect_binary_symbols(so_path) );
+
+    std::vector<const kdi::kdi_aggregate*> aggregates;
+    collect_kdi_aggregates(kdi_file.unit.root_ns, aggregates);
+    auto find_aggregate = [&](const std::string& name) -> const kdi::kdi_aggregate* {
+        for (const auto* agg : aggregates) if (agg->name == name) return agg;
+        return nullptr;
+    };
+
+    const auto* base = find_aggregate("Base");
+    REQUIRE( base );
+    REQUIRE( !base->constructors.empty() );
+    REQUIRE( base->destructor );
+    for (const auto& ctor : base->constructors) CHECK( ctor.mangled_name_c2.empty() );
+    CHECK( base->destructor->mangled_name_d2.empty() );
+
+    for (const auto* name : {"Leaf", "Sibling", "Diamond"}) {
+        const auto* agg = find_aggregate(name);
+        INFO( "aggregate " << name );
+        REQUIRE( agg );
+        REQUIRE( !agg->constructors.empty() );
+        for (const auto& ctor : agg->constructors) {
+            INFO( "C1=" << ctor.mangled_name << " C2=" << ctor.mangled_name_c2 );
+            CHECK_FALSE( ctor.mangled_name_c2.empty() );
+            CHECK( ctor.mangled_name_c2 != ctor.mangled_name );
+            CHECK( binary_syms.count(ctor.mangled_name_c2) == 1 );
+        }
+        REQUIRE( agg->destructor );
+        INFO( "D1=" << agg->destructor->mangled_name << " D2=" << agg->destructor->mangled_name_d2 );
+        CHECK_FALSE( agg->destructor->mangled_name_d2.empty() );
+        CHECK( agg->destructor->mangled_name_d2 != agg->destructor->mangled_name );
+        CHECK( binary_syms.count(agg->destructor->mangled_name_d2) == 1 );
+    }
+
+    auto result = kdi::kdi_check_symbols(kdi_file, binary_syms);
+    CHECK( result.is_ok() );
 
     std::filesystem::remove(so_path);
     std::filesystem::remove(kdi_p);

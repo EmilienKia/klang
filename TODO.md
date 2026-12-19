@@ -139,6 +139,153 @@
       Found while adding `switch` support; a template body with a `foreach` loop
       should be used to reproduce.
 
+- [ ] **Confirmed gap: union-array copy behavior depends on inactive alternatives.**
+      An array assignment copies a pointer-bearing struct payload bytewise when
+      its union has only primitive/struct alternatives, but throws
+      `k::FatalError(0x55434f50)` (UCOP) if an unused sized-array alternative is
+      added. Ordinary standalone executions confirmed success without `a` and
+      abort with `a`; gdb confirmed the UCOP code. Minimal reproduction:
+      ```k
+      g : int = 0;
+      struct Pt {
+          public x : int;
+          public y : long;
+          public r : int*;
+          Pt() : x(0), y(0L), r(&g) {}
+          Pt(a : int, b : long) : x(a), y(b), r(&g) {}
+      }
+      union M { n : int; p : Pt; a : int[2]; }
+      make() : M[2] {
+          result : M[2];
+          result[0].n = 7;
+          result[1].p = Pt(6, 60L);
+          return result;
+      }
+      main() : int { result : M[2]; result = make(); return 0; }
+      ```
+      `array_assignment_union_element` in `gen_operators_assign.cpp` selects
+      per-payload copying only when the union needs cleanup.
+      `has_nontrivial_destructor_alternative` in `model_union.hpp` treats every
+      sized-array alternative as needing cleanup; the per-payload path rejects
+      a pointer-bearing struct without a copy constructor, while the other path
+      bypasses that check. The existing explicit-copy requirement is intentional
+      (`doc/spec/language/structs/constructors.md`); reconcile both assignment
+      paths without silently changing it. An explicit `Pt(other : const Pt&)`
+      constructor makes the three-alternative reproduction pass. This gap does
+      not block RTTI tests that follow the documented copy contract.
+
+- [ ] **Confirmed: implicit destruction does not enforce checked exception contracts.**
+      The inferred contract of a generated memberwise copy covers only the copy
+      constructors it calls. A destructor declared `throws(E)` is not checked at
+      scope exit, in generated assignment (old target destruction) or in the
+      cleanup of a failed memberwise copy: with `struct D { ~D() throws(E) {} }`,
+      a caller without a `throws` clause that declares a local `D`, assigns a
+      holder of `D` or copies a holder of `D` compiles although the destructor
+      may throw. The destructor specification states no intended exemption;
+      decide the rule (check it, forbid `throws` on destructors, or document the
+      exemption) before changing it. This is a separate enforcement gap, not an
+      intended exception to checked-call rules.
+
+- [ ] **Confirmed: failed generated memberwise assignment destroys its target twice.**
+      Deferred separately from the RTTI invocation prerequisites. The generated
+      `__operator_aS_` body in `gen_function.cpp` destroys its target, zeroes it,
+      then invokes its generated memberwise copy constructor. If that copy
+      throws, it unwinds its completed prefix, but the caller still considers
+      the whole target live and destroys it again at scope exit.
+      Reproducer: a `Holder : Stem` with `Stem.root : Part` and three `Part`
+      members. Default construction increments `live`; `Part(const Part&)`
+      increments `attempts`, throws code 931 for source id 3 before incrementing
+      `live`, and otherwise completes. Destruction decrements `live` and
+      increments `drops`. Construct source ids 1..4 and target ids 5..8, catch
+      `target = source`, then leave their scope. Observed at the catch:
+      code 931, attempts 3, drops 6, live 4. Observed after scope exit:
+      attempts 3, drops 14, live -4, demonstrating four extra destructions.
+      A scalar-only `Part` assignment control invokes no copy constructor
+      (attempts 0, drops 2, live 0); it does not reproduce this failure.
+      Ordinary structs have no persistent per-object liveness state. The
+      named-result constructed-flag guard in `emit_value_copy_or_move` does
+      not protect arbitrary assignment destinations. A locals-only fix is
+      insufficient for fields, array elements, reference aliases and globals.
+      A complete repair needs an explicit choice between staged replacement
+      and persistent liveness tracking. Preserve the current documented
+      destroy-then-copy order until that separate change is approved.
+
+- [ ] **STATIC candidate: generated assignment shallow-copies user-copy types.**
+      `emit_copy_assignment_operator` in `gen_function.cpp` reconstructs
+      generated memberwise-copy types, but its other branch uses `memcpy`,
+      including aggregates with a user-written copy constructor. The scalar
+      `Part` control above confirms that assignment skips that constructor.
+      Reproduce ownership consequences separately with a user-copy type
+      containing an owner: check whether assignment aliases its resource and
+      later releases it twice. That ownership failure is not runtime-confirmed.
+
+- [x] **Nested aggregate copy recognition and enclosing-instance binding.**
+      Hidden parent parameters no longer count as explicit copy arguments.
+      Native copy calls retain their parent parameter and obtain it from the
+      already-evaluated source, including manual, by-value, heap and imported
+      copies. Ordinary parent injection is independent of constructor order.
+      The earlier no-copy module's 0F055 was caused by its emitted generated
+      assignment body, not by the default-construction call itself. The
+      separate failed-assignment lifetime bug above remains deferred.
+
+- [x] **Nested-base initialization can type-check a spurious default base call.**
+      Fixed: `symbol_resolver::visit_constructor` in `gen_constructor.cpp` no
+      longer injects the ordinary initializer block (including zero-argument base
+      calls) into compiler-generated copy constructors, mirroring the type pass.
+      Their bodies are emitted directly by copy codegen, so the synthesized call
+      only produced 00503/00912 when a non-static `Host::Derived : public Inner`
+      had `Derived(parent : Host&) : Inner(parent) {}` and no explicit copy.
+      Regression: `Non-static inner base: generated derived copy does not
+      default-initialize its base` (`[gen][nested][inner][copy][base]`) in
+      `test-gen-nested-structs.cpp`, covering same-host and cross-host generated
+      copies with exactly one base copy and retained source parent. The explicit
+      derived-copy case remains covered separately.
+
+- [x] **KDI advertised C2/D2 constructor and destructor symbols absent from plain
+      struct libraries.** Fixed: `kdi_builder::visit_constructor` and
+      `visit_destructor` in `kdi_exporter.cpp` always recorded
+      `mangled_name_c2` / `mangled_name_d2`. A library exporting
+      `struct Host { Host(t : int) {} ~Host() {} }` emitted only its C1/D1 entries,
+      so `klangc --dyn-lib` followed by `kditool check-symbols file.kdi file.so`
+      reported every C2 and D2 as missing (four C2 entries in the nested-copy
+      tooling fixture). The exporter now records a variant only when the module
+      defines it, and keeps a provider's entries for imported records; an empty
+      field means the variant is unavailable. Regression: `check-symbols:
+      advertised constructor and destructor variants exist in the .so`
+      (`[ctor-variants]`, `test-prod-lib.cpp`). Classes with virtual bases now
+      emit C1/D1 complete-object wrappers and canonical C2/D2 base-object bodies;
+      the virtual-closure symbol regression verifies their actual definitions.
+
+- [ ] **STATIC candidate: constness of union array-alternative assignment.**
+      In `gen_operators_assign.cpp`, the `union_moe` array-alternative branch
+      calls `emit_value_copy_or_move` without the source-const flag, although
+      resolution checks the copy contract using the source qualification.
+      A possible reproducer assigns a const source array of inner unions into
+      an outer union's array alternative, with distinct mutable/const payload
+      copy constructors. First establish that the source shape is accepted:
+      `const Cell[2]&` denotes const elements and may encounter existing array
+      compatibility restrictions. Do not broaden those rules merely to make
+      the fixture compile. The ordinary partial union-array assignment loop
+      already has separate source-const handling; forwarding through generic
+      array recursion alone does not establish correctness of this caller.
+
+- [ ] **STATIC candidate: release displaced exceptions in cleanup landing pads.**
+      A destructor throwing during an existing unwind can abandon the first
+      exception without a balanced `__cxa_begin_catch` / `__cxa_end_catch`.
+      `emit_abandoned_exception_cleanup` in `gen_statements.cpp` already performs
+      that release for `finally` replacement, preserving thrown-state metadata,
+      but plain argument, array, block and constructor/destructor cleanup paths
+      do not consistently use it. Possible consequences are a retained exception
+      object/cause and an inflated ABI uncaught-exception count; these effects
+      have not been runtime-confirmed for those cleanup paths.
+      Adapt the existing "displaced pending exceptions release their objects"
+      test in `test-gen-exceptions.cpp`: throw from a destructor during plain
+      unwind, count both generated `__k_exc_dtor_*` callbacks, and compare
+      `std::uncaught_exceptions()` before and after the caught replacement.
+      Check same-object rethrows and preserve replacement metadata when releasing
+      an abandoned exception. The argument cleanup retry fix does not establish
+      ownership correctness for all these paths.
+
 - [x] **Root-qualified imported base classes are not found.** Fixed:
       `scope_lookup::lookup_structure_or_import` now treats a leading `::` as a
       root marker (the scope chain is not searched, and a repeated module name
@@ -225,36 +372,28 @@
       destination states, normal and self-assignment, a throwing RHS, and an
       upcast incoming owner.
 
-- [ ] **Check standalone virtual-base constructor contracts.** In
-      `klang/src/gen/gen_constructor.cpp`, base-initializer injection skips a
-      virtual base when the class has no `__vbase_X__` storage. Nevertheless,
-      `implementation_generator::emit_constructor_pre_block` in
-      `klang/src/gen/gen_function.cpp` allocates standalone storage for a class
-      with `__vbptr_X__` but no `__vbase_X__`, selects the first non-copy
-      zero-argument constructor, and emits a direct LLVM `call` without
-      `check_call_contract` or an unwind-aware cleanup path. It also silently
-      omits the call if no LLVM declaration is found.
+- [ ] **Arrow access rejects a readonly owner slot.** Reading
+      `other.payload->n` in a constructor taking `other : const Base&`,
+      where `Base::payload` has type `Token!` and `Token::n` is an integer,
+      fails with `00C12`: the arrow operand is `const (Token!)`.
+      `type_reference_resolver::visit_member_of_pointer_expression` in
+      `klang/src/gen/gen_expr_member.cpp` unwraps the reference but does not
+      remove slot-level const before identifying its owner addresser.
+      The existing dot form `other.payload.n` is the workaround used by the
+      virtual-base resource-copy regression. Preserve readonly slot semantics
+      and referent constness separately; never cast a const referent to mutable.
+      Reproduced while validating the virtual-base lifecycle repair.
 
-      Source-level reproduction to add as a compiler regression (not run):
-      ```k
-      module virtual_base_contract;
-      class Failure : public Exception {}
-      class Root { Root() throws(Failure) { throw Failure(); } }
-      class Left : public Root { Left() {} }
-      class Right : public Root { Right() {} }
-      class Diamond : public Left, public Right {
-          Diamond() throws(Failure) {}
-      }
-      use() { value: Left; }
-      ```
-      The diamond prepass can promote the `Left`/`Right` edges to `Root` to
-      virtual, leaving `Left` with a pointer but no collector field; constructing
-      `Left` then executes `Root()` despite `Left()` neither catching nor
-      declaring `Failure`. `Diamond`'s separately injected collector initializer
-      does not check the standalone call in `Left`. Validate this reproduction
-      and fix selection and contract checking in the semantic pass, then pass
-      the selected constructor and appropriate unwind handling to codegen.
-      No imported-generic reachability has been established.
+- [x] **Check standalone virtual-base constructor contracts.** Persistent
+      virtual-base storage now routes standalone initialization through the
+      ordinary semantically selected constructor invocation, including contract
+      checking and unwind cleanup; no constructor-frame fallback remains.
+      Regression `Virtual lifecycle: standalone base initializer checks its
+      declared exception contract` in `test-gen-virtual-inheritance.cpp`
+      rejects `Leaf() throws(Other)` when `Root() throws(Failure)` is injected,
+      and accepts `Leaf() throws(Failure)` with runtime propagation to its catch.
+      An absent `throws` clause is intentionally unchecked, not an empty
+      contract; the old unconstrained `Left()` sketch was not a valid negative.
 
 - [x] **Preserve imported KDI generic-reference arguments.**
       The converter retains nested arguments through substitution, resolution
@@ -266,9 +405,9 @@
       constructors now use per-site type bindings and their facade contracts
       for the tested variable, member, temporary, allocation and array paths.
       Unknown contracts and unresolvable or ambiguous signatures are diagnosed.
-      Verify the separate standalone virtual-base path described above and
-      constructor selection in slot intrinsics; their interaction with
-      imported generics is not established.
+      The standalone virtual-base path is now covered separately above.
+      Constructor selection in slot intrinsics and its interaction with
+      imported generics remain unverified.
 - [x] **Validate imported union layouts.**
       The importer now rejects unions whose `llvm_def` is missing, malformed,
       uses a non-`i64` header, or whose payload cannot hold a resolvable
@@ -310,13 +449,13 @@
       `__cxa_end_catch()`. Fix all catch exits and their cleanup ordering with
       focused regressions; see also the constructor try/finally issue below.
 
-- [ ] **Implicit member access through a virtual diamond fails codegen.**
-      The following source was rejected with internal diagnostic `0F01E`:
-      unable to reach owning struct `Root` for member `x` from `Diamond`.
-      `klang/src/gen/gen_expressions.cpp` walks non-virtual `__base_` fields
-      and skips virtual base edges when lowering an implicit member symbol.
-      The constructor return is not needed to explain that lookup path; the
-      reported failure was observed with the complete fixture below.
+- [x] **Implicit member access through a virtual diamond fails codegen.**
+      Fixed by following live virtual-base links when lowering an implicit
+      member symbol in `klang/src/gen/gen_expressions.cpp`. The following source
+      previously raised internal diagnostic `0F01E`: unable to reach owning
+      struct `Root` for member `x` from `Diamond`. Regression `Constructor
+      returns restore virtual diamond links` in `test-gen-virtual-inheritance.cpp`
+      covers the inherited `x + 5` expression and both early and normal returns.
       ```k
       module constructor_return_diamond;
       class Root {
@@ -640,6 +779,119 @@
       The new FFI guide/how-to use that byte-oriented pattern; this older
       reference discrepancy does not block them.
 
+- [x] **Owner assignment rejects a strong-alias owner on the right-hand side.**
+      Fixed by canonicalizing the source owner representation after nominal
+      validation and using the canonical target in owner replacement codegen.
+      The `[alias-owner-assignment]` regressions cover fresh/live destinations,
+      source clearing, const parameters and destruction order with optimization
+      enabled and disabled; incompatible nominal destinations remain rejected.
+      The following records the original defect and its earlier workaround.
+      Observed in the prior S2 fixture with diagnostic `00C1D` when assigning a
+      value explicitly cast to `Handle` into an ordinary owner. Independent
+      minimal reproducer derived from that fixture (not yet executed alone):
+      ```k
+      module owner_alias_assignment;
+      typedef Handle : int!;
+      test() {
+          ordinary : int! = new int(1);
+          ordinary = (Handle)new int(2);
+      }
+      ```
+      The observed diagnostic is the owner-assignment rejection, not a
+      template-identity or exact-reference mismatch. Static cause:
+      `type_reference_resolver::visit_assignation_expression()` in
+      `klang/src/gen/gen_operators_assign.cpp` canonicalizes `target_type`
+      after `check_strong_alias_conversion()`, but its owner branch checks
+      `source_type` (and a reference's inner type) without canonicalizing
+      aliases. A `Handle` RHS therefore fails both the direct owner and
+      referenced-owner tests and reaches `ERR_SUBSCRIPT_OVERLOAD_NOT_FOUND`
+      (`0x0C1D`): `Owner assignment: right-hand side must be an owner value,
+      another owner variable (move), or null; got type '{}'`.
+      Ordinary alias-to-underlying conversion should remain supported; keep
+      the strong destination conversion guard and source move/null semantics.
+      S2 avoids this unrelated limitation by resetting the original alias
+      slot through `resetOwner(slot : int!&) { slot = new int(2); }`.
+      That uses existing alias-to-underlying reference adaptation, with no
+      replacement owner holder or loss of the source slot's nominal identity.
+      Add direct-value and referenced-alias RHS regressions with counted
+      destruction/source clearing when fixing assignment; no production
+      assignment change is included in the template qualifier-identity fix.
+
+- [ ] **Imported container instantiations can retain an unresolved RTTI receiver base.**
+      Reproduced on unchanged `859fb06`, independently of intrinsic-template
+      recipe reconstruction, by the existing regression in
+      `klang/tests/test-import-templates.cpp`:
+      ```bash
+      ./cmake-build-debug/klang/klang-tests-import-templates \
+          'cross-module template*empty ListMap*nested returns*' \
+          --reporter console --success
+      ```
+      Compiling `listmap_lexical_consumer.k` fails with fatal `0F001`:
+      `Unresolved RTTI receiver base [aggregate=::k::Map__int__int,
+      base=Sequence<Entry<int,int>>]`. Investigate receiver-base completion
+      for imported concrete templates before emitting native RTTI metadata.
+      This is distinct from the repaired nested return-identity issue below.
+      Keep this regression enabled; do not hide the unresolved base with
+      incomplete metadata. Revisit during imported-template RTTI integration.
+
+- [ ] **An owner binding cannot upcast to an imported virtual interface link.**
+      Reproduced on unchanged `859fb06` and with the recipe fix present:
+      ```bash
+      ./cmake-build-debug/klang/klang-tests-import-templates \
+          'import virtual*void-returning imported virtual' \
+          --reporter console --success
+      ```
+      The existing local-override regression in `test-import-templates.cpp`
+      expects `e.emit(c, 7)` in `exec_voidvirt.k` to compile. Instead, `00510`
+      rejects `Collector!&` for `Emitter::emit(s : Sink+, v : int)` because
+      the owner binding cannot convert to the imported `Sink+` parameter.
+      Investigate owner-binding normalization and inheritance conversion at
+      the import boundary. Keep the regression enabled; no conversion rule
+      was weakened to accept the unrelated intrinsic-recipe prerequisite.
+
+- [ ] **Defaulted/deleted declarations discard explicit exception clauses.**
+      In `klang/src/parse/parser_declarations.cpp`, the `-> default` /
+      `-> delete` branch of function parsing records the `throws` keyword
+      location but does not copy `has_throws_clause` or `throws_spec` into
+      the AST declaration. Statically traced, not yet executed:
+      `module k; struct Item { Item() throws(MissingException) -> default; }`.
+      The unknown exception name is silently absent from the model, instead
+      of producing `ERR_THROWS_TYPE_NOT_FOUND` as the corresponding constructor
+      with a body does. Preserve the clause and add constructor/assignment
+      regressions when fixing this separate default/delete path.
+
+- [ ] **Template instantiation drops redirect target names.**
+      The aggregate/member clone paths in
+      `klang/src/model/template_instantiator.cpp` (around lines 1631, 1681,
+      2520 and 2580) copy function alias flags without copying the redirect
+      target name. Statically traced example, not yet executed:
+      ```k
+      module k;
+      template<typename T>
+      struct Box {
+          impl() : int { return 42; }
+          read() : int -> impl;
+      }
+      main() : int {
+          object : Box<int>;
+          return object.read();
+      }
+      ```
+      The concrete `read` should call `impl` and return 42. Its missing target
+      name instead reaches `ERR_REDIRECT_TARGET_NOT_FOUND` (`0x0509`) with
+      `Function redirector 'read' targets '', which could not be resolved to a
+      function`. Preserve targets through each clone path and add local,
+      imported and reexported template regressions.
+
+- [ ] **KDI concrete aggregate template values lack structural origin encoding.**
+      `kdi_builder::build_template_origin()` in
+      `klang/src/model/tools/kdi_exporter.cpp` writes `aggregate_value::dump()`
+      into `value_arg` and falls back to an integer `value_type`; its comment
+      explicitly calls the dump a placeholder. Add a producer/consumer roundtrip
+      for a concrete aggregate-valued template argument, preserving exact type
+      and fields, rather than parsing debug text. Audit template packs there
+      too: the exporter handles type/value branches but not `is_pack()`.
+
 - [ ] **External pkgconf 1.8.1 relocation escaping limitation.**
       The FFI distribution tests exposed tool-side handling of package paths
       containing spaces and apostrophes. Reproduce with the generated package
@@ -804,6 +1056,58 @@
       constructor throws. Add isolated constructor/destructor-count regressions
       for both before extending the plain stack/member/global default-array fix.
       These paths were not runtime-validated during the fluent FFI investigation.
+
+- [ ] **Owner initialization rejects constructor-initialized heap struct arrays.**
+      Eight existing positive cases in `klang/tests/test-gen-uniform-array-init.cpp`
+      and `klang/tests/test-gen-new-array.cpp` fail with `00D17` during Pass D,
+      before code generation. Examples are `pts : Point[2]! = new Point(5,6)[2];`
+      and `arr : Item[3]! = new Item[3]{Item(10),Item(20),Item(30)};`.
+      Reproduce with `cmake-build-debug/klang/klang-tests-gen-arrays
+      "*Uniform array heap static*" --success`, or the existing `new struct array`
+      cases covering constructors, inferred sizes, empty slots, reverse
+      destruction and scope cleanup. The rejection is the `adapt_type` check in
+      `type_reference_resolver::validate_owner_variable()`,
+      `klang/src/gen/gen_variable_definition.cpp`, added by commit `05252c1`
+      ("fix: adjust base subobjects in owner initializers").
+      All eight failures reproduce after a coherent clean-HEAD compiler/stdlib
+      rebuild at `ac7a81c`; they are independent of RTTI struct-result handling
+      and full-expression temporary-unwind cleanup. Preserve the intended
+      base-subobject adjustment when repairing array adaptation. This differs
+      from the array default-initialization/construction-prefix issue above.
+
+- [ ] **JIT execution fails for namespace owner allocations initialized at declaration.**
+      Reproduced at `2451b23` with `cmake-build-debug/klang/klangc --jit-exec`
+      on a module declaring `source : int[]! = new int[]{11,22,33};`.
+      Its `main` passes `source` by value to `consume(array : int[]!)`,
+      which reads `.size` and the three elements and returns their sum.
+      The JIT process exits 139. A separate `source : Boom! = new Boom(5);`
+      fixture, with a throwing destructor and a typed catch around the consuming
+      call in `main`, warns `00E05` that the initializer is immediately discarded,
+      then reports `Cannot finalize JIT module before initialization` (exit 255).
+      Declaring either owner without an initializer and assigning the allocation
+      in `main` makes the corresponding ownership/cleanup checks pass, including
+      source clearing at callee entry and exactly-once throwing destruction.
+      The failing phase and root cause have not been established. This is separate
+      from array-owner type adaptation and does not block runtime-built RTTI inputs.
+
+- [ ] **Native non-vtable struct-base owners release an interior allocation address.**
+      At `ce28f3a`, an accepted local initializer
+      `target : PlainBase! = new PlainMulti();`, where `PlainMulti` derives from
+      a prefix struct and `PlainBase`, stores the second base at allocation + 4.
+      Passing `target` to an ordinary `consume(value : PlainBase!)` aborts with
+      `free(): invalid pointer` (exit 134). GDB identifies `__libc_free` on the
+      interior address; emitted IR stores the base GEP and releases through
+      `PlainBaseD1Ev_destroy_and_free`. `emit_owner_object_destroy()` in
+      `klang/src/gen/gen_helpers.hpp` recovers a complete pointer only through
+      virtual destruction. Plain struct allocation in
+      `klang/src/gen/gen_expr_memory.cpp` is raw `malloc(sizeof(T))` with no
+      complete-object allocation/lifecycle record. The equivalent class-secondary
+      base initializer passes, including complete derived destruction.
+      Direct call-site owner upcasts separately report `00510` for both shapes;
+      the reproducer uses the accepted local initialization, not that call form.
+      RTTI-only owner-view metadata does not repair native-created interior owners.
+      Preserve native owner/struct layouts and track this ordinary conversion
+      defect separately from the dynamic invocation implementation.
 
 - [ ] **Abstract base constructors clear the inherited vptr during derived construction.**
       `implementation_generator::emit_constructor_pre_block()` in
@@ -1364,6 +1668,40 @@
   F1 union-member repair and does not affect its one-member Expected/Holder
   fixtures. No execution or unrelated ordering change was made here.
 
+- [ ] **Constructor member initializers run in name order, not declaration order.**
+  `gen_constructor.cpp::symbol_resolver::visit_constructor()` and fallback
+  initializer injection iterate `st->variables()`, the same name-sorted map.
+  Reproducer: declare `z : int` before `a : int`, initialize them with
+  `z(mark(1)), a(mark(2))`, and let `mark()` append its argument to a global
+  decimal trace. Declaration order requires `12`; the compiled oracle returns
+  `21`, confirming that `a` runs first. This finding is separate
+  from RTTI owner-result lifetime: a throwing field named `failure` ran before
+  `id`, so no owner result had been produced. The lifetime fixture now uses
+  `id` and `later`, agreeing in declaration and name order without changing
+  compiler behavior. An ordering repair must use declaration-order members.
+
+- [ ] **Designated constructor-form initialization ignores pointer-like members.**
+  Source-backed finding, not yet executed: the resolver in
+  `gen_expr_memory.cpp::visit_designated_struct_init_expression()` accepts
+  indirection members, but the code generator's `m.is_call_form` fallback
+  handles only primitive members. For example, `struct Holder { public p : int*; }`
+  with `x : int = 1; h : Holder { .p(&x) };` leaves `h.p` null and never
+  evaluates the argument. Assignment form `.p = &x` uses a different path.
+  An isolated repair needs ordinary pointer, link/view and owner-member cases,
+  including source-slot transfer and non-null checks; it must not merely
+  widen a predicate and introduce incorrect resource copies. This does not
+  leak a new RTTI result because the ignored expression is never evaluated.
+
+- [ ] **Uniform array initialization ignores pointer-like elements.**
+  Source-backed finding, not yet executed: the uniform branches of
+  `gen_expr_memory.cpp::visit_array_init_expression()` and array `new` handle
+  struct constructors and primitive values but omit pointer, link/view and
+  owner element types. A uniform declaration `values : T(args)[N]` with such
+  an element type leaves the elements empty and never evaluates `args`.
+  Reproduce with a pointer-producing argument that increments a counter, then
+  check the counter and array entries. An isolated repair must preserve
+  per-element evaluation, owner transfer and partial-construction cleanup.
+
 - [x] **Targeted import/resolution follow-up — repaired and regression gates accepted.**
   Later enum/Writer/member-main/source-emitter/private-prelude regressions
   passed; all six function/import-template shards passed within the unchanged
@@ -1837,6 +2175,70 @@
 
 #### Current bugs and gaps to fix
 
+- [ ] **Ordinary struct prvalues without a destructor still incur an extra copy.**
+  Outside the union/scalar-wrapper transfer paths, a constructed prvalue can still
+  be classified as a copy when it has no registered destructor cleanup.
+  `emit_value_copy_or_move()` in `klang/src/gen/gen_operators_assign.cpp`
+  recognizes semantic `source_prvalue` for scalar union wrappers, but not for an
+  ordinary struct with its own copy constructor. Both repro variants below compile
+  successfully and deterministically return **1**, meaning one extra copy;
+  prvalue transfer/elision should return **0**:
+  ```k
+  module ordinary_prvalue_copy;
+  copies: int = 0;
+  struct Value {
+      n: int;
+      Value() { n = 0; }
+      Value(other: const Value&) { ++copies; n = other.n; }
+  }
+  make(): Value { return Value(); }
+  main(): int {
+      copies = 0;
+      value: Value = Value(); // Also reproduces with: value: Value = make();
+      return copies;
+  }
+  ```
+  Compile with `cmake-build-debug/klang/klangc -o /tmp/ordinary_prvalue_copy
+  ordinary_prvalue_copy.k`, then run `/tmp/ordinary_prvalue_copy` and inspect its
+  exit status. Preserve lvalue copy/access/effect checks and caller-owned sret
+  cleanup when fixing this separately; the existing `[return-prvalue]` owner
+  regressions must remain green.
+
+- [ ] **Some whole sized-array assignments still bit-copy resource-bearing elements.**
+  The cleanup-needing, non-move-only union-element case is fixed and covered by the
+  assignment, throwing-copy, noncopyable and exception-contract regressions in
+  `klang/tests/test-gen-union.cpp`. Other element kinds still take the plain
+  `CreateStore(CreateLoad(...))` in the "Array assignment: element-wise copy" branch of
+  `implementation_generator::visit_simple_assignation_expression`
+  (`klang/src/gen/gen_operators_assign.cpp`). Remaining STATIC candidates, not yet
+  reproduced at runtime: struct elements (`Tracked[3] = Tracked[2]` with counting
+  copy/destruction and private/deleted copy constructors); owner and owning-callable
+  elements (lvalue `Resource![2]` assignment); statically move-only unions (owner in
+  a non-first alternative); unions needing no cleanup but containing a struct with a
+  nontrivial copy constructor; nested arrays and structs with union/owner members.
+  Verify copy access, destination release, ownership duplication and unwind behavior
+  separately before changing these paths. The pinned stash `eec5ff0c` contains excluded
+  array-assignment/union-drain prerequisites (`union_array_assign` blocks), requiring
+  semantic reconciliation rather than blind restoration.
+  Existing confirmed limitation, unchanged here: assignment from an array of const elements
+  `copyReadonly(dest: Storage[2]&, source: const Storage[2]&) { dest = source; }`
+  is rejected with `00C0E` "element type mismatch" (`const Storage[2]&` to
+  `Storage[2]`). Readonly-array compatibility remains outside this fix.
+
+- [ ] **A variable declared `const` with a drain type is typed as a reference.**
+  In `type_reference_resolver::visit_symbol_expression`
+  (`klang/src/gen/gen_expressions.cpp`, declaration-const propagation, ~lines 397-421),
+  `type::is_any_indirection` includes drain types, but the kind reconstruction only
+  handles link, pointer, view and owner; a drain falls into the final `else` branch
+  and is rebuilt as `const_sub->get_reference()`. The symbol of a `const` drain
+  variable therefore loses its drain kind (the unflagged form keeps it, see the
+  `is_reference || is_drain` branch just below). Found while auditing rebase step 25;
+  the behaviour predates it. Not executed: no runtime repro has been run. Expected
+  semantics: the `const` flag applies to the drained referent and the symbol keeps its
+  drain type (`const_sub->get_drain()`), like `x : const T&&`. A regression should
+  check that a `const` drain variable and its `const T&&` spelling are identical for
+  overload resolution and Argument capture metadata.
+
 - [ ] **Assigning a struct or class value leaks the replaced destination.**
   `g = h` for an aggregate with a copy constructor copy-constructs a staging value
   and stores it over `g` without destroying the previous contents of `g` (only the
@@ -1847,11 +2249,13 @@
   generated `operator=`. Repro: `class H { public: n : k::String; }`, `g : H; h : H;
   g.n = k::String("a"); g = h;` in a loop and watch the heap.
 
-- [ ] **Generic aggregate instantiations do not receive the memberwise copy constructor.**
-  The implicit memberwise copy (`aggregate_needs_memberwise_copy`) is synthesized by
-  `aggregate_type_resolver::resolve()` for non-template, non-instantiated aggregates
-  only. `Pair<k::String>`-like instantiations holding a copyable-but-owning member
-  keep the old bytewise copy.
+- [x] **Generic aggregate instantiations receive memberwise copy plans.**
+  `synthesize_instantiated_memberwise_copy()` in
+  `klang/src/gen/resolvers_type_ref.cpp` now synthesizes or upgrades the ordinary
+  copy before binding uses, with leaf-first availability, source qualification and
+  selected constructor effects. Permanent `[ranked-copy]` regressions in
+  `test-gen-lifecycle.cpp` and `test-import-interop.cpp` cover local and imported
+  template owners.
 
 - [ ] **Temporary array of a class type rejects direct (implicit-constructor) element values.**
   `Marked[]{1, , 3}` where `Marked` is a `class` (not a `struct`) with

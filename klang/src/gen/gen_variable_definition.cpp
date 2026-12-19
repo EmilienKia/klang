@@ -66,16 +66,17 @@ void type_reference_resolver::var_init_context::assign_single_init_arg(std::shar
 
 /**
  * Extract the inner (pointed/linked/viewed/owned) type from any indirection wrapper,
- * stripping an outer reference layer first if present.
+ * stripping an outer reference and binding const, but retaining referent const.
  *
  * Returns nullptr if the type is not an indirection (pointer, link, view, owner, or reference).
  */
 std::shared_ptr<type>
 type_reference_resolver::extract_indirection_subtype(const std::shared_ptr<type>& arg_type) {
-    auto effective = arg_type;
-    if (auto ref_t = std::dynamic_pointer_cast<reference_type>(arg_type)) {
+    auto effective = type::remove_const(arg_type);
+    if (auto ref_t = std::dynamic_pointer_cast<reference_type>(effective)) {
         effective = ref_t->get_subtype();
     }
+    effective = type::remove_const(effective);
     if (auto lnk_t = std::dynamic_pointer_cast<link_type>(effective)) {
         return lnk_t->get_linked_type();
     } else if (auto ptr_t = std::dynamic_pointer_cast<pointer_type>(effective)) {
@@ -121,6 +122,16 @@ bool type_reference_resolver::check_and_insert_inheritance_cast(
     // Step 1: If types are already equal, return true immediately (no cast needed)
     if (type::are_equal(src_sub_nc, tgt_sub_nc)) return true;
 
+    auto source = arg;
+    if (type::is_reference(arg->get_type())) {
+        auto binding = type::remove_const(arg->get_type()->get_subtype());
+        if (type::is_pointer(binding) || type::is_link(binding) || type::is_view(binding)) {
+            // Cast the stored address, not its readonly slot. Ordinary value
+            // loading retains pointee const and the checked inheritance path.
+            source = adapt_reference_load_value(arg);
+            if (!source) return false;
+        }
+    }
     auto src_st = std::dynamic_pointer_cast<struct_type>(src_sub_nc);
     auto tgt_st = std::dynamic_pointer_cast<struct_type>(tgt_sub_nc);
 
@@ -128,7 +139,7 @@ bool type_reference_resolver::check_and_insert_inheritance_cast(
     // Static upcast: Derived -> Base
     if (src_st && tgt_st && src_st->get_struct() && tgt_st->get_struct() &&
         src_st->get_struct()->is_derived_from(tgt_st->get_struct())) {
-        auto upcast = cast_expression::make_shared(arg, target_type);
+        auto upcast = cast_expression::make_shared(source, target_type);
         upcast->set_type(target_type);
         assign_arg(upcast);
         return true;
@@ -139,7 +150,7 @@ bool type_reference_resolver::check_and_insert_inheritance_cast(
     if (src_st && tgt_st && src_st->get_struct() && tgt_st->get_struct() &&
         tgt_st->get_struct()->is_derived_from(src_st->get_struct()) &&
         tgt_st->get_struct()->has_rtti()) {
-        auto dc = cast_expression::make_shared(arg, target_type, null_is_fatal);
+        auto dc = cast_expression::make_shared(source, target_type, null_is_fatal);
         dc->set_type(target_type);
         assign_arg(dc);
         return true;
@@ -154,7 +165,7 @@ bool type_reference_resolver::check_and_insert_inheritance_cast(
         if (src_st && is_generic_opaque_ptr(tgt_sub_nc)) erasure = true;
         if (tgt_st && is_generic_opaque_ptr(src_sub_nc)) erasure = true;
         if (erasure) {
-            auto cast = cast_expression::make_shared(arg, target_type);
+            auto cast = cast_expression::make_shared(source, target_type);
             cast->set_type(target_type);
             assign_arg(cast);
             return true;
@@ -169,7 +180,7 @@ bool type_reference_resolver::check_and_insert_inheritance_cast(
         auto tgt_arr = std::dynamic_pointer_cast<array_type>(tgt_sub_nc);
         if (src_arr && tgt_arr && !tgt_arr->is_sized()
                 && type::are_equal(type::remove_const(src_arr->get_subtype()), type::remove_const(tgt_arr->get_subtype()))) {
-            auto cast = cast_expression::make_shared(arg, target_type);
+            auto cast = cast_expression::make_shared(source, target_type);
             cast->set_type(target_type);
             assign_arg(cast);
             return true;
@@ -617,15 +628,9 @@ void type_reference_resolver::validate_struct_variable(var_init_context& ctx) {
         // Null constructor signals that codegen should handle default init (zero-init + discriminant=0).
         ctx.var.set_var_constructor(nullptr);
         if (ctx.init_expr) {
+            // The initializer visitor already resolved and adapted the payload.
+            // Revisiting representation casts erases their nominal expression types.
             ctx.init_expr->set_constructor(nullptr);
-            for (size_t i = 0; i < ctx.init_expr->size(); ++i) {
-                _replacement_expr = nullptr;
-                ctx.init_expr->argument(i)->accept(*this);
-                if (_replacement_expr) {
-                    ctx.init_expr->assign_argument(i, _replacement_expr);
-                    _replacement_expr = nullptr;
-                }
-            }
         }
         return;
     }
@@ -633,44 +638,9 @@ void type_reference_resolver::validate_struct_variable(var_init_context& ctx) {
     std::vector<std::shared_ptr<expression>> ctor_args =
         ctx.init_expr ? ctx.init_expr->arguments() : std::vector<std::shared_ptr<expression>>{};
 
-    // Step 2: For inner (non-static nested) structs
-    // For non-static inner structs: the constructor's first parameter is __parent__.
-    // If we are inside a method of the direct enclosing struct, auto-prepend 'this'.
-    if (struct_model && struct_model->is_inner()) {
-        auto outer_struct = struct_model->get_enclosing_structure();
-        auto var_elem = dynamic_cast<const element*>(&ctx.var);
-        bool in_outer_method = false;
-        if (var_elem) {
-            auto enclosing_func = var_elem->ancestor<function>();
-            if (enclosing_func && enclosing_func->is_member() && !enclosing_func->is_static()) {
-                auto owner_st = enclosing_func->get_owner();
-                if (owner_st == outer_struct) {
-                    in_outer_method = true;
-                }
-            }
-        }
-        if (in_outer_method) {
-            auto this_sym = symbol_expression::from_identifier(k::name("this"));
-            auto func_elem = dynamic_cast<const element*>(&ctx.var);
-            if (func_elem) {
-                auto enclosing_func = func_elem->ancestor<function>();
-                if (enclosing_func && enclosing_func->get_this_parameter()) {
-                    this_sym->set_target(std::const_pointer_cast<parameter>(enclosing_func->get_this_parameter()));
-                    this_sym->set_type(enclosing_func->get_this_parameter()->get_type());
-                }
-            }
-            bool needs_inject = true;
-            if (!struct_model->constructors().empty()) {
-                size_t n_params = struct_model->constructors()[0]->parameters().size();
-                if (ctor_args.size() == n_params) needs_inject = false;
-            }
-            if (needs_inject) {
-                ctor_args.insert(ctor_args.begin(), this_sym);
-                if (ctx.init_expr) {
-                    ctx.init_expr->arguments(ctor_args);
-                }
-            }
-        }
+    if (auto scope = dynamic_cast<const element*>(&ctx.var)) {
+        ctor_args = bind_inner_constructor_arguments(struct_model, std::move(ctor_args), *scope);
+        if (ctx.init_expr) ctx.init_expr->arguments(ctor_args);
     }
 
     // Step 3: Detect direct struct copy (single arg of same struct type, by value or by ref)
@@ -693,14 +663,16 @@ void type_reference_resolver::validate_struct_variable(var_init_context& ctx) {
             auto ref_sub = type::canonical(type::remove_const(std::dynamic_pointer_cast<reference_type>(arg_type_nc)->get_subtype()));
             if (type::are_equal(ref_sub, st_type)) {
                 is_direct_copy = true;
-                is_lvalue_copy = true;
+                // Constructed prvalues are addressable ref<T> expressions,
+                // not lvalues requiring a copy constructor.
+                is_lvalue_copy = !std::dynamic_pointer_cast<temporary_construction_expression>(ctor_args[0]);
             }
         }
         if (is_direct_copy) {
             // For lvalue copies: reject non-trivial structs that have no copy constructor.
             if (is_lvalue_copy && struct_model) {
                 auto copy_ctor = struct_model->get_copy_constructor();
-                if (copy_ctor && !copy_ctor->is_generated_bytewise_copy()) {
+                if (copy_constructors_require_binding_checks(*struct_model)) {
                     auto [selected, adapted] = get_best_matching_constructor(
                         copy_constructors_of(*struct_model), ctor_args, true, ctx.var_lexeme);
                     if (auto var_elem = dynamic_cast<const element*>(&ctx.var))
@@ -725,11 +697,13 @@ void type_reference_resolver::validate_struct_variable(var_init_context& ctx) {
                 // Check for a resource-referencing field (owner/pointer/link/view,
                 // recursively through nested struct members) — such a field makes
                 // shallow copy unsafe even without a direct owner-typed field.
-                if (!has_cc && !is_prvalue_init && aggregate_type_has_resource_field(st_type)) {
+                if (!has_cc && !is_prvalue_init
+                    && (aggregate_type_has_resource_field(st_type)
+                        || find_class_without_copy(st_type, _unit.get_root_namespace()))) {
                     throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
                         ctx.var_lexeme,
-                        "Type '{}' is not copyable: variable initialisation from a lvalue requires a copy constructor",
-                        {st_type->to_string()});
+                        "Type '{}' is not copyable: variable initialisation from a lvalue requires a copy constructor{}",
+                        {st_type->to_string(), class_copy_opt_in_advice(st_type, _unit.get_root_namespace())});
                 }
             }
             // Direct copy: null constructor signals value copy in impl_gen (emit_value_copy_or_move)
@@ -1420,9 +1394,7 @@ void type_reference_resolver::validate_sized_array_variable(var_init_context& ct
         return;
     }
     auto array = std::dynamic_pointer_cast<sized_array_type>(ctx.var_type);
-    auto element_type = type::canonical(type::remove_const(array->get_subtype()));
-    auto element_struct = std::dynamic_pointer_cast<struct_type>(element_type);
-    if (!element_struct || !element_struct->get_struct() || array->get_size() == 0) return;
+    if (!array->get_aggregate_leaf() || array->get_size() == 0) return;
 
     // Default construction must go through overload resolution, just like T()[N].
     // Zero-filled class storage is not a live object (in particular, it has no vptr).

@@ -47,6 +47,8 @@ public:
         _offset = offset;
     }
 
+    FixedZoneRules(other: const FixedZoneRules&) -> default;
+
     const offset() : ZoneOffset {
         return _offset;
     }

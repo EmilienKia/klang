@@ -864,14 +864,9 @@ std::shared_ptr<type> aggregate_type_resolver::try_instantiate_template_type(
         // Resolve alternative types
         for (auto& alt : concrete_union->alternatives_mutable()) {
             if (alt.resolved_type && !type::is_resolved(alt.resolved_type)) {
-                auto resolved = _context->resolve_type(alt.resolved_type);
-                if (resolved && type::is_resolved(resolved)) {
+                auto resolved = resolve_one_type(alt.resolved_type, *this, *concrete_union, _context);
+                if (resolved && (type::is_resolved(resolved) || !type::contains_unresolved(resolved))) {
                     alt.resolved_type = resolved;
-                } else if (auto unres_alt = std::dynamic_pointer_cast<unresolved_type>(alt.resolved_type)) {
-                    auto by_name = resolve_type_by_name(unres_alt->type_id(), context_elem);
-                    if (by_name && type::is_resolved(by_name)) {
-                        alt.resolved_type = by_name;
-                    }
                 }
             }
         }
@@ -1516,7 +1511,10 @@ resolve_one_type(const std::shared_ptr<type>& t,
                 && !unres_inner->has_template_args()) {
                 resolved_inner = resolver.resolve_type_by_name(unres_inner->type_id(), lookup_context);
             }
-            if ((!resolved_inner || !type::is_resolved(resolved_inner))
+            // A lexical aggregate binding is authoritative before LLVM layout exists,
+            // including a dependent nested declaration in a template primary.
+            if ((!resolved_inner || (!type::is_resolved(resolved_inner)
+                                     && type::contains_unresolved(resolved_inner)))
                 && !unres_inner->get_definition_namespace()
                 && !unres_inner->has_template_args()) {
                 resolved_inner = ctx->from_string(unres_inner->type_id());
@@ -1629,24 +1627,70 @@ void aggregate_type_resolver::resolve() {
     // constructor yet, so the result does not depend on the declaration order.
     for (const auto& agg : aggregates) {
         auto agg_type = agg->get_struct_type();
-        if (!agg_type || !aggregate_needs_memberwise_copy(*agg)) continue;
-        // An earlier pass may have generated a bytewise copy before member types were resolved:
-        // replace it, the memberwise one takes a const reference like a user-written copy.
-        if (auto existing = agg->get_copy_constructor()) {
-            if (existing->is_memberwise_copy()) continue;
-            std::erase(agg->_constructors, existing);
-            std::erase(agg->_children, std::static_pointer_cast<element>(existing));
+        auto copies = copy_constructors_of(*agg);
+        // Source types can still be unresolved during symbol resolution.
+        for (const auto& declared : copies) {
+            if (declared->is_defaulted()) declared->set_copy_constructor(true);
         }
-        auto copy_ctor = constructor::make_shared(agg);
-        copy_ctor->set_compiler_generated(true);
-        copy_ctor->set_copy_constructor(true);
-        copy_ctor->set_memberwise_copy(true);
-        copy_ctor->append_parameter("other", agg_type->get_const()->get_reference());
-        agg->_constructors.push_back(copy_ctor);
-        agg->_children.push_back(copy_ctor);
-        symbol_resolver sr(*this, _context, _unit);
-        copy_ctor->accept(sr);
-        copy_ctor->accept(*this);
+        if (copies.empty()) copies.push_back(nullptr);
+        for (const auto& existing : copies) {
+            // Explicitly generated copies cannot bypass an uncopyable class sub-object.
+            if (existing && !existing->is_deleted() && !existing->is_memberwise_copy()
+                && (existing->is_defaulted() || (agg->is_class() && existing->is_compiler_generated()))) {
+                if (auto cls = find_subobject_class_without_copy(*agg, _unit.get_root_namespace())) {
+                    throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                        agg->get_first_lexeme(),
+                        "Type '{}' cannot have a generated copy constructor: it contains class '{}' by value, "
+                        "which has no copy constructor; declare a defaulted copy constructor ('{}(other: const {}&) -> default;') "
+                        "or annotate it with @CopyConstructor",
+                        {agg->get_short_name(), cls->get_short_name(), cls->get_short_name(), cls->get_short_name()});
+                }
+            }
+            if (!agg_type || !aggregate_needs_memberwise_copy(*agg, existing)) continue;
+            std::shared_ptr<type> source_type = agg_type->get_const()->get_reference();
+            std::optional<visibility> declared_visibility;
+            std::vector<std::string> declared_throws_raw;
+            std::vector<std::shared_ptr<type>> declared_throws;
+            bool declared_throws_unknown = false;
+            bool declared_throws_clause = false;
+            if (existing) {
+                declared_visibility = existing->get_visibility();
+                declared_throws_raw = existing->get_throws_spec_raw();
+                declared_throws = existing->get_throws_spec();
+                declared_throws_unknown = existing->is_throws_spec_unknown();
+                if (auto ast = existing->get_ast_function_decl())
+                    declared_throws_clause = ast->has_throws_clause;
+                // Only source constness is needed before its nominal type is resolved.
+                if (auto source = existing->copy_source_parameter();
+                    source && type::is_reference(source->get_type())
+                    && !type::is_const(source->get_type()->get_subtype())) {
+                    source_type = agg_type->get_reference();
+                }
+                std::erase(agg->_constructors, existing);
+                std::erase(agg->_children, std::static_pointer_cast<element>(existing));
+            }
+            auto copy_ctor = constructor::make_shared(agg);
+            copy_ctor->set_compiler_generated(true);
+            copy_ctor->set_copy_constructor(true);
+            copy_ctor->set_memberwise_copy(true);
+            if (declared_visibility) copy_ctor->set_visibility(*declared_visibility);
+            // A declared contract stays authoritative; an implicit one is inferred from the copies.
+            for (const auto& raw : declared_throws_raw) copy_ctor->add_throws_spec_raw(raw);
+            copy_ctor->set_throws_spec(std::move(declared_throws));
+            copy_ctor->set_throws_spec_unknown(declared_throws_unknown);
+            copy_ctor->set_copy_throws_declared(
+                declared_throws_clause || copy_ctor->has_throws_spec() || declared_throws_unknown);
+            copy_ctor->set_analyses_copy_throws(true);
+            // An implicit struct copy picks its source form (const, else mutable) from its sub-objects.
+            copy_ctor->set_copy_source_form_flexible(
+                agg->is_struct() && (!existing || (!existing->is_defaulted() && existing->is_compiler_generated())));
+            copy_ctor->append_parameter("other", source_type);
+            agg->_constructors.push_back(copy_ctor);
+            agg->_children.push_back(copy_ctor);
+            symbol_resolver sr(*this, _context, _unit);
+            copy_ctor->accept(sr);
+            copy_ctor->accept(*this);
+        }
     }
     trace("[aggregate_type_resolver::resolve] done");
 }
@@ -1813,19 +1857,14 @@ void aggregate_type_resolver::visit_aggregate(aggregate& st) {
         }
     }
 
-    // Union alternatives are only resolved in this pass. Their destruction
-    // requirements must propagate to the containing aggregate.
+    // Resolved member ownership and union alternatives must participate in
+    // implicit destruction, including instantiations created after Pass A.
     if (!st.get_destructor()) {
         bool needs_dtor = false;
         for (auto& [name, var] : st.variables()) {
             auto mv = std::dynamic_pointer_cast<member_variable_definition>(var);
             if (!mv || name.rfind("__", 0) == 0) continue;
-            auto member_type = std::dynamic_pointer_cast<struct_type>(
-                type::canonical(type::remove_const(mv->get_type())));
-            if (!member_type || member_type->get_struct()) continue;
-            if (auto un = find_union_by_struct_type(_unit.get_root_namespace(), member_type)) {
-                needs_dtor = un->has_nontrivial_destructor_alternative();
-            }
+            needs_dtor = value_type_needs_cleanup(mv->get_type());
             if (needs_dtor) break;
         }
         if (needs_dtor) {
@@ -2207,22 +2246,9 @@ void aggregate_type_resolver::visit_union(union_type_def& un) {
     // Resolve each own alternative's type
     for (auto& alt : un.alternatives_mutable()) {
         if (alt.resolved_type && !type::is_resolved(alt.resolved_type)) {
-            // First try context->resolve_type (handles primitive wrappers, pointers, etc.)
-            auto resolved = _context->resolve_type(alt.resolved_type);
-            if (resolved && type::is_resolved(resolved)) {
+            auto resolved = resolve_one_type(alt.resolved_type, *this, un, _context);
+            if (resolved && (type::is_resolved(resolved) || !type::contains_unresolved(resolved))) {
                 alt.resolved_type = resolved;
-            } else {
-                // Try resolve_type_by_name for aggregate/enum types
-                if (auto unres = std::dynamic_pointer_cast<unresolved_type>(alt.resolved_type)) {
-                    // Template parameter placeholders must remain unresolved until
-                    // instantiation — never bind them to an ambient same-named symbol.
-                    if (!unres->is_template_param_placeholder()) {
-                        auto by_name = resolve_type_by_name(unres->type_id(), un);
-                        if (by_name && type::is_resolved(by_name)) {
-                            alt.resolved_type = by_name;
-                        }
-                    }
-                }
             }
         }
     }

@@ -24,6 +24,7 @@
 #include "resolvers.hpp"
 #include "generators.hpp"
 #include "gen_helpers.hpp"
+#include "gen_redirect.hpp"
 #include "gen_intrinsics.hpp"
 #include "ffi_validation.hpp"
 
@@ -112,7 +113,8 @@ void validate_ffi_cstring_parameter(k::log::logger& logger, const function& fn,
 void emit_vptr_store(llvm::IRBuilder<>& builder,
                      klass& st,
                      llvm::Value* this_ptr,
-                     std::shared_ptr<context> ctx) {
+                     std::shared_ptr<context> ctx,
+                     vptr_store_scope scope) {
     if (!st.has_vtable()) return;
 
     auto vt = st.get_vtable();
@@ -125,8 +127,10 @@ void emit_vptr_store(llvm::IRBuilder<>& builder,
     llvm::Type* ptr_ty = llvm::PointerType::get(llvm_ctx, 0);
 
     // Set the primary vptr (field 0) of the current object to point to this class's vtable.
-    llvm::Value* vptr_addr = builder.CreateStructGEP(struct_llvm_type, this_ptr, 0, "__vptr_addr__");
-    builder.CreateStore(vt->llvm_global, vptr_addr);
+    if (scope != vptr_store_scope::virtual_bases) {
+        llvm::Value* vptr_addr = builder.CreateStructGEP(struct_llvm_type, this_ptr, 0, "__vptr_addr__");
+        builder.CreateStore(vt->llvm_global, vptr_addr);
+    }
 
     // For classes with base sub-objects that have vtables, also update the base sub-object's
     // vptr to point to this class's vtable (K uses single virtual inheritance: one vtable per
@@ -200,10 +204,11 @@ void emit_vptr_store(llvm::IRBuilder<>& builder,
     };
 
     for (auto& bs : st.get_bases()) {
+        if (scope == vptr_store_scope::virtual_bases) break;
         if (!bs.base || !is_class_like(*bs.base)) continue;
-        std::string subobj_name = bs.is_virtual
-            ? "__vbase_" + bs.sanitised_name() + "__"
-            : "__base_" + bs.sanitised_name() + "__";
+        // Virtual bases are patched once, through the complete-object copy below.
+        if (bs.is_virtual) continue;
+        std::string subobj_name = "__base_" + bs.sanitised_name() + "__";
         auto field_opt = st.get_struct_type()->get_member(subobj_name);
         if (!field_opt) continue;
         llvm::Value* sub_ptr = builder.CreateStructGEP(struct_llvm_type, this_ptr,
@@ -211,8 +216,8 @@ void emit_vptr_store(llvm::IRBuilder<>& builder,
         update_base_vptrs(*bs.base, sub_ptr);
     }
 
-    // ── Update vptrs of transitively-collected virtual bases ─────────────────
-    {
+    // ── Update vptrs of the live virtual bases (complete object only) ────────
+    if (scope != vptr_store_scope::base_object) {
         auto kl_ptr = dynamic_cast<klass*>(&st);
         if (kl_ptr) {
             auto vbases = st.get_all_virtual_base_structs();
@@ -502,7 +507,7 @@ void symbol_resolver::visit_function(function& fn) {
         } else {
             lex::opt_any_lexeme fn_lexeme;
             if (auto ast_fd = fn.get_ast_function_decl()) fn_lexeme = lex::any_lexeme{ast_fd->name};
-            throw_error(static_cast<unsigned int>(k::diag::symbol_diag::ERR_FUNC_RETURN_UNRESOLVED), fn_lexeme,
+            throw_error(static_cast<unsigned int>(k::diag::symbol_diag::ERR_REDIRECT_TARGET_NOT_FOUND), fn_lexeme,
                 "Function redirector '{}' targets '{}', which could not be resolved to a function",
                 {fn.get_short_name(), target_name.to_string()});
         }
@@ -814,6 +819,108 @@ void signature_resolver::visit_function(function& fn) {
 
 namespace {
 
+std::vector<std::shared_ptr<return_statement>> collect_return_statements(const std::shared_ptr<statement>& root) {
+    std::vector<std::shared_ptr<return_statement>> returns;
+    std::function<void(const std::shared_ptr<statement>&)> scan;
+    scan = [&](const std::shared_ptr<statement>& stmt) {
+        if (!stmt) return;
+        if (auto ret = std::dynamic_pointer_cast<return_statement>(stmt)) {
+            returns.push_back(ret);
+            return;
+        }
+        // Every nested statement kind must be visited: a return hidden in an
+        // unvisited body would write into the sret slot aliased by the candidate,
+        // which the candidate's cleanup would then destroy.
+        if (auto sub_block = std::dynamic_pointer_cast<k::model::block>(stmt)) {
+            for (auto& nested : sub_block->get_statements()) scan(nested);
+        } else if (auto if_stmt = std::dynamic_pointer_cast<if_else_statement>(stmt)) {
+            scan(if_stmt->get_then_stmt());
+            scan(if_stmt->get_else_stmt());
+        } else if (auto while_stmt = std::dynamic_pointer_cast<while_statement>(stmt)) {
+            scan(while_stmt->get_nested_stmt());
+        } else if (auto switch_stmt = std::dynamic_pointer_cast<switch_statement>(stmt)) {
+            scan(switch_stmt->get_body_stmt());
+        } else if (auto case_stmt = std::dynamic_pointer_cast<case_statement>(stmt)) {
+            scan(case_stmt->get_nested_stmt());
+        } else if (auto default_stmt = std::dynamic_pointer_cast<default_statement>(stmt)) {
+            scan(default_stmt->get_nested_stmt());
+        } else if (auto for_stmt = std::dynamic_pointer_cast<for_statement>(stmt)) {
+            scan(for_stmt->get_nested_stmt());
+        } else if (auto foreach_stmt = std::dynamic_pointer_cast<foreach_statement>(stmt)) {
+            scan(foreach_stmt->get_nested_stmt());
+        } else if (auto try_stmt = std::dynamic_pointer_cast<try_catch_statement>(stmt)) {
+            scan(try_stmt->get_try_body());
+            for (auto& clause : try_stmt->get_catch_clauses()) {
+                if (clause) scan(clause->get_body());
+            }
+            scan(try_stmt->get_finally_body());
+        }
+    };
+    scan(root);
+    return returns;
+}
+
+std::shared_ptr<symbol_expression> returned_variable_symbol(const std::shared_ptr<expression>& expr) {
+    auto sym = std::dynamic_pointer_cast<symbol_expression>(expr);
+    if (!sym) {
+        // Could be wrapped in a load_value_expression
+        if (auto lv = std::dynamic_pointer_cast<load_value_expression>(expr))
+            sym = std::dynamic_pointer_cast<symbol_expression>(lv->sub_expr());
+    }
+    return sym;
+}
+
+std::shared_ptr<variable_statement> find_nrvo_candidate(function& fn) {
+    // Named return variable: guaranteed NRVO.
+    if (fn.has_named_return_var()) return fn.get_named_return_var();
+    // Otherwise scan all return statements: when every one returns the same named local
+    // variable, it is the candidate.
+    auto blk = fn.get_block();
+    if (!blk) return nullptr;
+    std::shared_ptr<variable_statement> nrvo_var;
+    bool nrvo_eligible = true;
+    for (auto& ret : collect_return_statements(blk)) {
+        auto expr = ret->get_expression();
+        if (!expr) continue;
+        auto sym = returned_variable_symbol(expr);
+        auto var_stmt = sym && sym->is_variable_def()
+            ? std::dynamic_pointer_cast<variable_statement>(sym->get_variable_def()) : nullptr;
+        if (!var_stmt || !type::is_struct(var_stmt->get_type())) {
+            nrvo_eligible = false;
+        } else if (!nrvo_var) {
+            nrvo_var = var_stmt;
+        } else if (nrvo_var != var_stmt) {
+            nrvo_eligible = false; // different variables in different returns
+        }
+    }
+    return nrvo_eligible ? nrvo_var : nullptr;
+}
+
+/**
+ * A returned local of a class without copy constructor that is not the NRVO candidate:
+ * codegen would copy it into the return slot, and a class is never copied implicitly.
+ */
+std::shared_ptr<return_statement> find_class_return_needing_copy(function& fn, const std::shared_ptr<ns>& root) {
+    auto blk = fn.get_block();
+    if (!blk || !type::is_struct(fn.get_return_type()) || fn.has_named_return_var()) return nullptr;
+    const auto candidate = find_nrvo_candidate(fn);
+    for (auto& ret : collect_return_statements(blk)) {
+        auto expr = ret->get_expression();
+        auto sym = expr ? returned_variable_symbol(expr) : nullptr;
+        auto var_stmt = sym && sym->is_variable_def()
+            ? std::dynamic_pointer_cast<variable_statement>(sym->get_variable_def()) : nullptr;
+        if (var_stmt && var_stmt != candidate && type::is_struct(var_stmt->get_type())
+            && find_class_without_copy(var_stmt->get_type(), root)) {
+            return ret;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+namespace {
+
 // Catch up bodies cloned after Pass A without repeating declaration, layout,
 // or constructor-initializer synthesis. Keep concrete targets installed by cloning.
 class instantiated_body_symbol_resolver : public symbol_resolver {
@@ -875,21 +982,155 @@ protected:
 
 } // namespace
 
-void type_reference_resolver::visit_function(function& fn) {
-    // Skip template definitions — they are not instantiated yet.
-    if (fn.is_template()) {
-        trace("[type_reference_resolver::visit_function] skipping template '{}'", {fn.get_short_name()});
-        return;
-    }
-    if (auto owner = fn.get_owner(); owner && owner->is_template()) {
-        return;
-    }
-    if (_resolved_functions.contains(&fn) || !_resolving_functions.insert(&fn).second) return;
-    auto finish_resolution = k::make_scope_exit([this, &fn] {
-        _resolving_functions.erase(&fn);
-    });
-    trace("[type_reference_resolver::visit_function] '{}'", {fn.get_short_name()});
+void type_reference_resolver::resolve_redirect(function& fn) {
+    lex::opt_any_lexeme location;
+    auto ast = fn.get_ast_function_decl();
+    if (ast) location = lex::any_lexeme{ast->name};
+    auto fail = [&](const std::string& reason) {
+        throw_error(static_cast<unsigned int>(k::diag::symbol_diag::ERR_REDIRECT_INCOMPATIBLE_SIG),
+            location, "Function redirector '{}' has an incompatible signature with target '{}': {}",
+            {fn.get_fq_name(), fn.get_redirect_target_name().to_string(), reason});
+    };
+    auto effective_parameters = [](function& function) {
+        std::vector<std::shared_ptr<parameter>> result;
+        if (function.is_member() && !function.is_static()) {
+            function.create_this_parameter();
+            result.push_back(function.get_this_parameter());
+        }
+        for (const auto& parameter : function.parameters()) result.push_back(parameter);
+        return result;
+    };
+    auto compatible_parameters = [&](function& target) {
+        auto source_parameters = effective_parameters(fn);
+        auto target_parameters = effective_parameters(target);
+        if (source_parameters.size() != target_parameters.size()) return false;
+        for (size_t i = 0; i < source_parameters.size(); ++i) {
+            auto source_type = source_parameters[i]->get_type();
+            auto target_type = target_parameters[i]->get_type();
+            if (type::are_equal(source_type, target_type)) continue;
+            // A documented member re-export may use an ancestor implementation.
+            // Only its implicit receiver is projected; explicit arguments remain exact.
+            if (i == 0 && fn.is_member() && !fn.is_static()
+                && target.is_member() && !target.is_static()
+                && can_project_redirect_receiver(source_type, target_type)) continue;
+            return false;
+        }
+        return true;
+    };
 
+    auto target = fn.get_redirect_target();
+    if (!target) {
+        symbol_resolver symbols(*this, _context, _unit);
+        fn.accept(symbols);
+        target = fn.get_redirect_target();
+    }
+    if (!target) {
+        fail("no resolved target");
+        return;
+    }
+
+    std::vector<std::shared_ptr<function>> candidates{target};
+    if (std::dynamic_pointer_cast<imported_function>(target)) {
+        // Imported free functions are parented to the consumer root, not their
+        // source namespace. Consumer homonyms are not source overloads.
+        for (const auto* imported : _unit.find_imported_functions(target->get_name().without_root_prefix())) {
+            auto candidate = _unit.get_or_create_imported_function(imported, _context);
+            if (std::find(candidates.begin(), candidates.end(), candidate) == candidates.end())
+                candidates.push_back(std::move(candidate));
+        }
+    } else if (auto holder = std::dynamic_pointer_cast<function_holder>(target->parent<element>())) {
+        candidates = holder->get_functions(target->get_short_name());
+    }
+    std::vector<std::shared_ptr<type>> disambiguation;
+    if (ast && ast->redirect_has_param_types) {
+        for (const auto& spec : ast->redirect_param_types) {
+            disambiguation.push_back(resolve_type_chain(_context->from_type_specifier(*spec), &fn));
+        }
+    }
+    std::vector<std::shared_ptr<function>> matching;
+    size_t best_receiver_score = 3;
+    const auto source_parameters = effective_parameters(fn);
+    for (auto& candidate : candidates) {
+        if (candidate->is_template()) continue;
+        for (auto& parameter : effective_parameters(*candidate)) resolve_parameter_type(*parameter);
+        bool matches = true;
+        if (ast && ast->redirect_has_param_types) {
+            matches = candidate->parameters().size() == disambiguation.size();
+            for (size_t i = 0; matches && i < disambiguation.size(); ++i) {
+                matches = type::are_equal(candidate->parameters()[i]->get_type(), disambiguation[i]);
+            }
+        } else {
+            matches = compatible_parameters(*candidate);
+        }
+        if (matches) {
+            const auto target_parameters = effective_parameters(*candidate);
+            size_t score = 0;
+            if (!source_parameters.empty() && !target_parameters.empty()
+                && !type::are_equal(source_parameters.front()->get_type(),
+                                    target_parameters.front()->get_type())) {
+                score = 1;
+                auto source_type = source_parameters.front()->get_type();
+                auto target_type = target_parameters.front()->get_type();
+                if (type::is_reference(source_type) && type::is_reference(target_type)
+                    && type::is_const(source_type->get_subtype()) != type::is_const(target_type->get_subtype()))
+                    score = 2;
+            }
+            if (score < best_receiver_score) {
+                matching.clear();
+                best_receiver_score = score;
+            }
+            if (score == best_receiver_score) matching.push_back(candidate);
+        }
+    }
+    if (matching.size() > 1) {
+        throw_error(static_cast<unsigned int>(k::diag::symbol_diag::ERR_REDIRECT_AMBIGUOUS),
+            location, "Function redirector '{}' has several matching targets named '{}'",
+            {fn.get_fq_name(), fn.get_redirect_target_name().to_string()});
+    }
+    if (matching.size() == 1) target = matching.front();
+    else if (ast && ast->redirect_has_param_types) {
+        fail("no overload matches the target parameter type list");
+    }
+    fn.set_redirect_target(target);
+    if (target->is_redirected() && _resolving_functions.contains(target.get())) {
+        throw_error(static_cast<unsigned int>(k::diag::symbol_diag::ERR_REDIRECT_CHAIN_CYCLE),
+            location, "Circular redirect chain detected involving function '{}'", {fn.get_short_name()});
+    }
+    if (target->is_abstract_func())
+        throw_error(static_cast<unsigned int>(k::diag::symbol_diag::ERR_REDIRECT_SELF_REF), location,
+            "Function redirector '{}' targets abstract function '{}', which has no implementation",
+            {fn.get_short_name(), target->get_short_name()});
+    if (target->is_deleted())
+        throw_error(static_cast<unsigned int>(k::diag::symbol_diag::ERR_REDIRECT_INCOMPATIBLE_SIG), location,
+            "Function redirector '{}' targets deleted function '{}'",
+            {fn.get_short_name(), target->get_short_name()});
+    target->accept(*this);
+    if (!compatible_parameters(*target)) fail("parameter types or arity differ");
+    auto target_parameters = effective_parameters(*target);
+    if (!type::are_equal(fn.get_return_type(), target->get_return_type()))
+        fail("return types differ");
+    auto receiver = implementation_receiver_type(*target);
+    if (!receiver && fn.is_member() && !fn.is_static() && !target_parameters.empty())
+        receiver = target_parameters.front()->get_type();
+    fn.set_redirect_receiver_type(receiver);
+    for (const auto& thrown : target->get_throws_spec()) {
+        bool covered = std::any_of(fn.get_throws_spec().begin(), fn.get_throws_spec().end(),
+            [&](const auto& allowed) {
+                if (type::are_equal(thrown, allowed)) return true;
+                auto thrown_struct = std::dynamic_pointer_cast<struct_type>(thrown);
+                auto allowed_struct = std::dynamic_pointer_cast<struct_type>(allowed);
+                return thrown_struct && allowed_struct && thrown_struct->get_struct()
+                    && allowed_struct->get_struct()
+                    && thrown_struct->get_struct()->is_derived_from(allowed_struct->get_struct());
+            });
+        if (!covered) fail("the target throws an exception not covered by the redirector");
+    }
+    // Validate every edge before flattening: a chain cannot hide an invalid
+    // intermediate declaration behind a compatible final implementation.
+    if (target->is_redirected()) fn.set_redirect_target(target->get_redirect_target());
+}
+
+void type_reference_resolver::ensure_function_this_parameter(function& fn) {
     if (fn.is_member() && !fn.is_static()) {
         if (!fn.get_this_parameter()) {
             // Ensure the owning aggregate has a resolved struct_type (needed for 'this' type).
@@ -911,9 +1152,13 @@ void type_reference_resolver::visit_function(function& fn) {
         }
         fn.get_this_parameter()->accept(*this);
     }
+}
 
+void type_reference_resolver::catch_up_instantiated_body_symbols(function& fn) {
     // Both free-function and aggregate instantiations reach this entry point.
     // Nested non-template members also inherit the skipped Pass A from their owner.
+    // The catch-up covers parameter initializers/defaults and the block, and must
+    // precede parameter typing: it is not a body-isolated step.
     bool instantiated_body = fn.is_instantiation();
     for (auto owner = fn.get_owner(); owner; owner = owner->ancestor<aggregate>()) {
         if (owner->is_instantiation()) {
@@ -925,7 +1170,9 @@ void type_reference_resolver::visit_function(function& fn) {
         instantiated_body_symbol_resolver symbols(*this, _context, _unit);
         symbols.resolve_body(fn);
     }
+}
 
+void type_reference_resolver::resolve_function_signature(function& fn) {
     for(auto param : fn.parameters()) {
         param->accept(*this);
     }
@@ -1010,6 +1257,27 @@ void type_reference_resolver::visit_function(function& fn) {
         fn.set_return_type(_context->collapse_callable_addresser(fn.get_return_type()));
     }
 
+    if (auto imported = fn.get_imported_redirect_contract()) {
+        auto fail = [&](const std::string& reason) {
+            throw_error(static_cast<unsigned int>(k::diag::symbol_diag::ERR_REDIRECT_INCOMPATIBLE_SIG),
+                fn.get_interest_lexeme(), "Imported redirect '{}' has an invalid implementation contract: {}",
+                {fn.get_fq_name(), reason});
+        };
+        if (imported->symbol.empty()) fail("the provider symbol is empty");
+        const bool source_member = fn.is_member() && !fn.is_static();
+        if (imported->receiver_type) {
+            imported->receiver_type = resolve_type_chain(imported->receiver_type, &fn);
+            if (!imported->receiver_type || type::contains_unresolved(imported->receiver_type))
+                fail("the provider receiver type is unresolved");
+            auto source_receiver = source_receiver_type(fn);
+            if (!can_project_redirect_receiver(source_receiver, imported->receiver_type))
+                fail("the provider receiver is incompatible with the source signature");
+        } else if (source_member || imported->is_member) {
+            fail("the provider receiver type is missing");
+        }
+        fn.set_imported_redirect_contract(std::move(*imported));
+    }
+
     // Resolve throws spec types from raw names
     if (!fn.get_throws_spec_raw().empty()
         && fn.get_throws_spec_raw().size() != fn.get_throws_spec().size()) {
@@ -1030,9 +1298,12 @@ void type_reference_resolver::visit_function(function& fn) {
     if (!fn.is_extern()) {
         fn.update_mangled_name();
     }
+}
 
+void type_reference_resolver::resolve_function_implementation(function& fn) {
     // Redirected functions have no body to visit
     if (fn.is_redirected()) {
+        resolve_redirect(fn);
         if (auto target = fn.get_redirect_target()) {
             auto owner = scope_lookup::enclosing_namespace(*target);
             if (owner && owner->get_short_name().starts_with("__kdi_private_"))
@@ -1043,6 +1314,14 @@ void type_reference_resolver::visit_function(function& fn) {
         auto pop_function = k::make_scope_exit([this] { _function_stack.pop_back(); });
         if (fn._block) {
             visit_block(*fn._block);
+            if (auto ret = find_class_return_needing_copy(fn, _unit.get_root_namespace())) {
+                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                    ret->get_first_lexeme(),
+                    "Type '{}' is not copyable: returning a local here needs a copy because it is not the "
+                    "only value returned by '{}'{}",
+                    {fn.get_return_type()->to_string(), fn.get_short_name(),
+                     class_copy_opt_in_advice(fn.get_return_type(), _unit.get_root_namespace())});
+            }
         }
     }
 
@@ -1082,6 +1361,28 @@ void type_reference_resolver::visit_function(function& fn) {
             }
         }
     }
+}
+
+void type_reference_resolver::visit_function(function& fn) {
+    // Skip template definitions — they are not instantiated yet.
+    if (fn.is_template()) {
+        trace("[type_reference_resolver::visit_function] skipping template '{}'", {fn.get_short_name()});
+        return;
+    }
+    if (auto owner = fn.get_owner(); owner && owner->is_template()) {
+        return;
+    }
+    if (_resolved_functions.contains(&fn) || !_resolving_functions.insert(&fn).second) return;
+    auto finish_resolution = k::make_scope_exit([this, &fn] {
+        _resolving_functions.erase(&fn);
+    });
+    trace("[type_reference_resolver::visit_function] '{}'", {fn.get_short_name()});
+
+    ensure_function_this_parameter(fn);
+    catch_up_instantiated_body_symbols(fn);
+    resolve_function_signature(fn);
+    infer_generated_copy_throws(fn);
+    resolve_function_implementation(fn);
     _resolved_functions.insert(&fn);
 }
 
@@ -1484,9 +1785,46 @@ void implementation_generator::visit_function(function &function) {
         }
     }
 
+    // Constructors and destructors of a class that owns shared virtual bases exist as a
+    // complete-object wrapper (C1/D1) and a canonical base-object body (C2/D2).
+    if (_variant_target != &function && !get_intrinsic_name(function).has_value()) {
+        std::shared_ptr<aggregate> variant_owner;
+        if (auto ctor = function.shared_as<constructor>()) variant_owner = ctor->get_owner();
+        else if (auto dtor = function.shared_as<destructor>()) variant_owner = dtor->get_owner();
+        if (variant_owner && needs_base_object_variants(*variant_owner)) {
+            const auto* outer_target = std::exchange(_variant_target, &function);
+            const auto outer_mode = _variant_mode;
+            auto variant_guard = k::make_scope_exit([&]() {
+                _variant_target = outer_target;
+                _variant_mode = outer_mode;
+            });
+            _variant_mode = ctor_variant_mode::complete;
+            visit_function(function);
+            forget_function_bindings(function);
+            _variant_mode = ctor_variant_mode::base_object;
+            visit_function(function);
+            return;
+        }
+    }
+
     // Step 1: Resolve the LLVM Function from the context, materialising a late
     // declaration on-demand for template instantiations reachable only now.
     llvm::Function* func = ensure_function_declared(function);
+    const bool variant_target = _variant_target == &function;
+    const auto variant = variant_target ? _variant_mode : ctor_variant_mode::single;
+    if (variant == ctor_variant_mode::base_object) {
+        func = ensure_base_object_function(*_context, function.shared_as<model::function>());
+        if (!func) {
+            throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031),
+                function.get_first_lexeme(),
+                "Cannot declare the base-object variant of '{}'", {function.get_fq_name()});
+        }
+    }
+    auto ctor_for_variant = function.shared_as<constructor>();
+    const bool generated_copy_ctor = ctor_for_variant && ctor_for_variant->is_copy_constructor()
+                                     && ctor_for_variant->is_compiler_generated();
+    // The complete-object wrapper of a constructor builds the virtual bases and delegates the rest.
+    const bool complete_wrapper = variant == ctor_variant_mode::complete && ctor_for_variant && !generated_copy_ctor;
 
     auto previous_function = std::exchange(_current_function, function.shared_as<model::function>());
     auto current_function_guard = k::make_scope_exit([&]() {
@@ -1541,80 +1879,7 @@ void implementation_generator::visit_function(function &function) {
         _sret_ptr = sret_arg;
 
         // Step 4: Perform NRVO analysis (Named Return Value Optimization)
-        // Named return variable: guaranteed NRVO — skip heuristic scan
-        if (function.has_named_return_var()) {
-            _nrvo_candidate = function.get_named_return_var();
-        } else {
-        // NRVO analysis: scan all return statements in the function body.
-        // If every return returns the same named local variable, it's an NRVO candidate.
-        auto blk = function.get_block();
-        if (blk) {
-            std::shared_ptr<variable_statement> nrvo_var;
-            bool nrvo_eligible = true;
-            std::function<void(const std::shared_ptr<k::model::statement>&)> scan_returns;
-            scan_returns = [&](const std::shared_ptr<k::model::statement>& stmt) {
-                if (!stmt) return;
-                if (auto ret = std::dynamic_pointer_cast<return_statement>(stmt)) {
-                    if (auto expr = ret->get_expression()) {
-                        // Check if expression is a symbol_expression referring to a local variable_statement
-                        auto sym = std::dynamic_pointer_cast<symbol_expression>(expr);
-                        if (!sym) {
-                            // Could be wrapped in a load_value_expression or cast
-                            if (auto lv = std::dynamic_pointer_cast<load_value_expression>(expr))
-                                sym = std::dynamic_pointer_cast<symbol_expression>(lv->sub_expr());
-                        }
-                        if (sym && sym->is_variable_def()) {
-                            auto var_def = sym->get_variable_def();
-                            auto var_stmt = std::dynamic_pointer_cast<variable_statement>(var_def);
-                            if (var_stmt && type::is_struct(var_stmt->get_type())) {
-                                if (!nrvo_var) {
-                                    nrvo_var = var_stmt;
-                                } else if (nrvo_var != var_stmt) {
-                                    nrvo_eligible = false; // different variables in different returns
-                                }
-                            } else {
-                                nrvo_eligible = false;
-                            }
-                        } else {
-                            nrvo_eligible = false;
-                        }
-                    }
-                    return;
-                }
-                // Every nested statement kind must be visited: a return hidden in an
-                // unvisited body would write into the sret slot aliased by the candidate,
-                // which the candidate's cleanup would then destroy.
-                if (auto sub_block = std::dynamic_pointer_cast<k::model::block>(stmt)) {
-                    for (auto& nested : sub_block->get_statements()) scan_returns(nested);
-                } else if (auto if_stmt = std::dynamic_pointer_cast<if_else_statement>(stmt)) {
-                    scan_returns(if_stmt->get_then_stmt());
-                    scan_returns(if_stmt->get_else_stmt());
-                } else if (auto while_stmt = std::dynamic_pointer_cast<while_statement>(stmt)) {
-                    scan_returns(while_stmt->get_nested_stmt());
-                } else if (auto switch_stmt = std::dynamic_pointer_cast<switch_statement>(stmt)) {
-                    scan_returns(switch_stmt->get_body_stmt());
-                } else if (auto case_stmt = std::dynamic_pointer_cast<case_statement>(stmt)) {
-                    scan_returns(case_stmt->get_nested_stmt());
-                } else if (auto default_stmt = std::dynamic_pointer_cast<default_statement>(stmt)) {
-                    scan_returns(default_stmt->get_nested_stmt());
-                } else if (auto for_stmt = std::dynamic_pointer_cast<for_statement>(stmt)) {
-                    scan_returns(for_stmt->get_nested_stmt());
-                } else if (auto foreach_stmt = std::dynamic_pointer_cast<foreach_statement>(stmt)) {
-                    scan_returns(foreach_stmt->get_nested_stmt());
-                } else if (auto try_stmt = std::dynamic_pointer_cast<try_catch_statement>(stmt)) {
-                    scan_returns(try_stmt->get_try_body());
-                    for (auto& clause : try_stmt->get_catch_clauses()) {
-                        if (clause) scan_returns(clause->get_body());
-                    }
-                    scan_returns(try_stmt->get_finally_body());
-                }
-            };
-            scan_returns(blk);
-            if (nrvo_eligible && nrvo_var) {
-                _nrvo_candidate = nrvo_var;
-            }
-        }
-        } // end else (heuristic NRVO when no named return var)
+        _nrvo_candidate = find_nrvo_candidate(function);
     }
 
     if (_nrvo_candidate) {
@@ -1672,15 +1937,10 @@ void implementation_generator::visit_function(function &function) {
     {
         std::vector<std::shared_ptr<parameter>> owner_params;
         for (const auto& param : function.parameters()) {
-            auto pt = param->get_type();
-            if (type::is_owner(pt)) {
-                owner_params.push_back(param);
-            } else if (auto ct = std::dynamic_pointer_cast<callable_type>(pt)) {
-                if (ct->is_owner()) {
-                    owner_params.push_back(param);
-                }
-            }
+            if (callee_cleans_owner_parameter(param->get_type())) owner_params.push_back(param);
         }
+        // The complete-object wrapper owns its parameters until it hands them to the
+        // base-object constructor, so a failing virtual-base initializer releases them.
         if (!owner_params.empty()) {
             _owner_params_stack.push(owner_params);
         }
@@ -1691,7 +1951,7 @@ void implementation_generator::visit_function(function &function) {
     {
         std::vector<std::shared_ptr<parameter>> struct_params;
         for (const auto& param : function.parameters()) {
-            auto pt = param->get_type();
+            auto pt = type::remove_const(type::canonical(param->get_type()));
             // Skip reference, pointer, link, view, owner types — only plain struct by value
             if (type::is_reference(pt) || type::is_pointer(pt) || type::is_link(pt)
                 || type::is_view(pt) || type::is_owner(pt)) continue;
@@ -1699,7 +1959,7 @@ void implementation_generator::visit_function(function &function) {
                 auto agg = st_type->get_struct();
                 auto un = agg ? nullptr : find_union_by_struct_type(_unit.get_root_namespace(), st_type);
                 if ((agg && agg->get_destructor())
-                    || (un && un->has_nontrivial_destructor_alternative())) {
+                    || (un && value_type_needs_cleanup(st_type))) {
                     struct_params.push_back(param);
                     auto* flag = _builder->CreateAlloca(
                         llvm::Type::getInt1Ty(_context->llvm_context()), nullptr,
@@ -1720,6 +1980,10 @@ void implementation_generator::visit_function(function &function) {
         for (const auto& [name, definition] : ctor->get_owner()->variables()) {
             auto member = std::dynamic_pointer_cast<member_variable_definition>(definition);
             if (!member) continue;
+            // Only the complete-object wrapper owns the virtual bases; it builds nothing else.
+            const bool is_vbase_field = name.rfind("__vbase_", 0) == 0;
+            if (variant == ctor_variant_mode::base_object && is_vbase_field) continue;
+            if (variant == ctor_variant_mode::complete && !is_vbase_field) continue;
             auto member_type = type::canonical(type::remove_const(member->get_type()));
             bool needs_cleanup = type::is_owner(member_type) || type::is_sized_array(member_type);
             if (auto st = std::dynamic_pointer_cast<struct_type>(member_type)) {
@@ -1833,11 +2097,15 @@ void implementation_generator::visit_function(function &function) {
 
     // Step 7: Visit the function body block
     // Produce content
-    function.get_block()->accept(*this);
+    if (complete_wrapper) {
+        emit_complete_object_constructor_body(function, func);
+    } else if (!(variant == ctor_variant_mode::complete && function.shared_as<destructor>())) {
+        function.get_block()->accept(*this);
+    }
 
     // Step 8: For constructors: emit post-block IR (vptr stores, virtual base init)
-    // Constructor post-block: vptr stores + virtual base pointer initialization
-    emit_constructor_post_block(function);
+    // Constructor post-block: vptr stores of the object itself
+    if (!complete_wrapper) emit_constructor_post_block(function);
 
     // Step 9: For destructors: emit cleanup (member/base destructor calls)
     // Destructor: member and base destructor calls
@@ -1935,9 +2203,12 @@ bool implementation_generator::emit_constructor_pre_block(function& function, ll
     auto st = ctor->get_owner();
     auto type = st->get_struct_type()->get_llvm_type();
     auto this_ptr = _builder->CreateLoad(st->get_struct_type()->get_reference()->get_llvm_type(), this_param);
-    auto zero_init = llvm::ConstantAggregateZero::get(type);
-    _builder->CreateStore(zero_init, this_ptr);
-
+    const auto variant = current_variant();
+    // The base-object constructor works on a subobject whose virtual-base links are already wired.
+    if (variant != ctor_variant_mode::base_object) {
+        auto zero_init = llvm::ConstantAggregateZero::get(type);
+        _builder->CreateStore(zero_init, this_ptr);
+    }
     // NOTE: vptr initialization happens twice:
     //   1. Here, before the user body, so virtual calls inside the constructor
     //      body dispatch through this class's vtable.
@@ -1976,10 +2247,15 @@ bool implementation_generator::emit_constructor_pre_block(function& function, ll
         }
     }
 
+    if (variant == ctor_variant_mode::complete
+        && !(ctor->is_copy_constructor() && ctor->is_compiler_generated())) {
+        return false;
+    }
+
     // ── Generated copy constructor: emit memberwise copy at IR level ──────
     if (ctor->is_copy_constructor() && ctor->is_compiler_generated()) {
-        // Load the 'other' parameter (first explicit param, type Struct&)
-        auto other_param = ctor->get_parameter("other");
+        // Load the copy source parameter (first explicit param, type Struct&)
+        auto other_param = ctor->copy_source_parameter();
         if (other_param) {
             auto other_alloca_it = _context->_parameter_variables.find(
                 std::const_pointer_cast<parameter>(other_param));
@@ -1988,18 +2264,45 @@ bool implementation_generator::emit_constructor_pre_block(function& function, ll
                 auto other_ptr = _builder->CreateLoad(other_ref_type, other_alloca_it->second, "other_ref");
                 auto st_llvm_type = _context->get_llvm_type(st->get_struct_type());
 
-                if (!emit_scalar_union_wrapper_copy(this_ptr, other_ptr, st, false, false)) {
+                const auto declared_source = model::type::canonical(other_param->get_type());
+                const bool wrapper_source_const = declared_source && model::type::is_reference(declared_source)
+                    && model::type::is_const(declared_source->get_subtype());
+                if (!emit_scalar_union_wrapper_copy(this_ptr, other_ptr, st, false, wrapper_source_const)) {
                     auto& dl = _context->_module->getDataLayout();
                     uint64_t size = dl.getTypeAllocSize(st_llvm_type);
+                    // A base-object copy lands inside a larger object whose virtual-base links
+                    // were wired by the complete-object constructor: keep them across the copy.
+                    std::vector<llvm::Value*> link_slots;
+                    std::vector<llvm::Value*> saved_links;
+                    if (variant == ctor_variant_mode::base_object) {
+                        collect_live_vbptr_slots(*st, this_ptr, link_slots);
+                        for (auto* slot : link_slots) {
+                            saved_links.push_back(_builder->CreateLoad(
+                                llvm::PointerType::get(**_context, 0), slot, "saved_vbptr"));
+                        }
+                    }
                     _builder->CreateMemCpy(
                         this_ptr, llvm::MaybeAlign(),
                         other_ptr, llvm::MaybeAlign(),
                         _builder->getInt64(size)
                     );
+                    if (variant == ctor_variant_mode::base_object) {
+                        for (size_t i = 0; i < link_slots.size(); ++i) {
+                            _builder->CreateStore(saved_links[i], link_slots[i]);
+                        }
+                    } else if (variant == ctor_variant_mode::complete) {
+                        // The bytewise copy aliases the source's virtual bases: relink to this object's own.
+                        emit_live_vbptr_wiring(*st, this_ptr);
+                    }
                     if (ctor->is_memberwise_copy()) {
-                        emit_memberwise_copy_fields(st, this_ptr, other_ptr);
+                        const auto other_type = model::type::canonical(other_param->get_type());
+                        const bool source_const = other_type && model::type::is_reference(other_type)
+                            && model::type::is_const(other_type->get_subtype());
+                        emit_memberwise_copy_fields(st, *ctor, this_ptr, other_ptr, source_const);
                         if (auto kl = std::dynamic_pointer_cast<klass>(st); kl && kl->has_vtable()) {
-                            emit_vptr_store(*_builder, *kl, this_ptr, _context);
+                            emit_vptr_store(*_builder, *kl, this_ptr, _context,
+                                variant == ctor_variant_mode::base_object
+                                    ? vptr_store_scope::base_object : vptr_store_scope::complete_object);
                         }
                     }
                 }
@@ -2017,69 +2320,9 @@ bool implementation_generator::emit_constructor_pre_block(function& function, ll
     // This is required for virtual dispatch from constructor-local calls on `this`.
     if (auto kl = std::dynamic_pointer_cast<klass>(st)) {
         if (kl->has_vtable()) {
-            emit_vptr_store(*_builder, *kl, this_ptr, _context);
-        }
-    }
-
-    // ── Standalone virtual base initialization (BEFORE block) ─────────────
-    // For classes that directly declare "virtual B" (have __vbptr_X__ but no __vbase_X__
-    // in their struct), create a stack alloca for each virtual base sub-object and
-    // set the vbptr to it. This handles the standalone case (e.g. `B b;`).
-    // When B is a sub-object of D, D's post-block code will overwrite these vbptrs
-    // with the address of D's embedded __vbase_X__.
-    // We place the allocas at the top of the entry block (before zero-init of 'this')
-    // using a separate builder pointing to the entry block start.
-    {
-        auto vbases = st->get_all_virtual_base_structs();
-        for (auto& vbase : vbases) {
-            std::string vbase_name = "__vbase_" + vbase->get_short_name() + "__";
-            std::string vbptr_name = "__vbptr_" + vbase->get_short_name() + "__";
-
-            // Only handle classes that have __vbptr_X__ but NOT __vbase_X__
-            auto vbptr_field = st->get_struct_type()->get_member(vbptr_name);
-            auto vbase_field_opt = st->get_struct_type()->get_member(vbase_name);
-            if (!vbptr_field || vbase_field_opt) continue;
-
-            // Create an alloca for the virtual base at the function entry
-            auto vbase_llvm_type = _context->get_llvm_type(vbase->get_struct_type());
-            if (!vbase_llvm_type) continue;
-
-            // Use a separate builder at the entry block for the alloca
-            llvm::IRBuilder<> alloca_builder(&func->getEntryBlock(), func->getEntryBlock().begin());
-            llvm::AllocaInst* vbase_alloca = alloca_builder.CreateAlloca(
-                vbase_llvm_type, nullptr, "vbase_" + vbase->get_short_name() + "_standalone");
-
-            // Step 1: Zero-initialize the struct via memset(this, 0, sizeof(struct))
-            // Zero-initialize the alloca
-            _builder->CreateStore(llvm::ConstantAggregateZero::get(vbase_llvm_type), vbase_alloca);
-
-            // Step 2: Store __parent__ pointer for inner (non-static nested) structs
-            // Store its address into the __vbptr_X__ field of 'this'
-            auto st_llvm_type = _context->get_llvm_type(st->get_struct_type());
-            llvm::Value* vbptr_addr = _builder->CreateStructGEP(
-                st_llvm_type, this_ptr, (unsigned)vbptr_field->index,
-                "vbptr_" + vbase->get_short_name() + "_standalone_addr");
-            _builder->CreateStore(vbase_alloca, vbptr_addr);
-
-            // Step 3: For generated copy constructors: emit memberwise copy and return true
-            // Call the virtual base's default constructor on the alloca
-            // (this handles A() : x(10) {} etc.)
-            if (auto vbase_ctor_list = &vbase->constructors(); !vbase_ctor_list->empty()) {
-                // Find the default (0-arg) constructor
-                for (auto& vbase_ctor : *vbase_ctor_list) {
-                    if (vbase_ctor->get_parameter_size() == 0 && !vbase_ctor->is_copy_constructor()) {
-                        auto vbase_ctor_it = _context->_functions.find(vbase_ctor->shared_as<k::model::function>());
-                        if (vbase_ctor_it != _context->_functions.end()) {
-                            _builder->CreateCall(vbase_ctor_it->second, {vbase_alloca});
-                        }
-                        break;
-                    }
-                }
-            }
-
-            // Step 4: For virtual base initialization: store virtual base sub-object pointers
-            // Store the alloca in context for potential use by constructor_invocation_expression
-            _context->_vbase_standalone_allocas[st->shared_as<aggregate>()][vbase->get_short_name()] = vbase_alloca;
+            emit_vptr_store(*_builder, *kl, this_ptr, _context,
+                variant == ctor_variant_mode::base_object
+                    ? vptr_store_scope::base_object : vptr_store_scope::complete_object);
         }
     }
 
@@ -2087,77 +2330,114 @@ bool implementation_generator::emit_constructor_pre_block(function& function, ll
 }
 
 /**
- * Finish a synthesized memberwise copy: the whole object was already copied bytewise, so
- * every base or member that has its own copy constructor is re-initialised in place
- * (zeroed, then copy-constructed from the source) to replace the aliased bytes.
+ * The initial bytewise copy leaves aliased subobjects. Replace constructed subobjects
+ * in the existing copy order and unwind only completed lifetimes.
  */
 void implementation_generator::emit_memberwise_copy_fields(const std::shared_ptr<aggregate>& st,
-                                                           llvm::Value* dest, llvm::Value* source) {
+                                                           const constructor& copy,
+                                                           llvm::Value* dest, llvm::Value* source,
+                                                           bool source_const) {
     auto st_type = st->get_struct_type();
     auto st_llvm = _context->get_llvm_type(st_type);
 
-    std::function<void(const std::shared_ptr<type>&, llvm::Value*, llvm::Value*)> copy_value;
-    copy_value = [&](const std::shared_ptr<type>& t, llvm::Value* d, llvm::Value* s) {
-        auto nt = type::canonical(type::remove_const(t));
-        if (member_copy_kind_of(nt) != member_copy_kind::constructed) return;
-        if (auto arr = std::dynamic_pointer_cast<sized_array_type>(nt)) {
-            auto* arr_type = arr->get_llvm_struct_type();
-            auto* data_type = arr->get_llvm_data_array_type();
-            auto* dst_data = _builder->CreateStructGEP(arr_type, d, sized_array_type::FIELD_DATA, "mwc_dst_data");
-            auto* src_data = _builder->CreateStructGEP(arr_type, s, sized_array_type::FIELD_DATA, "mwc_src_data");
-            auto* fn = _builder->GetInsertBlock()->getParent();
-            auto* entry = _builder->GetInsertBlock();
-            auto* test = llvm::BasicBlock::Create(**_context, "mwc_test", fn);
-            auto* body = llvm::BasicBlock::Create(**_context, "mwc_elem", fn);
-            auto* done = llvm::BasicBlock::Create(**_context, "mwc_done", fn);
-            _builder->CreateBr(test);
-            _builder->SetInsertPoint(test);
-            auto* index = _builder->CreatePHI(_builder->getInt32Ty(), 2, "mwc_index");
-            index->addIncoming(_builder->getInt32(0), entry);
-            _builder->CreateCondBr(_builder->CreateICmpULT(index, _builder->getInt32((uint32_t)arr->get_size())),
-                                   body, done);
-            _builder->SetInsertPoint(body);
-            auto* dst_elem = _builder->CreateInBoundsGEP(data_type, dst_data, {_builder->getInt32(0), index});
-            auto* src_elem = _builder->CreateInBoundsGEP(data_type, src_data, {_builder->getInt32(0), index});
-            copy_value(arr->get_subtype(), dst_elem, src_elem);
-            auto* next = _builder->CreateAdd(index, _builder->getInt32(1), "mwc_next");
-            index->addIncoming(next, _builder->GetInsertBlock());
-            _builder->CreateBr(test);
-            _builder->SetInsertPoint(done);
-            return;
-        }
-        auto member_type = std::dynamic_pointer_cast<struct_type>(nt);
-        auto agg = member_type ? member_type->get_struct() : nullptr;
-        auto copy = agg ? agg->get_copy_constructor() : nullptr;
-        if (!copy) return;
-        auto it = _context->_functions.find(copy->shared_as<function>());
-        if (it == _context->_functions.end()) {
-            throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031), {},
-                "LLVM declaration not found for the copy constructor of member type '{}'",
-                {nt->to_string()});
-        }
-        _builder->CreateStore(llvm::Constant::getNullValue(_context->get_llvm_type(member_type)), d);
-        create_call_or_invoke(it->second->getFunctionType(), it->second, {d, s});
+    struct copy_step {
+        unsigned field;
+        std::shared_ptr<type> value_type;
+        bool source_const;
+        bool construct;
+        std::shared_ptr<constructor> callee;
+        bool base_object = false;
+        std::shared_ptr<aggregate> virtual_base;
     };
+    // The resolver chose each leaf copy constructor and its source constness once,
+    // before any body was visited; emission and exception analysis both read that plan.
+    const auto plan_it = _context->_generated_copy_plans.find(&copy);
+    const auto variant = current_variant();
+    std::vector<copy_step> steps;
+    for (const auto& planned : memberwise_copy_steps(*st)) {
+        auto field = st_type->get_member(planned.field);
+        if (!field) continue;
+        const bool is_virtual_base = planned.field.rfind("__vbase_", 0) == 0;
+        // The base-object copy runs inside a larger object that owns and copies the shared virtual bases.
+        if (is_virtual_base && variant == ctor_variant_mode::base_object) continue;
+        copy_step step{static_cast<unsigned>(field->index), planned.value_type,
+                       planned.construct && (source_const || planned.const_member), planned.construct, nullptr,
+                       planned.field.rfind("__base_", 0) == 0 || is_virtual_base};
+        if (is_virtual_base) {
+            if (auto vbase_type = std::dynamic_pointer_cast<struct_type>(planned.value_type)) {
+                step.virtual_base = vbase_type->get_struct();
+            }
+        }
+        if (planned.construct) {
+            const context::generated_copy_leaf_plan* leaf_plan = nullptr;
+            if (plan_it != _context->_generated_copy_plans.end()) {
+                if (auto found = plan_it->second.find(planned.key); found != plan_it->second.end())
+                    leaf_plan = &found->second;
+            }
+            if (!leaf_plan || !leaf_plan->callee) {
+                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031),
+                    copy.get_first_lexeme(),
+                    "No planned leaf copy constructor for sub-object '{}' of generated copy of '{}'",
+                    {planned.field, st->get_struct_type()->to_string()});
+            }
+            step.source_const = leaf_plan->source_const;
+            step.callee = leaf_plan->callee;
+        }
+        steps.push_back(std::move(step));
+    }
+    size_t last_copy = steps.size();
+    for (size_t i = 0; i < steps.size(); ++i) {
+        if (steps[i].construct) last_copy = i;
+    }
+    if (last_copy == steps.size()) return;
 
-    auto copy_field = [&](const std::string& field_name, const std::shared_ptr<type>& field_type) {
-        auto field = st_type->get_member(field_name);
-        if (!field) return;
-        auto* d = _builder->CreateStructGEP(st_llvm, dest, (unsigned)field->index, "mwc_dst_" + field_name);
-        auto* s = _builder->CreateStructGEP(st_llvm, source, (unsigned)field->index, "mwc_src_" + field_name);
-        copy_value(field_type, d, s);
-    };
-
-    for (const auto& bs : st->get_bases()) {
-        if (bs.base && bs.base->get_struct_type()) {
-            copy_field("__base_" + bs.sanitised_name() + "__", bs.base->get_struct_type());
+    // Every address must dominate the first copy's shared unwind edges.
+    std::vector<llvm::Value*> targets, sources;
+    for (const auto& step : steps) {
+        targets.push_back(_builder->CreateStructGEP(st_llvm, dest, step.field, "mwc_dst"));
+        if (step.virtual_base) {
+            // The source's live shared copy may live in a more derived object, never in its own dead field.
+            sources.push_back(emit_class_upcast(_builder.get(), _context.get(), st.get(), st_type.get(),
+                                                step.virtual_base.get(), source));
+        } else {
+            sources.push_back(_builder->CreateStructGEP(st_llvm, source, step.field, "mwc_src"));
         }
     }
-    for (const auto& entry : st->variables()) {
-        auto mv = std::dynamic_pointer_cast<member_variable_definition>(entry.second);
-        if (!mv || entry.first.rfind("__", 0) == 0) continue;
-        copy_field(entry.first, mv->get_type());
+
+    // Only steps before the last potentially throwing copy need cleanup tracking.
+    call_argument_cleanup_scope completed(*this, last_copy > 0);
+    for (size_t i = 0; i <= last_copy; ++i) {
+        const auto leaf_struct = std::dynamic_pointer_cast<struct_type>(steps[i].value_type);
+        // A subobject in base role is destroyed by its base-object destructor, never the complete one.
+        const bool base_role = steps[i].base_object && leaf_struct && leaf_struct->get_struct()
+                               && needs_base_object_variants(*leaf_struct->get_struct());
+        if (steps[i].construct) {
+            // A base-object copy keeps the prewired virtual-base links of its subobject.
+            if (!base_role && !std::dynamic_pointer_cast<sized_array_type>(steps[i].value_type)) {
+                _builder->CreateStore(
+                    llvm::Constant::getNullValue(_context->get_llvm_type(steps[i].value_type)), targets[i]);
+            }
+            emit_value_copy_or_move(targets[i], sources[i], steps[i].value_type, false, {},
+                                    "memberwise copy", false, false, steps[i].callee, steps[i].source_const,
+                                    false, steps[i].base_object);
+        }
+        if (i < last_copy) {
+            llvm::Function* base_destructor = nullptr;
+            if (base_role) {
+                if (auto dtor = leaf_struct->get_struct()->get_destructor()) {
+                    base_destructor = ensure_base_object_function(*_context, dtor->shared_as<model::function>());
+                    if (!base_destructor) {
+                        throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031),
+                            copy.get_first_lexeme(),
+                            "The base-object destructor of '{}' is not available; "
+                            "rebuild the library that provides it", {leaf_struct->get_struct()->get_fq_name()});
+                    }
+                }
+            }
+            completed.track_storage(steps[i].value_type, targets[i], base_destructor);
+        }
     }
+    completed.transfer();
 }
 
 /**
@@ -2199,7 +2479,7 @@ bool implementation_generator::emit_copy_assignment_operator(function& function,
             auto other_ref_type = _context->get_llvm_type(st->get_struct_type()->get_reference());
             auto other_ptr = _builder->CreateLoad(other_ref_type, other_alloca_it->second, "other_ref");
             auto st_llvm_type = _context->get_llvm_type(st->get_struct_type());
-            auto copy_ctor = st->get_copy_constructor();
+            auto copy_ctor = generated_assignment_copy_source(*st, function);
             if (copy_ctor && copy_ctor->is_memberwise_copy()) {
                 // Resource-owning members: destroy the old value, then copy-construct in place.
                 auto copy_it = _context->_functions.find(copy_ctor->shared_as<model::function>());
@@ -2221,7 +2501,7 @@ bool implementation_generator::emit_copy_assignment_operator(function& function,
                     }
                 }
                 _builder->CreateStore(llvm::Constant::getNullValue(st_llvm_type), this_ptr);
-                create_call_or_invoke(copy_it->second->getFunctionType(), copy_it->second, {this_ptr, other_ptr});
+                create_constructor_call(*copy_ctor, copy_it->second, {this_ptr, other_ptr});
                 _builder->CreateBr(done_bb);
                 _builder->SetInsertPoint(done_bb);
             } else if (!emit_scalar_union_wrapper_copy(this_ptr, other_ptr, st, true, true)) {
@@ -2243,19 +2523,16 @@ bool implementation_generator::emit_copy_assignment_operator(function& function,
 }
 
 /**
- * Emit post-block constructor IR: vptr stores and virtual base pointer initialization.
- *
- * Steps:
- *   1. Store vptr(s) into the most-derived object (after base ctors, so most-derived wins).
- *   2. For each virtual base sub-object in the derived class: store virtual base
- *      pointers across all sub-objects that reference the same virtual base.
+ * Emit post-block constructor IR: the vptr stores of the object after its body ran.
+ * The base-object variant leaves the live virtual bases to the complete-object constructor.
  */
 void implementation_generator::emit_constructor_post_block(function& function) {
-    // Step 1: Store vptr(s) into the most-derived object (after base ctors, so most-derived wins)
     // ── Class vptr initialization (after base ctors, so our vtable wins) ─────
     // This must be done AFTER the block (which calls base constructors that also
     // set their own vptrs). By setting the vptr last, we ensure the most-derived
-    // class's vtable pointer is what remains in the object.
+    // class's vtable pointer is what remains in the object. The base-object constructor
+    // only owns the object and its embedded bases: the live virtual bases are finalised
+    // by the complete-object constructor once it returns.
     auto ctor = function.shared_as<constructor>();
     if (!ctor) return;
 
@@ -2267,27 +2544,50 @@ void implementation_generator::emit_constructor_post_block(function& function) {
                 auto this_ptr = _builder->CreateLoad(
                     kl->get_struct_type()->get_reference()->get_llvm_type(),
                     this_param_it->second, "this_for_vptr");
-                emit_vptr_store(*_builder, *kl, this_ptr, _context);
+                emit_vptr_store(*_builder, *kl, this_ptr, _context,
+                    current_variant() == ctor_variant_mode::base_object
+                        ? vptr_store_scope::base_object : vptr_store_scope::complete_object);
             }
         }
     }
+}
 
-    // Step 2: For each virtual base sub-object in the derived class
-    // ── Virtual base pointer initialization ───────────────────────────────
-    // For each transitively-declared virtual base, find the __vbase_X__ sub-object
-    // in the most-derived class (this class) and write its address into all
-    // __vbptr_X__ fields found in all non-virtual base sub-objects.
-    if (!st) return;
+void implementation_generator::forget_function_bindings(function& function) {
+    _context->_function_this_variables.erase(function.shared_as<model::function>());
+    if (auto this_param = function.get_this_parameter()) _context->_parameter_variables.erase(this_param);
+    for (const auto& param : function.parameters()) _context->_parameter_variables.erase(param);
+}
 
+void implementation_generator::collect_live_vbptr_slots(aggregate& agg, llvm::Value* ptr,
+                                                        std::vector<llvm::Value*>& slots) {
+    auto agg_llvm = _context->get_llvm_type(agg.get_struct_type());
+    if (!agg_llvm) return;
+    for (const auto& entry : agg.variables()) {
+        if (entry.first.rfind("__vbptr_", 0) != 0) continue;
+        if (auto field = agg.get_struct_type()->get_member(entry.first)) {
+            slots.push_back(_builder->CreateStructGEP(agg_llvm, ptr, (unsigned)field->index, "vbptr_slot"));
+        }
+    }
+    for (const auto& bs : agg.get_bases()) {
+        if (!bs.base || bs.is_virtual) continue;
+        if (auto field = agg.get_struct_type()->get_member("__base_" + bs.sanitised_name() + "__")) {
+            collect_live_vbptr_slots(*bs.base, _builder->CreateStructGEP(
+                agg_llvm, ptr, (unsigned)field->index, "vbptr_base"), slots);
+        }
+    }
+}
+
+/**
+ * Link every virtual-base reference of the object to the live shared copy it owns.
+ * For each virtual base of the closure, the address of the owned __vbase_X__ subobject is
+ * written into all __vbptr_X__ fields of the embedded bases, of the class itself and of the
+ * live virtual bases.
+ */
+void implementation_generator::emit_live_vbptr_wiring(aggregate& st_ref, llvm::Value* this_ptr) {
+    aggregate* st = &st_ref;
     auto vbases = st->get_all_virtual_base_structs();
     if (vbases.empty()) return;
 
-    auto this_param_it2 = _context->_function_this_variables.find(function.shared_as<model::function>());
-    if (this_param_it2 == _context->_function_this_variables.end()) return;
-
-    auto this_ptr = _builder->CreateLoad(
-        st->get_struct_type()->get_reference()->get_llvm_type(),
-        this_param_it2->second, "this_for_vbptr");
     auto st_llvm_type = _context->get_llvm_type(st->get_struct_type());
 
     for (auto& vbase : vbases) {
@@ -2333,17 +2633,6 @@ void implementation_generator::emit_constructor_post_block(function& function) {
                         (unsigned)sub_field->index,
                         "sub_" + bs.sanitised_name() + "_ptr");
                     set_vbptrs(*bs.base, sub_ptr);
-                } else {
-                    // Virtual base: stored as __vbase_X__ in the containing object
-                    std::string vbase_sub_name = "__vbase_" + bs.sanitised_name() + "__";
-                    auto vbase_sub_field = base_st.get_struct_type()->get_member(vbase_sub_name);
-                    if (vbase_sub_field) {
-                        llvm::Value* vbase_sub_ptr = _builder->CreateStructGEP(
-                            base_llvm_type, base_sub_ptr,
-                            (unsigned)vbase_sub_field->index,
-                            "vbase_" + bs.sanitised_name() + "_sub_ptr");
-                        set_vbptrs(*bs.base, vbase_sub_ptr);
-                    }
                 }
             }
         };
@@ -2399,6 +2688,93 @@ void implementation_generator::emit_constructor_post_block(function& function) {
     }
 }
 
+/**
+ * Body of the complete-object constructor (C1) of a class owning shared virtual bases:
+ * wire the virtual-base links, construct the virtual bases dependency-first, run the
+ * base-object constructor (C2) with the incoming arguments, then finalize the vptrs.
+ */
+void implementation_generator::emit_complete_object_constructor_body(function& function, llvm::Function* func) {
+    auto ctor = function.shared_as<constructor>();
+    auto owner = ctor->get_owner();
+    auto this_it = _context->_function_this_variables.find(function.shared_as<model::function>());
+    auto this_ptr = _builder->CreateLoad(owner->get_struct_type()->get_reference()->get_llvm_type(),
+                                         this_it->second, "this_complete");
+
+    emit_live_vbptr_wiring(*owner, this_ptr);
+
+    // Dependency-first order: the virtual bases of a base are built before that base.
+    std::vector<std::string> order;
+    std::unordered_set<const aggregate*> seen;
+    std::function<void(aggregate&)> collect = [&](aggregate& agg) {
+        for (const auto& bs : agg.get_bases()) {
+            if (!bs.base) continue;
+            collect(*bs.base);
+            if (bs.is_virtual && seen.insert(bs.base.get()).second) {
+                order.push_back("__vbase_" + bs.base->get_short_name() + "__");
+            }
+        }
+    };
+    collect(*owner);
+
+    std::unordered_map<std::string, std::shared_ptr<statement>> vbase_statements;
+    for (const auto& stmt : function.get_block()->get_statements()) {
+        auto expr_stmt = std::dynamic_pointer_cast<expression_statement>(stmt);
+        if (!expr_stmt) continue;
+        auto invocation = std::dynamic_pointer_cast<constructor_invocation_expression>(expr_stmt->get_expression());
+        if (!invocation || !invocation->constructed_symbol()) continue;
+        auto var = invocation->constructed_symbol()->get_variable_def();
+        if (var && var->get_short_name().rfind("__vbase_", 0) == 0) {
+            vbase_statements.emplace(var->get_short_name(), stmt);
+        }
+    }
+    for (const auto& name : order) {
+        if (auto it = vbase_statements.find(name); it != vbase_statements.end()) {
+            it->second->accept(*this);
+        }
+    }
+
+    auto* base_object_ctor = ensure_base_object_function(*_context, function.shared_as<model::function>());
+    if (!base_object_ctor) {
+        throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031),
+            function.get_first_lexeme(),
+            "Cannot declare the base-object constructor of '{}'", {owner->get_fq_name()});
+    }
+    // The base-object constructor takes over the parameter lifetimes. Owner arguments are read
+    // from the wrapper's slots, so an owner consumed by a virtual-base initializer is not
+    // handed over again, and the wrapper's own cleanup is disarmed before the call.
+    std::vector<llvm::Value*> arguments;
+    std::vector<std::pair<llvm::AllocaInst*, llvm::Type*>> owner_slots;
+    auto argument_it = func->arg_begin();
+    if (argument_it != func->arg_end()) arguments.push_back(&*argument_it++);
+    for (const auto& param : function.parameters()) {
+        if (argument_it == func->arg_end()) break;
+        llvm::Argument* argument = &*argument_it++;
+        llvm::Value* value = argument;
+        if (auto slot = _context->_parameter_variables.find(param); slot != _context->_parameter_variables.end()) {
+            value = _builder->CreateLoad(argument->getType(), slot->second, param->get_short_name() + ".handoff");
+            if (callee_cleans_owner_parameter(param->get_type())) {
+                owner_slots.emplace_back(slot->second, argument->getType());
+            }
+        }
+        arguments.push_back(value);
+    }
+    for (auto& [slot, slot_type] : owner_slots) {
+        _builder->CreateStore(llvm::Constant::getNullValue(slot_type), slot);
+    }
+    for (auto& [param, flag] : _struct_param_dtor_flags) {
+        _builder->CreateStore(_builder->getFalse(), flag);
+    }
+    auto* call = create_call_or_invoke(base_object_ctor->getFunctionType(), base_object_ctor, arguments);
+    if (auto* call_base = llvm::dyn_cast<llvm::CallBase>(call)) {
+        call_base->setCallingConv(base_object_ctor->getCallingConv());
+        call_base->setAttributes(base_object_ctor->getAttributes());
+    }
+
+    if (auto kl = std::dynamic_pointer_cast<klass>(owner); kl && kl->has_vtable()) {
+        emit_vptr_store(*_builder, *kl, this_ptr, _context, vptr_store_scope::virtual_bases);
+    }
+}
+
 // A failed constructor owns its completed subobjects, not a complete instance.
 void implementation_generator::emit_constructor_unwind_cleanup(function& function) {
     auto ctor = function.shared_as<constructor>();
@@ -2437,6 +2813,17 @@ void implementation_generator::emit_constructor_unwind_cleanup(function& functio
             if (auto agg = st->get_struct()) {
                 if (auto dtor = agg->get_destructor()) {
                     auto* llvm_dtor = _context->lookup_llvm_function(dtor);
+                    const auto& field_name = (*it)->get_short_name();
+                    if (llvm_dtor && needs_base_object_variants(*agg)
+                        && (field_name.rfind("__base_", 0) == 0 || field_name.rfind("__vbase_", 0) == 0)) {
+                        llvm_dtor = ensure_base_object_function(*_context, dtor->shared_as<model::function>());
+                        if (!llvm_dtor) {
+                            throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031),
+                                function.get_first_lexeme(),
+                                "The base-object destructor of '{}' is not available; "
+                                "rebuild the library that provides it", {agg->get_fq_name()});
+                        }
+                    }
                     if (llvm_dtor) {
                         create_call_or_invoke(llvm_dtor->getFunctionType(), llvm_dtor, {storage});
                     }
@@ -2454,10 +2841,10 @@ void implementation_generator::emit_constructor_unwind_cleanup(function& functio
  * Emit destructor cleanup IR: member and base destructor calls.
  *
  * Steps:
- *   1. Call destructors for struct-typed member variables (reverse declaration order).
- *   2. Call destructors for owner-typed member variables (free heap memory).
- *   3. Call base class destructors (reverse base-declaration order).
- *   4. For the most-derived class: call virtual base sub-object destructors.
+ *   1. Clean up owned and value members in reverse declaration order.
+ *   2. Call base class destructors (reverse base-declaration order).
+ *   3. For the most-derived class: call virtual base sub-object destructors.
+ *   4. If a child throws, finish the remaining children before resuming.
  */
 void implementation_generator::emit_destructor_cleanup(function& function) {
     // ── For destructors: call member and base destructors ──────────────────
@@ -2478,11 +2865,35 @@ void implementation_generator::emit_destructor_cleanup(function& function) {
         st->get_struct_type()->get_reference()->get_llvm_type(),
         this_param, "this_ptr");
 
-    // Step 1: Call destructors for struct-typed member variables (reverse declaration order)
-    // ── Member struct destructor calls (reverse declaration order) ──
-    // Collect member variables that have a destructor (own members, not base subobjs)
+    struct cleanup_step {
+        llvm::Value* storage;
+        std::shared_ptr<type> value_type;
+        llvm::Function* static_destructor = nullptr;
+    };
+    std::vector<cleanup_step> steps;
+    // The complete-object destructor runs the base-object destructor, then releases the
+    // shared virtual bases it owns; the base-object destructor never touches them.
+    const auto variant = current_variant();
+    const bool complete_object = variant == ctor_variant_mode::complete;
+    const bool owns_virtual_bases = complete_object;
+    auto subobject_destructor = [&](const std::shared_ptr<aggregate>& agg) -> llvm::Function* {
+        auto sub_dtor = agg->get_destructor();
+        if (!sub_dtor) return nullptr;
+        auto dtor_it = _context->_functions.find(sub_dtor->shared_as<k::model::function>());
+        if (dtor_it == _context->_functions.end()) return nullptr;
+        if (!needs_base_object_variants(*agg)) return dtor_it->second;
+        auto* base_object = ensure_base_object_function(*_context, sub_dtor->shared_as<k::model::function>());
+        if (!base_object) {
+            throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031),
+                function.get_first_lexeme(),
+                "The base-object destructor of '{}' is not available; "
+                "rebuild the library that provides it", {agg->get_fq_name()});
+        }
+        return base_object;
+    };
     std::vector<std::pair<std::shared_ptr<member_variable_definition>, unsigned>> dtor_members;
     for (auto& var_entry : st->variables()) {
+        if (complete_object) break;
         if (auto var = std::dynamic_pointer_cast<member_variable_definition>(var_entry.second)) {
             if (var->get_short_name() == "__parent__") continue;
             if (var->get_short_name().rfind("__base_", 0) == 0) continue;
@@ -2490,71 +2901,39 @@ void implementation_generator::emit_destructor_cleanup(function& function) {
             if (var->get_short_name().rfind("__vbase_", 0) == 0) continue;
             if (var->get_short_name().rfind("__vptr", 0) == 0) continue;
             auto member_type = type::canonical(type::remove_const(var->get_type()));
-            if (type::is_sized_array(member_type)) {
+            if (value_type_needs_cleanup(member_type)) {
                 auto field = st->get_struct_type()->get_member(var->get_short_name());
                 if (field) dtor_members.push_back({var, (unsigned)field->index});
-            } else if (auto m_st_type = std::dynamic_pointer_cast<struct_type>(member_type)) {
-                auto member_aggregate = m_st_type->get_struct();
-                auto member_union = member_aggregate ? nullptr
-                    : find_union_by_struct_type(_unit.get_root_namespace(), m_st_type);
-                if ((member_aggregate && member_aggregate->get_destructor())
-                    || (member_union && member_union->has_nontrivial_destructor_alternative())) {
-                    auto field_opt = st->get_struct_type()->get_member(var->get_short_name());
-                    if (field_opt) {
-                        dtor_members.push_back({var, (unsigned)field_opt->index});
-                    }
-                }
             }
         }
     }
     std::sort(dtor_members.begin(), dtor_members.end(), [](const auto& a, const auto& b) {
         return a.second < b.second;
     });
-    // Call member destructors in reverse declaration order
     for (auto it = dtor_members.rbegin(); it != dtor_members.rend(); ++it) {
         auto& [var, field_idx] = *it;
-        auto m_st_type = std::dynamic_pointer_cast<struct_type>(
-            type::canonical(type::remove_const(var->get_type())));
+        auto member_type = type::canonical(type::remove_const(var->get_type()));
         auto member_ptr = _builder->CreateStructGEP(
             _context->get_llvm_type(st->get_struct_type()),
             this_ptr, field_idx,
             "member_" + var->get_short_name() + "_ptr");
-        if (auto array = std::dynamic_pointer_cast<sized_array_type>(
-                type::canonical(type::remove_const(var->get_type())))) {
-            emit_sized_array_elements_cleanup(_builder.get(), get_module(), _context->_functions,
-                member_ptr, array, make_virtual_call_emitter());
-            continue;
-        }
-        if (!m_st_type->get_struct()) {
-            if (auto un = find_union_by_struct_type(_unit.get_root_namespace(), m_st_type)) {
-                emit_union_cleanup(member_ptr, *un);
+        llvm::Function* member_destructor = nullptr;
+        if (auto member_struct = std::dynamic_pointer_cast<struct_type>(member_type)) {
+            if (auto member_aggregate = member_struct->get_struct()) {
+                member_destructor = _context->lookup_llvm_function(member_aggregate->get_destructor());
             }
-            continue;
         }
-        auto m_dtor = m_st_type->get_struct()->get_destructor();
-        auto m_dtor_it = _context->_functions.find(m_dtor->shared_as<k::model::function>());
-        if (m_dtor_it == _context->_functions.end()) continue;
-        create_call_or_invoke(m_dtor_it->second->getFunctionType(), m_dtor_it->second, {member_ptr});
+        steps.push_back({member_ptr, member_type, member_destructor});
     }
 
-    // Step 2: Call destructors for owner-typed member variables (free heap memory)
-    std::vector<std::pair<std::shared_ptr<member_variable_definition>, unsigned>> owner_members;
-    for (auto& var_entry : st->variables()) {
-        auto var = std::dynamic_pointer_cast<member_variable_definition>(var_entry.second);
-        if (!var || !type::is_owner(type::remove_const(var->get_type()))) continue;
-        auto field = st->get_struct_type()->get_member(var->get_short_name());
-        if (field) owner_members.push_back({var, (unsigned)field->index});
-    }
-    std::sort(owner_members.begin(), owner_members.end(), [](const auto& a, const auto& b) {
-        return a.second < b.second;
-    });
-    for (auto it = owner_members.rbegin(); it != owner_members.rend(); ++it) {
-        auto& [var, field_idx] = *it;
-        auto member_ptr = _builder->CreateStructGEP(
-            _context->get_llvm_type(st->get_struct_type()), this_ptr, field_idx,
-            "owner_member_" + var->get_short_name() + "_ptr");
-        emit_owner_cleanup_if_nonnull(_builder.get(), get_module(), _context->_functions,
-            member_ptr, type::remove_const(var->get_type())->get_subtype(), "owner_member_cleanup");
+    if (complete_object) {
+        auto* base_object = ensure_base_object_function(*_context, function.shared_as<model::function>());
+        if (!base_object) {
+            throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031),
+                function.get_first_lexeme(),
+                "Cannot declare the base-object destructor of '{}'", {st->get_fq_name()});
+        }
+        steps.push_back({this_ptr, st->get_struct_type(), base_object});
     }
 
     // ── Base destructors in reverse base-declaration order ──
@@ -2562,14 +2941,12 @@ void implementation_generator::emit_destructor_cleanup(function& function) {
         const auto& bases = st->get_bases();
         // Iterate in reverse base-declaration order
         // Skip virtual bases (handled separately via vbases below)
-        for (auto bit = bases.rbegin(); bit != bases.rend(); ++bit) {
+        for (auto bit = bases.rbegin(); !complete_object && bit != bases.rend(); ++bit) {
             auto& bs = *bit;
             if (!bs.base) continue;
             if (bs.is_virtual) continue; // virtual bases handled below
-            auto base_dtor = bs.base->get_destructor();
-            if (!base_dtor) continue;
-            auto dtor_it = _context->_functions.find(base_dtor->shared_as<k::model::function>());
-            if (dtor_it == _context->_functions.end()) continue;
+            auto* base_destructor = subobject_destructor(bs.base);
+            if (!base_destructor) continue;
 
             // GEP to base subobject field
             std::string subobj_name = "__base_" + bs.sanitised_name() + "__";
@@ -2582,25 +2959,31 @@ void implementation_generator::emit_destructor_cleanup(function& function) {
                 (unsigned)base_field->index,
                 "base_" + bs.sanitised_name() + "_ptr"
             );
-            create_call_or_invoke(dtor_it->second->getFunctionType(), dtor_it->second, {base_ptr});
+            steps.push_back({base_ptr, bs.base->get_struct_type(), base_destructor});
         }
 
-        // Step 3: Call base class destructors (reverse base-declaration order)
-        // ── Virtual base sub-object destructors (most-derived class only) ──
-        // Only the class that owns __vbase_X__ should call X's destructor.
-        // Collect virtual bases transitively
-        auto vbases = st->get_all_virtual_base_structs();
+        // ── Shared virtual base destructors (complete-object destructor only) ──
+        // The reverse of the construction order: dependents are released before their bases.
+        std::vector<std::shared_ptr<aggregate>> vbases;
+        if (owns_virtual_bases) {
+            std::unordered_set<const aggregate*> seen;
+            std::function<void(aggregate&)> collect = [&](aggregate& agg) {
+                for (const auto& bs : agg.get_bases()) {
+                    if (!bs.base) continue;
+                    collect(*bs.base);
+                    if (bs.is_virtual && seen.insert(bs.base.get()).second) vbases.push_back(bs.base);
+                }
+            };
+            collect(*st);
+        }
         for (auto it = vbases.rbegin(); it != vbases.rend(); ++it) {
             auto& vbase = *it;
             std::string vbase_field_name = "__vbase_" + vbase->get_short_name() + "__";
             auto vbase_field = st->get_struct_type()->get_member(vbase_field_name);
-            if (!vbase_field) continue; // not in this class's layout (not the collector)
+            if (!vbase_field) continue;
 
-            // Step 4: For the most-derived class: call virtual base sub-object destructors
-            auto vbase_dtor = vbase->get_destructor();
-            if (!vbase_dtor) continue;
-            auto dtor_it = _context->_functions.find(vbase_dtor->shared_as<k::model::function>());
-            if (dtor_it == _context->_functions.end()) continue;
+            auto* vbase_destructor = subobject_destructor(vbase);
+            if (!vbase_destructor) continue;
 
             auto vbase_ptr = _builder->CreateStructGEP(
                 _context->get_llvm_type(st->get_struct_type()),
@@ -2608,12 +2991,72 @@ void implementation_generator::emit_destructor_cleanup(function& function) {
                 (unsigned)vbase_field->index,
                 "vbase_" + vbase->get_short_name() + "_ptr"
             );
-            create_call_or_invoke(dtor_it->second->getFunctionType(), dtor_it->second, {vbase_ptr});
+            steps.push_back({vbase_ptr, vbase->get_struct_type(), vbase_destructor});
         }
-        // NOTE: Classes with only __vbptr_X__ (not __vbase_X__) do NOT call virtual
-        // base destructors — that is the responsibility of the most-derived class (the
-        // one owning __vbase_X__). This matches C++ sub-object destructor semantics.
     }
+
+    if (steps.empty()) return;
+    auto& ctx = _context->llvm_context();
+    auto* func = _builder->GetInsertBlock()->getParent();
+    auto* ptr_type = llvm::PointerType::get(ctx, 0);
+    if (!func->hasPersonalityFn()) {
+        auto personality = get_module().getOrInsertFunction("__gxx_personality_v0",
+            llvm::FunctionType::get(_builder->getInt32Ty(), true));
+        func->setPersonalityFn(llvm::cast<llvm::Constant>(personality.getCallee()));
+    }
+    llvm::IRBuilder<> entry_builder(&func->getEntryBlock(), func->getEntryBlock().begin());
+    auto* progress = entry_builder.CreateAlloca(_builder->getInt32Ty(), nullptr, "member_cleanup_progress");
+    auto* unwind = llvm::BasicBlock::Create(ctx, "member_cleanup_unwind", func);
+    virtual_call_emitter invoke = [&](llvm::FunctionType* signature, llvm::Value* callee,
+                                     const std::vector<llvm::Value*>& args,
+                                     const std::string& name) -> llvm::Value* {
+        auto* next = llvm::BasicBlock::Create(ctx, "member_cleanup_continue", func);
+        auto* call = _builder->CreateInvoke(signature, callee, next, unwind, args, name);
+        _builder->SetInsertPoint(next);
+        return call;
+    };
+    auto emit_step = [&](size_t index, const virtual_call_emitter& emit_call) {
+        const auto& step = steps[index];
+        // Arrays/unions retain their own unfinished prefix. A nested aggregate
+        // destructor completes its children itself, so its call is never retried.
+        const bool pending = !step.static_destructor && value_cleanup_has_pending_children(step.value_type);
+        _builder->CreateStore(_builder->getInt32(pending ? index : index + 1), progress);
+        if (step.static_destructor) {
+            if (emit_call) {
+                emit_call(step.static_destructor->getFunctionType(), step.static_destructor, {step.storage}, "");
+            } else {
+                _builder->CreateCall(step.static_destructor, {step.storage});
+            }
+        } else {
+            emit_value_cleanup(_builder.get(), get_module(), _context->_functions,
+                step.storage, step.value_type, emit_call);
+        }
+        if (pending) _builder->CreateStore(_builder->getInt32(index + 1), progress);
+    };
+    for (size_t index = 0; index < steps.size(); ++index) emit_step(index, invoke);
+    auto* normal = _builder->GetInsertBlock();
+
+    _builder->SetInsertPoint(unwind);
+    auto* exception = _builder->CreateLandingPad(
+        llvm::StructType::get(ctx, {ptr_type, _builder->getInt32Ty()}), 0);
+    exception->setCleanup(true);
+    auto* resume = llvm::BasicBlock::Create(ctx, "member_cleanup_resume", func);
+    auto* dispatch = _builder->CreateSwitch(
+        _builder->CreateLoad(_builder->getInt32Ty(), progress), resume, steps.size());
+    std::vector<llvm::BasicBlock*> remaining;
+    for (size_t index = 0; index < steps.size(); ++index) {
+        auto* next = llvm::BasicBlock::Create(ctx, "member_cleanup_remaining", func);
+        remaining.push_back(next);
+        dispatch->addCase(_builder->getInt32(index), next);
+    }
+    for (size_t index = 0; index < steps.size(); ++index) {
+        _builder->SetInsertPoint(remaining[index]);
+        emit_step(index, {});
+        _builder->CreateBr(index + 1 < steps.size() ? remaining[index + 1] : resume);
+    }
+    _builder->SetInsertPoint(resume);
+    _builder->CreateResume(exception);
+    _builder->SetInsertPoint(normal);
 }
 
 /**

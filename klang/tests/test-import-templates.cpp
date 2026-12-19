@@ -38,18 +38,22 @@
 #include "../src/model/type.hpp"
 #include "../src/parse/ast.hpp"
 #include "../src/errors.hpp"
+#include "../src/gen/gen_intrinsics.hpp"
 #include "../../libk/libk/src/runtime/callable_abi.h"
 
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Verifier.h>
 #include <llvm/Support/DynamicLibrary.h>
 #include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
+#include <atomic>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 
 namespace fs = std::filesystem;
 
@@ -401,6 +405,357 @@ TEST_CASE("Imported function template keeps case bindings and ambiguous labels",
     auto test = jit->lookup_symbol<int(*)()>("test");
     REQUIRE(test);
     CHECK(test() == 103 * 10000 + 3 * 100 + 21);
+}
+
+TEST_CASE("import member template recipes preserve canonical intrinsics and qualifiers",
+          "[import][template][intrinsic][source-emitter][recipe-contract][regression]") {
+    auto producer = compile_model_with_stdlib(R"K(
+        module intrinsic_recipe_provider;
+        using CompilerIntrinsic = k::annotations::Intrinsic;
+        using namespace CompilerAnnotations = k::annotations;
+
+        @k::annotations::Retention(Policy::SOURCE)
+        private annotation PrivateMarker { value : int; }
+        @k::annotations::Retention(Policy::SOURCE)
+        private annotation Intrinsic { name : const char[]; }
+
+        public struct Slots {
+            public _data : int* = null;
+            public _capacity : int = 0;
+
+            @PrivateMarker(T::missing)
+            template<typename T>
+            public static identity(value : T) : T { return value; }
+
+            @PrivateMarker(T::missing)
+            @CompilerIntrinsic("MultiSlot::get")
+            template<typename T>
+            public const getAliased(index : int) : const int&;
+
+            @::k::annotations::Intrinsic{ .name = "MultiSlot::get" }
+            template<typename T>
+            public const getQualified(index : int) : const int&;
+
+            @CompilerAnnotations::Intrinsic("MultiSlot::get")
+            template<typename T>
+            public const getNamespaced(index : int) : const int&;
+
+            @Intrinsic("MultiSlot::get")
+            template<typename T>
+            public const ignored(index : int) : const int& { return _data[index]; }
+        }
+    )K");
+    REQUIRE(producer);
+    REQUIRE_FALSE(llvm::verifyModule(producer->get_context_for_test()->module(), &llvm::errs()));
+    auto host = producer->get_unit()->get_root_namespace()->get_aggregate("Slots");
+    REQUIRE(host);
+    auto marker = producer->get_unit()->get_root_namespace()->get_aggregate("PrivateMarker");
+    REQUIRE(marker);
+    CHECK(marker->get_visibility() == k::model::PRIVATE);
+    CHECK(marker->is_source_retention());
+    k::model::k_source_emitter emitter;
+    for (const auto* name : {"getAliased", "getQualified", "getNamespaced"}) {
+        INFO(name);
+        auto method = host->get_function(name);
+        REQUIRE(method);
+        REQUIRE(method->get_tpl_info());
+        CHECK_FALSE(method->is_generic());
+        CHECK(method->get_tpl_info()->source_text.empty());
+        CHECK_FALSE(method->get_existing_block());
+        REQUIRE(method->is_const_member());
+        const auto emitted = emitter.emit_template_function(*method);
+        INFO(emitted);
+        CHECK(emitted.find("@::k::annotations::Intrinsic") != std::string::npos);
+        CHECK(emitted.find("\"MultiSlot::get\"") != std::string::npos);
+        CHECK(emitted.find("const " + std::string(name)) != std::string::npos);
+        CHECK(emitted.find("PrivateMarker") == std::string::npos);
+        CHECK(emitted.find("T::missing") == std::string::npos);
+        CHECK(emitted.find("CompilerIntrinsic") == std::string::npos);
+        CHECK(emitted.find("CompilerAnnotations") == std::string::npos);
+        CHECK(emitted.ends_with(";\n"));
+        CHECK_FALSE(method->get_existing_block());
+        if (std::string_view(name) == "getQualified")
+            CHECK(emitted.find("{ .name = \"MultiSlot::get\" }") != std::string::npos);
+        else
+            CHECK(emitted.find("(\"MultiSlot::get\")") != std::string::npos);
+    }
+    auto identity = host->get_function("identity");
+    REQUIRE(identity);
+    auto identity_source = emitter.emit_template_function(*identity);
+    CHECK(identity_source.find("static identity") != std::string::npos);
+    CHECK(identity_source.find("PrivateMarker") == std::string::npos);
+    auto ignored = host->get_function("ignored");
+    REQUIRE(ignored);
+    REQUIRE(ignored->get_existing_block());
+    const auto ignored_source = emitter.emit_template_function(*ignored);
+    CHECK(ignored_source.find("@") == std::string::npos);
+    CHECK(ignored_source.find("return ") != std::string::npos);
+
+    k::model::kdi_builder builder(*producer->get_context_for_test());
+    producer->get_unit()->accept(builder);
+    auto file = builder.take();
+    const auto& definitions = file.unit.root_ns.template_defs;
+    REQUIRE(definitions.size() == 5);
+    for (const auto& definition : definitions) {
+        CAPTURE(definition.name);
+        CHECK(definition.host_fq_name == "intrinsic_recipe_provider::Slots");
+        CHECK(definition.source.find("PrivateMarker") == std::string::npos);
+        CHECK(definition.source.find("T::missing") == std::string::npos);
+        if (definition.name == "identity")
+            CHECK(definition.source.find("static identity") != std::string::npos);
+        else if (definition.name == "ignored") {
+            CHECK(definition.source.find("@") == std::string::npos);
+            CHECK(definition.source.find("return ") != std::string::npos);
+        } else {
+            CHECK(definition.source.find("@::k::annotations::Intrinsic") != std::string::npos);
+            auto method = host->get_function(definition.name);
+            REQUIRE(method);
+            CHECK(definition.source == emitter.emit_template_function(*method));
+        }
+    }
+    CHECK(std::none_of(file.unit.root_ns.aggregates.begin(), file.unit.root_ns.aggregates.end(),
+        [](const auto& aggregate) {
+            return aggregate.name == "PrivateMarker" || aggregate.name == "Intrinsic";
+        }));
+    const auto check_classic_recipes = [](const kdi::kdi_file& exported) {
+        const auto& recipes = exported.unit.root_ns.template_defs;
+        REQUIRE(recipes.size() == 5);
+        const auto validation = kdi::kdi_validate(exported);
+        for (size_t i = 0; i < recipes.size(); ++i) {
+            const auto& recipe = recipes[i];
+            CAPTURE(recipe.name);
+            CHECK_FALSE(recipe.is_generic);
+            CHECK_FALSE(recipe.source.empty());
+            CHECK(recipe.entity_kind == "function");
+            CHECK(recipe.visibility == "public");
+            CHECK(recipe.host_fq_name == "intrinsic_recipe_provider::Slots");
+            REQUIRE(recipe.function_signature);
+            CHECK(recipe.function_signature->name == recipe.name);
+            CHECK(recipe.function_signature->is_static == (recipe.name == "identity"));
+            CHECK_FALSE(recipe.aggregate_signature);
+
+            // Validate these recipes without accepting unrelated aggregate/ABI debt.
+            const auto prefix = "unit.root_ns.template_defs[" + std::to_string(i) + "].";
+            std::string errors;
+            for (const auto& error : validation.errors) {
+                if (error.path.starts_with(prefix))
+                    errors += error.path + ": " + error.message + "\n";
+            }
+            INFO(errors);
+            CHECK(errors.empty());
+        }
+    };
+    check_classic_recipes(file);
+
+    struct Artifact {
+        fs::path directory;
+        ~Artifact() {
+            if (directory.empty()) return;
+            std::error_code error;
+            fs::remove_all(directory, error);
+        }
+    } artifact;
+    static std::atomic<unsigned> sequence{0};
+    while (artifact.directory.empty()) {
+        auto candidate = fs::current_path() /
+            (".klang-intrinsic-recipe-" + std::to_string(++sequence));
+        if (fs::exists(candidate)) continue;
+        if (fs::create_directory(candidate)) artifact.directory = std::move(candidate);
+    }
+    const auto path = artifact.directory / "intrinsic-recipe-provider.kdi";
+    REQUIRE(kdi::kdi_write_cbor_file(file, path.string()));
+    const auto decoded = kdi::kdi_read_cbor_file(path.string());
+    check_classic_recipes(decoded);
+    for (size_t i = 0; i < definitions.size(); ++i) {
+        const auto& recipe = decoded.unit.root_ns.template_defs[i];
+        CAPTURE(recipe.name);
+        CHECK(recipe.name == definitions[i].name);
+        CHECK(recipe.fq_name == definitions[i].fq_name);
+        CHECK(recipe.source == definitions[i].source);
+    }
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_explicit_path("intrinsic_recipe_provider", path);
+    resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+    auto consumer = k::compiler::create();
+    consumer->set_file_resolver(resolver);
+    consumer->parse_source("intrinsic-recipe-consumer.k", R"K(
+        module intrinsic_recipe_consumer;
+        import intrinsic_recipe_provider;
+        identity() : int { return intrinsic_recipe_provider::Slots::identity<int>(42); }
+        aliased(slots : const intrinsic_recipe_provider::Slots&) : const int& {
+            return slots.getAliased<int>(0);
+        }
+        qualified(slots : const intrinsic_recipe_provider::Slots&) : const int& {
+            return slots.getQualified<int>(0);
+        }
+        namespaced(slots : const intrinsic_recipe_provider::Slots&) : const int& {
+            return slots.getNamespaced<int>(0);
+        }
+    )K", false, false);
+    REQUIRE_FALSE(consumer->has_compilation_error());
+    auto& module = consumer->get_context_for_test()->module();
+    REQUIRE_FALSE(llvm::verifyModule(module, &llvm::errs()));
+    auto imported_namespace = consumer->get_unit()->get_root_namespace()
+        ->get_child_namespace("intrinsic_recipe_provider");
+    REQUIRE(imported_namespace);
+    auto imported_host = imported_namespace->get_aggregate("Slots");
+    REQUIRE(imported_host);
+    for (const auto* name : {"getAliased", "getQualified", "getNamespaced"}) {
+        INFO(name);
+        auto method = imported_host->get_function(name);
+        REQUIRE(method);
+        REQUIRE(method->is_template());
+        REQUIRE(method->get_tpl_info());
+        CHECK_FALSE(method->is_generic());
+        CHECK_FALSE(method->get_tpl_info()->is_imported_signature_only);
+        CHECK(method->is_const_member());
+        CHECK(k::model::gen::get_intrinsic_name(*method) == "MultiSlot::get");
+    }
+    unsigned instantiated = 0;
+    for (const auto& method : imported_host->functions()) {
+        if (!method->is_instantiation()) continue;
+        ++instantiated;
+        REQUIRE(method->get_tpl_args().size() == 1);
+        CHECK(k::model::type::are_equal(method->get_tpl_args().front().type_arg,
+            consumer->get_context_for_test()->from_string("int")));
+        auto* native = module.getFunction(method->get_mangled_name());
+        REQUIRE(native);
+        CHECK_FALSE(native->isDeclaration());
+        if (method->get_tpl_base_name() == "identity") {
+            CHECK(method->is_static());
+            CHECK(method->get_annotations().empty());
+            continue;
+        }
+        CHECK_FALSE(method->is_static());
+        CHECK(method->is_const_member());
+        REQUIRE(method->get_annotations().size() == 1);
+        const auto& annotation = method->get_annotations().front();
+        REQUIRE(annotation.resolved_type);
+        CHECK(annotation.resolved_type->get_fq_name() == "::k::annotations::Intrinsic");
+        CHECK(k::model::gen::get_intrinsic_name(*method) == "MultiSlot::get");
+        auto result = method->get_return_type();
+        REQUIRE(k::model::type::is_reference(result));
+        CHECK(k::model::type::is_const(result->get_subtype()));
+    }
+    CHECK(instantiated == 4);
+}
+
+TEST_CASE("import generic function recipes keep only native annotations",
+          "[import][template][generic][source-emitter][recipe-contract][regression]") {
+    auto producer = compile_model_with_stdlib(R"K(
+        module generic_recipe_provider;
+        @k::annotations::Retention(Policy::SOURCE)
+        private annotation PrivateMarker { value : int; }
+
+        @PrivateMarker(7)
+        @ffi::Extern("C", null, "__k_test_generic_recipe_length")
+        generic<typename T> length(@PrivateMarker(8) @ffi::CString text : const unsigned byte*) : int;
+
+        force() : int {
+            text : const unsigned byte[] = u8"ok";
+            return length<int>(&text[0]);
+        }
+    )K");
+    REQUIRE(producer);
+    REQUIRE_FALSE(llvm::verifyModule(producer->get_context_for_test()->module(), &llvm::errs()));
+    k::model::kdi_builder builder(*producer->get_context_for_test());
+    producer->get_unit()->accept(builder);
+    auto file = builder.take();
+    const auto& definitions = file.unit.root_ns.template_defs;
+    auto length = std::find_if(definitions.begin(), definitions.end(),
+        [](const auto& definition) { return definition.name == "length"; });
+    REQUIRE(length != definitions.end());
+    CHECK(length->is_generic);
+    CHECK(length->source.find("PrivateMarker") == std::string::npos);
+    CHECK(length->source.find("__k_test_generic_recipe_length") != std::string::npos);
+    CHECK(length->source.find("@k::ffi::Extern") != std::string::npos);
+    CHECK(length->source.find("@k::ffi::CString") != std::string::npos);
+    CHECK(std::count(length->source.begin(), length->source.end(), '@') == 2);
+
+    const auto path = fs::current_path() / "generic_recipe_provider.kdi";
+    REQUIRE_FALSE(fs::exists(path));
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code error; fs::remove(path, error); }
+    } cleanup{path};
+    REQUIRE(kdi::kdi_write_cbor_file(file, path.string()));
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_explicit_path("generic_recipe_provider", path);
+    resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+    auto consumer = k::compiler::create();
+    consumer->set_file_resolver(resolver);
+    REQUIRE_NOTHROW(consumer->parse_source("generic-recipe-consumer.k", R"K(
+        module generic_recipe_consumer;
+        import generic_recipe_provider;
+        run() : int {
+            text : const unsigned byte[] = u8"ok";
+            return generic_recipe_provider::length<int>(&text[0]);
+        }
+    )K", false, false));
+    auto& module = consumer->get_context_for_test()->module();
+    REQUIRE_FALSE(llvm::verifyModule(module, &llvm::errs()));
+    auto* native = module.getFunction("__k_test_generic_recipe_length");
+    REQUIRE(native);
+    CHECK(native->isDeclaration());
+}
+
+TEST_CASE("KDI producer keeps genuine generic templates signature-only",
+          "[import][template][generic][recipe-category][regression]") {
+    auto producer = compile_model(R"K(
+        module generic_recipe_provider;
+        generic<typename T>
+        public struct Box {
+            public value : T&;
+        }
+        public struct Host {
+            generic<typename T>
+            public relay(value : T&) : T& { return value; }
+        }
+    )K");
+    REQUIRE(producer);
+    auto root = producer->get_unit()->get_root_namespace();
+    auto box = root->get_aggregate("Box");
+    REQUIRE(box);
+    REQUIRE(box->get_tpl_info());
+    CHECK(box->is_generic());
+    CHECK(box->get_tpl_info()->source_text.empty());
+    auto host = root->get_aggregate("Host");
+    REQUIRE(host);
+    auto relay = host->get_function("relay");
+    REQUIRE(relay);
+    REQUIRE(relay->get_tpl_info());
+    CHECK(relay->is_generic());
+    CHECK(relay->get_tpl_info()->source_text.empty());
+
+    k::model::kdi_builder builder(*producer->get_context_for_test());
+    producer->get_unit()->accept(builder);
+    const auto file = builder.take();
+    const auto check_generic_recipes = [](const kdi::kdi_file& exported) {
+        const auto& recipes = exported.unit.root_ns.template_defs;
+        REQUIRE(recipes.size() == 2);
+        for (const auto& recipe : recipes) {
+            CAPTURE(recipe.name);
+            CHECK(recipe.is_generic);
+            CHECK(recipe.source.empty());
+            if (recipe.name == "Box") {
+                CHECK(recipe.entity_kind == "struct");
+                CHECK(recipe.host_fq_name.empty());
+                REQUIRE(recipe.aggregate_signature);
+                CHECK_FALSE(recipe.function_signature);
+            } else {
+                REQUIRE(recipe.name == "relay");
+                CHECK(recipe.entity_kind == "function");
+                CHECK(recipe.host_fq_name == "::generic_recipe_provider::Host");
+                REQUIRE(recipe.function_signature);
+                CHECK(recipe.function_signature->params.size() == 1);
+                CHECK_FALSE(recipe.aggregate_signature);
+            }
+        }
+    };
+    check_generic_recipes(file);
+    std::stringstream cbor;
+    kdi::kdi_write_cbor(file, cbor);
+    check_generic_recipes(kdi::kdi_read_cbor(cbor));
 }
 
 TEST_CASE("import template return prvalues adopt resources and clean intermediate getters",
@@ -6037,7 +6392,7 @@ TEST_CASE("import layout — empty bases retain dynamic root receivers in second
     REQUIRE(result.exit_code == 42);
 }
 
-TEST_CASE("class layout — a vbptr-only root has a receiver path without a physical offset",
+TEST_CASE("class layout — an owned virtual root retains a live receiver path",
           "[gen][virtual-base-layout][empty-base][regression]") {
     auto comp = compile_model(R"K(
         module k;
@@ -6061,7 +6416,7 @@ TEST_CASE("class layout — a vbptr-only root has a receiver path without a phys
     REQUIRE(empty->get_struct_type()->get_member("__vbptr_Object__"));
     CHECK_FALSE(empty->get_struct_type()->get_member(
         "__base_" + root_base.sanitised_name() + "__"));
-    CHECK_FALSE(empty->get_struct_type()->get_member("__vbase_Object__"));
+    REQUIRE(empty->get_struct_type()->get_member("__vbase_Object__"));
     REQUIRE(empty->has_vtable());
     auto* root_llvm = llvm::cast<llvm::StructType>(root->get_struct_type()->get_llvm_type());
     REQUIRE(root_llvm->getNumElements() == 1);
@@ -6167,8 +6522,19 @@ TEST_CASE("template stream layout — late virtual promotion retains empty Objec
             auto* thunk = llvm::dyn_cast<llvm::Function>(
                 vtable->getOperand(entry.slot_index + 1)->stripPointerCasts());
             REQUIRE(thunk);
-            CHECK(thunk->getName().str().find("_fwdthunk_adj" + std::to_string(expected_offset))
-                != std::string::npos);
+            if (object_base.is_virtual) {
+                CHECK(thunk->getName().str().find("_fwdthunk_vbase_") != std::string::npos);
+                bool loads_receiver = false;
+                for (const auto& block : *thunk) {
+                    for (const auto& instruction : block) {
+                        if (llvm::isa<llvm::LoadInst>(instruction)) loads_receiver = true;
+                    }
+                }
+                CHECK(loads_receiver);
+            } else {
+                CHECK(thunk->getName().str().find("_fwdthunk_adj" + std::to_string(expected_offset))
+                    != std::string::npos);
+            }
         }
         CHECK(found_hash);
     }
@@ -6323,6 +6689,198 @@ TEST_CASE("imported transitive template interface has a distinct initialized vpt
     auto test = jit->lookup_symbol<int(*)()>("test");
     REQUIRE(test);
     CHECK(test() == 1);
+}
+
+TEST_CASE("cross-module template - nested base arguments bind before layout",
+          "[import][e2e][template][nested-receiver-base][regression]") {
+    auto result = build_exec_with_lib(R"K(
+        module nested_receiver_base_lib;
+        template<typename K, typename V>
+        public struct Pair {
+            public key : K;
+            public value : V;
+        }
+        template<typename T>
+        public interface Channel {
+            read() : int;
+        }
+        template<typename K, typename V>
+        public interface Nested : public Channel<Pair<K,V>> {}
+        public interface Prefix {
+            marker() : int;
+        }
+        template<typename K, typename V>
+        public class Receiver : public Prefix, public Nested<K,V> {
+            _value : int;
+        public:
+            Receiver() : _value(42) {}
+            override marker() : int { return 7; }
+            override read() : int { return _value; }
+        }
+    )K", R"K(
+        module nested_receiver_base_exe;
+        import nested_receiver_base_lib;
+        main() : int {
+            receiver : Receiver<int,int>;
+            view : Channel<Pair<int,int>>* = &receiver;
+            if ((byte*) view == (byte*) &receiver) return 1;
+            if (view->read() != 42 || receiver.marker() != 7) return 2;
+            return 42;
+        }
+    )K");
+    if (!result.out.empty()) INFO("stdout: " << result.out);
+    if (!result.err.empty()) INFO("stderr: " << result.err);
+    REQUIRE(result.exit_code == 42);
+}
+
+namespace {
+
+// Provider whose Leaf:Base edge is promoted to virtual by the (unused) Sibling/Diamond pair.
+constexpr const char* virtual_lifecycle_provider = R"K(
+    module virtual_lifecycle_lib;
+    public struct Counts {
+        public made : int = 0;
+        public dropped : int = 0;
+    }
+    public class Base {
+    public:
+        n : int;
+        counts : Counts*;
+        Base(c : Counts*) : n(11), counts(c) { ++c->made; }
+        Base(c : Counts*, v : int) : n(v), counts(c) { ++c->made; }
+        ~Base() { ++counts->dropped; }
+    }
+    public class Leaf : public Base {
+    public:
+        Leaf(c : Counts*) : Base(c, 73) {}
+    }
+    public class Sibling : public Base {
+    public:
+        Sibling(c : Counts*) : Base(c, 9) {}
+    }
+    public class Diamond : public Leaf, public Sibling {
+    public:
+        Diamond(c : Counts*) : Base(c, 5), Leaf(c), Sibling(c) {}
+    }
+)K";
+
+} // namespace
+
+TEST_CASE("cross-module virtual lifecycle - provider diamond keeps standalone Leaf counted once",
+          "[import][e2e][virtual-lifecycle][regression]") {
+    auto result = build_exec_with_lib(virtual_lifecycle_provider, R"K(
+        module virtual_lifecycle_standalone_exe;
+        import virtual_lifecycle_lib;
+        main() : int {
+            counts : Counts;
+            {
+                value : Leaf(&counts);
+                if (value.n != 73) return 1;
+                value.n = 5;
+                if (value.n != 5 || counts.made != 1 || counts.dropped != 0) return 2;
+            }
+            if (counts.made != 1 || counts.dropped != 1) return 3;
+            {
+                d : Diamond(&counts);
+                if (d.n != 5 || counts.made != 2) return 4;
+            }
+            return counts.made == 2 && counts.dropped == 2 ? 42 : 5;
+        }
+    )K");
+    if (!result.out.empty()) INFO("stdout: " << result.out);
+    if (!result.err.empty()) INFO("stderr: " << result.err);
+    REQUIRE(result.exit_code == 42);
+}
+
+TEST_CASE("cross-module virtual lifecycle - consumer classes over imported virtual closure",
+          "[import][e2e][virtual-lifecycle][regression]") {
+    auto result = build_exec_with_lib(virtual_lifecycle_provider, R"K(
+        module virtual_lifecycle_consumer_exe;
+        import virtual_lifecycle_lib;
+        class Single : public Leaf {
+        public:
+            Single(c : Counts*) : Base(c, 73), Leaf(c) {}
+        }
+        class Joined : public Leaf, public Sibling {
+        public:
+            Joined(c : Counts*) : Base(c, 91), Leaf(c), Sibling(c) {}
+        }
+        class DefaultJoined : public Leaf, public Sibling {
+        public:
+            DefaultJoined(c : Counts*) : Base(c), Leaf(c), Sibling(c) {}
+        }
+        readLeaf(l : Leaf&) : int { return l.n; }
+        readSibling(s : Sibling&) : int { return s.n; }
+        main() : int {
+            counts : Counts;
+            {
+                s : Single(&counts);
+                if (s.n != 73 || counts.made != 1 || counts.dropped != 0) return 1;
+            }
+            if (counts.made != 1 || counts.dropped != 1) return 2;
+            {
+                j : Joined(&counts);
+                // The most-derived consumer initializer is the single shared construction.
+                if (j.n != 91 || readLeaf(j) != 91 || readSibling(j) != 91) return 3;
+                j.n = 7;
+                if (readLeaf(j) != 7 || readSibling(j) != 7 || counts.made != 2) return 4;
+            }
+            if (counts.made != 2 || counts.dropped != 2) return 5;
+            {
+                d : DefaultJoined(&counts);
+                if (d.n != 11 || counts.made != 3) return 6;
+            }
+            return counts.made == 3 && counts.dropped == 3 ? 42 : 7;
+        }
+    )K");
+    if (!result.out.empty()) INFO("stdout: " << result.out);
+    if (!result.err.empty()) INFO("stderr: " << result.err);
+    REQUIRE(result.exit_code == 42);
+}
+
+TEST_CASE("cross-module virtual lifecycle - missing base-object entries are diagnosed only when required",
+          "[import][virtual-lifecycle][legacy-descriptor][regression]") {
+    auto lib = compile_model(virtual_lifecycle_provider);
+    REQUIRE(lib);
+    k::model::kdi_builder builder(*lib->get_context_for_test());
+    lib->get_unit()->accept(builder);
+    auto file = builder.take();
+    for (auto& agg : file.unit.root_ns.aggregates) {
+        for (auto& ctor : agg.constructors) ctor.mangled_name_c2.clear();
+        if (agg.destructor) agg.destructor->mangled_name_d2.clear();
+    }
+
+    auto path = fs::current_path() / "virtual_lifecycle_legacy_lib.kdi";
+    REQUIRE(kdi::kdi_write_cbor_file(file, path.string()));
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove(path, ec); }
+    } cleanup{path};
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_explicit_path("virtual_lifecycle_lib", path);
+
+    // Complete objects of the imported classes never need a base-object entry.
+    CHECK_FALSE(compile_should_fail(R"K(
+        module virtual_lifecycle_legacy_complete;
+        import virtual_lifecycle_lib;
+        main() : int {
+            counts : Counts;
+            value : Leaf(&counts);
+            return value.n;
+        }
+    )K", resolver));
+
+    // A consumer class that embeds an imported class as a base needs its base-object
+    // constructor; the complete-object constructor is never substituted for it.
+    CHECK(compile_should_fail(R"K(
+        module virtual_lifecycle_legacy_base_role;
+        import virtual_lifecycle_lib;
+        class Joined : public Leaf, public Sibling {
+        public:
+            Joined(c : Counts*) : Base(c, 91), Leaf(c), Sibling(c) {}
+        }
+        main() : int { return 0; }
+    )K", resolver));
 }
 
 TEST_CASE("cross-module template — empty ListMap nested returns preserve imported Entry identity",

@@ -38,6 +38,7 @@
 #include <llvm/IR/Verifier.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 
+#include <functional>
 #include <limits>
 #include <queue>
 #include <unordered_map>
@@ -403,15 +404,15 @@ void symbol_resolver::visit_aggregate(aggregate& st) {
 
         for (auto& bs : st.get_bases_mutable()) {
 
-            // Resolve the base name from the current structure scope upward.
+            // Reuse a bound nominal base; otherwise resolve from the current scope.
             // bs.raw_name may be a simple name ("Base") or a qualified name
             // ("ns::Base") if the base comes from an imported module.
             // It may also contain template arguments ("Collection<int>").
-            std::shared_ptr<aggregate> base_st;
+            std::shared_ptr<aggregate> base_st = bs.base;
 
             // Check if the raw_name contains template arguments
             auto lt_pos = bs.raw_name.find('<');
-            if (lt_pos != std::string::npos) {
+            if (!base_st && lt_pos != std::string::npos) {
                 // Template base class: "Name<Arg1,Arg2,...>"
                 auto gt_pos = bs.raw_name.rfind('>');
                 if (gt_pos != std::string::npos && gt_pos > lt_pos) {
@@ -498,6 +499,7 @@ void symbol_resolver::visit_aggregate(aggregate& st) {
                             bool all_resolved = true;
                             for (const auto& arg_name : arg_names) {
                                 std::shared_ptr<type> arg_type;
+                                bool nominal_aggregate_argument = false;
                                 // Try primitive type names
                                 static const std::unordered_map<std::string, primitive_type::PRIMITIVE_TYPE> prim_map = {
                                     {"bool", primitive_type::BOOL}, {"byte", primitive_type::BYTE},
@@ -516,13 +518,14 @@ void symbol_resolver::visit_aggregate(aggregate& st) {
                                     // Try as user-defined aggregate type
                                     auto agg = scope_lookup::lookup_structure(st.shared_as<element>(), arg_name);
                                     if (agg && agg->get_struct_type()) {
-                                        arg_type = agg->get_struct_type();
+                                        auto arg_struct = agg->get_struct_type();
+                                        arg_type = arg_struct;
+                                        nominal_aggregate_argument = arg_struct->get_struct() == agg;
                                     }
                                 }
-                                // A nominal aggregate is usable as a template
-                                // argument before its LLVM layout is materialized.
-                                if (arg_type && (type::is_resolved(arg_type)
-                                    || std::dynamic_pointer_cast<struct_type>(arg_type))) {
+                                // A lexically bound aggregate has a nominal identity before its LLVM
+                                // layout; the struct type must belong to the aggregate found by name.
+                                if (arg_type && (type::is_resolved(arg_type) || nominal_aggregate_argument)) {
                                     model_args.push_back(template_argument::make_type(arg_type));
                                 } else {
                                     all_resolved = false;
@@ -660,44 +663,16 @@ void symbol_resolver::visit_aggregate(aggregate& st) {
             }
         }
 
-        // ── Virtual base sub-objects in the "collector" class only ─────────────
+        // ── Virtual base sub-objects ───────────────────────────────────────────
+        // Every class owns one inline __vbase_X__ for each virtual base X of its
+        // closure. It is live when the class is a complete object and dead when the
+        // class is embedded as a base subobject (the most-derived object owns the
+        // shared copy and wires every __vbptr_X__ to it).
         {
             auto vbases = st.get_all_virtual_base_structs();
             for (auto& vbase : vbases) {
                 std::string vbase_name = "__vbase_" + vbase->get_short_name() + "__";
-                std::string vbptr_name = "__vbptr_" + vbase->get_short_name() + "__";
-
-                std::function<bool(const aggregate&)> has_vbptr_in_vars;
-                has_vbptr_in_vars = [&](const aggregate& base_st) -> bool {
-                    if (base_st._vars.count(vbptr_name)) return true;
-                    for (auto& b : base_st.get_bases()) {
-                        if (!b.base) continue;
-                        if (b.is_virtual) continue;
-                        if (has_vbptr_in_vars(*b.base)) return true;
-                    }
-                    return false;
-                };
-
-                // Collect transitive virtual interfaces even when their vbptrs
-                // are reachable only through another virtual base.
-                bool has_collector_base = vbase->is_interface();
-                for (auto& bs : st.get_bases()) {
-                    if (has_collector_base) break;
-                    if (!bs.base) continue;
-                    if (bs.is_virtual) {
-                        if (bs.base->_vars.count(vbptr_name)) {
-                            has_collector_base = true;
-                            break;
-                        }
-                    } else {
-                        if (has_vbptr_in_vars(*bs.base)) {
-                            has_collector_base = true;
-                            break;
-                        }
-                    }
-                }
-
-                if (has_collector_base && !st._vars.count(vbase_name)) {
+                if (!st._vars.count(vbase_name)) {
                     auto vbase_field = member_variable_definition::make_shared(st.shared_as<aggregate>(), vbase_name);
                     vbase_field->set_type(vbase->get_struct_type());
                     st._vars.insert({vbase_name, vbase_field});
@@ -799,15 +774,31 @@ void symbol_resolver::visit_aggregate(aggregate& st) {
         if (needs_copy_ctor && st_type && !aggregate_type_is_trivially_copyable(st_type)) {
             needs_copy_ctor = false;
         }
+        // A class base or member without a copy constructor is never copied implicitly, so the
+        // struct holding it has no implicit copy either (see find_class_without_copy()).
+        if (needs_copy_ctor && st_type && find_class_without_copy(st_type, _unit.get_root_namespace())) {
+            needs_copy_ctor = false;
+        }
+        // A generic constructor competes with the copy at every copy site, so even a
+        // scalar-only struct needs an ordinary copy to fall back on when it does not win.
+        bool generic_only = false;
+        if (!needs_copy_ctor && st_type && aggregate_type_is_trivially_copyable(st_type)
+            && !find_class_without_copy(st_type, _unit.get_root_namespace())) {
+            for (const auto& declared : st.constructors()) {
+                if (declared && declared->is_template()) { generic_only = needs_copy_ctor = true; break; }
+            }
+        }
         if (needs_copy_ctor && !st.get_copy_constructor()) {
-            warn(static_cast<unsigned int>(k::diag::structure_diag::WARN_IMPLICIT_COPY_CTOR_GENERATED), st_lexeme,
-                "struct '{}' has bases or struct members but no copy constructor; "
-                "a default copy constructor will be generated",
-                {st.get_short_name()});
+            if (!generic_only) {
+                warn(static_cast<unsigned int>(k::diag::structure_diag::WARN_IMPLICIT_COPY_CTOR_GENERATED), st_lexeme,
+                    "struct '{}' has bases or struct members but no copy constructor; "
+                    "a default copy constructor will be generated",
+                    {st.get_short_name()});
+            }
             auto copy_ctor = constructor::make_shared(st.shared_as<aggregate>());
             copy_ctor->set_compiler_generated(true);
             copy_ctor->set_copy_constructor(true);
-            copy_ctor->append_parameter("other", st_type->get_reference());
+            copy_ctor->append_parameter("other", st_type->get_const()->get_reference());
             st._constructors.push_back(copy_ctor);
             st._children.push_back(copy_ctor);
             copy_ctor->accept(*this);
@@ -823,7 +814,7 @@ void symbol_resolver::visit_aggregate(aggregate& st) {
             has_user_asgn = true;
             break;
         }
-        if (!has_user_asgn && st_type) {
+        if (!has_user_asgn && st_type && !find_class_without_copy(st_type, _unit.get_root_namespace())) {
             // Generate: operator=(other: StructType&) : StructType& { memberwise copy }
             auto copy_asgn = st.define_function("__operator_aS_", false);
             copy_asgn->set_operator(true);
@@ -853,6 +844,9 @@ void symbol_resolver::visit_aggregate(aggregate& st) {
             for (auto& [vname, var] : st.variables()) {
                 if (auto mv = std::dynamic_pointer_cast<member_variable_definition>(var)) {
                     if (vname.rfind("__", 0) == 0) continue;
+                    if (value_type_needs_cleanup(mv->get_type())) {
+                        needs_dtor = true; break;
+                    }
                     // If the type is already resolved to struct_type, check directly
                     if (auto mv_st_type = std::dynamic_pointer_cast<struct_type>(mv->get_type())) {
                         if (mv_st_type->get_struct() && mv_st_type->get_struct()->get_destructor()) {
@@ -1027,7 +1021,9 @@ void type_reference_resolver::visit_aggregate(aggregate& st) {
     }
     finalize_aggregate_destructor(st);
 
-    // Visit all other children (functions, constructors, destructors), skip nested aggregates and unions.
+    // Generated copies pick their leaf constructors before any body can copy this type.
+    plan_generated_copies(st.shared_as<aggregate>());
+
     const auto members = st.get_children();
     for(const auto& child : members) {
         if(std::dynamic_pointer_cast<aggregate>(child)) continue;
@@ -1446,6 +1442,7 @@ void implementation_generator::visit_enumeration(enumeration& en) {
     llvm::Value* base_table = nullptr;
     llvm::ArrayType* base_arr_ty = nullptr;
     llvm::Function* copy_fn = nullptr;
+    std::shared_ptr<constructor> copy_ctor;
     if (inherited) {
         auto* base_accessor = ensure_enum_object_table_accessor_reference(base, _context);
         auto* base_global = base_accessor ? nullptr : ensure_enum_object_table_reference(base, _context);
@@ -1461,8 +1458,9 @@ void implementation_generator::visit_enumeration(enumeration& en) {
         // constructor whose compiler-generated status is absent from old KDI.
         const bool constant_base = base->is_imported() && !base->has_runtime_table();
         auto copy = !constant_base && object ? object->get_copy_constructor() : nullptr;
+        copy_ctor = copy;
         if (copy && !copy->is_deleted()) {
-            auto param = copy->get_parameter(0);
+            auto param = copy->copy_source_parameter();
             auto ref = param ? std::dynamic_pointer_cast<reference_type>(type::remove_const(param->get_type())) : nullptr;
             if (!ref || (!type::is_const(ref->get_subtype()) && !copy->is_compiler_generated()))
                 throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
@@ -1495,7 +1493,7 @@ void implementation_generator::visit_enumeration(enumeration& en) {
         if (i < inherited) {
             auto* source = _builder->CreateInBoundsGEP(base_arr_ty, base_table, indices, "base_enum_slot");
             if (copy_fn) {
-                create_call_or_invoke(copy_fn->getFunctionType(), copy_fn, {slot, source});
+                create_constructor_call(*copy_ctor, copy_fn, {slot, source});
             } else {
                 auto* value = _builder->CreateLoad(arr_ty->getElementType(), source);
                 _builder->CreateStore(value, slot);
@@ -1654,11 +1652,56 @@ void declaration_generator::visit_union(union_type_def& un) {
     auto& llvm_ctx = _context->llvm_context();
     auto& data_layout = _context->module().getDataLayout();
 
+    auto layout_error = [&](const std::string& reason) {
+        lex::opt_any_lexeme location;
+        if (auto ast_decl = un.get_ast_aggregate_decl()) location = lex::any_lexeme{ast_decl->kw_aggregate_type};
+        throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F024), location,
+            "Cannot compute the layout of union '{}': {}", {un.get_short_name(), reason});
+    };
+
+    // A union held by value (directly, or through struct fields, bases and sized arrays)
+    // by one of its alternatives must have its own body before this union is sized,
+    // whatever the declaration order. Owners, pointers, links and views are not traversed.
+    thread_local std::unordered_set<const union_type_def*> in_progress;
+    if (!in_progress.insert(&un).second) layout_error("it contains itself by value");
+    struct progress_guard {
+        const union_type_def* definition;
+        ~progress_guard() { in_progress.erase(definition); }
+    } guard{&un};
+
     // Ensure the base union's body is set first (so DataLayout sees its types correctly)
     if (un.has_base_union()) {
         if (auto base = un.get_base_union()) {
             visit_union(*base); // no-op if body already set
         }
+    }
+
+    std::unordered_set<const aggregate*> visited_aggregates;
+    std::function<void(const std::shared_ptr<type>&)> finalize_by_value_unions =
+        [&](const std::shared_ptr<type>& value_type) {
+            auto bare = type::canonical(type::remove_const(type::canonical(value_type)));
+            if (!bare) return;
+            if (auto array = std::dynamic_pointer_cast<sized_array_type>(bare)) {
+                finalize_by_value_unions(array->get_subtype());
+                return;
+            }
+            auto st = std::dynamic_pointer_cast<struct_type>(bare);
+            if (!st) return;
+            if (auto nested = st->get_union()) {
+                visit_union(*nested);
+                return;
+            }
+            auto agg = st->get_struct();
+            if (!agg || agg->is_template() || agg->is_imported()
+                || !visited_aggregates.insert(agg.get()).second) return;
+            for (const auto& child : agg->get_children()) {
+                if (auto member = std::dynamic_pointer_cast<member_variable_definition>(child))
+                    finalize_by_value_unions(member->get_type());
+            }
+        };
+    for (const auto* alt_ptr : un.all_alternatives_ptrs()) {
+        if (alt_ptr && alt_ptr->resolved_type && type::is_resolved(alt_ptr->resolved_type))
+            finalize_by_value_unions(alt_ptr->resolved_type);
     }
 
     // Compute max size of ALL alternatives in the full inheritance chain
@@ -1669,6 +1712,12 @@ void declaration_generator::visit_union(union_type_def& un) {
             if (llvm_type && llvm_type->isSized()) {
                 uint64_t alt_size = data_layout.getTypeAllocSize(llvm_type);
                 if (alt_size > max_size) max_size = alt_size;
+            } else if (llvm_type) {
+                auto bare_alt = type::canonical(type::remove_const(type::canonical(alt_ptr->resolved_type)));
+                if (std::dynamic_pointer_cast<struct_type>(bare_alt)
+                    || std::dynamic_pointer_cast<sized_array_type>(bare_alt))
+                    layout_error("alternative '" + alt_ptr->name
+                        + "' has an incomplete by-value layout");
             }
         }
     }
@@ -1757,7 +1806,7 @@ void type_reference_resolver::visit_enumeration(enumeration& en) {
             }
         }
         auto [ctor, adapted] = get_best_matching_constructor(
-            aggregate->constructors(), entry.ctor_args, true, location);
+            aggregate->constructors(), entry.ctor_args, true, location, false, &en);
         if (!ctor) {
             throw_error(static_cast<unsigned int>(k::diag::type_diag::ERR_INVOKE_MEMBER_NO_MATCH),
                 location, "No matching constructor for enum entry '{}' of type '{}'",

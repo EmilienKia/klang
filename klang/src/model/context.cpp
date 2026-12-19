@@ -18,9 +18,11 @@
 
 #include "context.hpp"
 #include "integer_literals.hpp"
+#include <functional>
 #include <sstream>
 #include <stdexcept>
 
+#include <unordered_map>
 #include <unordered_set>
 #include <string_view>
 
@@ -35,6 +37,9 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Type.h"
+#include "llvm/AsmParser/LLLexer.h"
+#include "llvm/AsmParser/Parser.h"
+#include "llvm/AsmParser/SlotMapping.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Support/SourceMgr.h"
@@ -77,10 +82,19 @@ void context::reset() {
     _unresolved.clear();
     _global_vars.clear();
     _functions.clear();
+    _base_object_functions.clear();
+    _generated_copy_plans.clear();
+    _union_payload_copy_plans.clear();
     _parameter_variables.clear();
     _function_this_variables.clear();
     _variables.clear();
     _string_pool.clear();
+    _callable_types.clear();
+    _callable_llvm_type = nullptr;
+    // The compiler-owned callable layout must own the `__k.callable` name before any
+    // KDI snippet is parsed; later lookups by name would otherwise bind imported
+    // prototypes to a parser-created twin.
+    get_or_create_callable_llvm_type();
     init_primitive_types();
 }
 
@@ -1737,18 +1751,51 @@ context::declare_llvm_function_from_def(const std::string& llvm_def,
     if (llvm_def.empty() || mangled_name.empty()) return nullptr;
     if (!_module) return nullptr;
 
-    // If already declared in this module, return it.
-    if (!native) {
-        if (auto* existing = _module->getFunction(mangled_name))
-            return existing;
-    }
-
-    // Parse the snippet in a temporary module sharing *_context so that
-    // struct types referenced in the prototype are resolved.
-    std::string ir = "; KDI import\n" + llvm_def + "\n";
+    // Typed ABI attributes (sret/byval) need the same named layouts as their
+    // source declarations, not opaque forward references in a new IR snippet.
+    std::string definitions;
+    llvm::raw_string_ostream definitions_stream(definitions);
+    std::unordered_set<std::string> declared_types;
+    std::unordered_set<llvm::Type*> emitted_types;
+    std::function<void(llvm::Type*)> emit_type = [&](llvm::Type* type) {
+        if (!emitted_types.insert(type).second) return;
+        for (auto* subtype : type->subtypes()) emit_type(subtype);
+        if (auto* structure = llvm::dyn_cast<llvm::StructType>(type);
+            structure && structure->hasName()
+            && !declared_types.contains(structure->getName().str())) {
+            structure->print(definitions_stream);
+            definitions_stream << '\n';
+        }
+    };
     llvm::SMDiagnostic diag;
+    llvm::SourceMgr sources;
+    sources.AddNewSourceBuffer(llvm::MemoryBuffer::getMemBuffer(llvm_def), llvm::SMLoc());
+    llvm::LLLexer lexer(sources.getMemoryBuffer(sources.getMainFileID())->getBuffer(),
+        sources, diag, *_context);
+    std::vector<std::string> referenced_names;
+    std::string previous_local;
+    for (auto token = lexer.Lex(); token != llvm::lltok::Eof; token = lexer.Lex()) {
+        if (token == llvm::lltok::Error) return nullptr;
+        if (token == llvm::lltok::equal && !previous_local.empty())
+            declared_types.insert(previous_local);
+        previous_local.clear();
+        if (token == llvm::lltok::LocalVar) {
+            previous_local = lexer.getStrVal();
+            referenced_names.push_back(previous_local);
+        }
+    }
+    for (const auto& name : referenced_names) {
+        if (auto* structure = llvm::StructType::getTypeByName(*_context, name))
+            emit_type(structure);
+    }
+    definitions_stream.flush();
+
+    // Recover the original names of types parsed in this snippet: the parser
+    // can create suffixed opaque types even in a shared LLVMContext.
+    std::string ir = "; KDI import\n" + definitions + llvm_def + "\n";
     auto buf = llvm::MemoryBuffer::getMemBuffer(ir, "<kdi-fn-def>");
-    auto tmp = llvm::parseIR(buf->getMemBufferRef(), diag, *_context);
+    llvm::SlotMapping slots;
+    auto tmp = llvm::parseAssembly(buf->getMemBufferRef(), diag, *_context, &slots);
     if (!tmp) return nullptr;
 
     auto* tmpFn = tmp->getFunction(mangled_name);
@@ -1765,26 +1812,63 @@ context::declare_llvm_function_from_def(const std::string& llvm_def,
             if (tmpFn->getAttributes().hasParamAttrs(i))
                 throw std::runtime_error("native symbol '" + mangled_name + "' has unsupported LLVM parameter attributes");
         }
+    }
+
+    std::unordered_map<llvm::Type*, llvm::Type*> named_types;
+    for (const auto& entry : slots.NamedTypes) {
+        if (auto* canonical = llvm::StructType::getTypeByName(*_context, entry.getKey()))
+            named_types[entry.getValue()] = canonical;
+    }
+    std::function<llvm::Type*(llvm::Type*)> import_type = [&](llvm::Type* type) -> llvm::Type* {
+        if (auto found = named_types.find(type); found != named_types.end()) return found->second;
+        if (auto* array = llvm::dyn_cast<llvm::ArrayType>(type))
+            return llvm::ArrayType::get(import_type(array->getElementType()), array->getNumElements());
+        if (auto* structure = llvm::dyn_cast<llvm::StructType>(type);
+            structure && structure->isLiteral()) {
+            std::vector<llvm::Type*> fields;
+            for (auto* field : structure->elements()) fields.push_back(import_type(field));
+            return llvm::StructType::get(*_context, fields, structure->isPacked());
+        }
+        return type;
+    };
+    std::vector<llvm::Type*> parameters;
+    for (auto* parameter : tmpFn->getFunctionType()->params())
+        parameters.push_back(import_type(parameter));
+    auto* function_type = llvm::FunctionType::get(
+        import_type(tmpFn->getReturnType()), parameters, tmpFn->isVarArg());
+    auto attributes = tmpFn->getAttributes();
+    for (unsigned index = 0; index < tmpFn->arg_size(); ++index) {
+        for (auto attribute : tmpFn->getAttributes().getParamAttrs(index)) {
+            if (attribute.isTypeAttribute()) {
+                attributes = attributes.replaceAttributeTypeAtIndex(*_context,
+                    index + llvm::AttributeList::FirstArgIndex, attribute.getKindAsEnum(),
+                    import_type(attribute.getValueAsType()));
+            }
+        }
+    }
+    if (native) {
         if (auto* named = _module->getNamedValue(mangled_name)) {
             auto* existing = llvm::dyn_cast<llvm::Function>(named);
-            if (!existing || existing->getFunctionType() != tmpFn->getFunctionType()
+            if (!existing || existing->getFunctionType() != function_type
                 || existing->getCallingConv() != tmpFn->getCallingConv()
-                || existing->getAttributes() != tmpFn->getAttributes())
+                || existing->getAttributes() != attributes)
                 throw std::runtime_error("native symbol '" + mangled_name + "' has incompatible LLVM declarations");
             return existing;
         }
+    } else if (auto* existing = _module->getFunction(mangled_name)) {
+        if (existing->getFunctionType() != function_type
+            || existing->getCallingConv() != tmpFn->getCallingConv()
+            || existing->getAttributes() != attributes) return nullptr;
+        return existing;
     }
 
-    // Create/get the function in *_module with the same type and ExternalLinkage.
     auto* fn = llvm::Function::Create(
-        tmpFn->getFunctionType(),
+        function_type,
         llvm::GlobalValue::ExternalLinkage,
         mangled_name,
         *_module);
-    if (native) {
-        fn->setCallingConv(tmpFn->getCallingConv());
-        fn->setAttributes(tmpFn->getAttributes());
-    }
+    fn->setAttributes(attributes);
+    fn->setCallingConv(tmpFn->getCallingConv());
     return fn;
 }
 
@@ -1806,15 +1890,18 @@ std::shared_ptr<alias_type> context::create_alias_type(const std::shared_ptr<ali
 std::shared_ptr<alias_type> context::create_template_alias_type(const std::shared_ptr<alias_definition>& alias,
                                                                  const std::shared_ptr<type>& underlying,
                                                                  const std::string& args_key,
-                                                                 const std::string& display_name) {
+                                                                 const std::string& display_name,
+                                                                 const std::vector<std::shared_ptr<type>>& arguments) {
     if (!alias || !underlying) return nullptr;
 
     if (auto existing = alias->get_tpl_alias_type(args_key)) {
         existing->set_underlying(underlying);
+        existing->_template_arguments = arguments;
         return existing;
     }
 
     auto at = std::shared_ptr<alias_type>(new alias_type(alias, underlying, display_name));
+    at->_template_arguments = arguments;
     alias->set_tpl_alias_type(args_key, at);
     return at;
 }
@@ -1881,6 +1968,11 @@ llvm::Function* context::lookup_llvm_function(const std::shared_ptr<function>& f
         return _module->getFunction(func->get_mangled_name());
     }
     return nullptr;
+}
+
+llvm::Function* context::lookup_body_llvm_function(const std::shared_ptr<function>& func) const {
+    if (func && (func->is_deleted() || func->is_abstract_func())) return registered_llvm_function(func);
+    return lookup_llvm_function(func);
 }
 
 

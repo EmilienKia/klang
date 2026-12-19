@@ -193,8 +193,16 @@ Internal representation: `{ uint32 count; T[N] data; }`.
 | `T[]!`         | Owner of a runtime-sized dynamic array          |
 
 - Implicit conversion `T[N]` → `T[]` (sized → unsized): zero-cost.
+- A fixed-array reference parameter or return retains its extent and element
+  type. Array-level or immediate element-slot `const` makes the slots readonly;
+  binding must not discard that qualification or change a slot's referent type.
 - Subscript: `arr[i]` — runtime bounds check (unsigned comparison). Out-of-bounds throws `IndexOutOfBoundsError`.
 - Virtual member `size`: `arr.size` returns `unsigned int` (element count).
+- Nested fixed arrays (`T[M][N]`) have outer extent `N`. Struct/class leaves are
+  default-constructed in row-major order, including members and globals; defaulted
+  constructor parameters are evaluated per leaf. A throwing constructor unwinds
+  only completed leaves, in reverse order. Zero extents need no default constructor.
+  Explicit uniform constructor arguments on an outer extent are rejected.
 - Indirection arrays: `int+[]`, `int*[]`, `int?[]`, `int![]` are supported. Each element is an address slot.
 - Module `k` supplies same-element-type array comparisons: `==` checks length
   and then element equality, `!=` negates it, and `<=>` orders lexicographically
@@ -240,7 +248,10 @@ An explicit pointer, link, or view cast may not remove `const` from the pointed-
 
 #### Owner Upcast/Downcast
 Owner follows the same rules as indirections for upcast/downcast, with the same move constraints.
-Borrowing an owner lvalue as an observer also upcasts: `Derived!` → `Base+`, `Base?` or `Base*` copies the (adjusted) address without ownership transfer. Overload ties prefer the link/view over the pointer, and a conversion keeping the argument's observer kind over one changing it.
+An explicit owner-to-observer downcast or supported class/interface cross-cast uses
+the checked RTTI rules above without consuming or clearing the source owner,
+including on failure.
+Borrowing an owner (lvalue or rvalue) as an observer also upcasts: `Derived!` → `Base+`, `Base?` or `Base*` copies the (adjusted) address without ownership transfer; an empty owner throws `NullAssignationError` for `Base+` and stays null for `Base?`/`Base*`. Overloads rank an exact-referent borrow first, then the base link/view, then the base pointer, and a conversion keeping the argument's observer kind over one changing it. Scores are coarse (worst argument conversion), so some mixed overload sets are ambiguous.
 
 #### Indirection → `bool`
 `T*`, `T+`, `T?`, `T!` non-null → `true`, null → `false`. Applicable in `if`, `while`, `for`, `&&`, `||`, `!`. `T&` is **not** convertible to `bool`.
@@ -566,6 +577,14 @@ uninstantiated recipes whose signature types remain deferred.
 - Array temporary form is supported: `T[]{init...}` (including in `return` expressions).
   - Result type: `T[N]&` (`N` inferred from initializer size).
   - Element initialization semantics are identical to local array brace-init.
+- By-value array call results remain alive during consumption. Unconsumed results
+  are destroyed at the end of the full expression, including during unwind.
+  Failed return cleanup releases the pending result without exposing it.
+- For non-union elements, resource-bearing array assignment prepares incoming
+  values before replacing live elements at their original addresses. A throwing old-element
+  destructor completes the handoff before propagating. Self-assignment is a no-op.
+  Move-only drains empty their source; that storage can be reused by assignment.
+  The declared extent remains fixed, while runtime `size` reports the live prefix.
 
 ---
 
@@ -581,7 +600,8 @@ uninstantiated recipes whose signature types remain deferred.
 
 `expr ;` — used for side effects. `;` alone = empty statement.
 - If produces an unassigned `T!`: warning `0x0E05`, object destroyed immediately.
-- Struct temporaries and temporary arrays are destroyed at end of statement in reverse order.
+- Struct temporaries, temporary arrays and unconsumed by-value array results are
+  destroyed at end of statement in reverse order.
 
 ### 9.3 Variable Declaration
 
@@ -830,8 +850,19 @@ foo(a: int) -> bar(int);           // with disambiguation
 public compute() : int -> Base::impl;  // visibility change
 ```
 
-- No body: LLVM `GlobalAlias` to the target.
-- Strictly compatible prototypes.
+- No body: local providers use LLVM `GlobalAlias`; imported re-exports retain
+  the existing callable linkage entry and their independent source signature.
+- Strict semantic parameter/result identity (including addressers, ownership,
+  signedness, const and nominal types); matching machine representations is insufficient.
+- Implicit receivers may re-export an ancestor's implementation with receiver
+  projection; member/free mixing requires an exact explicit receiver type.
+- Validated receiver bindings survive flattened member/free chains and KDI imports;
+  direct calls project effective argument zero, while bare callable references
+  expose the actual provider receiver contract.
+- Target exceptions must be covered by the redirector's `throws` contract.
+- Parameter names/defaults and K typed-vararg packing remain declaration-local;
+  array and typed-vararg aliases may mix when resolved parameter types are identical.
+  Transparent aliases are accepted; native C ellipsis is a separate ABI contract.
 - Redirector chains allowed (transitive). Circular = error.
 - Redirector visibility is independent of the target.
 - Compatible with vtable and virtual dispatch.
@@ -975,6 +1006,21 @@ A struct may contain fields of struct type → composition.
 
 Calls via a `Base&` reference always invoke the `Base` implementation, regardless of the dynamic type.
 
+### 11.10 Copy Construction
+
+- An implicitly copyable struct has one generated copy source form: `const T&` when every
+  subobject supports it, otherwise `T&` when every subobject supports mutable-source copying.
+- Generated copies select each base/member/array-element copy with ordinary overload ranking,
+  visibility and friendship. Declaration order does not affect selection.
+- Mutable references may bind to const references, never the reverse; an exact mutable copy
+  beats a mutable-to-const conversion. Explicitly defaulted overloads retain their source form.
+- Eligible member-constructor templates participate deterministically, without an earlier explicit
+  instantiation. Only the selected specialization's body is instantiated.
+- A class requires a dedicated copy declaration, `-> default`, or `@CopyConstructor`.
+  A member-constructor template alone never opts a class into copying.
+
+See [constructors.md §7](structs/constructors.md#implicit-copy-constructor).
+
 ---
 
 ## 12. Classes (`class`)
@@ -1109,6 +1155,10 @@ class French : public Greeter {
 
 - **Struct**: two independent copies of the base (no sharing).
 - **Class**: a single shared copy (implicitly virtual bases).
+- Shared-base storage belongs to the most-derived complete object and persists for its lifetime,
+  including standalone intermediate objects. Its constructor selects the shared-base initializer
+  (or default construction); intermediate initializers are ignored in base role. Shared bases are
+  constructed dependency-first, destroyed in reverse order, and rebound to independent storage on copy.
 
 ### 14.3 `final` and `const`
 
@@ -1196,8 +1246,12 @@ static StructName() { /* called at program startup */ }
 - **Owner variables (`T!`)**: on explicit `delete` or on scope exit.
 - **Dynamic arrays**: destructors in reverse order (last → first), then `free`.
 - **By-value parameters**: destructor at end of the callee.
-- **Value members**: after the enclosing destructor body, in reverse declaration order;
-  concrete template members also require implicit destructor generation when needed.
+- **Members**: owned resources and embedded values are cleaned up together after
+  the enclosing destructor body, in reverse declaration order. Owner fields,
+  owning callables and recursively destructible sized-array/value fields require
+  an implicit destructor even without a user-declared one, including in concrete
+  templates. Borrowed fields never destroy their referents. If a member cleanup
+  throws, remaining members and bases are cleaned up before propagation.
   Embedded union members destroy only their active non-trivial alternative, also
   when the enclosing value was copy-constructed.
 - **Expression temporaries**: destroyed at end of statement (`;`) in reverse creation order.
@@ -1223,6 +1277,9 @@ static ~StructName() { /* called after main */ }
 
 `struct Inner { … }` (without `static`) — contains a hidden `__parent__` field (pointer to the enclosing instance).
 - Instantiation inside a method of the enclosing struct: `__parent__` = `this` automatically.
+- Copy construction retains the source's enclosing instance, even in another
+  outer instance or outside an outer method. The source is the only explicit
+  copy argument; the enclosing instance must outlive the copy.
 - Access to enclosing struct fields via automatic name resolution (through `__parent__`).
 - Shadowing: an inner field hides an outer field. Explicit access: `Outer::fieldName`.
 
@@ -1409,16 +1466,20 @@ A discriminated (tagged) union holds one active alternative at a time. A hidden
 | Operation | Behaviour |
 |-----------|-----------|
 | Default construction | Selects alternative 0 and zero-initializes storage without constructing a class/struct payload. |
+| Typed construction | An exact nominal alternative takes precedence over implicit conversions. Strong typedef alternatives remain distinct, even when their layouts match. |
 | Explicit member assignment (`u.alt = x`) | Constructs an inactive class/struct payload after destroying the old alternative; assigns an already-active payload. Updates discriminant only after successful construction. |
 | Member access (`u.alt`) | Runtime-checks the discriminant; mismatch traps by default. In classic `if-let`, mismatch soft-fails to the false branch. |
-| Destruction | Switch on discriminant; calls destructor of active alternative if non-trivial. |
+| Destruction | Destroys only the active payload on normal exit or unwinding; includes owners, owning callable environments, and nested/sized-array payloads (elements in reverse order). |
+| Ownership transfer | Unions with move-only alternatives cannot be copied from lvalues. A drain (`#source`) or temporary transfers the payload and leaves the source inactive; copyable alternatives retain ordinary copy-constructor semantics. Addressable constructed temporaries retain prvalue/elision semantics. |
 
 A failed alternative construction leaves no live payload to destroy. A later
 member assignment may activate a new alternative. Copying a live payload must
 respect its copy constructor's checked-exception contract. A `const`
 alternative is copied from a const source even in a mutable union. Copy
 contract checking considers potentially active alternatives, while the
-runtime copy dispatches only to the active payload.
+runtime copy dispatches only to the active payload. Payload copies use ordinary
+overload ranking independently of prior template instantiations, preserving const
+qualification through array elements.
 Extracting an owner alternative by value moves it and nulls its source slot
 without changing the active discriminant. A const union or const alternative
 cannot be consumed; a mutable owner slot may own a const pointee. Reference
@@ -1573,7 +1634,7 @@ namespace lang {
 ```
 
 - `@NoArgConstructor`: generates a default 0-argument constructor on structs and classes. Calls the default constructor of base classes if present.
-- `@CopyConstructor`: generates a copy constructor taking `const Aggregate&`.
+- `@CopyConstructor`: generates a copy constructor taking `const Aggregate&`. A class is never copyable implicitly: it needs a user-written copy constructor, an explicitly defaulted one (`T(other : const T&) -> default;`) or this annotation. The last two are generated.
 - `@AllArgsConstructor`: generates a constructor taking all non-static member fields in declaration order. Calls the default constructor of base classes if present.
 - `@CopyAssigner`: generates a copy assignment operator (`operator=`) taking `const Aggregate&` and returning `this` reference.
 - `@Getter`: generates a const getter returning `const T&` (default `PUBLIC`), and a mutable getter returning `T&` (default `PROTECTED`).
@@ -1724,6 +1785,8 @@ Same-named function templates instantiate independently by declaration and retai
 their overload signatures and canonical origin across imports. Late aggregate
 instantiation does not change lifecycle semantics: embedded values are constructed
 exactly once per object.
+Nested types in fields and function/callable signatures belong to the concrete
+instantiation; external declarations and nominal aliases retain their identity.
 
 ### 25.1 Template Declaration
 
@@ -1815,6 +1878,10 @@ result : int = max<int>(x, y);
 arr : FixedArray<float, 10>;
 ```
 
+Inside an aggregate specialization, the unqualified primary-template name used
+as a type denotes that specialization: `const Cell&` inside `Cell<int>` means
+`const Cell<int>&`, including in a dedicated copy-constructor declaration.
+
 #### Function Template Argument Deduction
 Function templates support automated deduction of type and value arguments from call-site
 arguments and contextual target types:
@@ -1848,6 +1915,9 @@ Non-parameter types, including nested callable components and alias targets, res
 the declaration scope. Explicit arguments resolve at the use site; defaults resolve in
 the declaration scope. Consumer declarations with the same short names do not replace
 definition-scope types.
+Nested declarations referenced from an instantiation's fields or signatures (including
+callable parameter, return, owner and exception types) denote that instantiation's own
+nested declaration, never the primary template's; `const` and indirections are preserved.
 
 ### 25.5 Type Constraints
 
@@ -2268,6 +2338,13 @@ Functions **without** a `throws` clause are **not checked** — they may throw f
 and are not required to handle exceptions from called functions. This allows gradual
 adoption and FFI interop.
 
+A constructor may declare a `throws` clause and is checked like any other call (see
+[constructors.md §9](structs/constructors.md#9-throws-clause-on-constructors)). The
+compiler-generated memberwise copy constructor and the generated copy assignment inherit the
+contracts of the copy constructors selected for their actual source qualification; unselected
+overloads contribute no exceptions (see
+[constructors.md §7](structs/constructors.md#implicit-copy-constructor)).
+
 ### 27.6 Stack Unwinding and Cleanup
 
 When an exception propagates through a stack frame:
@@ -2316,7 +2393,8 @@ control to the host, which is told that an exception was uncaught.
 - No `finally` interaction with `return`/`break`/`continue` inside try/catch bodies
   (the finally block may be skipped if a return statement exits the function from
   within the try or catch body).
-- No exception specification on constructors/destructors.
+- Checking destructor effects during implicit destruction, generated assignment and failed-copy
+  cleanup is incomplete. Constructors support checked exception specifications.
 
 ---
 

@@ -219,26 +219,115 @@ struct NonCopyable {
 - Copy-initialising a value from an lvalue of its own type (`b : Box(a)`, `Box(a)`) selects only among the
   copy constructors of that type. A converting constructor such as `Box(base : Base&)` is never preferred
   over `Box(other : const Box&)`, even though the base-reference binding has a cheaper conversion weight.
+- Eligible member-constructor templates whose substituted signature is a copy constructor participate
+  from the first copy, whether or not an earlier explicit construction instantiated them. Ordinary
+  overload ranking applies: an exact mutable-reference binding beats a mutable-to-const binding;
+  for otherwise equally ranked candidates, a non-template copy is preferred. Only the selected
+  template specialization's body is instantiated.
+- A selected deleted or inaccessible copy is an error; the compiler must not fall back to a worse
+  overload. Equally ranked best candidates are ambiguous.
 
 ### Implicit copy constructor
 
-A struct or class that declares no copy constructor still copies correctly when its bases and members
+A **struct** that declares no copy constructor still copies correctly when its bases and members
 can be copied implicitly:
 
-- If every base and member is trivially copyable, the value is copied bytewise.
+- If every base and member is trivially copyable, the value is copied bytewise. The generated
+  constructor takes `const T&` and is exported as an ordinary copy constructor, so a `const` source
+  (including one of an imported type) can be copied.
 - If at least one base or member has its own copy constructor (for instance a `k::String` member) and
   none of the others owns or aliases a resource (owner, pointer, link, view, union), the compiler
   synthesizes a *memberwise* copy constructor. It copies the object bytewise, then re-initialises each
-  such base or member through its own copy constructor. Classes receive it as well as structs. The
+  such base or member through its selected copy constructor, including each array element. The
   compiler-generated copy assignment of a struct then destroys the old value and copy-constructs the
-  new one. The synthesized constructor takes `const T&`, like a user-written copy constructor, and is
-  exported as an ordinary copy constructor.
-- Otherwise (a raw resource member, or a deleted member copy constructor) no copy constructor is
+  new one. The synthesized constructor is exported as an ordinary copy constructor.
+- The compiler synthesizes **one** implicit copy source form: `const T&` if every subobject can be
+  copied from a const source, otherwise `T&` if every subobject can be copied from a mutable source.
+  Selection is then performed with that source qualification: a mutable-only leaf does not make
+  an enclosing value const-copyable. A const member (or const array element) always requires a
+  const-source copy, even when the enclosing source is mutable.
+- Otherwise (a raw resource member, or no usable member copy constructor) no copy constructor is
   synthesized: copying an lvalue of that type is rejected (`00F06`) until a copy constructor is declared.
 - A constructor-call initializer (`a : Box = Box()`) is a prvalue, not an lvalue copy: it is moved into
   the variable and never requires a copy constructor.
 
-A copy that throws part-way does not destroy the sub-objects already copied (documented limitation).
+A **class** never receives an implicit copy constructor, not even a bytewise one: copying a class
+lvalue (initialisation, constructor expression, assignment or by-value argument) is rejected
+(`00F06`) unless the class declares a copy constructor. Constructing a class and moving a prvalue
+never need one, and a by-value return of a local variable elides the copy when that local is the one
+returned by every `return` of the function (NRVO). Returning anything else by value (a global or
+static variable, a parameter, a referenced object, a second local) copies it and therefore needs a
+copy constructor. A class is copyable through one of:
+
+- a user-written copy constructor, whose body is responsible for the whole copy;
+- an explicitly defaulted copy constructor, `Box(other : const Box&) -> default;` (generated); or
+- the `@CopyConstructor` annotation (generated).
+
+An unconstrained or constrained member-constructor template alone is not a class copy opt-in, even
+after an explicit construction has instantiated a copy-shaped specialization. Once a dedicated copy
+declaration or annotation exists, eligible member-constructor templates participate in copy ranking.
+A dedicated copy declared inside a class template remains a dedicated declaration in each enclosing
+class specialization.
+
+The two generated opt-ins behave like the struct *memberwise* copy above when a base or member has
+its own copy constructor (the declared visibility and source qualification are kept); otherwise the
+object is copied bytewise. Bytewise generation does not waive access or reference-binding rules:
+a mutable source may bind to a `const` reference, but a `const` source must not bind to a mutable
+reference. Copying an lvalue through a temporary (`Box(source)`) or into a named return variable
+still requires an accessible copy constructor accepting that source.
+
+Explicitly defaulted mutable and const copy overloads are checked independently; their source
+qualification is not silently changed. Each generated base/member copy uses ordinary overload
+ranking in the generated constructor's lexical context, including visibility and friendship.
+Declaration order must not affect the selected subobject copy or the implicit source form.
+These rules also apply to generated copies of aggregate-template specializations.
+
+```k
+struct MutableLeaf {
+    MutableLeaf() {}
+    MutableLeaf(other : MutableLeaf&) {}
+}
+struct Envelope {
+    leaf : MutableLeaf;
+}
+copyMutable(source : Envelope&) {
+    copy : Envelope(source);       // OK: implicit Envelope(Envelope&)
+}
+copyConst(source : const Envelope&) {
+    copy : Envelope(source);       // Error: const must not bind to Envelope&
+}
+```
+
+A struct or union that has a class base, member or alternative without a
+copy constructor receives no implicit copy constructor or copy assignment either, and copying it is
+rejected the same way.
+
+A memberwise copy that throws part-way destroys the bases and members already copied, in the
+reverse of the copy order, and rethrows. Subobjects not copied yet are not destroyed, and the
+source is untouched. If one of those destructors throws, the remaining completed subobjects
+are destroyed before that exception propagates in place of the pending one.
+
+#### Exception contract of a generated copy
+
+A compiler-generated memberwise copy constructor has the checked-exception contract of the copy
+constructors it actually calls: for each base and member copied by its own copy constructor
+(array elements included), the exceptions of the constructor selected for that sub-object and
+source qualification. Unselected overloads contribute no exceptions. Contracts of nested generated
+copies are computed leaf first, duplicates are merged by type, and a sub-object whose copy contract
+is unknown makes the whole contract unknown.
+The compiler-generated copy assignment, which copy-constructs the new value, has the same contract.
+Every site that copies an lvalue through such a constructor (variable initialisation, constructor
+expression, `new`, assignment, by-value argument, named return) applies the ordinary call rules
+(error `0x1207`), whether or not the copy constructor is used in the defining module; the
+inferred constructor contract is exported in the KDI metadata like a declared one.
+
+An explicitly defaulted copy constructor (`-> default`) keeps its declared `throws` clause. A
+declared clause must cover every exception of the copies it performs, otherwise the declaration is
+rejected with `0x1207`; the compiler never widens or drops it.
+
+**Implementation limitation:** destructor effects during old-target destruction in generated
+assignment and cleanup after a failed copy are not yet checked. This is a separate enforcement
+gap, not an exemption from checked-call rules.
 
 ---
 ## 8. Examples

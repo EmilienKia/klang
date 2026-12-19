@@ -434,6 +434,9 @@ test() {
 If the implicit deletion happens because an exception unwinds past the caller's
 scope, the same RAII semantics apply: the returned owner is destroyed before its
 storage is freed, and array owners still destroy their elements in reverse order.
+For class/interface owners, cleanup releases the complete allocation even when
+the virtual destructor throws, including when the owner addresses a secondary
+base subobject. The original destructor exception continues to propagate.
 
 ---
 
@@ -487,6 +490,17 @@ test() {
     obj : Foo! = new Foo(7);
     consume(obj);    // MOVE: obj ← null; f owns Foo inside consume
 }
+```
+
+The callee owns an owner parameter from entry, whether its type is written directly or
+through a `typedef` of an owner, and with or without `const` on the typedef name. The
+object is destroyed exactly once when the callee returns or unwinds unless ownership
+is transferred onward; the caller's slot is null:
+
+```k
+typedef FooHandle : Foo!;
+
+consume(f : const FooHandle) { /* f owns Foo; deleted when consume returns or throws */ }
 ```
 
 ---

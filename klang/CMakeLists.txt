@@ -267,7 +267,7 @@ klang_gen_test(klang-tests-gen-resolution 120 SHARD_COUNT 2
 # ---------------------------------------------------------------------------
 # Group 3c — Codegen ABI & FFI: extern C, intrinsics, varargs
 # ---------------------------------------------------------------------------
-klang_gen_test(klang-tests-gen-extern-intrinsics 120
+klang_gen_test(klang-tests-gen-extern-intrinsics 120 SHARD_COUNT 2
         tests/test-gen-extern.cpp
         tests/test-gen-intrinsic.cpp
         tests/test-gen-varargs.cpp
@@ -277,7 +277,7 @@ klang_gen_test(klang-tests-gen-extern-intrinsics 120
 # Group 3d — Codegen: functions, callables, lambdas, func-refs
 # Keep the executable stable; serial execution shards fit the timeout budget.
 # ---------------------------------------------------------------------------
-klang_gen_test(klang-tests-gen-functions 120 SHARD_COUNT 3
+klang_gen_test(klang-tests-gen-functions 120 SHARD_COUNT 5
         tests/test-gen-func-ref.cpp
         tests/test-gen-callable-basic.cpp
         tests/test-gen-callable-member.cpp
@@ -308,7 +308,7 @@ klang_gen_test(klang-tests-gen-control 120 SHARD_COUNT 3
 # Group 3f — Exception model and throw contracts
 # Catch2 shards keep this suite below the 120-second CTest budget.
 # ---------------------------------------------------------------------------
-klang_gen_test(klang-tests-gen-exceptions 120 SHARD_COUNT 2
+klang_gen_test(klang-tests-gen-exceptions 120 SHARD_COUNT 6
         tests/test-gen-exceptions.cpp
         tests/test-gen-main-uncaught.cpp
 )
@@ -324,7 +324,7 @@ klang_gen_test(klang-tests-gen-ternary 120
 # Group 4a — Arithmetic operators: 8/16-bit integers (byte, ubyte, short, ushort)
 # Catch2 shards keep this single-source suite below the 120-second CTest budget.
 # ---------------------------------------------------------------------------
-klang_gen_test(klang-tests-gen-arithmetic-int8-16 120 SHARD_COUNT 2
+klang_gen_test(klang-tests-gen-arithmetic-int8-16 120 SHARD_COUNT 3
         tests/test-gen-arithmetic-int8-16.cpp
 )
 
@@ -339,7 +339,7 @@ klang_gen_test(klang-tests-gen-arithmetic-int32-64 120 SHARD_COUNT 2
 # ---------------------------------------------------------------------------
 # Group 4c — Arithmetic operators: floating-point, boolean, increment/decrement
 # ---------------------------------------------------------------------------
-klang_gen_test(klang-tests-gen-arithmetic-float 120
+klang_gen_test(klang-tests-gen-arithmetic-float 120 SHARD_COUNT 2
         tests/test-gen-arithmetic-float.cpp
 )
 
@@ -368,7 +368,7 @@ klang_gen_test(klang-tests-gen-casts 120 SHARD_COUNT 2
 # Split into enums/unions, const, null and metadata/designated-init executables.
 # Catch2 shards keep the enum/union suite below the 120-second CTest budget.
 # ---------------------------------------------------------------------------
-klang_gen_test(klang-tests-gen-types-enums-unions 120 SHARD_COUNT 5
+klang_gen_test(klang-tests-gen-types-enums-unions 120 SHARD_COUNT 8
         tests/test-gen-enum.cpp
         tests/test-gen-union.cpp
         tests/test-gen-union-template.cpp
@@ -376,22 +376,22 @@ klang_gen_test(klang-tests-gen-types-enums-unions 120 SHARD_COUNT 5
         tests/test-gen-union-polymorphic.cpp
         tests/test-gen-union-cast.cpp
 )
-klang_gen_test(klang-tests-gen-types-const 120
+klang_gen_test(klang-tests-gen-types-const 120 SHARD_COUNT 2
         tests/test-gen-const.cpp
 )
 klang_gen_test(klang-tests-gen-types-null 120
         tests/test-gen-null-semantics.cpp
 )
-klang_gen_test(klang-tests-gen-types-meta-designated 120
+klang_gen_test(klang-tests-gen-types-meta-designated 120 SHARD_COUNT 2
         tests/test-gen-annotation-meta.cpp
         tests/test-gen-designated-init.cpp
 )
 
 # ---------------------------------------------------------------------------
 # Group 5b — Alias, typedef, redirector, callable-alias
-# Estimated wall-clock: ~40s on a low-spec VM.
+# Catch2 shards bound the signature- and import-heavy alias matrix.
 # ---------------------------------------------------------------------------
-klang_gen_test(klang-tests-gen-aliases 120
+klang_gen_test(klang-tests-gen-aliases 120 SHARD_COUNT 3
         tests/test-gen-redirector.cpp
         tests/test-gen-alias-soft.cpp
         tests/test-gen-typedef.cpp
@@ -433,7 +433,7 @@ klang_gen_test(klang-tests-gen-virtuality 120 SHARD_COUNT 3
 # Group 7a — Memory model: ownership, drain, and indirection
 # Catch2 shards keep this suite below the 120-second CTest budget.
 # ---------------------------------------------------------------------------
-klang_gen_test(klang-tests-gen-memory-ownership 120 SHARD_COUNT 2
+klang_gen_test(klang-tests-gen-memory-ownership 120 SHARD_COUNT 3
         tests/test-gen-owner.cpp
         tests/test-gen-drain.cpp
         tests/test-gen-indirection.cpp
@@ -445,7 +445,7 @@ klang_gen_test(klang-tests-gen-memory-ownership 120 SHARD_COUNT 2
 # Group 7b — Memory model: fixed/dynamic arrays and foreach iteration
 # Catch2 shards keep this broad suite below the 120-second CTest budget.
 # ---------------------------------------------------------------------------
-klang_gen_test(klang-tests-gen-arrays 120 SHARD_COUNT 3
+klang_gen_test(klang-tests-gen-arrays 120 SHARD_COUNT 5
         tests/test-gen-array-init.cpp
         tests/test-gen-new-array.cpp
         tests/test-gen-uniform-array-init.cpp
@@ -459,7 +459,7 @@ klang_gen_test(klang-tests-gen-arrays 120 SHARD_COUNT 3
 # Group 8a — OOP: lifecycle and RVO
 # Catch2 shards keep this suite below the 120-second CTest budget.
 # ---------------------------------------------------------------------------
-klang_gen_test(klang-tests-gen-oop-lifecycle 120 SHARD_COUNT 2
+klang_gen_test(klang-tests-gen-oop-lifecycle 120 SHARD_COUNT 3
         tests/test-gen-lifecycle.cpp
         tests/test-gen-rvo.cpp
 )
@@ -467,7 +467,7 @@ klang_gen_test(klang-tests-gen-oop-lifecycle 120 SHARD_COUNT 2
 # ---------------------------------------------------------------------------
 # Group 8b — OOP: named return and temporaries
 # ---------------------------------------------------------------------------
-klang_gen_test(klang-tests-gen-oop-temporary 120
+klang_gen_test(klang-tests-gen-oop-temporary 120 SHARD_COUNT 3
         tests/test-gen-named-return.cpp
         tests/test-gen-temporary-construction.cpp
         tests/test-gen-temporary-brace-init.cpp
@@ -477,7 +477,7 @@ klang_gen_test(klang-tests-gen-oop-temporary 120
 # Group 8c — Using declarations and friend: heavier because of import overhead
 # Catch2 shards keep the import-heavy scope cases below the 120-second budget.
 # ---------------------------------------------------------------------------
-klang_gen_test(klang-tests-gen-scoping 120 SHARD_COUNT 2
+klang_gen_test(klang-tests-gen-scoping 120 SHARD_COUNT 3
         tests/test-gen-using.cpp
         tests/test-gen-friend.cpp
 )
@@ -527,7 +527,7 @@ klang_gen_test(klang-tests-gen-generics 120
 # Group 11 — KDI import, production libraries, multi-source
 # Split into core import, templates cross-module, and interop test executables.
 # ---------------------------------------------------------------------------
-klang_gen_test(klang-tests-import-core 120 SHARD_COUNT 4
+klang_gen_test(klang-tests-import-core 120 SHARD_COUNT 16
         tests/test-import-core.cpp
         tests/test-import-private-concrete.cpp
 )
@@ -536,7 +536,7 @@ klang_gen_test(klang-tests-import-templates 120 SHARD_COUNT 15
         tests/test-import-member-constructor.cpp
         tests/test-import-template-reparse-diagnostic.cpp
 )
-klang_gen_test(klang-tests-import-interop 120
+klang_gen_test(klang-tests-import-interop 120 SHARD_COUNT 2
         tests/test-import-interop.cpp
         tests/test-import-wrapped-alias.cpp
         tests/test-prod-lib.cpp
@@ -576,6 +576,11 @@ target_compile_definitions(klangc-tests PRIVATE
 # Ensure klangc and libk are built before running integration tests
 add_dependencies(klangc-tests klangc libk_stdlib)
 
-add_test(NAME klangc-tests COMMAND klangc-tests)
+# Catch2 shards keep the CLI integration suite below the 120-second CTest budget.
 klang_scale_ctest_timeout(_klangc_test_timeout 120)
-set_tests_properties(klangc-tests PROPERTIES TIMEOUT "${_klangc_test_timeout}")
+foreach(KLANGC_TESTS_SHARD RANGE 0 1)
+    add_test(NAME klangc-tests-shard-${KLANGC_TESTS_SHARD}
+             COMMAND klangc-tests --shard-count 2 --shard-index ${KLANGC_TESTS_SHARD})
+    set_tests_properties(klangc-tests-shard-${KLANGC_TESTS_SHARD}
+                         PROPERTIES TIMEOUT "${_klangc_test_timeout}" RUN_SERIAL TRUE)
+endforeach()

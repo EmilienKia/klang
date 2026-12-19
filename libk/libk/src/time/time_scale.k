@@ -38,6 +38,8 @@ public:
         _value = value;
     }
 
+    TimeScaleId(other: const TimeScaleId&) -> default;
+
     static of(value: const String&) : TimeScaleId throws(InvalidTemporalValueException) {
         if (value.empty()) {
             throw InvalidTemporalValueException(501);
@@ -333,6 +335,8 @@ public:
     TimeSourceId(value: const String&) {
         _value = value;
     }
+
+    TimeSourceId(other: const TimeSourceId&) -> default;
 
     static of(value: const String&) : TimeSourceId throws(InvalidTemporalValueException) {
         if (value.empty()) {

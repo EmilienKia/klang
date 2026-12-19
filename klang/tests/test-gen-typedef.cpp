@@ -215,3 +215,125 @@ TEST_CASE("typedef — composite scenario mixing alias and typedef", "[gen][type
     REQUIRE(f != nullptr);
     CHECK(f() == 19);
 }
+
+TEST_CASE("Typedef cast resolution preserves nominal explicit-cast types",
+          "[gen][typedef][model][typedef-cast-stability][regression]") {
+    auto comp = compile_model(R"SRC(
+        module typedef_cast_stability;
+        typedef Token : int;
+        struct Box { Box(value : int) {} }
+        probe(value : int) { Box((Token)value); }
+    )SRC");
+    REQUIRE(comp);
+    auto root = comp->get_unit()->get_root_namespace();
+    auto token = root->get_alias("Token");
+    REQUIRE(token);
+    auto probe = root->get_function("probe");
+    REQUIRE(probe);
+    REQUIRE(probe->get_block());
+    std::shared_ptr<k::model::temporary_construction_expression> temporary;
+    for (const auto& stmt : probe->get_block()->get_statements()) {
+        if (auto expression = std::dynamic_pointer_cast<k::model::expression_statement>(stmt)) {
+            temporary = std::dynamic_pointer_cast<k::model::temporary_construction_expression>(
+                expression->get_expression());
+            if (temporary) break;
+        }
+    }
+    REQUIRE(temporary);
+    REQUIRE(temporary->size() == 1);
+    unsigned nominal_casts = 0;
+    auto argument = temporary->argument(0);
+    while (auto unary = std::dynamic_pointer_cast<k::model::unary_expression>(argument)) {
+        if (auto cast = std::dynamic_pointer_cast<k::model::cast_expression>(argument);
+            cast && k::model::type::are_equal(cast->get_type(), token->get_alias_type())) {
+            ++nominal_casts;
+            CHECK(k::model::type::are_equal(cast->get_cast_type(),
+                k::model::type::canonical(token->get_alias_type())));
+        }
+        argument = unary->sub_expr();
+    }
+    CHECK(nominal_casts == 1);
+}
+
+TEST_CASE("Typedef owner initialization preserves the heap referent",
+          "[gen][typedef][owner][typedef-owner-init][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module typedef_owner_initialization;
+        dropped : int = 0;
+        struct Resource {
+            value : int;
+            Resource(v : int) : value(v) {}
+            ~Resource() { ++dropped; }
+        }
+        typedef Owned : Resource!;
+        probe() : int {
+            dropped = 0;
+            source : Owned = new Resource(42);
+            if (source.value != 42 || (Resource*)source == null) return -1;
+            ordinary : Resource! = (Resource!)source;
+            if ((Resource*)source != null) return -2;
+            if (ordinary.value != 42 || dropped != 0) return -3;
+            return ordinary.value;
+        }
+        drops() : int { return dropped; }
+    )SRC");
+    REQUIRE(jit);
+    auto probe = jit->lookup_symbol<int(*)()>("probe");
+    auto drops = jit->lookup_symbol<int(*)()>("drops");
+    REQUIRE(probe);
+    REQUIRE(drops);
+    CHECK(probe() == 42);
+    CHECK(drops() == 1);
+}
+
+TEST_CASE("Typedef owned locals destroy resources on normal exit and unwind",
+          "[gen][typedef][owner][exceptions][typedef-owner-cleanup][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module typedef_owner_cleanup;
+        dropped : int = 0;
+        order : int = 0;
+        struct Resource {
+            value : int;
+            Resource(v : int) : value(v) {}
+            ~Resource() { ++dropped; order = order * 10 + value; }
+        }
+        typedef Owned : Resource!;
+        fail() { throw Exception(891); }
+        normal() : int {
+            dropped = 0;
+            order = 0;
+            {
+                a : Resource! = new Resource(1);
+                first : Owned = a;
+                b : Resource! = new Resource(2);
+                second : Owned = b;
+                if ((Resource*)a != null || (Resource*)b != null) return -1;
+                if (first.value != 1 || second.value != 2 || dropped != 0) return -2;
+            }
+            return dropped * 100 + order;
+        }
+        unwind(beforeDeclaration : bool) : int {
+            dropped = 0;
+            order = 0;
+            try {
+                if (beforeDeclaration) fail();
+                a : Resource! = new Resource(3);
+                first : Owned = a;
+                b : Resource! = new Resource(4);
+                second : Owned = b;
+                fail();
+            } catch (error : Throwable&) {
+                if (error.getCode() != 891) return -1;
+            }
+            return dropped * 100 + order;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto normal = jit->lookup_symbol<int(*)()>("normal");
+    auto unwind = jit->lookup_symbol<int(*)(bool)>("unwind");
+    REQUIRE(normal);
+    REQUIRE(unwind);
+    CHECK(normal() == 221);
+    CHECK(unwind(false) == 243);
+    CHECK(unwind(true) == 0);
+}

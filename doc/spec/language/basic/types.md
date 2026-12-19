@@ -737,6 +737,20 @@ g   : double[100];      // global array of 100 doubles, zero-initialised
   Class elements are fully constructed before subsequent assignment or virtual dispatch.
   If an element constructor throws, only the successfully constructed prefix is destroyed,
   in reverse index order; an array whose declaration has not been reached is not destroyed.
+- Fixed arrays of fixed arrays are default-initialised recursively, including
+  struct/class members and globals. The last bracket is the outermost extent:
+  `grid : Tracked[3][2]` contains two rows of three elements, so `grid.size == 2`
+  and `grid[r].size == 3`. Struct/class leaves run their accessible default
+  constructor in row-major index order, including through synthesized container
+  constructors. Defaulted constructor parameters are evaluated for each leaf.
+  If a leaf constructor throws, fully constructed leaves are destroyed in
+  reverse order: the completed prefix of the current row, then earlier rows.
+  The throwing leaf and unreached leaves are not destroyed. Each array's count
+  describes its immediate elements, not the total number of leaves.
+  A zero extent constructs no leaves and requires no default constructor.
+  Otherwise a missing or inaccessible default constructor, or an abstract leaf
+  class, is a compile error. Explicit uniform constructor arguments on an outer
+  extent, such as `Tracked[2](5)[3]`, are not supported and are rejected.
 - Explicit initialisation with a brace initializer list is supported:
   ```k
   arr : int[3] {1, 2, 3};           // each element explicitly initialised
@@ -762,8 +776,13 @@ g   : double[100];      // global array of 100 doubles, zero-initialised
   ```
 
 **Lifetime:**
-- An array never changes its size or type during its lifetime.
+- An array's declared extent and type never change during its lifetime.
 - The compiler allocates the full storage at the point of declaration.
+- Runtime `size` reports the constructed prefix, normally the declared extent.
+  Transferring a resource-bearing array empties its source prefix without changing
+  its allocated storage. Assignment may reuse that storage and publishes the
+  installed prefix while retaining any untouched live tail; it is not a resizing
+  operation.
 
 ---
 
@@ -813,6 +832,11 @@ Let `dst : T[N]& = src` where `src` has type `T[M]` or `T[M]&`:
 
 5. **No null** — An array reference is always bound to a valid array.
 
+For fixed-array reference parameters and returns, `const` on the array or on its
+immediate element slots makes those slots readonly. Binding preserves the fixed
+extent and element type and must not discard slot constness. For an array of
+addressers, slot constness is separate from the qualification of the referent.
+
 ---
 
 ### 9.4 Unsized array reference — `T[]` (= `T[]&`)
@@ -858,6 +882,46 @@ never changes its size.
 > **Important:** Unlike initialisation via `T[N]&`, assignment does **not** zero-initialise
 > or default-construct the tail elements of the destination.  Only the copied range is
 > modified.
+
+For union elements that require cleanup and are not statically move-only, assignment
+must follow the whole-union copy rules. Each replaced alternative must be released
+before copying, including an escaped default first alternative. An unconstructed source
+must not cause an invented constructor or whole-object destructor call. The selected
+copy constructor's access and exception rules apply as for scalar union assignment:
+a deleted, inaccessible or missing selected constructor raises an unwinding `FatalError`.
+If copying throws, the failing element is left unconstructed; the completed prefix
+remains assigned and subsequent elements retain their previous values. The source is
+not consumed, and self-assignment must have no effect.
+
+For sized array values with non-union elements that need cleanup, assignment
+prepares incoming values before replacing the destination's live elements:
+
+- An ordinary lvalue source is copied into a temporary without consuming the
+  source. If copying throws, the completed temporary prefix is destroyed and
+  the destination remains unchanged. Copyability and copy-constructor access
+  requirements still apply.
+- A call result or array temporary transfers its values. A drained move-only
+  source transfers its constructed prefix and becomes empty; a copyable
+  drained source retains independent values. A later assignment may reuse the
+  emptied storage. An exception after transfer does not restore the source.
+- Incoming elements beyond the destination's declared extent are destroyed
+  first, in reverse order. Each replaced live destination element is destroyed
+  at its original address immediately before its incoming element is installed.
+  Untouched live destination tails are retained; absent elements are not destroyed.
+- If a replaced-element destructor throws, remaining replaced live elements
+  are released and the complete incoming prefix is installed before the
+  exception propagates. The destination publishes its resulting live prefix
+  on both normal completion and this recovery path.
+- Self-assignment, including a drain into the same array, performs no copies,
+  transfers or destruction. Operand evaluation still occurs normally.
+
+By-value array results (`T[N]`) follow the ordinary element copy/transfer
+requirements. Returning a local array transfers its values; returning another
+lvalue copies them. The result remains alive during consumption. An unconsumed
+result is destroyed at the end of the full expression, including during unwind.
+If return cleanup throws, the pending result is destroyed rather than exposed
+to the caller. An unmarked lvalue array of move-only elements (e.g. owners) is
+not copyable; use a drain (`#source`) or a temporary.
 
 ```k
 a : int[3];
@@ -1213,7 +1277,7 @@ This applies to all four indirection types:
 | `Derived*` or `Derived+` | `Base+`               | Initialisation only (link is non-null; null-check inserted if source is nullable) |
 | `Derived+`            | `Base*`                  | Init and rebind (link widened to pointer) |
 | `Derived?` or `Derived*` | `Base*`               | Rebind |
-| `Derived!` (owner lvalue) | `Base+`, `Base?`, `Base*` | Borrow: the address is copied, ownership stays in the owner |
+| `Derived!` (owner)    | `Base*`, `Base+`, `Base?` | Borrow: the (adjusted) address is copied and ownership stays with the owner; a const referent never becomes mutable. Also applies to arguments. A null owner stays null for `Base*`/`Base?`; for `Base+` it throws `NullAssignationError` before the base address is computed |
 
 **Rules:**
 
@@ -1226,7 +1290,7 @@ This applies to all four indirection types:
    - Assigning a nullable source (ptr* or `view?`) to a non-null destination (`link+` or `ref&`) inserts a **runtime null-check** (throws `NullAssignationError` if null) and emits **warning 0x0C04**.
 5. Transitive upcasts (e.g. `C*→A*` where `C→B→A`) are supported via chained GEP.
 6. Virtual base upcasts are supported via the vbptr mechanism.
-7. In overload resolution, an upcast that keeps the observer kind (`Derived+` → `Base+`, `Derived*` → `Base*`, `Derived?` → `Base?`) ranks above one that changes it (`Derived+` → `Base*`). An owner argument (`Derived!`) ranks the link/view upcast (`Base+`, `Base?`) above the pointer upcast (`Base*`). Overloads on `Base+` and `Base*` therefore stay distinguishable for such arguments.
+7. In overload resolution, an upcast that keeps the observer kind (`Derived+` → `Base+`, `Derived*` → `Base*`, `Derived?` → `Base?`) ranks above one that changes it (`Derived+` → `Base*`). An owner argument (`Derived!`, as an lvalue or an rvalue) is ranked in three tiers: first a borrow of its exact referent type (`Derived+`, `Derived?`, `Derived*`), then the base link/view upcast (`Base+`, `Base?`), then the base pointer upcast (`Base*`). Overloads on `Base+` and `Base*` therefore stay distinguishable for such arguments, `Base+` is chosen over `Base*`, and an exact `Derived*` overload is chosen over a `Base+` one. An empty owner passed to the selected `Base+` overload throws `NullAssignationError`, even when a `Base*` overload exists. Overload scores are coarse (the worst conversion among the arguments is compared): the base pointer upcast shares the rank of a primitive narrowing, and an exact borrow of a temporary owner shares the rank of an upcast-move to a `Base!` parameter, so such overload sets can be ambiguous.
 
 **Cross-indirection widening (same pointed-at type):**
 
@@ -1450,6 +1514,17 @@ d2 : Dog!;                  // Warning 0x0922
 d2 = a2;                    // RTTI fail: Cat deleted; a2 ← null; d2 ← null
 ```
 
+An explicit owner-to-observer downcast or supported class/interface cross-cast
+borrows the object and performs the usual checked RTTI lookup. It must not
+consume, clear or destroy the source owner, whether the cast succeeds or fails.
+A mismatch yields null for `T*`/`T?` and throws `NullCastError` for `T+`/`T&`.
+
+```k
+a : Animal! = new Dog();
+d : Dog* = (Dog*) a;  // adjusted observer; a still owns the Dog
+c : Cat* = (Cat*) a;  // null; a is unchanged
+```
+
 ---
 
 ### 13.6 Explicit cast
@@ -1571,7 +1646,7 @@ test() : int {
 
 #### 13.6.3 Implicit cast in function call arguments
 
-When a function expects a `Base*`, `Base+`, `Base?`, or `Base&` parameter, and the caller passes a `Derived*`, `Derived+`, `Derived?`, or `Derived&` expression, the compiler automatically inserts a **static upcast** — no explicit cast syntax is needed.
+When a function expects a `Base*`, `Base+`, `Base?`, or `Base&` parameter, and the caller passes a `Derived*`, `Derived+`, `Derived?`, or `Derived&` expression, the compiler automatically inserts a **static upcast** — no explicit cast syntax is needed. An owner lvalue `Derived!` likewise binds to `Base*`, `Base+` or `Base?` parameters without being consumed. A null owner passed to a `Base+` parameter throws `NullAssignationError`; a `Base*` or `Base?` parameter receives null.
 
 ```k
 get_val(p : Base*) : int { return p->val; }

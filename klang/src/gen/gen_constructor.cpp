@@ -126,9 +126,11 @@ void symbol_resolver::visit_constructor(constructor& ctor) {
             }
         }
 
-        // Detect copy constructor: single non-this param whose type is a ref to this struct
-        if (ctor.get_parameter_size() == 1 && !ctor.is_compiler_generated()) {
-            auto p0 = ctor.get_parameter(0);
+        // Detect copy constructor: single non-this param whose type is a ref to this struct.
+        // An explicitly defaulted copy constructor (-> default) is flagged as well so that it is
+        // generated as a copy (bytewise or memberwise) instead of a default construction.
+        if (!ctor.is_compiler_generated() || ctor.is_defaulted()) {
+            auto p0 = ctor.copy_source_parameter();
             if (p0) {
                 auto ptype = p0->get_type();
                 if (type::is_const(ptype)) ptype = type::remove_const(ptype);
@@ -160,8 +162,11 @@ void symbol_resolver::visit_constructor(constructor& ctor) {
     // synthetic __base_X__ subobject field.
 
     auto blck = ctor.get_block();
+    // Compiler-generated copy constructors are emitted directly by copy codegen,
+    // so ordinary initializers (including default base calls) must not be synthesized.
+    const bool generated_copy = ctor.is_copy_constructor() && ctor.is_compiler_generated();
     // Note: 'st' already declared above for inner-struct check
-    if (blck && st && !ctor.inits_injected()) {
+    if (blck && st && !generated_copy && !ctor.inits_injected()) {
         ctor.set_inits_injected(true);
         // Track actual number of base ctor stmts injected in Step 1
         // (used by Step 1b and Step 2 to find the correct insert position)
@@ -180,25 +185,9 @@ void symbol_resolver::visit_constructor(constructor& ctor) {
             for (auto& bs : st->get_bases()) {
                 if (!bs.base) continue;
                 if (bs.is_virtual) {
-                    // Virtual base: sub-object is __vbase_X__ (only constructed in most-derived class)
-                    std::string vbase_name = "__vbase_" + bs.sanitised_name() + "__";
-                    auto vbase_var_it = st->variables().find(vbase_name);
-                    if (vbase_var_it == st->variables().end()) continue; // not the most-derived class
-                    auto vbase_var = std::dynamic_pointer_cast<member_variable_definition>(vbase_var_it->second);
-                    if (!vbase_var) continue;
-
-                    std::vector<std::shared_ptr<expression>> args;
-                    auto it = base_init_by_name.find(base_init_simple_name(bs.raw_name));
-                    if (it != base_init_by_name.end()) {
-                        for (auto& arg : it->second->args) args.push_back(arg->clone());
-                    }
-                    auto init_expr = constructor_invocation_expression::make_shared(vbase_var, args);
-                    auto stmt = std::make_shared<expression_statement>(blck);
-                    stmt->set_expression(init_expr);
-                    auto fresh_pos = blck->begin();
-                    std::advance(fresh_pos, insert_idx1);
-                    blck->insert_statement(fresh_pos, stmt);
-                    ++insert_idx1;
+                    // Virtual bases are initialised by the complete-object constructor in
+                    // dependency order; their statements are injected in Step 1b.
+                    continue;
                 } else {
                     // Non-virtual base: embedded as __base_X__
                     std::string subobj_name = "__base_" + bs.sanitised_name() + "__";
@@ -223,11 +212,10 @@ void symbol_resolver::visit_constructor(constructor& ctor) {
             }
         }
 
-        // ── Step 1b: inject transitively-collected virtual base constructor calls ──
-        // For classes like D that collect virtual bases through non-virtual bases (e.g., D has
-        // B,C as non-virtual bases where B,C each declare virtual A), D gets __vbase_A__ in its
-        // layout. D must construct A. This is NOT handled by the direct-bases loop above (A is
-        // not in D's direct base list). We inject these after all direct-base ctor calls.
+        // ── Step 1b: inject the virtual base constructor calls ──
+        // Every class owns one __vbase_X__ per virtual base X of its closure (direct or
+        // reached through other bases). The statements are only executed by the
+        // complete-object constructor; the base-object constructor skips them.
         {
             auto vbases = st->get_all_virtual_base_structs();
             if (!vbases.empty()) {
@@ -239,13 +227,11 @@ void symbol_resolver::visit_constructor(constructor& ctor) {
                     }
                 }
 
-                // Insert position: after all ACTUALLY-injected direct-base ctor calls.
-                // We use insert_idx1 which was incremented for each actual injection in Step 1.
+                // Insert position: after all non-virtual base constructor calls.
                 size_t insert_idx = insert_idx1;
 
                 for (auto& vbase : vbases) {
                     std::string vbase_name = "__vbase_" + vbase->get_short_name() + "__";
-                    // Only inject if this class actually owns the __vbase_X__ field
                     auto vbase_var_it = st->variables().find(vbase_name);
                     if (vbase_var_it == st->variables().end()) continue;
                     auto vbase_var = std::dynamic_pointer_cast<member_variable_definition>(vbase_var_it->second);
@@ -253,6 +239,14 @@ void symbol_resolver::visit_constructor(constructor& ctor) {
 
                     std::vector<std::shared_ptr<expression>> args;
                     auto it = vbase_init_by_name.find(base_init_aggregate_name(*vbase));
+                    if (it == vbase_init_by_name.end()) {
+                        for (auto& bs : st->get_bases()) {
+                            if (bs.base == vbase && bs.is_virtual) {
+                                it = vbase_init_by_name.find(base_init_simple_name(bs.raw_name));
+                                break;
+                            }
+                        }
+                    }
                     if (it != vbase_init_by_name.end()) {
                         for (auto& arg : it->second->args) {
                             args.push_back(arg->clone());
@@ -390,6 +384,14 @@ void type_reference_resolver::visit_constructor(constructor& ctor) {
     // mem-initializer-list). Fall through to the standard injection logic below.
     // (do NOT return early here)
 
+    inject_constructor_fallback_member_inits(ctor, *st, blck);
+    visit_function(ctor);
+}
+
+void type_reference_resolver::inject_constructor_fallback_member_inits(
+        constructor& ctor, aggregate& st_ref, const std::shared_ptr<block>& blck) {
+    auto* st = &st_ref;
+
     // Step 2: Resolve each member-initializer expression type
     // Note : the statements for explicit member_inits and base inits were already injected by
     // symbol_resolver::visit_constructor (in struct member declaration order).
@@ -408,33 +410,16 @@ void type_reference_resolver::visit_constructor(constructor& ctor) {
     // Use an index counter to avoid iterator invalidation from vector reallocation.
     size_t insert_idx2 = 0;
 
-    // Skip already-injected base init stmts
+    // Skip already-injected non-virtual base init stmts
     for (auto& bs : st->get_bases()) {
-        if (!bs.base) continue;
-        if (bs.is_virtual) {
-            std::string vbase_name = "__vbase_" + bs.sanitised_name() + "__";
-            if (st->variables().count(vbase_name)) ++insert_idx2;
-        } else {
-            std::string sub_name = "__base_" + bs.sanitised_name() + "__";
-            if (st->variables().count(sub_name)) ++insert_idx2;
-        }
+        if (!bs.base || bs.is_virtual) continue;
+        std::string sub_name = "__base_" + bs.sanitised_name() + "__";
+        if (st->variables().count(sub_name)) ++insert_idx2;
     }
-    // Also skip vbase stmts injected in step 1b for transitively-collected virtual bases
-    {
-        auto vbases = st->get_all_virtual_base_structs();
-        for (auto& vbase : vbases) {
-            std::string vbase_name = "__vbase_" + vbase->get_short_name() + "__";
-            if (st->variables().count(vbase_name)) {
-                bool already_counted = false;
-                for (auto& bs : st->get_bases()) {
-                    if (bs.base && bs.is_virtual &&
-                        base_init_simple_name(bs.raw_name) == base_init_aggregate_name(*vbase)) {
-                        already_counted = true; break;
-                    }
-                }
-                if (!already_counted) ++insert_idx2;
-            }
-        }
+    // Also skip the virtual base stmts injected in step 1b
+    for (auto& vbase : st->get_all_virtual_base_structs()) {
+        std::string vbase_name = "__vbase_" + vbase->get_short_name() + "__";
+        if (st->variables().count(vbase_name)) ++insert_idx2;
     }
 
     // Step 3: Match initializer expressions to constructor overloads for field types
@@ -471,8 +456,6 @@ void type_reference_resolver::visit_constructor(constructor& ctor) {
             }
         }
     }
-
-    visit_function(ctor);
 }
 
 void signature_resolver::visit_destructor(destructor& dtor) {
@@ -815,9 +798,8 @@ void implementation_generator::visit_global_destructor_function(global_destructo
                     if (st_type->get_struct() && st_type->get_struct()->get_destructor()) { has_work = true; break; }
                 } else if (auto array = std::dynamic_pointer_cast<sized_array_type>(
                                type::canonical((*gv)->get_type()))) {
-                    auto element = std::dynamic_pointer_cast<struct_type>(
-                        type::canonical(type::remove_const(array->get_subtype())));
-                    if (element && element->get_struct() && element->get_struct()->get_destructor()) {
+                    auto leaf = array->get_aggregate_leaf();
+                    if (leaf && leaf->get_struct()->get_destructor()) {
                         has_work = true;
                         break;
                     }

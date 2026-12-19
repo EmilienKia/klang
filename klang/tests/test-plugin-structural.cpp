@@ -19,6 +19,7 @@
 #include <catch2/catch_all.hpp>
 
 #include "helpers.hpp"
+#include "../src/errors.hpp"
 #include "../src/plugin/plugin_manager.hpp"
 #include "../src/plugin/structural/structural_pass.hpp"
 
@@ -675,5 +676,68 @@ TEST_CASE("Plugin Structural: CopyConstructor and CopyAssigner", "[plugin][struc
     auto fn = jit->lookup_symbol<int(*)()>("test_copy");
     REQUIRE(fn != nullptr);
     CHECK(fn() == 0);
+}
+
+TEST_CASE("Plugin Structural: CopyConstructor on a class copies members through their copy constructors",
+          "[plugin][structural][copy][class-copy]") {
+    const std::string_view src = R"k(
+        module test_structural_class_copy;
+        using namespace k::lang;
+
+        classCopies : int = 0;
+
+        struct Tracked {
+            Tracked() {}
+            Tracked(other : const Tracked&) { ++classCopies; }
+        }
+
+        @::k::lang::CopyConstructor
+        public class Holder {
+        public:
+            t : Tracked;
+            Holder() {}
+        }
+
+        public test_class_copy() : int {
+            a : Holder;
+            b : Holder = a;
+            return classCopies;
+        }
+    )k";
+
+    auto comp = make_default_compiler();
+    comp->parse_source("test_class_copy.k", src);
+
+    auto jit = comp->to_jit();
+    REQUIRE(jit != nullptr);
+
+    auto fn = jit->lookup_symbol<int(*)()>("test_class_copy");
+    REQUIRE(fn != nullptr);
+    CHECK(fn() == 1);
+}
+
+TEST_CASE("Plugin Structural: CopyConstructor on a class cannot copy a class member without a copy constructor",
+          "[plugin][structural][copy][class-copy][error]") {
+    const std::string_view src = R"k(
+        module test_structural_class_copy_member;
+        using namespace k::lang;
+
+        class Plain { public: n : int; Plain() { n = 3; } }
+
+        @::k::lang::CopyConstructor
+        public class Holder {
+        public:
+            p : Plain;
+            Holder() {}
+        }
+    )k";
+
+    auto comp = make_default_compiler();
+    REQUIRE_THROWS_MATCHES(comp->parse_source("test_class_copy_member.k", src), k::log::compiler_error,
+        Catch::Matchers::Predicate<k::log::compiler_error>(
+            [](const k::log::compiler_error& error) {
+                return error.get_diagnostic().code
+                    == static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE);
+            }, "type not copyable diagnostic"));
 }
 

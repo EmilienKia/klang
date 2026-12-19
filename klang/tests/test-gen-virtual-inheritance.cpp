@@ -82,7 +82,7 @@ TEST_CASE("Constructor returns restore virtual diamond links",
         class Right : public Root { Right() {} }
         class Diamond : public Left, public Right {
             Diamond(early : bool) { if (early) return; }
-            override value() : int { return 42; }
+            override value() : int { return x + 5; }
         }
         setLeft(left : Left&) { left.x = 37; }
         getRight(right : Right&) : int { return right.x; }
@@ -470,9 +470,6 @@ test_write_read() : int {
 
 TEST_CASE("Diamond virtual inheritance - destructor called once", "[gen][virtual][inheritance][diamond]") {
     // Virtual base destructor should be called exactly once (by D), not by B or C.
-    // TODO: With full diamond sharing, A should be destroyed exactly once.
-    // Currently: D has two copies of A (in __vbase_B__ and __vbase_C__),
-    // so A::~A is called twice (once for each copy). The expected count is 2 for now.
     auto jit = gen_jit(R"SRC(
 module gen_virtual_inheritance_05;
 
@@ -518,13 +515,8 @@ test_dtor_once() {
 
     auto get_count = jit->lookup_symbol<int(*)()>("get_count");
     REQUIRE(get_count != nullptr);
-    // TODO: Full diamond sharing → A::~A called exactly once (count == 1).
-    // Current behaviour without explicit ~D(): K does not auto-generate implicit
-    // destructors for classes that don't declare one, so the bases' dtors may not
-    // be called implicitly. This documents the current state.
-    // When K gains implicit destructor generation + full diamond, this should be 1.
-    auto count = get_count();
-    CHECK((count == 0 || count == 1 || count == 2)); // allow any current behaviour
+    // The shared A is destroyed exactly once, by the complete-object destructor of D.
+    CHECK(get_count() == 1);
 }
 
 TEST_CASE("Diamond virtual inheritance - multiple fields in virtual base", "[gen][virtual][inheritance][diamond]") {
@@ -1103,4 +1095,624 @@ test_independent() : int {
     REQUIRE(test != nullptr);
     // B::x == 11, C::x == 22 → 1122 (independent copies)
     CHECK(test() == 1122);
+}
+
+//
+// ─── Persistent virtual-base storage and complete/base-object lifecycle ──────
+// An unused Sibling/Diamond pair promotes Leaf:Base to a virtual edge.  The
+// virtual base must then live in the complete object (not in a constructor
+// frame), be built once with the most-derived initializer, and be destroyed once.
+//
+
+namespace {
+
+int run_virtual_lifecycle(std::string_view src, const char* function, bool optimize = false) {
+    auto jit = gen_jit(src, false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int (*)()>(function);
+    REQUIRE(run);
+    return run();
+}
+
+// Shared by the "promoted standalone" cases: Sibling/Diamond are otherwise unused.
+constexpr const char* promoted_base_prelude = R"SRC(
+    made : int = 0;
+    dropped : int = 0;
+    class Base {
+    public:
+        n : int;
+        Base() { ++made; n = 11; }
+        Base(v : int) { ++made; n = v; }
+        ~Base() { ++dropped; }
+    }
+    class Leaf : public Base { Leaf() : Base(73) {} }
+    class Sibling : public Base { Sibling() {} }
+    class Diamond : public Leaf, public Sibling { Diamond() {} }
+)SRC";
+
+} // namespace
+
+TEST_CASE("Virtual lifecycle: standalone promoted Leaf builds and destroys its base once",
+          "[gen][virtual][diamond][virtual-lifecycle][regression]") {
+    const bool optimize = GENERATE(false, true);
+    INFO("optimize=" << optimize);
+    const std::string src = std::string("module virtual_lifecycle_standalone;\n") + promoted_base_prelude + R"SRC(
+        scramble(depth : int) : int {
+            a : int = depth * 3;
+            b : int = a + depth;
+            if (depth > 0) return scramble(depth - 1) + b;
+            return b;
+        }
+        counts() : int {
+            made = 0; dropped = 0;
+            { value : Leaf; }
+            return made * 10 + dropped;
+        }
+        persistent() : int {
+            made = 0; dropped = 0;
+            { value : Leaf;
+              if (value.n != 73) return -1;
+              if (scramble(6) < 0) return -2;
+              if (value.n != 73) return -3;
+              value.n = 5;
+              if (scramble(6) < 0) return -4;
+              if (value.n != 5 || made != 1 || dropped != 0) return -5;
+            }
+            return made == 1 && dropped == 1 ? 1 : -6;
+        }
+    )SRC";
+    // One Base constructor, one Base destructor.
+    CHECK(run_virtual_lifecycle(src, "counts", optimize) == 11);
+    // The explicit Base(73) initializer is honoured and storage outlives the constructor frame.
+    CHECK(run_virtual_lifecycle(src, "persistent", optimize) == 1);
+}
+
+TEST_CASE("Virtual lifecycle: most-derived initializer wins and the base is built once",
+          "[gen][virtual][diamond][virtual-lifecycle][regression]") {
+    const std::string src = R"SRC(
+        module virtual_lifecycle_initializer;
+        made : int = 0;
+        dropped : int = 0;
+        leafSeen : int = 0;
+        sibSeen : int = 0;
+        diaSeen : int = 0;
+        class Base {
+        public:
+            n : int;
+            Base() { ++made; n = 11; }
+            Base(v : int) { ++made; n = v; }
+            ~Base() { ++dropped; }
+        }
+        class Leaf : public Base { Leaf() : Base(73) { leafSeen = n; } }
+        class Sibling : public Base { Sibling() : Base(9) { sibSeen = n; } }
+        class Diamond : public Leaf, public Sibling { Diamond() : Base(5) { diaSeen = n; } }
+        class DefaultDiamond : public Leaf, public Sibling { DefaultDiamond() { diaSeen = n; } }
+        reset() { made = 0; dropped = 0; leafSeen = 0; sibSeen = 0; diaSeen = 0; }
+        explicitInit() : int {
+            reset();
+            {
+                d : Diamond;
+                if (d.n != 5) return -1;
+                d.n = 6;
+            }
+            // Leaf and Sibling bodies observe the Diamond initializer, not their own.
+            return leafSeen == 5 && sibSeen == 5 && diaSeen == 5 && made == 1 && dropped == 1 ? 1 : -2;
+        }
+        defaultInit() : int {
+            reset();
+            { d : DefaultDiamond; if (d.n != 11) return -1; }
+            return leafSeen == 11 && sibSeen == 11 && diaSeen == 11 && made == 1 && dropped == 1 ? 1 : -2;
+        }
+        standalone() : int {
+            reset();
+            { l : Leaf; s : Sibling; if (l.n != 73 || s.n != 9) return -1; }
+            return leafSeen == 73 && sibSeen == 9 && made == 2 && dropped == 2 ? 1 : -2;
+        }
+    )SRC";
+    auto jit = gen_jit(src, false, false);
+    REQUIRE(jit);
+    for (const auto* name : {"explicitInit", "defaultInit", "standalone"}) {
+        INFO("function=" << name);
+        auto run = jit->lookup_symbol<int (*)()>(name);
+        REQUIRE(run);
+        CHECK(run() == 1);
+    }
+}
+
+TEST_CASE("Virtual lifecycle: constructors run dependency first and destructors in reverse",
+          "[gen][virtual][diamond][virtual-lifecycle][regression]") {
+    const std::string src = R"SRC(
+        module virtual_lifecycle_order;
+        cl : int = 0;
+        dl : int = 0;
+        class W { W() { cl = cl * 10 + 1; } ~W() { dl = dl * 10 + 5; } }
+        class V : public W { V() { cl = cl * 10 + 2; } ~V() { dl = dl * 10 + 4; } }
+        class Left : public V { Left() { cl = cl * 10 + 3; } ~Left() { dl = dl * 10 + 3; } }
+        class Right : public V { Right() { cl = cl * 10 + 4; } ~Right() { dl = dl * 10 + 2; } }
+        class Diamond : public Left, public Right {
+            Diamond() { cl = cl * 10 + 5; }
+            ~Diamond() { dl = dl * 10 + 1; }
+        }
+        diamond() : int {
+            cl = 0; dl = 0;
+            { d : Diamond; }
+            return cl == 12345 && dl == 12345 ? 1 : -1;
+        }
+        standaloneChain() : int {
+            cl = 0; dl = 0;
+            { l : Left; }
+            if (cl != 123 || dl != 345) return -1;
+            cl = 0; dl = 0;
+            { v : V; }
+            return cl == 12 && dl == 45 ? 1 : -2;
+        }
+    )SRC";
+    auto jit = gen_jit(src, false, false);
+    REQUIRE(jit);
+    for (const auto* name : {"diamond", "standaloneChain"}) {
+        INFO("function=" << name);
+        auto run = jit->lookup_symbol<int (*)()>(name);
+        REQUIRE(run);
+        CHECK(run() == 1);
+    }
+}
+
+TEST_CASE("Virtual lifecycle: owners and members use complete-object lifetimes",
+          "[gen][virtual][diamond][virtual-lifecycle][owner][regression]") {
+    const std::string src = std::string("module virtual_lifecycle_complete;\n") + promoted_base_prelude + R"SRC(
+        class Holder {
+        public:
+            a : Leaf;
+            b : Leaf;
+            tail : int;
+            Holder() : tail(1) {}
+        }
+        failOn : int = 0;
+        class Fragile {
+        public:
+            n : int;
+            Fragile() { ++made; if (made == failOn) throw Exception(710); n = 3; }
+            ~Fragile() { ++dropped; }
+        }
+        class FragileLeaf : public Fragile { FragileLeaf() {} }
+        class FragileSibling : public Fragile { FragileSibling() {} }
+        class FragileDiamond : public FragileLeaf, public FragileSibling { FragileDiamond() {} }
+        class FragileHolder {
+        public:
+            a : FragileLeaf;
+            b : FragileLeaf;
+            FragileHolder() {}
+        }
+        heap() : int {
+            made = 0; dropped = 0;
+            { p : Leaf! = new Leaf();
+              if (p->n != 73 || made != 1 || dropped != 0) return -1; }
+            if (made != 1 || dropped != 1) return -2;
+            { q : Diamond! = new Diamond(); if (q->n != 11) return -3; }
+            if (made != 2 || dropped != 2) return -4;
+            { s : Sibling! = new Diamond(); if (s->n != 11) return -5; }
+            return made == 3 && dropped == 3 ? 1 : -6;
+        }
+        members() : int {
+            made = 0; dropped = 0;
+            {
+                h : Holder;
+                if (h.a.n != 73 || h.b.n != 73 || h.tail != 1) return -1;
+                h.a.n = 1;
+                if (h.b.n != 73 || made != 2 || dropped != 0) return -2;
+            }
+            return made == 2 && dropped == 2 ? 1 : -3;
+        }
+        memberUnwind() : int {
+            made = 0; dropped = 0; failOn = 2;
+            code : int = 0;
+            try { h : FragileHolder; }
+            catch (e : Throwable&) { code = e.getCode(); }
+            failOn = 0;
+            // The second member's virtual base throws: only the first member is destroyed, once.
+            return code == 710 && made == 2 && dropped == 1 ? 1 : -1;
+        }
+    )SRC";
+    auto jit = gen_jit(src, false, false);
+    REQUIRE(jit);
+    for (const auto* name : {"heap", "members", "memberUnwind"}) {
+        INFO("function=" << name);
+        auto run = jit->lookup_symbol<int (*)()>(name);
+        REQUIRE(run);
+        CHECK(run() == 1);
+    }
+}
+
+TEST_CASE("Virtual lifecycle: unwinding destroys only completed virtual-base prefixes",
+          "[gen][virtual][diamond][virtual-lifecycle][exceptions][regression]") {
+    const bool optimize = GENERATE(false, true);
+    INFO("optimize=" << optimize);
+    auto jit = gen_jit(R"SRC(
+        module virtual_lifecycle_unwind;
+        made : int = 0;
+        dropped : int = 0;
+        leafDrops : int = 0;
+        sibDrops : int = 0;
+        diaDrops : int = 0;
+        failAt : int = 0;
+        code : int = 0;
+        class Base {
+        public:
+            n : int;
+            Base() { ++made; if (failAt == 1) throw Exception(701); n = 11; }
+            Base(v : int) { ++made; if (failAt == 1) throw Exception(701); n = v; }
+            ~Base() { ++dropped; }
+        }
+        class Leaf : public Base {
+            Leaf() : Base(73) { if (failAt == 2) throw Exception(702); }
+            ~Leaf() { ++leafDrops; }
+        }
+        class Sibling : public Base {
+            Sibling() : Base(9) { if (failAt == 3) throw Exception(703); }
+            ~Sibling() { ++sibDrops; }
+        }
+        class Diamond : public Leaf, public Sibling {
+            Diamond() { if (failAt == 4) throw Exception(704); }
+            ~Diamond() { ++diaDrops; }
+        }
+        reset(at : int) {
+            made = 0; dropped = 0; leafDrops = 0; sibDrops = 0; diaDrops = 0;
+            failAt = at; code = 0;
+        }
+        stats() : int {
+            return made * 10000 + dropped * 1000 + leafDrops * 100 + sibDrops * 10 + diaDrops;
+        }
+        getCode() : int { return code; }
+        runLeaf(at : int) : int {
+            reset(at);
+            try { v : Leaf; }
+            catch (e : Throwable&) { code = e.getCode(); }
+            return stats();
+        }
+        runDiamond(at : int) : int {
+            reset(at);
+            try { d : Diamond; }
+            catch (e : Throwable&) { code = e.getCode(); }
+            return stats();
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto runLeaf = jit->lookup_symbol<int (*)(int)>("runLeaf");
+    auto runDiamond = jit->lookup_symbol<int (*)(int)>("runDiamond");
+    auto getCode = jit->lookup_symbol<int (*)()>("getCode");
+    REQUIRE(runLeaf);
+    REQUIRE(runDiamond);
+    REQUIRE(getCode);
+
+    // stats = made*10000 + Base drops*1000 + Leaf drops*100 + Sibling drops*10 + Diamond drops
+    CHECK(runLeaf(0) == 11100);     CHECK(getCode() == 0);
+    CHECK(runLeaf(1) == 10000);     CHECK(getCode() == 701);   // Base ctor throws: nothing completed
+    CHECK(runLeaf(2) == 11000);     CHECK(getCode() == 702);   // Leaf body throws: Base destroyed once
+    CHECK(runDiamond(0) == 11111);  CHECK(getCode() == 0);
+    CHECK(runDiamond(1) == 10000);  CHECK(getCode() == 701);
+    CHECK(runDiamond(2) == 11000);  CHECK(getCode() == 702);   // Leaf body throws
+    CHECK(runDiamond(3) == 11100);  CHECK(getCode() == 703);   // Leaf completed, Sibling body throws
+    CHECK(runDiamond(4) == 11110);  CHECK(getCode() == 704);   // Diamond body throws: own dtor not run
+}
+
+TEST_CASE("Virtual lifecycle: user copy constructors rebind independent virtual storage",
+          "[gen][virtual][diamond][virtual-lifecycle][copy][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module virtual_lifecycle_user_copy;
+        made : int = 0;
+        dropped : int = 0;
+        class Base {
+        public:
+            n : int;
+            Base() { ++made; n = 11; }
+            Base(v : int) { ++made; n = v; }
+            ~Base() { ++dropped; }
+        }
+        class Leaf : public Base {
+            Leaf() : Base(73) {}
+            Leaf(other : const Leaf&) : Base(other.n) {}
+        }
+        class Sibling : public Base { Sibling() {} }
+        class Diamond : public Leaf, public Sibling {
+            Diamond() {}
+            Diamond(other : const Diamond&) : Base(other.n) {}
+        }
+        readLeaf(l : Leaf&) : int { return l.n; }
+        readSibling(s : Sibling&) : int { return s.n; }
+        writeSibling(s : Sibling&, v : int) { s.n = v; }
+        leafCopy() : int {
+            made = 0; dropped = 0;
+            {
+                a : Leaf;
+                a.n = 40;
+                b : Leaf(a);
+                b.n = 41;
+                if (a.n != 40 || b.n != 41) return -1;
+            }
+            return made == 2 && dropped == 2 ? 1 : -2;
+        }
+        diamondCopy() : int {
+            made = 0; dropped = 0;
+            {
+                a : Diamond;
+                a.n = 50;
+                b : Diamond(a);
+                if (readLeaf(b) != 50 || readSibling(b) != 50) return -1;
+                writeSibling(b, 60);
+                if (readLeaf(b) != 60 || readLeaf(a) != 50 || readSibling(a) != 50) return -2;
+            }
+            return made == 2 && dropped == 2 ? 1 : -3;
+        }
+    )SRC", false, false);
+    REQUIRE(jit);
+    for (const auto* name : {"leafCopy", "diamondCopy"}) {
+        INFO("function=" << name);
+        auto run = jit->lookup_symbol<int (*)()>(name);
+        REQUIRE(run);
+        CHECK(run() == 1);
+    }
+}
+
+TEST_CASE("Virtual lifecycle: defaulted copies rebind every embedded virtual-base link",
+          "[gen][virtual][diamond][virtual-lifecycle][copy][regression]") {
+    const int result = run_virtual_lifecycle(R"SRC(
+        module virtual_lifecycle_defaulted_copy;
+        class Base {
+        public:
+            n : int;
+            Base() { n = 11; }
+            Base(v : int) { n = v; }
+            Base(other : const Base&) -> default;
+        }
+        class Leaf : public Base {
+            Leaf() : Base(73) {}
+            Leaf(other : const Leaf&) -> default;
+        }
+        class Sibling : public Base {
+            Sibling() {}
+            Sibling(other : const Sibling&) -> default;
+        }
+        class Diamond : public Leaf, public Sibling {
+            Diamond() : Base(50) {}
+            Diamond(other : const Diamond&) -> default;
+        }
+        readLeaf(l : Leaf&) : int { return l.n; }
+        readSibling(s : Sibling&) : int { return s.n; }
+        writeSibling(s : Sibling&, v : int) { s.n = v; }
+        test() : int {
+            a : Diamond;
+            b : Diamond(a);
+            if (readLeaf(b) != 50 || readSibling(b) != 50) return -1;
+            writeSibling(b, 60);
+            if (readLeaf(b) != 60 || readLeaf(a) != 50 || readSibling(a) != 50) return -2;
+            writeSibling(a, 70);
+            return readLeaf(b) == 60 && readSibling(a) == 70 ? 1 : -3;
+        }
+    )SRC", "test");
+    CHECK(result == 1);
+}
+
+TEST_CASE("Virtual lifecycle: complete constructor hands parameter cleanup to its base body",
+          "[gen][virtual][virtual-lifecycle][exceptions][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module virtual_lifecycle_parameter_handoff;
+        tokenLive : int = 0;
+        valueLive : int = 0;
+        baseLive : int = 0;
+        struct Token {
+            Token() { ++tokenLive; }
+            ~Token() { --tokenLive; }
+        }
+        struct Value {
+            Value() { ++valueLive; }
+            Value(other : const Value&) { ++valueLive; }
+            ~Value() { --valueLive; }
+        }
+        class Base {
+            Base(at : int) { if (at == 1) throw Exception(721); ++baseLive; }
+            ~Base() { --baseLive; }
+        }
+        class Leaf : public Base {
+            Leaf() : Base(0) {}
+            Leaf(p : Token!, value : Value, at : int) : Base(at) {
+                local : int = at;
+                if (local == 2) throw Exception(722);
+            }
+        }
+        class Sibling : public Base { Sibling() : Base(0) {} }
+        class Diamond : public Leaf, public Sibling { Diamond() : Base(0) {} }
+        test(at : int) : int {
+            tokenLive = 0; valueLive = 0; baseLive = 0;
+            code : int = 0;
+            {
+                value : Value;
+                try { object : Leaf(new Token(), value, at); }
+                catch (e : Throwable&) { code = e.getCode(); }
+                if (tokenLive != 0 || valueLive != 1 || baseLive != 0) return -1;
+            }
+            if (valueLive != 0) return -2;
+            return at == 0 ? (code == 0 ? 1 : -3) : (code == 720 + at ? 1 : -4);
+        }
+    )SRC", false, false);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int (*)(int)>("test");
+    REQUIRE(run);
+    for (int at : {0, 1, 2}) {
+        INFO("at=" << at);
+        CHECK(run(at) == 1);
+    }
+}
+
+TEST_CASE("Virtual lifecycle: generated copies own resources and unwind base roles once",
+          "[gen][virtual][diamond][virtual-lifecycle][copy][exceptions][regression]") {
+    const int result = run_virtual_lifecycle(R"SRC(
+        module virtual_lifecycle_resource_copy;
+        tokenLive : int = 0;
+        baseCopies : int = 0;
+        failCopy : bool = false;
+        struct Token {
+            n : int;
+            Token(v : int) { n = v; ++tokenLive; }
+            ~Token() { --tokenLive; }
+        }
+        class Base {
+        public:
+            payload : Token!;
+            Base() : payload(new Token(50)) {}
+            Base(other : const Base&) : payload(new Token(other.payload.n)) { ++baseCopies; }
+        }
+        class Leaf : public Base {
+            Leaf() {}
+            Leaf(other : const Leaf&) -> default;
+        }
+        class Sibling : public Base {
+            Sibling() {}
+            Sibling(other : const Sibling&) -> default;
+        }
+        struct Tail {
+            Tail() {}
+            Tail(other : const Tail&) { if (failCopy) throw Exception(731); }
+        }
+        class Diamond : public Leaf, public Sibling {
+        public:
+            tail : Tail;
+            Diamond() {}
+            Diamond(other : const Diamond&) -> default;
+        }
+        test() : int {
+            tokenLive = 0; baseCopies = 0; failCopy = false;
+            {
+                source : Diamond;
+                {
+                    copy : Diamond(source);
+                    if (baseCopies != 1 || tokenLive != 2) return -1;
+                    if (copy.payload == source.payload) return -2;
+                    copy.payload->n = 60;
+                    if (source.payload->n != 50) return -3;
+                }
+                if (tokenLive != 1) return -4;
+                failCopy = true;
+                code : int = 0;
+                try { copy : Diamond(source); }
+                catch (e : Throwable&) { code = e.getCode(); }
+                if (code != 731 || tokenLive != 1 || baseCopies != 2) return -5;
+                failCopy = false;
+            }
+            return tokenLive == 0 ? 1 : -6;
+        }
+    )SRC", "test");
+    CHECK(result == 1);
+}
+
+TEST_CASE("Virtual lifecycle: base-body dispatch follows the live shared receiver",
+          "[gen][virtual][virtual-lifecycle][constructor-dispatch][regression]") {
+    auto comp = compile_model_with_stdlib(R"SRC(
+        module virtual_lifecycle_body_dispatch;
+        leafSeen : int = 0;
+        siblingSeen : int = 0;
+        topSeen : int = 0;
+        class Base {
+        public:
+            n : int;
+            Base(v : int) : n(v) {}
+            read() : int { return n; }
+        }
+        class Leaf : public Base {
+        public:
+            Leaf() : Base(73) { leafSeen = probeLeaf(this); }
+        }
+        class Sibling : public Base {
+        public:
+            Sibling() : Base(9) { siblingSeen = probeSibling(this); }
+        }
+        class Diamond : public Leaf, public Sibling {
+            Diamond() : Base(91) {}
+        }
+        class Middle : public Leaf { Middle() : Base(81) {} }
+        class Top : public Middle, public Sibling {
+            Top() : Base(101) { topSeen = probeLeaf(this); }
+        }
+        @ffi::Extern("C") probeLeaf(value : Leaf&) : int;
+        @ffi::Extern("C") probeSibling(value : Sibling&) : int;
+        observeLeaf(value : Leaf&) : int { return value.read(); }
+        observeSibling(value : Sibling&) : int { return value.read(); }
+        test() : int {
+            { value : Leaf; if (leafSeen != 73) return -1; }
+            {
+                value : Diamond;
+                if (leafSeen != 91 || siblingSeen != 91) return -2;
+                if (observeLeaf(value) != 91 || observeSibling(value) != 91) return -3;
+            }
+            {
+                value : Top;
+                if (leafSeen != 101 || siblingSeen != 101 || topSeen != 101) return -4;
+                if (probeLeaf(value) != 101 || probeSibling(value) != 101) return -5;
+            }
+            return 1;
+        }
+    )SRC");
+    REQUIRE(comp);
+    auto& module = comp->get_context_for_test()->module();
+    struct probe_spec { const char* owner; const char* name; };
+    for (const auto& spec : {probe_spec{"Leaf", "probeLeaf"}, probe_spec{"Sibling", "probeSibling"}}) {
+        auto owner = find_klass(comp, spec.owner);
+        REQUIRE(owner);
+        auto vptr = owner->get_struct_type()->get_member("__vptr__");
+        REQUIRE(vptr);
+        auto table = owner->get_vtable();
+        REQUIRE(table);
+        auto* probe = module.getFunction(spec.name);
+        REQUIRE(probe);
+        REQUIRE(probe->isDeclaration());
+        bool found = false;
+        for (const auto& entry : table->entries) {
+            if (!entry.func || entry.func->get_short_name() != "read") continue;
+            found = true;
+            // Exercise the published primary-table ABI, not K's owner-typed call adaptation.
+            llvm::IRBuilder<> builder(llvm::BasicBlock::Create(module.getContext(), "entry", probe));
+            auto* pointer = builder.getPtrTy();
+            auto* receiver = probe->getArg(0);
+            auto* table_address = builder.CreateStructGEP(
+                owner->get_struct_type()->get_llvm_type(), receiver, vptr->index);
+            auto* table_pointer = builder.CreateLoad(pointer, table_address);
+            auto* slot = builder.CreateStructGEP(table->llvm_type, table_pointer, entry.slot_index + 1);
+            auto* target = builder.CreateLoad(pointer, slot);
+            auto* signature = llvm::FunctionType::get(builder.getInt32Ty(), {pointer}, false);
+            builder.CreateRet(builder.CreateCall(signature, target, {receiver}));
+            break;
+        }
+        REQUIRE(found);
+    }
+    REQUIRE(comp->verify_gen_code());
+    auto jit = comp->to_jit();
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int (*)()>("test");
+    REQUIRE(run);
+    CHECK(run() == 1);
+}
+
+TEST_CASE("Virtual lifecycle: standalone base initializer checks its declared exception contract",
+          "[gen][virtual][virtual-lifecycle][contract][regression]") {
+    const bool allowed = GENERATE(false, true);
+    INFO("allowed=" << allowed);
+    const std::string source = std::string(R"SRC(
+        module virtual_lifecycle_contract;
+        class Failure : public Exception { Failure() : Exception(713) {} }
+        class Other : public Exception {}
+        class Root { Root() throws(Failure) { throw Failure(); } }
+        class Leaf : public Root { Leaf() throws()SRC")
+        + (allowed ? "Failure" : "Other") + R"SRC() {} }
+        class Sibling : public Root { Sibling() throws(Failure) {} }
+        class Diamond : public Leaf, public Sibling { Diamond() throws(Throwable) {} }
+        test() : int {
+            try { value : Leaf; }
+            catch (e : Failure&) { return e.getCode(); }
+            return -1;
+        }
+    )SRC";
+    if (allowed) {
+        CHECK(run_virtual_lifecycle(source, "test") == 713);
+    } else {
+        REQUIRE_THROWS_AS(gen_jit_throws(source, false, false), k::log::compiler_error);
+    }
 }

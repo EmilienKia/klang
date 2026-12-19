@@ -384,6 +384,24 @@ void implementation_generator::visit_load_value_expression(load_value_expression
         // constructor may transfer resources; a copy constructor must not alias them.
         auto st_type_nc = std::dynamic_pointer_cast<struct_type>(
             type::remove_const(type::canonical(load_type)));
+        if (st_type_nc && st_type_nc->get_union()) {
+            auto source_type = expr.sub_expr()->get_type();
+            const bool move = type::is_drain(source_type)
+                || std::dynamic_pointer_cast<temporary_construction_expression>(expr.sub_expr());
+            if (move) {
+                _value = _builder->CreateLoad(_context->get_llvm_type(st_type_nc), src_ptr);
+                emit_transferred_value_reset(_builder.get(), src_ptr, st_type_nc);
+                cancel_temporary_cleanup(src_ptr);
+            } else {
+                auto* fn = _builder->GetInsertBlock()->getParent();
+                llvm::IRBuilder<> entry(&fn->getEntryBlock(), fn->getEntryBlock().begin());
+                auto* copy = entry.CreateAlloca(_context->get_llvm_type(st_type_nc), nullptr, "union_copy");
+                emit_value_copy_or_move(copy, src_ptr, st_type_nc, false,
+                    expr.first_lexeme(), "by-value union copy", false, false);
+                _value = _builder->CreateLoad(_context->get_llvm_type(st_type_nc), copy);
+            }
+            return;
+        }
         if (st_type_nc) {
             auto sub_type = expr.sub_expr()->get_type();
             bool src_is_lvalue_ref = type::is_reference(sub_type) || type::is_drain(sub_type);
@@ -424,12 +442,13 @@ void implementation_generator::visit_load_value_expression(load_value_expression
                                 expr.first_lexeme(), "LLVM declaration not found for selected copy constructor of type '{}'",
                                 {st_type_nc->to_string()});
                         }
-                        create_call_or_invoke(it->second->getFunctionType(), it->second, {staging, src_ptr});
+                        create_constructor_call(*ctor, it->second, {staging, src_ptr});
                     } else {
                         emit_value_copy_or_move(staging, src_ptr, st_type_nc,
                             /*destroy_dest_first=*/false, expr.first_lexeme(), "by-value copy",
                             false, true, nullptr,
-                            sub_type->get_subtype() && type::is_const(sub_type->get_subtype()));
+                            sub_type->get_subtype() && type::is_const(sub_type->get_subtype()),
+                            is_struct_prvalue_expression(expr.sub_expr()));
                     }
                     // Load the struct value from staging so it can be passed by value.
                     // A call's argument cleanup scope owns successful copies until
@@ -507,14 +526,15 @@ void type_reference_resolver::visit_dereference_expression(dereference_expressio
         return;
     }
 
-    // Unwrap one level of reference if the referred-to type is an indirection
+    // Slot constness does not qualify the indirection's referent.
     if(auto ref_type = std::dynamic_pointer_cast<reference_type>(type)) {
         auto sub = ref_type->get_subtype();
-        if(std::dynamic_pointer_cast<pointer_type>(sub) ||
-           std::dynamic_pointer_cast<link_type>(sub) ||
-           std::dynamic_pointer_cast<view_type>(sub) ||
-           std::dynamic_pointer_cast<owner_type>(sub)) {
-            type = sub;
+        auto indirection = type::remove_const(sub);
+        if(std::dynamic_pointer_cast<pointer_type>(indirection) ||
+           std::dynamic_pointer_cast<link_type>(indirection) ||
+           std::dynamic_pointer_cast<view_type>(indirection) ||
+           std::dynamic_pointer_cast<owner_type>(indirection)) {
+            type = indirection;
         } else {
             throw_error(static_cast<unsigned int>(k::diag::type_diag::ERR_DEREF_VOID_POINTER), expr.first_lexeme(),
                 "Cannot dereference a reference to a non-pointer type: "
@@ -522,6 +542,8 @@ void type_reference_resolver::visit_dereference_expression(dereference_expressio
                 "but '{}' is not a pointer-like type",
                 {sub ? sub->to_string() : "?"});
         }
+    } else {
+        type = type::remove_const(type);
     }
 
     if(auto ptr_type = std::dynamic_pointer_cast<pointer_type>(type)) {
@@ -574,11 +596,11 @@ void implementation_generator::visit_dereference_expression(dereference_expressi
     value_result address{nullptr};
     std::shared_ptr<k::model::type> inner_type;
     if(auto ref_type = std::dynamic_pointer_cast<reference_type>(sub_type)) {
-        inner_type = ref_type->get_subtype();
+        inner_type = type::remove_const(ref_type->get_subtype());
         llvm::Type* llvm_inner = _context->get_llvm_type(inner_type);
         address = load_place(require_place(operand, *expr.sub_expr()), llvm_inner, "deref_load");
     } else {
-        inner_type = sub_type;
+        inner_type = type::remove_const(sub_type);
         address = require_value(operand, *expr.sub_expr());
     }
 

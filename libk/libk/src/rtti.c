@@ -18,6 +18,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 /**
  * __k_object_get_class — Extract the RTTI Class reference from an object.
@@ -136,6 +137,24 @@ typedef struct {
     uint64_t count;
     k_cast_subobject entries[];
 } k_cast_map;
+
+void *__k_owner_complete_root(const void *object, const void *saved_vtable) {
+    const void *const *vtable = saved_vtable;
+    const void *nominal = vtable ? vtable[0] : NULL;
+    const k_cast_map *map = nominal ? ((const void *const *)nominal)[11] : NULL;
+    const k_cast_subobject *source = NULL;
+    if (map) {
+        for (uint64_t i = 0; i < map->count; ++i) {
+            const k_cast_subobject *entry = &map->entries[i];
+            if (entry->vtable == vtable) {
+                if (source && source->offset != entry->offset) abort();
+                source = entry;
+            }
+        }
+    }
+    if (!source) abort();
+    return (char *)object - source->offset;
+}
 
 /**
  * Find a compatible target subobject using the dynamic type's compiler-emitted

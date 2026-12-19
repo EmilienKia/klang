@@ -46,6 +46,11 @@
 
 #include <catch2/catch_all.hpp>
 
+#include <cstdlib>
+#include <set>
+#include <string>
+#include <utility>
+
 #include "helpers.hpp"
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -291,6 +296,369 @@ TEST_CASE("template owner members are destroyed once in reverse declaration orde
     REQUIRE(test);
     CHECK(test(false) == 21);
     CHECK(test(true) == 21);
+}
+
+TEST_CASE("ordinary aggregate owner fields preserve const owner transfer and destroy both allocations",
+          "[gen][owner][const][lifecycle][aggregate-owner-cleanup][regression][jit]") {
+    auto jit = gen_jit(R"SRC(
+        module const_owner_baseline;
+        made : int = 0;
+        destroyed : int = 0;
+        droppedFirst : int = 0;
+        droppedSecond : int = 0;
+        droppedOther : int = 0;
+        phase : int = 0;
+        sourceBefore : int = -999;
+        sourceCleared : int = -1;
+        takenPresent : int = -1;
+        takenValue : int = -999;
+        madeAtTransfer : int = -1;
+        destroyedAtTransfer : int = -1;
+        boxPresent : int = -1;
+        markers : int[7];
+        markerCount : int = 0;
+        mark(label : int, number : int) {
+            if (markerCount < 7) markers[markerCount] = label * 10 + number;
+            ++markerCount;
+        }
+        struct Resource {
+            public value : int = 8;
+            public allocationId : int = 0;
+            Resource() {
+                made += 1;
+                allocationId = made;
+                mark(67, allocationId);
+            }
+            ~Resource() {
+                destroyed += 1;
+                if (allocationId == 1) droppedFirst += 1;
+                else if (allocationId == 2) droppedSecond += 1;
+                else droppedOther += 1;
+                mark(68, allocationId);
+            }
+        }
+        struct Box { public owner : Resource! = null; }
+        ordinaryProbe() : int {
+            {
+                source : const Resource! = new Resource();
+                phase = 1;
+                if (source == null) return -101;
+                sourceBefore = source.value;
+                if (source.value != 8) return -102;
+                phase = 2;
+                taken : const Resource! = source;
+                sourceCleared = 0;
+                if (source == null) sourceCleared = 1;
+                takenPresent = 0;
+                if (taken != null) {
+                    takenPresent = 1;
+                    takenValue = taken.value;
+                }
+                madeAtTransfer = made;
+                destroyedAtTransfer = destroyed;
+                phase = 3;
+                if (source != null) return -103;
+                if (taken == null) return -104;
+                if (taken.value != 8) return -105;
+                box : Box;
+                box.owner = new Resource();
+                boxPresent = 0;
+                if (box.owner != null) boxPresent = 1;
+                phase = 4;
+                if (box.owner == null) return -106;
+                phase = 5;
+            }
+            phase = 6;
+            return 0;
+        }
+        run() : int {
+            made = 0; destroyed = 0;
+            droppedFirst = 0; droppedSecond = 0; droppedOther = 0;
+            phase = 0; markerCount = 0;
+            status : int = ordinaryProbe();
+            mark(80, phase);
+            mark(70, droppedFirst);
+            mark(83, droppedSecond);
+            if (status != 0) return status;
+            if (phase != 6) return -201;
+            if (made != 2) return -202;
+            if (sourceBefore != 8) return -203;
+            if (sourceCleared != 1) return -204;
+            if (takenPresent != 1) return -205;
+            if (takenValue != 8) return -206;
+            if (madeAtTransfer != 1) return -207;
+            if (destroyedAtTransfer != 0) return -208;
+            if (boxPresent != 1) return -209;
+            if (droppedOther != 0) return -210;
+            if (droppedFirst > 1) return -211;
+            if (droppedSecond > 1) return -212;
+            if (destroyed != droppedFirst + droppedSecond) return -213;
+            return destroyed;
+        }
+        markerAt(index : int) : int { return markers[index]; }
+        recordedMarkers() : int { return markerCount; }
+    )SRC");
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    auto marker = jit->lookup_symbol<int(*)(int)>("markerAt");
+    auto count = jit->lookup_symbol<int(*)()>("recordedMarkers");
+    REQUIRE(run);
+    REQUIRE(marker);
+    REQUIRE(count);
+    // C1, C2, D2, D1, P6, F1, S1: preserve the standalone native control's markers.
+    const int expected[] = {671, 672, 682, 681, 806, 701, 831};
+    for (int replay = 0; replay < 2; ++replay) {
+        CAPTURE(replay);
+        REQUIRE(run() == 2);
+        REQUIRE(count() == 7);
+        for (int index = 0; index < 7; ++index) {
+            CAPTURE(index);
+            CHECK(marker(index) == expected[index]);
+        }
+    }
+}
+
+TEST_CASE("implicit aggregate destruction cleans owned fields but never borrowed fields",
+          "[gen][owner][array][lambda][template][lifecycle][aggregate-owner-cleanup][regression][jit]") {
+    auto jit = gen_jit(R"SRC(
+        module aggregate_owner_cleanup;
+        made : int = 0;
+        drops : int = 0;
+        order : int = 0;
+        outerDrops : int = 0;
+        struct Leaf {
+            id : int;
+            Leaf(value : int) : id(value) { ++made; }
+            ~Leaf() { ++drops; order = order * 10 + id; }
+        }
+        struct Box {
+            public owned : Leaf! = null;
+            public empty : Leaf! = null;
+            public borrowed : Leaf* = null;
+        }
+        struct Nested { public box : Box; }
+        struct Inherited : public Box { public second : Leaf! = null; }
+        template<typename T> struct Wrapper { public value : T; }
+        struct ArrayBox { public owners : Leaf![2]; }
+        struct ClosureBox { public task : !() = null; }
+        struct Explicit {
+            public first : Leaf! = null;
+            public second : Leaf! = null;
+            ~Explicit() {
+                ++outerDrops;
+                order = order * 10 + 9;
+                delete second;
+            }
+        }
+        struct Mixed {
+            first : Leaf! = null;
+            value : Leaf;
+            task : !() = null;
+            owners : Leaf![2];
+            Mixed() : value(2) {
+                first = new Leaf(1);
+                captured : Leaf! = new Leaf(3);
+                task = [captured]() {};
+                owners[0] = new Leaf(4);
+                owners[1] = new Leaf(5);
+            }
+        }
+        reset() { made = 0; drops = 0; order = 0; outerDrops = 0; }
+        plain(unwind : bool) : int {
+            reset();
+            {
+                anchor : Leaf(9);
+                code : int = 0;
+                try {
+                    box : Box;
+                    box.borrowed = &anchor;
+                    box.owned = new Leaf(1);
+                    if (unwind) throw Exception(911);
+                } catch (error : Throwable&) { code = error.getCode(); }
+                if (code != (unwind ? 911 : 0)) return -1;
+                if (made != 2 || drops != 1 || order != 1 || anchor.id != 9) return -2;
+            }
+            return made == 2 && drops == 2 ? order : -3;
+        }
+        nested(unwind : bool) : int {
+            reset();
+            code : int = 0;
+            try {
+                holder : Wrapper<Nested>;
+                holder.value.box.owned = new Leaf(1);
+                if (unwind) throw Exception(912);
+            } catch (error : Throwable&) { code = error.getCode(); }
+            return code == (unwind ? 912 : 0) && made == 1 && drops == 1 ? order : -1;
+        }
+        arrays() : int {
+            reset();
+            {
+                holder : ArrayBox;
+                holder.owners[0] = new Leaf(1);
+                holder.owners[1] = new Leaf(2);
+            }
+            return made == 2 && drops == 2 ? order : -1;
+        }
+        callable() : int {
+            reset();
+            {
+                holder : ClosureBox;
+                token : Leaf! = new Leaf(1);
+                holder.task = [token]() {};
+                if (token != null) return -1;
+            }
+            return made == 1 && drops == 1 ? order : -2;
+        }
+        nil() : int {
+            reset();
+            {
+                box : Box;
+                callable : ClosureBox;
+                array : ArrayBox;
+            }
+            return made == 0 && drops == 0 ? 1 : -1;
+        }
+        inherited() : int {
+            reset();
+            {
+                box : Inherited;
+                box.owned = new Leaf(1);
+                box.second = new Leaf(2);
+            }
+            return made == 2 && drops == 2 ? order : -1;
+        }
+        explicitOuter() : int {
+            reset();
+            {
+                holder : Explicit;
+                holder.first = new Leaf(1);
+                holder.second = new Leaf(2);
+            }
+            return made == 2 && drops == 2 && outerDrops == 1 ? order : -1;
+        }
+        mixed() : int {
+            reset();
+            { holder : Mixed; }
+            return made == 5 && drops == 5 ? order : -1;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto plain = jit->lookup_symbol<int(*)(bool)>("plain");
+    auto nested = jit->lookup_symbol<int(*)(bool)>("nested");
+    REQUIRE(plain);
+    REQUIRE(nested);
+    for (bool unwind : {false, true}) {
+        CAPTURE(unwind);
+        CHECK(plain(unwind) == 19);
+        CHECK(nested(unwind) == 1);
+    }
+    for (const auto& [name, expected] : {
+            std::pair{"arrays", 21}, std::pair{"callable", 1},
+            std::pair{"nil", 1}, std::pair{"inherited", 21},
+            std::pair{"explicitOuter", 921}, std::pair{"mixed", 54321}}) {
+        CAPTURE(name);
+        auto run = jit->lookup_symbol<int(*)()>(name);
+        REQUIRE(run);
+        CHECK(run() == expected);
+    }
+}
+
+TEST_CASE("throwing aggregate child cleanup drains remaining owned fields exactly once",
+          "[gen][owner][array][lambda][exceptions][lifecycle][aggregate-owner-cleanup][regression][jit]") {
+    auto jit = gen_jit(R"SRC(
+        module throwing_aggregate_owner_cleanup;
+        made : int = 0;
+        drops : int = 0;
+        order : int = 0;
+        fail : bool = false;
+        throwId : int = 2;
+        outerDrops : int = 0;
+        struct Leaf {
+            id : int;
+            Leaf(value : int) : id(value) { ++made; }
+            ~Leaf() {
+                ++drops;
+                order = order * 10 + id;
+                if (fail && id == throwId) { fail = false; throw Exception(913); }
+            }
+        }
+        struct Box {
+            public first : Leaf! = null;
+            public second : Leaf! = null;
+            public third : Leaf! = null;
+        }
+        struct ArrayBox {
+            public first : Leaf! = null;
+            public owners : Leaf![3];
+        }
+        struct Nested {
+            public first : Leaf! = null;
+            public box : Box;
+        }
+        struct Inherited : public Box { public fourth : Leaf! = null; }
+        struct ClosureBox {
+            public first : Leaf! = null;
+            public task : !() = null;
+        }
+        struct Explicit {
+            public first : Leaf! = null;
+            public second : Leaf! = null;
+            ~Explicit() { ++outerDrops; }
+        }
+        run(mode : int) : int {
+            made = 0; drops = 0; order = 0; outerDrops = 0;
+            fail = true; throwId = 2;
+            code : int = 0;
+            try {
+                if (mode == 0) {
+                    box : Box;
+                    box.first = new Leaf(1);
+                    box.second = new Leaf(2);
+                    box.third = new Leaf(3);
+                } else if (mode == 1) {
+                    box : ArrayBox;
+                    box.first = new Leaf(1);
+                    box.owners[0] = new Leaf(2);
+                    box.owners[1] = new Leaf(3);
+                    box.owners[2] = new Leaf(4);
+                    throwId = 3;
+                } else if (mode == 2) {
+                    box : Nested;
+                    box.first = new Leaf(1);
+                    box.box.first = new Leaf(2);
+                    box.box.second = new Leaf(3);
+                    throwId = 3;
+                } else if (mode == 3) {
+                    box : ClosureBox;
+                    box.first = new Leaf(1);
+                    token : Leaf! = new Leaf(2);
+                    box.task = [token]() {};
+                    if (token != null) return -1;
+                } else if (mode == 4) {
+                    box : Explicit;
+                    box.first = new Leaf(1);
+                    box.second = new Leaf(2);
+                } else {
+                    box : Inherited;
+                    box.first = new Leaf(1);
+                    box.fourth = new Leaf(2);
+                }
+            } catch (error : Throwable&) { code = error.getCode(); }
+            if (code != 913 || fail || made != drops) return -2;
+            if (outerDrops != (mode == 4 ? 1 : 0)) return -3;
+            return order;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)(int)>("run");
+    REQUIRE(run);
+    const int expected[] = {321, 4321, 321, 21, 21, 21};
+    for (int mode = 0; mode < 6; ++mode) {
+        CAPTURE(mode);
+        int result = 0;
+        REQUIRE_NOTHROW(result = run(mode));
+        CHECK(result == expected[mode]);
+    }
 }
 
 TEST_CASE("new/delete primitive: explicit delete returns value", "[gen][owner][jit]") {
@@ -577,9 +945,179 @@ TEST_CASE("Owner as function parameter: ownership transferred", "[gen][owner][mo
     REQUIRE(fn() == 1);
 }
 
+TEST_CASE("Typedef owner parameters are owned and destroyed by the callee",
+          "[gen][owner][typedef][const][exceptions][alias-owner-parameter][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(R"SRC(
+        module alias_owner_parameter;
+        dropped : int = 0;
+        order : int = 0;
+        insideDropped : int = -1;
+        held : Resource!;
+        struct Resource {
+            value : int;
+            Resource(v : int) : value(v) {}
+            ~Resource() { ++dropped; order = order * 10 + value; }
+        }
+        typedef Handle : Resource!;
+
+        resetCounters() { dropped = 0; order = 0; insideDropped = -1; }
+        consumePlain(p : Resource!) : int { insideDropped = dropped; return p.value; }
+        consumeHandle(p : Handle) : int { insideDropped = dropped; return p.value; }
+        consumeConstHandle(p : const Handle) : int { insideDropped = dropped; return p.value; }
+        failHandle(p : Handle) : int {
+            if (p.value > 0) throw Exception(891);
+            return 0;
+        }
+        failConstHandle(p : const Handle) : int {
+            if (p.value > 0) throw Exception(891);
+            return 0;
+        }
+        keepHandle(p : Handle) { held = (Resource!)p; }
+
+        run(kind : int) : int {
+            resetCounters();
+            result : int = 0;
+            caught : int = 0;
+            status : int = 0;
+            try {
+                if (kind == 0) {
+                    p : Resource! = new Resource(7);
+                    result = consumePlain(p);
+                    if ((Resource*)p != null) status = -1;
+                } else if (kind == 1) {
+                    h : Handle = new Resource(7);
+                    result = consumeHandle(h);
+                    if ((Resource*)h != null) status = -1;
+                } else if (kind == 2) {
+                    h : Handle = new Resource(7);
+                    result = consumeConstHandle(h);
+                    if ((Resource*)h != null) status = -1;
+                } else if (kind == 3) {
+                    h : Handle = new Resource(7);
+                    result = failHandle(h);
+                } else if (kind == 4) {
+                    h : Handle = new Resource(7);
+                    result = failConstHandle(h);
+                } else {
+                    h : Handle = new Resource(7);
+                    keepHandle(h);
+                    if ((Resource*)h != null) status = -1;
+                }
+            } catch (e : Throwable&) {
+                caught = e.getCode();
+            }
+            if (status != 0) return status;
+            if (caught != (kind == 3 || kind == 4 ? 891 : 0)) return -2;
+            if (kind <= 2 && (result != 7 || insideDropped != 0)) return -3;
+            if (kind == 5) {
+                if (dropped != 0 || held == null) return -4;
+                delete held;
+            }
+            return dropped == 1 && order == 7 ? 0 : -5;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)(int)>("run");
+    REQUIRE(run);
+    // 0: plain control, 1: typedef, 2: const typedef, 3/4: body throws, 5: callee moves the parameter on.
+    for (int kind = 0; kind != 6; ++kind) {
+        CAPTURE(kind);
+        CHECK(run(kind) == 0);
+    }
+}
+
+TEST_CASE("Typedef owner parameter destruction failure reaches the caller's handler",
+          "[gen][owner][typedef][const][exceptions][destructor-throw][alias-owner-parameter][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(R"SRC(
+        module alias_owner_parameter_throwing_destructor;
+        drops : int = 0;
+        struct Probe {
+            ~Probe() { ++drops; throw Exception(918); }
+        }
+        typedef ProbeHandle : Probe!;
+        consumePlain(p : Probe!) {}
+        consumeHandle(p : ProbeHandle) {}
+        consumeConstHandle(p : const ProbeHandle) {}
+
+        run(kind : int) : int {
+            drops = 0;
+            code : int = 0;
+            try {
+                if (kind == 0) {
+                    p : Probe! = new Probe();
+                    consumePlain(p);
+                } else if (kind == 1) {
+                    h : ProbeHandle = new Probe();
+                    consumeHandle(h);
+                } else {
+                    h : ProbeHandle = new Probe();
+                    consumeConstHandle(h);
+                }
+            } catch (e : Throwable&) {
+                code = e.getCode();
+            }
+            return code == 918 && drops == 1 ? 42 : -1;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)(int)>("run");
+    REQUIRE(run);
+    for (int kind = 0; kind != 3; ++kind) {
+        CAPTURE(kind);
+        CHECK(run(kind) == 42);
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Chain: make → pass → consume: dtor called exactly once.
 // -----------------------------------------------------------------------------
+TEST_CASE("Owner initializers adjust nonzero base subobjects and preserve moves",
+          "[gen][owner][move][owner-base-init][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module owner_base_initialization;
+        dropped : int = 0;
+        class Primary {
+        public:
+            a : int;
+            Primary() : a(11) {}
+        }
+        class Secondary {
+        public:
+            b : int;
+            Secondary() : b(22) {}
+        }
+        class Derived : public Primary, public Secondary {
+            Derived() {}
+            ~Derived() { ++dropped; }
+        }
+        test() : int {
+            dropped = 0;
+            {
+                target : Secondary! = new Derived();
+                if (target->b != 22) return -1;
+            }
+            if (dropped != 1) return -2;
+            {
+                source : Derived! = new Derived();
+                target : Secondary! = source;
+                if (source != null || target->b != 22) return -3;
+            }
+            if (dropped != 2) return -4;
+            empty : Derived!;
+            target : Secondary! = empty;
+            return empty == null && target == null ? 1 : -5;
+        }
+    )SRC", false, false);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int (*)()>("test");
+    REQUIRE(run);
+    CHECK(run() == 1);
+}
+
 TEST_CASE("Owner chain: make → pass → consume, dtor called once", "[gen][owner][move][jit]") {
     auto jit = gen_jit_throws(R"SRC(
         module gen_owner_14;
@@ -1050,4 +1588,450 @@ TEST_CASE("new abstract class — error 0x0114", "[gen][owner][error]") {
             return s->area();
         }
     )SRC"));
+}
+
+namespace {
+
+// Allocation ledger bound over the JIT module's malloc/free: it records every pointer
+// allocated while armed and rejects any release that is not the exact live allocation.
+struct allocation_ledger {
+    bool armed = false;
+    std::set<void*> live;
+    int allocations = 0;
+    int releases = 0;
+    int invalid_releases = 0;
+};
+allocation_ledger ledger;
+
+void* ledger_malloc(std::size_t size) {
+    void* pointer = std::malloc(size);
+    if (ledger.armed && pointer) {
+        ledger.live.insert(pointer);
+        ++ledger.allocations;
+    }
+    return pointer;
+}
+
+void ledger_free(void* pointer) {
+    if (!ledger.armed || !pointer) {
+        std::free(pointer);
+    } else if (ledger.live.erase(pointer)) {
+        ++ledger.releases;
+        std::free(pointer);
+    } else {
+        // Never forward an interior or repeated address to the real allocator.
+        ++ledger.invalid_releases;
+    }
+}
+
+std::unique_ptr<k::model::gen::jit> gen_jit_with_allocation_ledger(std::string_view src, const char* file) {
+    if (!ensure_libk_loaded()) return nullptr;
+    auto comp = k::compiler::create();
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+    comp->set_file_resolver(resolver);
+    comp->parse_source(file, src, false, false);
+    auto& llvm_module = comp->get_context_for_test()->module();
+    auto* malloc_fn = llvm_module.getFunction("malloc");
+    auto* free_fn = llvm_module.getFunction("free");
+    if (!malloc_fn || !free_fn) return nullptr;
+    if (!bind_jit_fixture(malloc_fn, reinterpret_cast<void*>(&ledger_malloc))
+        || !bind_jit_fixture(free_fn, reinterpret_cast<void*>(&ledger_free))) return nullptr;
+    return comp->to_jit();
+}
+
+} // namespace
+
+TEST_CASE("Virtual class owner release frees the complete allocation once when the destructor throws",
+          "[gen][owner][class][exceptions][regression][jit]") {
+    const std::string scenario = GENERATE(as<std::string>{},
+        "primaryNormal", "primaryThrow", "secondaryNormal", "secondaryThrow");
+    CAPTURE(scenario);
+    auto jit = gen_jit_with_allocation_ledger(R"SRC(
+        module gen_owner_class_release;
+        failing : bool = false;
+        class ReleaseError : public FatalError {
+        public:
+            ReleaseError() : FatalError(731) {}
+        }
+        class Primary {
+        public:
+            ~Primary() { if (failing) throw ReleaseError(); }
+            probe() : int { return 1; }
+        }
+        class First { public: first() : int { return 1; } }
+        class Second { public: second() : int { return 2; } }
+        class Complete : public First, public Second {
+        public:
+            ~Complete() { if (failing) throw ReleaseError(); }
+        }
+        primaryNormal() : int {
+            failing = false;
+            try { p : Primary! = new Primary(); } catch (e : Throwable&) { return -2; }
+            return 0;
+        }
+        primaryThrow() : int {
+            failing = true;
+            try { p : Primary! = new Primary(); }
+            catch (e : ReleaseError&) { return e.getCode(); }
+            return 0;
+        }
+        secondaryNormal() : int {
+            failing = false;
+            try { s : Second! = new Complete(); } catch (e : Throwable&) { return -2; }
+            return 0;
+        }
+        secondaryThrow() : int {
+            failing = true;
+            try { s : Second! = new Complete(); }
+            catch (e : ReleaseError&) { return e.getCode(); }
+            return 0;
+        }
+    )SRC", "gen_owner_class_release.k");
+    REQUIRE(jit);
+    const std::string module_name = "gen_owner_class_release";
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN" + std::to_string(module_name.size()) + module_name
+                                           + std::to_string(scenario.size()) + scenario + "Ev");
+    REQUIRE(fn);
+
+    ledger = {};
+    ledger.armed = true;
+    const int result = fn();
+    ledger.armed = false;
+    const bool throws = scenario.find("Throw") != std::string::npos;
+    CHECK(result == (throws ? 731 : 0));
+    CHECK(ledger.allocations == 1);
+    CHECK(ledger.releases == 1);
+    CHECK(ledger.invalid_releases == 0);
+    CHECK(ledger.live.empty());
+}
+
+TEST_CASE("delete of an owner prvalue destroys the pointed object",
+          "[gen][owner][delete-prvalue][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    // A null first word makes the old slot/value confusion a no-op rather than a bad free.
+    auto jit = gen_jit(R"SRC(
+        module delete_owner_prvalue;
+        dropped : int = 0;
+        order : int = 0;
+        struct Box {
+            guard : byte* = null;
+            value : int = 0;
+            Box(v : int) { value = v; }
+            ~Box() { ++dropped; order = order * 10 + value; }
+        }
+        makeBox(v : int) : Box! { return new Box(v); }
+        run() : int {
+            dropped = 0;
+            order = 0;
+            delete makeBox(1);
+            if (dropped != 1 || order != 1) return 1;
+            delete new Box(2);
+            if (dropped != 2 || order != 12) return 2;
+            return 0;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run);
+    CHECK(run() == 0);
+}
+
+TEST_CASE("delete handles null, conditional, aliased and lvalue owners once",
+          "[gen][owner][delete-prvalue][typedef][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(R"SRC(
+        module delete_owner_values;
+        dropped : int = 0;
+        order : int = 0;
+        struct Box {
+            guard : byte* = null;
+            value : int = 0;
+            Box(v : int) { value = v; }
+            ~Box() { ++dropped; order = order * 10 + value; }
+        }
+        struct Holder { public item : Box!; Holder(v : int) : item(new Box(v)) {} }
+        typedef Handle : Box!;
+        makeBox(v : int) : Box! { return new Box(v); }
+        makeNull() : Box! { return null; }
+        makeHandle(v : int) : Handle { return new Box(v); }
+        run(kind : int) : int {
+            dropped = 0;
+            order = 0;
+            c : bool = kind == 1 || kind == 4;
+            if (kind == 0) {
+                delete makeNull();
+            } else if (kind == 1 || kind == 2) {
+                delete (c ? makeBox(1) : makeBox(2));
+            } else if (kind == 3 || kind == 4) {
+                delete (c ? makeBox(3) : makeNull());
+            } else if (kind == 5) {
+                delete makeHandle(4);
+            } else if (kind == 6) {
+                h : Handle = makeHandle(5);
+                delete h;
+                if ((Box*) h != null) return -1;
+            } else if (kind == 7) {
+                b : Box! = new Box(6);
+                delete b;
+                if (b != null) return -1;
+                delete b;
+            } else if (kind == 8) {
+                holder : Holder(7);
+                delete holder.item;
+                if (holder.item != null) return -1;
+            } else if (kind == 9) {
+                values : Box![2]{new Box(8), null};
+                delete values[0];
+                if (values[0] != null) return -1;
+            }
+            return dropped * 100 + order;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)(int)>("run");
+    REQUIRE(run);
+    const int expected[] = {0, 101, 102, 0, 103, 104, 105, 106, 107, 108};
+    for (int kind = 0; kind != 10; ++kind) {
+        CAPTURE(kind);
+        CHECK(run(kind) == expected[kind]);
+    }
+}
+
+TEST_CASE("delete of a class owner prvalue frees the complete allocation once when the destructor throws",
+          "[gen][owner][delete-prvalue][class][exceptions][regression][jit]") {
+    const std::string scenario = GENERATE(as<std::string>{},
+        "primaryNormal", "primaryThrow", "secondaryNormal", "secondaryThrow");
+    CAPTURE(scenario);
+    auto jit = gen_jit_with_allocation_ledger(R"SRC(
+        module gen_owner_delete_prvalue_class;
+        failing : bool = false;
+        class ReleaseError : public FatalError {
+        public:
+            ReleaseError() : FatalError(731) {}
+        }
+        class Primary {
+        public:
+            ~Primary() { if (failing) throw ReleaseError(); }
+            probe() : int { return 1; }
+        }
+        class First { public: first() : int { return 1; } }
+        class Second { public: second() : int { return 2; } }
+        class Complete : public First, public Second {
+        public:
+            ~Complete() { if (failing) throw ReleaseError(); }
+        }
+        makePrimary() : Primary! { return new Primary(); }
+        makeSecondary() : Second! { return new Complete(); }
+        primaryNormal() : int {
+            failing = false;
+            try { delete makePrimary(); } catch (e : Throwable&) { return -2; }
+            return 0;
+        }
+        primaryThrow() : int {
+            failing = true;
+            try { delete makePrimary(); }
+            catch (e : ReleaseError&) { return e.getCode(); }
+            return 0;
+        }
+        secondaryNormal() : int {
+            failing = false;
+            try { delete makeSecondary(); } catch (e : Throwable&) { return -2; }
+            return 0;
+        }
+        secondaryThrow() : int {
+            failing = true;
+            try { delete makeSecondary(); }
+            catch (e : ReleaseError&) { return e.getCode(); }
+            return 0;
+        }
+    )SRC", "gen_owner_delete_prvalue_class.k");
+    REQUIRE(jit);
+    const std::string module_name = "gen_owner_delete_prvalue_class";
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN" + std::to_string(module_name.size()) + module_name
+                                           + std::to_string(scenario.size()) + scenario + "Ev");
+    REQUIRE(fn);
+
+    ledger = {};
+    ledger.armed = true;
+    const int result = fn();
+    ledger.armed = false;
+    const bool throws = scenario.find("Throw") != std::string::npos;
+    CHECK(result == (throws ? 731 : 0));
+    CHECK(ledger.allocations == 1);
+    CHECK(ledger.releases == 1);
+    CHECK(ledger.invalid_releases == 0);
+    CHECK(ledger.live.empty());
+}
+
+TEST_CASE("Owner assignment accepts a typedef owner source and keeps ownership accounting",
+          "[gen][owner][typedef][alias-owner-assignment][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(R"SRC(
+        module alias_owner_assignment;
+        dropped : int = 0;
+        order : int = 0;
+        held : Resource!;
+        struct Resource {
+            value : int;
+            Resource(v : int) : value(v) {}
+            ~Resource() { ++dropped; order = order * 10 + value; }
+        }
+        typedef Handle : Resource!;
+        makeHandle(v : int) : Handle { return new Resource(v); }
+        keepConst(p : const Handle) { held = p; }
+        run(kind : int) : int {
+            dropped = 0;
+            order = 0;
+            status : int = 0;
+            {
+                if (kind == 0) {
+                    h : Handle = null;
+                    h = makeHandle(1);
+                    if (dropped != 0) status = -1;
+                } else if (kind == 1) {
+                    h : Handle = makeHandle(1);
+                    h = makeHandle(2);
+                    if (dropped != 1 || order != 1) status = -1000 - dropped * 100 - order;
+                } else if (kind == 2) {
+                    src : Handle = makeHandle(3);
+                    dst : Handle = null;
+                    dst = src;
+                    if ((Resource*)src != null || dropped != 0) status = -1;
+                } else if (kind == 3) {
+                    src : Handle = makeHandle(3);
+                    dst : Resource! = null;
+                    dst = src;
+                    if ((Resource*)src != null || dropped != 0) status = -1;
+                } else if (kind == 4) {
+                    src : Handle = makeHandle(2);
+                    dst : Resource! = new Resource(1);
+                    dst = src;
+                    if ((Resource*)src != null || dropped != 1 || order != 1) status = -1;
+                } else if (kind == 5) {
+                    h : Handle = makeHandle(4);
+                    keepConst(h);
+                    if ((Resource*)h != null || dropped != 0 || held == null) status = -1;
+                    delete held;
+                }
+            }
+            if (status != 0) return status;
+            if (kind == 0) return dropped == 1 && order == 1 ? 0 : -2;
+            if (kind == 1) return dropped == 2 && order == 12 ? 0 : -2;
+            if (kind == 2 || kind == 3) return dropped == 1 && order == 3 ? 0 : -2;
+            if (kind == 4) return dropped == 2 && order == 12 ? 0 : -2;
+            return dropped == 1 && order == 4 ? 0 : -2;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)(int)>("run");
+    REQUIRE(run);
+    for (int kind = 0; kind != 6; ++kind) {
+        CAPTURE(kind);
+        CHECK(run(kind) == 0);
+    }
+}
+
+TEST_CASE("Owner assignment into a typedef slot still requires the same typedef",
+          "[gen][owner][typedef][alias-owner-assignment][error][regression]") {
+    const std::string source = GENERATE(as<std::string>{},
+        "p : Resource! = new Resource(1); h : Handle = makeHandle(2); h = p;",
+        "o : Other = makeOther(1); h : Handle = makeHandle(2); h = o;");
+    CAPTURE(source);
+    REQUIRE_THROWS_AS(gen_jit_throws(R"SRC(
+        module alias_owner_assignment_nominal;
+        struct Resource {
+            value : int;
+            Resource(v : int) : value(v) {}
+        }
+        typedef Handle : Resource!;
+        typedef Other : Resource!;
+        makeHandle(v : int) : Handle { return new Resource(v); }
+        makeOther(v : int) : Other { return new Resource(v); }
+        test() {
+            )SRC" + source + R"SRC(
+        }
+    )SRC"), k::log::compiler_error);
+}
+
+TEST_CASE("Explicit owner-to-observer casts are checked downcasts that only borrow the owner",
+          "[gen][owner][cast][dyncast][owner-observer-downcast][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(R"SRC(
+        module owner_observer_downcast;
+        dropped : int = 0;
+        class Primary {
+        public:
+            a : int;
+            Primary() : a(11) {}
+        }
+        class Secondary {
+        public:
+            b : int;
+            Secondary() : b(22) {}
+        }
+        class Derived : public Primary, public Secondary {
+            Derived() {}
+            ~Derived() { ++dropped; }
+        }
+        class Sibling : public Secondary {
+            Sibling() {}
+        }
+
+        run(kind : int) : int {
+            dropped = 0;
+            status : int = 0;
+            {
+                original : Derived! = new Derived();
+                root : Derived* = original;
+                o : Secondary! = original;
+                if (kind == 0) {
+                    p : Derived* = (Derived*) o;
+                    if (p != root || p->a != 11 || p->b != 22) status = -1;
+                } else if (kind == 1) {
+                    v : Derived? = (Derived?) o;
+                    if (v != root || v->a != 11) status = -1;
+                } else if (kind == 2) {
+                    l : Derived+ = (Derived+) o;
+                    if (l != root || l->a != 11) status = -1;
+                } else if (kind == 3) {
+                    p : Sibling* = (Sibling*) o;
+                    if (p != null) status = -1;
+                } else if (kind == 4) {
+                    if (l : Sibling+ = (Sibling+) o) status = -1;
+                    else status = 0;
+                } else if (kind == 5) {
+                    if (l : Derived+ = (Derived+) o) {
+                        if (l != root || l->a != 11) status = -1;
+                    } else {
+                        status = -1;
+                    }
+                } else {
+                    try {
+                        l : Sibling+ = (Sibling+) o;
+                        status = -7;
+                    } catch (error : k::NullCastError&) {}
+                }
+                if (original != null || o == null || dropped != 0)
+                    status = status != 0 ? status : -2;
+                if (o->b != 22) status = status != 0 ? status : -3;
+            }
+            if (status != 0) return status;
+            e : Secondary!;
+            if ((Derived*) e != null) return -4;
+            if (l : Derived+ = (Derived+) e) return -5;
+            return dropped == 1 ? 0 : -6;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)(int)>("run");
+    REQUIRE(run);
+    for (int kind = 0; kind != 7; ++kind) {
+        CAPTURE(kind);
+        CHECK(run(kind) == 0);
+    }
 }

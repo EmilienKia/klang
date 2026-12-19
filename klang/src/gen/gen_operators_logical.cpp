@@ -19,6 +19,7 @@
 #include "resolvers.hpp"
 #include "generators.hpp"
 #include "gen_helpers.hpp"
+#include "gen_redirect.hpp"
 #include "gen_callable_helpers.hpp"
 #include "../common/operator_names.hpp"
 #include "../parse/ast.hpp"
@@ -807,9 +808,10 @@ void type_reference_resolver::visit_comparison_expression(comparison_expression&
     // Pointer, link, pinned, owner, and the null literal type can all participate
     // in address equality/inequality comparisons.
     auto is_address_comparable = [](const std::shared_ptr<type>& t) -> bool {
-        return type::is_pointer(t) || type::is_link(t) || type::is_view(t)
-            || type::is_owner(t)   || type::is_null(t)
-            || type::is_fat_callable(t);
+        auto value_type = type::remove_const(t);
+        return type::is_pointer(value_type) || type::is_link(value_type) || type::is_view(value_type)
+            || type::is_owner(value_type)   || type::is_null(value_type)
+            || type::is_fat_callable(value_type);
     };
 
     // Step 2: If either operand is a struct type: look for operator overload
@@ -822,7 +824,7 @@ void type_reference_resolver::visit_comparison_expression(comparison_expression&
             auto inner = std::dynamic_pointer_cast<reference_type>(operand_type)->get_subtype();
             if (is_address_comparable(inner)) {
                 operand = adapt_reference_load_value(operand);
-                operand_type = inner;
+                operand_type = operand->get_type();
             }
         }
     };
@@ -1218,6 +1220,8 @@ llvm::Value* implementation_generator::call_comparison_source_operator(
             "Internal error: comparison source operator '{}' has no LLVM definition and is not dispatched virtually",
             {op_func->get_short_name()});
     }
+    if (has_redirect_contract(*op_func) && !args.empty())
+        args[0] = project_redirect_receiver(*_builder, args[0], *op_func, _context->module().getDataLayout());
     if (op_needs_sret) {
         auto* sret_dest = prepare_sret();
         create_call_or_invoke(llvm_func->getFunctionType(), llvm_func, args, "");

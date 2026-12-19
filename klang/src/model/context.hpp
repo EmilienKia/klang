@@ -19,6 +19,7 @@
 #ifndef KLANG_CONTEXT_HPP
 #define KLANG_CONTEXT_HPP
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -56,7 +57,26 @@ class constant_value;
 class variable_statement;
 class parameter;
 class function;
+class constructor;
 class global_variable_definition;
+class member_variable_definition;
+
+/**
+ * Identity of one sub-object visited by a generated memberwise copy constructor:
+ * either a base, by ordinal in the base list, or a member, by its definition.
+ */
+struct generated_copy_step_key {
+    const member_variable_definition* member = nullptr;
+    size_t base_ordinal = 0;
+
+    static generated_copy_step_key of_base(size_t ordinal) { return {nullptr, ordinal}; }
+    static generated_copy_step_key of_member(const member_variable_definition* definition) { return {definition, 0}; }
+    bool is_base() const { return member == nullptr; }
+    bool operator<(const generated_copy_step_key& other) const {
+        if (member != other.member) return std::less<const member_variable_definition*>{}(member, other.member);
+        return base_ordinal < other.base_ordinal;
+    }
+};
 
 namespace gen {
     class declaration_generator;
@@ -70,6 +90,7 @@ class context {
 protected:
     friend class k::model::gen::declaration_generator;
     friend class k::model::gen::implementation_generator;
+    friend class k::model::gen::type_reference_resolver;
 
     std::unique_ptr<llvm::LLVMContext> _context;
 
@@ -101,15 +122,34 @@ protected:
     // Entities:
     std::map<std::shared_ptr<global_variable_definition>, llvm::GlobalVariable*> _global_vars;
     std::map<std::shared_ptr<function>, llvm::Function*> _functions;
+    // Generated copy plans: memberwise copy constructor -> memberwise step field
+    // -> selected leaf copy constructor and source constness. Built once by the
+    // type reference resolver and read by emission and exception analysis.
+    // Cleared by reset().
+    struct generated_copy_leaf_plan {
+        std::shared_ptr<constructor> callee;
+        bool source_const = false;
+        std::string label;  // sub-object name, for diagnostics only
+    };
+    std::map<const constructor*, std::map<generated_copy_step_key, generated_copy_leaf_plan>> _generated_copy_plans;
+    // Union payload copies: (payload aggregate, source constness) -> the copy constructor
+    // selected for it, shared by exception analysis and emission. Access stays a property
+    // of each use and is checked against the selected callee, never by ranking again.
+    // Cleared by reset().
+    struct union_payload_copy_plan {
+        bool has_copy = false;                // the payload declares ordinary copy constructors
+        std::shared_ptr<constructor> callee;  // null when none can copy it
+        bool promoted = false;                // a copy edge needs it: callee is a materialized constructor
+    };
+    std::map<std::pair<const aggregate*, bool>, union_payload_copy_plan> _union_payload_copy_plans;
     std::map<std::shared_ptr<parameter>, llvm::AllocaInst*> _parameter_variables;
     std::map<std::shared_ptr<function>, llvm::AllocaInst*> _function_this_variables;
     std::map<std::shared_ptr<variable_statement>, llvm::AllocaInst*> _variables;
 
-    // Virtual base standalone allocas: for each aggregate that has a direct virtual base,
-    // maps vbase short name → the stack alloca for the standalone virtual base sub-object.
-    // Set during constructor IR generation; used by constructor_invocation_expression to
-    // find where to place the virtual base sub-object.
-    std::map<std::shared_ptr<aggregate>, std::map<std::string, llvm::AllocaInst*>> _vbase_standalone_allocas;
+    // Base-object variants (C2 constructors and D2 destructors) of the lifecycle functions of
+    // classes whose closure contains virtual bases. They share the prototype of the
+    // complete-object entry in _functions and never construct or destroy virtual bases.
+    std::map<std::shared_ptr<function>, llvm::Function*> _base_object_functions;
 
     // LLVM module
     std::unique_ptr<llvm::Module> _module;
@@ -153,6 +193,13 @@ public:
     void add_enum(const std::string& name, std::shared_ptr<enum_type> et);
     void register_function(std::shared_ptr<function> fn, llvm::Function* llvm_fn) {
         _functions[std::move(fn)] = llvm_fn;
+    }
+    void register_base_object_function(std::shared_ptr<function> fn, llvm::Function* llvm_fn) {
+        _base_object_functions[std::move(fn)] = llvm_fn;
+    }
+    llvm::Function* lookup_base_object_function(const std::shared_ptr<function>& fn) const {
+        auto it = _base_object_functions.find(fn);
+        return it == _base_object_functions.end() ? nullptr : it->second;
     }
 
     /**
@@ -303,7 +350,8 @@ public:
     std::shared_ptr<alias_type> create_template_alias_type(const std::shared_ptr<alias_definition>& alias,
                                                            const std::shared_ptr<type>& underlying,
                                                            const std::string& args_key,
-                                                           const std::string& display_name);
+                                                           const std::string& display_name,
+                                                           const std::vector<std::shared_ptr<type>>& arguments);
 
     /**
      * Push a set of template parameter names onto the scope stack.
@@ -367,7 +415,10 @@ public:
     /**
      * Parse a 'declare ... @mangled(...)' LLVM IR snippet and create/return
      * the corresponding llvm::Function* (ExternalLinkage) in _module.
-     * Returns nullptr if _module is not yet initialised or parsing fails.
+     * Preserve the provider's calling convention and ABI attributes.
+     * Reuse canonical named layouts in typed attributes and value parameters.
+     * Returns nullptr if _module is not initialised, parsing fails, or an
+     * existing symbol has an incompatible native prototype.
      */
     llvm::Function* declare_llvm_function_from_def(const std::string& llvm_def,
                                                    const std::string& mangled_name,
@@ -378,6 +429,23 @@ public:
      * Returns nullptr if not yet declared.
      */
     llvm::Function* lookup_llvm_function(const std::shared_ptr<function>& func) const;
+
+    /**
+     * The LLVM Function registered for exactly this model function (no symbol-name
+     * fallback). Same-owner covariant twins share one mangled name, so only the
+     * registration identifies the body that was actually emitted for each of them.
+     */
+    llvm::Function* registered_llvm_function(const std::shared_ptr<function>& func) const {
+        auto it = _functions.find(func);
+        return it != _functions.end() ? it->second : nullptr;
+    }
+
+    /**
+     * The LLVM Function holding the body of this model function. Deleted and abstract
+     * declarations own no body: a symbol-name fallback would borrow the body of a same-owner
+     * twin sharing their mangled name, so only their own registration is accepted.
+     */
+    llvm::Function* lookup_body_llvm_function(const std::shared_ptr<function>& func) const;
 
 protected:
 

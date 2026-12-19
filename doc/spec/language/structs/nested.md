@@ -90,6 +90,32 @@ struct Outer {
 ```
 ### Default construction
 If the inner struct has no user-defined constructor, the compiler generates a default constructor that also sets `__parent__`.
+
+### Copy construction
+Copy construction takes one source argument of the same inner type. The hidden
+enclosing-instance argument is not an additional source-level copy argument.
+Both generated and user-defined copy constructors retain the source object's
+enclosing instance, including when copying inside a different outer instance or
+outside an outer member function. The enclosing instance must outlive the copy.
+When overload resolution selects a copy constructor through a derived-to-base
+reference conversion, the enclosing instance comes from that source subobject.
+
+```k
+struct Outer {
+    marker : int;
+    struct Inner {
+        read() : int { return marker; }
+    }
+    copy(source : const Inner&) : int {
+        value : Inner(source); // retains source's outer, not this
+        return value.read();
+    }
+}
+```
+
+Ordinary construction still requires an enclosing instance; `Outer::Inner()`
+outside an outer member function is invalid without an explicit outer argument.
+Copying does not remove constructor visibility or source-constness constraints.
 ---
 ## 5. Access to outer struct fields from an inner struct
 A non-static inner struct's methods can access fields and methods of the enclosing outer struct directly (via the implicit `__parent__` pointer).

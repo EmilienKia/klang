@@ -21,6 +21,7 @@
 #include "resolvers.hpp"
 #include "generators.hpp"
 #include "gen_helpers.hpp"
+#include "gen_redirect.hpp"
 
 #include "../model/imported.hpp"
 #include "../model/expressions.hpp"
@@ -681,11 +682,17 @@ void symbol_resolver::visit_unit(unit& unit)
 void type_reference_resolver::visit_unit(unit& unit)
 {
     trace("[type_reference_resolver::visit_unit] begin");
+    // Choose every generated copy's source form and leaf constructors before any body
+    // is resolved, so no call site can bind to a form that is changed afterwards.
+    plan_unit_generated_copies();
     visit_namespace(*_unit.get_root_namespace());
 
     // Late declaration resolution can append signature-only dependencies to an
     // imported namespace whose body walk has finished. Drain those bodies before
     // leaving this pass; their already-resolved signatures cannot trigger catch-up.
+    // Planning a late generated copy can itself instantiate declarations, so
+    // both run to a joint fixed point.
+    do {
     for (;;) {
         std::vector<std::shared_ptr<aggregate>> pending;
         auto collect = [&](auto&& self, const auto& scope) -> void {
@@ -713,6 +720,11 @@ void type_reference_resolver::visit_unit(unit& unit)
         // and rescan until no unvisited concrete bodies remain.
         for (const auto& agg : pending) resolve_instantiated_aggregate(*agg);
     }
+    } while ([&] {
+        const bool flushed = flush_deferred_plan_work();
+        const bool planned = plan_unit_generated_copies();
+        return flushed || planned;
+    }());
 
     // Compute unified initialization/finalization order over all static constructors
     // and global variables, resolving cross-dependencies.
@@ -790,9 +802,9 @@ void declaration_generator::visit_unit(unit &unit) {
     auto declare_imported_fn = [&](const std::shared_ptr<function>& fn,
                                    const std::string& llvm_def,
                                    const std::string& mangled) {
-        if (fn->is_extern() ? _context->_functions.contains(fn)
-                            : _context->lookup_llvm_function(fn) != nullptr)
-            return;
+        // Registration is per source declaration: a shared native entry found
+        // by symbol name must not skip a re-export's own binding.
+        if (_context->_functions.contains(fn)) return;
         if (fn->is_extern()) {
             auto fail = [&](const std::string& reason) {
                 throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_KDI_NATIVE_ABI_UNPROVEN),
@@ -867,12 +879,32 @@ void declaration_generator::visit_unit(unit &unit) {
         if (!llvm_def.empty() && !mangled.empty()) {
             auto* llvm_fn = _context->declare_llvm_function_from_def(llvm_def, mangled);
             if (llvm_fn) {
+                // A shared entry does not identify its source declaration:
+                // re-exports retain independent defaults and receiver bindings.
                 _context->_functions[fn] = llvm_fn;
                 return;
             }
+            if (has_redirect_contract(*fn)) {
+                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F01B),
+                    fn->get_first_lexeme(),
+                    "Cannot declare imported redirect '{}' from provider prototype '{}'",
+                    {fn->get_fq_name(), mangled});
+            }
         }
-        // Fallback: derive signature from K types (old path)
+        // Fallback: derive signature from K types (old path). A provider symbol that is
+        // already declared must never be silently auto-renamed to a symbol nobody exports.
+        auto* occupied = mangled.empty() ? nullptr : _context->_module->getNamedValue(mangled);
         fn->accept(*this);
+        if (occupied) {
+            if (auto declared = _context->_functions.find(fn);
+                declared != _context->_functions.end() && declared->second != occupied) {
+                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_DUPLICATE_MANGLED_NAME),
+                    fn->get_first_lexeme(),
+                    "Imported symbol '{0}' for '{1}' collides with another declaration and its "
+                    "provider metadata does not identify a distinct body",
+                    {mangled, fn->get_fq_name()});
+            }
+        }
     };
 
     // imported_function
@@ -1065,23 +1097,24 @@ void declaration_generator::emit_redirect_alias(function& fn) {
     // Find the LLVM function for the target
     auto target_it = _context->_functions.find(target);
     if (target_it == _context->_functions.end()) {
-        // Target not yet declared — shouldn't happen after full declaration pass
-        return;
+        throw std::runtime_error("Redirect target has no LLVM declaration: " + target->get_fq_name());
     }
     llvm::Function* target_llvm = target_it->second;
 
-    // Create GlobalAlias with the redirector's mangled name pointing to the target
-    auto* alias = llvm::GlobalAlias::create(
-        target_llvm->getValueType(),
-        target_llvm->getAddressSpace(),
-        llvm::GlobalValue::ExternalLinkage,
-        fn.get_mangled_name(),
-        target_llvm,
-        _context->_module.get());
+    // An imported entry already names the provider's data alias. ELF aliases
+    // cannot target an external declaration; preserve that linkage identity.
+    if (!implementation_provider_is_external(fn)) {
+        llvm::GlobalAlias::create(
+            target_llvm->getValueType(),
+            target_llvm->getAddressSpace(),
+            llvm::GlobalValue::ExternalLinkage,
+            fn.get_mangled_name(),
+            target_llvm,
+            _context->_module.get());
+    }
 
     // Register in the context so the alias can be found by symbol name
     _context->_functions.insert({fn.shared_as<k::model::function>(), target_llvm});
-    (void)alias; // alias is owned by the module
 }
 
 /**
@@ -2329,9 +2362,8 @@ void type_reference_resolver::visit_global_variable_definition(global_variable_d
             }
         } else if (auto array = std::dynamic_pointer_cast<sized_array_type>(
                        type::canonical(var.get_type()))) {
-            auto element = std::dynamic_pointer_cast<struct_type>(
-                type::canonical(type::remove_const(array->get_subtype())));
-            if (element && element->get_struct() && element->get_struct()->get_destructor()) {
+            auto leaf = array->get_aggregate_leaf();
+            if (leaf && leaf->get_struct()->get_destructor()) {
                 var.ancestor<unit>()->get_global_destructor_function().add_global_variable_definition(var.shared_as<global_variable_definition>());
             }
         }

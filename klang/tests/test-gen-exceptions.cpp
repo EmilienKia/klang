@@ -4818,6 +4818,200 @@ TEST_CASE("Exception unwinding: constructor finally cleans completed members",
     }
 }
 
+TEST_CASE("Exception unwinding: a throwing destructor does not skip the remaining argument copies",
+          "[gen][exceptions][unwinding][copy-arguments][destructor-throw][regression]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(R"K(
+        module throwing_cleanup_unwind;
+        order : int = 0;
+        copyDrops : int = 0;
+        failCleanup : bool = false;
+        class Cleanup : public Exception {
+        public:
+            Cleanup() : Exception(82) {}
+        }
+        struct Part {
+            id : int;
+            Part() : id(0) {}
+            Part(value : int) : id(value) {}
+            Part(other : const Part&) : id(other.id + 10) {
+                if (other.id == 3) throw Exception(931);
+            }
+            ~Part() {
+                if (id > 10) {
+                    ++copyDrops;
+                    order = order * 100 + id;
+                    if (id == 12 && failCleanup) throw Cleanup();
+                }
+            }
+        }
+        consume3(a : Part, b : Part, c : Part) {}
+        struct Stem { root : Part; }
+        struct Holder : Stem { m1 : Part; m2 : Part; }
+        struct ArrayHolder : Stem { items : Part[3]; }
+        propagate() {
+            x1 : Part(1); x2 : Part(2); x3 : Part(3);
+            consume3(x1, x2, x3);
+        }
+        propagated(fail : bool) : int {
+            order = 0; copyDrops = 0; failCleanup = fail;
+            code : int = 0;
+            try { propagate(); }
+            catch (e : Throwable&) { code = e.getCode(); }
+            return code == (fail ? 82 : 931) && order == 1211 && copyDrops == 2 ? 0 : 1;
+        }
+        local(fail : bool) : int {
+            order = 0; copyDrops = 0; failCleanup = fail;
+            code : int = 0;
+            {
+                x1 : Part(1); x2 : Part(2); x3 : Part(3);
+                try { consume3(x1, x2, x3); }
+                catch (e : Throwable&) { code = e.getCode(); }
+            }
+            return code == (fail ? 82 : 931) && order == 1211 && copyDrops == 2 ? 0 : 1;
+        }
+        propagatedPlain() : int { return propagated(false); }
+        propagatedFault() : int { return propagated(true); }
+        localPlain() : int { return local(false); }
+        localFault() : int { return local(true); }
+        copyFields(fail : bool, useArray : bool) : int {
+            order = 0; copyDrops = 0; failCleanup = fail;
+            valid : bool = true;
+            {
+                h : Holder;
+                a : ArrayHolder;
+                h.root.id = 1; h.m1.id = 2; h.m2.id = 3;
+                a.root.id = 1; a.items[0].id = 2; a.items[1].id = 3; a.items[2].id = 4;
+                code : int = 0;
+                replacement : bool = false;
+                try {
+                    if (useArray) { c : ArrayHolder = a; }
+                    else { c : Holder = h; }
+                }
+                catch (e : Cleanup&) { code = e.getCode(); replacement = true; }
+                catch (e : Throwable&) { code = e.getCode(); }
+                valid = code == (fail ? 82 : 931) && replacement == fail
+                    && order == 1211 && copyDrops == 2;
+            }
+            return valid ? 0 : 1;
+        }
+        memberwisePlain() : int { return copyFields(false, false); }
+        memberwiseFault() : int { return copyFields(true, false); }
+        arrayMemberPlain() : int { return copyFields(false, true); }
+        arrayMemberFault() : int { return copyFields(true, true); }
+    )K", false, optimize);
+    REQUIRE(jit);
+    INFO("optimize=" << optimize);
+    for (const auto* name : {"propagatedPlain", "propagatedFault", "localPlain", "localFault",
+                             "memberwisePlain", "memberwiseFault", "arrayMemberPlain",
+                             "arrayMemberFault"}) {
+        INFO(name);
+        auto probe = jit->lookup_symbol<int (*)()>(name);
+        REQUIRE(probe);
+        check_bounded_exception_probe(probe);
+    }
+}
+
+TEST_CASE("Exception unwinding: a throwing temporary destructor still destroys earlier temporaries",
+          "[gen][exceptions][unwinding][temporaries][destructor-throw][regression]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(R"K(
+        module temporary_destructor_throw;
+        order : int = 0;
+        armed : bool = false;
+        class ProbeError : public Exception {
+        public:
+            ProbeError(code : int) : Exception(code) {}
+        }
+        struct Tracked {
+            id : int;
+            Tracked(v : int) : id(v) {}
+            ~Tracked() { order = order * 10 + id; }
+        }
+        struct Boom {
+            code : int;
+            Boom(c : int) : code(c) {}
+            ~Boom() {
+                order = order * 10 + 9;
+                if (armed) { armed = false; throw ProbeError(code); }
+            }
+        }
+        makeTracked(v : int) : Tracked { return Tracked(v); }
+        makeBoom(c : int) : Boom { return Boom(c); }
+        triple(a : const Tracked&, b : const Tracked&, c : const Boom&) { armed = true; }
+        propagate() { guard : Tracked(7); triple(makeTracked(1), Tracked(2), makeBoom(5)); }
+        local() : int {
+            order = 0; armed = false;
+            code : int = 0;
+            try { triple(makeTracked(1), Tracked(2), makeBoom(5)); }
+            catch (e : ProbeError&) { code = e.getCode(); }
+            return code == 5 && order == 921 && !armed ? 0 : 1;
+        }
+        propagated() : int {
+            order = 0; armed = false;
+            code : int = 0;
+            try { propagate(); }
+            catch (e : ProbeError&) { code = e.getCode(); }
+            return code == 5 && order == 9217 && !armed ? 0 : 1;
+        }
+    )K", false, optimize);
+    REQUIRE(jit);
+    for (const auto* name : {"local", "propagated"}) {
+        INFO(name);
+        auto probe = jit->lookup_symbol<int (*)()>(name);
+        REQUIRE(probe);
+        check_bounded_exception_probe(probe);
+    }
+}
+
+TEST_CASE("Exception unwinding: a throwing array temporary element still destroys its remaining prefix",
+          "[gen][exceptions][unwinding][temporaries][array][destructor-throw][regression]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit(R"K(
+        module array_temporary_destructor_throw;
+        order : int = 0;
+        armed : bool = false;
+        class ProbeError : public Exception {
+        public:
+            ProbeError(code : int) : Exception(code) {}
+        }
+        struct Tracked {
+            n : int;
+            Tracked(v : int) : n(v) {}
+            ~Tracked() {
+                order = order * 10 + n;
+                if (armed && n == 2) { armed = false; throw ProbeError(5); }
+            }
+        }
+        consume(a : Tracked[3]&) { armed = true; }
+        consumeBoth(first : const Tracked&, a : Tracked[3]&) { armed = true; }
+        lone() : int {
+            order = 0; armed = false;
+            code : int = 0;
+            try { consume(Tracked[]{Tracked(1), Tracked(2), Tracked(3)}); }
+            catch (e : ProbeError&) { code = e.getCode(); }
+            return code == 5 && order == 321 && !armed ? 0 : 1;
+        }
+        withEarlier() : int {
+            order = 0; armed = false;
+            code : int = 0;
+            try { consumeBoth(Tracked(9), Tracked[]{Tracked(1), Tracked(2), Tracked(3)}); }
+            catch (e : ProbeError&) { code = e.getCode(); }
+            return code == 5 && order == 3219 && !armed ? 0 : 1;
+        }
+    )K", false, optimize);
+    REQUIRE(jit);
+    for (const auto* name : {"lone", "withEarlier"}) {
+        INFO(name);
+        auto probe = jit->lookup_symbol<int (*)()>(name);
+        REQUIRE(probe);
+        check_bounded_exception_probe(probe);
+    }
+}
+
 TEST_CASE("Exception unwinding: sized array elements destroyed on throw",
           "[gen][exceptions][unwinding][array]") {
     auto res = build_and_exec(R"(
@@ -5086,4 +5280,347 @@ TEST_CASE("exceptions: a landing pad reached before an owner declaration must no
     if (!res.out.empty()) INFO("stdout: " << res.out);
     if (!res.err.empty()) INFO("stderr: " << res.err);
     REQUIRE(res.exit_code == 7);
+}
+
+TEST_CASE("exceptions: a conditional throw's temporaries are not destroyed on the other path",
+          "[gen][exceptions][temporaries][destructor][regression]") {
+    // Regression: the thrown prvalue and the temporaries of its operand were registered as
+    // expression temporaries, but a throw never reaches the full-expression boundary. They stayed
+    // pending and were destroyed at the next statement boundary, i.e. on the path where the throw
+    // did not execute and the temporaries were never constructed (uninitialised stack slots).
+    auto res = build_and_exec(R"(
+        module gen_exceptions_conditional_throw_temporaries;
+
+        errDrops : int = 0;
+        markerDrops : int = 0;
+
+        struct Marker {
+            _id : int;
+            Marker(id : int) : _id(id) {}
+            ~Marker() { ++markerDrops; }
+            const id() : int { return _id; }
+        }
+
+        class Err : public Exception {
+        public:
+            Err(m : const Marker&) : Exception(m.id()) {}
+            ~Err() { ++errDrops; }
+        }
+
+        check(fail : bool) : int throws(Exception) {
+            if (fail) {
+                throw Err(Marker(7));
+            }
+            after : int = 1;
+            return after;
+        }
+
+        main() : int {
+            plain : int = 0;
+            try { plain = check(false); }
+            catch (e : Exception&) { return 4; }
+            if (plain != 1) return 5;
+            // The throw was not executed: nothing was constructed, nothing may be destroyed.
+            if (markerDrops != 0) return 10;
+            if (errDrops != 0) return 11;
+
+            code : int = 0;
+            dropsInCatch : int = -1;
+            try {
+                check(true);
+            } catch (e : Exception&) {
+                code = e.getCode();
+                // The thrown object owns its value until the catch ends: it must not be destroyed yet.
+                dropsInCatch = errDrops;
+            }
+            if (code != 7) return 20;
+            if (dropsInCatch != 0) return 21;
+            // The operand temporary is destroyed exactly once, at the throw.
+            if (markerDrops != 1) return 30;
+            return 0;
+        }
+    )");
+    if (!res.out.empty()) INFO("stdout: " << res.out);
+    if (!res.err.empty()) INFO("stderr: " << res.err);
+    REQUIRE(res.exit_code == 0);
+}
+
+TEST_CASE("exceptions: a throwing operand destructor destroys the thrown value exactly once",
+          "[gen][exceptions][temporaries][destructor][regression]") {
+    // The operand temporary is destroyed before the exception object is allocated. If that
+    // destructor throws, the not-yet-thrown value must be destroyed by the unwinding (once) and
+    // the secondary exception must be the one observed.
+    auto res = build_and_exec(R"(
+        module gen_exceptions_throwing_operand_destructor;
+
+        errDrops : int = 0;
+        markerDrops : int = 0;
+
+        struct Marker {
+            _id : int;
+            Marker(id : int) : _id(id) {}
+            ~Marker() {
+                ++markerDrops;
+                if (_id == 8) throw FatalError(99);
+            }
+            const id() : int { return _id; }
+        }
+
+        class Err : public Exception {
+        public:
+            Err(m : const Marker&) : Exception(m.id()) {}
+            ~Err() { ++errDrops; }
+        }
+
+        check(id : int) : int throws(Exception) {
+            throw Err(Marker(id));
+        }
+
+        main() : int {
+            code : int = 0;
+            try {
+                check(8);
+            } catch (e : FatalError&) {
+                code = e.getCode();
+            } catch (e : Exception&) {
+                code = -1;
+            }
+            if (code != 99) return 10;
+            if (markerDrops != 1) return 20;
+            if (errDrops != 1) return 30;
+            return 0;
+        }
+    )");
+    if (!res.out.empty()) INFO("stdout: " << res.out);
+    if (!res.err.empty()) INFO("stderr: " << res.err);
+    REQUIRE(res.exit_code == 0);
+}
+
+namespace {
+
+const char* const generated_copy_leaf = R"K(
+    class MyErr : public Exception { public: MyErr(code: int) : Exception(code) {} }
+    struct Leaf {
+        n : int;
+        Leaf() { n = 1; }
+        Leaf(other: const Leaf&) throws(MyErr) { if (other.n == 7) { throw MyErr(1); } n = other.n; }
+        ~Leaf() {}
+    }
+)K";
+
+void require_uncaught_generated_copy(const std::string& module_name, const std::string& body) {
+    const std::string src = "module " + module_name + ";\n" + generated_copy_leaf + body;
+    REQUIRE_THROWS_MATCHES(gen_jit_throws(src), k::log::compiler_error,
+        Catch::Matchers::Predicate<k::log::compiler_error>([](const auto& error) {
+            return error.get_diagnostic().code
+                == static_cast<unsigned int>(k::diag::exception_diag::ERR_UNCAUGHT_EXCEPTION);
+        }, "reports the uncaught exception of the generated copy"));
+}
+
+} // namespace
+
+TEST_CASE("Exception contract: generated copy constructors expose the copied leaf throws clause",
+          "[gen][exceptions][contract][constructor][copy]") {
+    SECTION("copy of a holder") {
+        require_uncaught_generated_copy("gen_exceptions_gcopy_1", R"K(
+            struct Outer { l : Leaf; Outer() {} }
+            run() : int { a : Outer; ro : const Outer& = a; b : Outer = ro; return b.l.n; }
+        )K");
+    }
+    SECTION("generated copy assignment") {
+        require_uncaught_generated_copy("gen_exceptions_gcopy_2", R"K(
+            struct Outer { l : Leaf; Outer() {} }
+            run() : int { a : Outer; b : Outer; b = a; return b.l.n; }
+        )K");
+    }
+    SECTION("nested holders and array members, leaf first") {
+        require_uncaught_generated_copy("gen_exceptions_gcopy_3", R"K(
+            struct Mid { items : Leaf[2]; Mid() {} }
+            struct Outer { m : Mid; Outer() {} }
+            run() : int { a : Outer; b : Outer = a; return 0; }
+        )K");
+    }
+    SECTION("base class sub-object") {
+        require_uncaught_generated_copy("gen_exceptions_gcopy_4", R"K(
+            struct Derived : Leaf { Derived() {} }
+            run() : int { a : Derived; b : Derived = a; return 0; }
+        )K");
+    }
+    SECTION("by-value argument") {
+        require_uncaught_generated_copy("gen_exceptions_gcopy_6", R"K(
+            struct Outer { l : Leaf; Outer() {} }
+            consume(value: Outer) {}
+            run() : int { a : Outer; consume(a); return 0; }
+        )K");
+    }
+    SECTION("temporary construction") {
+        require_uncaught_generated_copy("gen_exceptions_gcopy_7", R"K(
+            struct Outer { l : Leaf; Outer() {} }
+            consume(value: const Outer&) {}
+            run() : int { a : Outer; consume(Outer(a)); return 0; }
+        )K");
+    }
+    SECTION("heap construction") {
+        require_uncaught_generated_copy("gen_exceptions_gcopy_8", R"K(
+            struct Outer { l : Leaf; Outer() {} }
+            run() : int { a : Outer; b : Outer! = new Outer(a); return 0; }
+        )K");
+    }
+    SECTION("non-elided named return") {
+        require_uncaught_generated_copy("gen_exceptions_gcopy_9", R"K(
+            struct Outer { l : Leaf; Outer() {} }
+            source: Outer;
+            run() : Outer { return source; }
+        )K");
+    }
+}
+
+TEST_CASE("Exception contract: generated copy constructors propagate through handlers and clauses",
+          "[gen][exceptions][contract][constructor][copy]") {
+    const std::string module_prefix = "module gen_exceptions_gcopy_ok;\n";
+    const std::string holders = R"K(
+        struct Outer { l : Leaf; Outer() {} }
+    )K";
+    SECTION("caught copy unwinds to the handler at runtime") {
+        auto res = build_and_exec(module_prefix + generated_copy_leaf + holders + R"K(
+            main() : int {
+                a : Outer; a.l.n = 7;
+                ro : const Outer& = a;
+                try { b : Outer = ro; return 1; } catch (e : MyErr&) { return 99; }
+            }
+        )K");
+        REQUIRE(res.exit_code == 99);
+    }
+    SECTION("covering throws clause on copy and assignment") {
+        auto res = build_and_exec(module_prefix + generated_copy_leaf + holders + R"K(
+            copies() : int throws(MyErr) {
+                a : Outer; b : Outer = a; c : Outer; c = b;
+                return c.l.n;
+            }
+            main() : int { try { return copies(); } catch (e : MyErr&) { return 99; } }
+        )K");
+        REQUIRE(res.exit_code == 1);
+    }
+    SECTION("the generated copy follows the const leaf copy and its throws clause") {
+        // The implicit struct copy takes a const source whenever every leaf can
+        // copy from one, so the throwing const leaf copy is the selected callee
+        // even though a non-throwing mutable overload is declared first.
+        auto res = build_and_exec(module_prefix + R"K(
+            class MyErr : public Exception { public: MyErr(code: int) : Exception(code) {} }
+            struct Mixed {
+                n : int;
+                Mixed() { n = 1; }
+                Mixed(other: Mixed&) { n = other.n + 1; }
+                Mixed(other: const Mixed&) throws(MyErr) { throw MyErr(1); }
+                ~Mixed() {}
+            }
+            struct Outer { l : Mixed; Outer() {} }
+            main() : int {
+                a : Outer;
+                try { b : Outer = a; return b.l.n; } catch (e : MyErr&) { return 99; }
+            }
+        )K");
+        REQUIRE(res.exit_code == 99);
+    }
+    SECTION("a template instance and a nested aggregate follow the selected const leaf copy") {
+        auto res = build_and_exec(module_prefix + R"K(
+            class MyErr : public Exception { public: MyErr(code: int) : Exception(code) {} }
+            struct Mixed {
+                n : int;
+                Mixed() { n = 1; }
+                Mixed(other: Mixed&) { n = other.n + 1; }
+                Mixed(other: const Mixed&) throws(MyErr) { throw MyErr(1); }
+                ~Mixed() {}
+            }
+            template<typename T> struct Tpl { l : Mixed; v : T; Tpl() {} }
+            struct Holder { t : Tpl<int>; Holder() {} }
+            main() : int {
+                a : Holder;
+                try { b : Holder = a; return b.t.l.n; } catch (e : MyErr&) { return 99; }
+            }
+        )K");
+        REQUIRE(res.exit_code == 99);
+    }
+}
+
+TEST_CASE("Exception contract: explicit defaulted copy keeps its declared throws clause",
+          "[gen][exceptions][contract][constructor][copy]") {
+    const std::string prefix = std::string("module gen_exceptions_gcopy_def;\n") + generated_copy_leaf;
+    REQUIRE_NOTHROW(gen_jit_throws(prefix + R"K(
+        struct Outer { l : Leaf; Outer() {} Outer(other: const Outer&) throws(MyErr) -> default; }
+        run() : int throws(MyErr) { a : Outer; b : Outer = a; return b.l.n; }
+    )K"));
+    REQUIRE_THROWS_MATCHES(gen_jit_throws(prefix + R"K(
+        class OtherErr : public Exception { public: OtherErr(code: int) : Exception(code) {} }
+        struct Outer { l : Leaf; Outer() {} Outer(other: const Outer&) throws(OtherErr) -> default; }
+    )K"), k::log::compiler_error,
+        Catch::Matchers::Predicate<k::log::compiler_error>([](const auto& error) {
+            return error.get_diagnostic().code
+                == static_cast<unsigned int>(k::diag::exception_diag::ERR_UNCAUGHT_EXCEPTION);
+        }, "rejects an under-declared defaulted copy clause"));
+    REQUIRE_THROWS_MATCHES(gen_jit_throws(prefix + R"K(
+        struct Outer { l : Leaf; Outer() {} Outer(other: const Outer&) throws() -> default; }
+    )K"), k::log::compiler_error,
+        Catch::Matchers::Predicate<k::log::compiler_error>([](const auto& error) {
+            return error.get_diagnostic().code
+                == static_cast<unsigned int>(k::diag::exception_diag::ERR_UNCAUGHT_EXCEPTION);
+        }, "rejects an explicitly empty defaulted copy clause"));
+}
+
+TEST_CASE("Exception contract: unused generated assignment follows its emitted copy overload",
+          "[gen][exceptions][contract][constructor][copy]") {
+    auto comp = compile_model_with_stdlib(std::string("module gen_exceptions_gcopy_overloads;\n")
+        + generated_copy_leaf + R"K(
+        class OtherErr : public Exception {}
+        struct Outer {
+            l: Leaf;
+            Outer() {}
+            Outer(other: Outer&) throws(MyErr) -> default;
+            Outer(other: const Outer&) throws(MyErr, OtherErr) -> default;
+        }
+    )K");
+    auto outer = find_aggregate(comp, "Outer");
+    REQUIRE(outer);
+    auto copies = outer->constructors();
+    std::erase_if(copies, [](const auto& ctor) { return !ctor->is_copy_constructor(); });
+    REQUIRE(copies.size() == 2);
+    CHECK(copies.front()->get_throws_spec().size() == 1);
+    CHECK(copies.back()->get_throws_spec().size() == 2);
+    auto assignments = outer->get_functions("__operator_aS_");
+    REQUIRE(assignments.size() == 1);
+    // The generated assignment copies from a const source, so it follows the
+    // const-source copy overload, not the first declared one.
+    const auto& contract = assignments.front()->get_throws_spec();
+    REQUIRE(contract.size() == 2);
+    CHECK(k::model::type::are_equal(k::model::type::canonical(contract.front()),
+          find_aggregate(comp, "MyErr")->get_struct_type()));
+    CHECK(k::model::type::are_equal(k::model::type::canonical(contract.back()),
+          find_aggregate(comp, "OtherErr")->get_struct_type()));
+}
+
+TEST_CASE("Exception contract: unused generated copy exposes the selected const leaf throws",
+          "[gen][exceptions][contract][constructor][copy][ranked-copy]") {
+    auto comp = compile_model_with_stdlib(R"K(
+        module gen_exceptions_gcopy_selected;
+        class MyErr : public Exception { public: MyErr(code: int) : Exception(code) {} }
+        struct Mixed {
+            n : int;
+            Mixed() { n = 1; }
+            Mixed(other: Mixed&) { n = other.n; }
+            Mixed(other: const Mixed&) throws(MyErr) { throw MyErr(1); }
+            ~Mixed() {}
+        }
+        struct Outer { l : Mixed; Outer() {} }
+    )K");
+    auto outer = find_aggregate(comp, "Outer");
+    REQUIRE(outer);
+    auto copies = outer->constructors();
+    std::erase_if(copies, [](const auto& ctor) { return !ctor->is_copy_constructor(); });
+    REQUIRE(copies.size() == 1);
+    REQUIRE(copies.front()->get_throws_spec().size() == 1);
+    CHECK(k::model::type::are_equal(k::model::type::canonical(copies.front()->get_throws_spec().front()),
+          find_aggregate(comp, "MyErr")->get_struct_type()));
+    auto assignments = outer->get_functions("__operator_aS_");
+    REQUIRE(assignments.size() == 1);
+    CHECK(assignments.front()->get_throws_spec().size() == 1);
 }

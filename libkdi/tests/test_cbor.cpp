@@ -2,6 +2,9 @@
 #include "kdi.hpp"
 
 #include <sstream>
+#include <filesystem>
+#include <cstdlib>
+#include <unistd.h>
 
 using namespace kdi;
 
@@ -396,6 +399,43 @@ TEST_CASE("CBOR preserves deleted private copy metadata and legacy defaults", "[
     CHECK_FALSE(restored.unit.root_ns.aggregates[0].methods[0].is_deleted);
 }
 
+TEST_CASE("CBOR preserves member-template instance provenance and legacy absence",
+          "[cbor][constructor][copy][regression]") {
+    auto file = make_aggregate_file();
+    auto& ctor = file.unit.root_ns.aggregates[0].constructors[0];
+    auto write = [](const kdi_file& value) {
+        std::ostringstream out(std::ios::binary);
+        kdi_write_cbor(value, out);
+        return out.str();
+    };
+    auto read = [](const std::string& bytes) {
+        std::istringstream in(bytes, std::ios::binary);
+        return kdi_read_cbor(in);
+    };
+    // Omitted when false: a legacy payload and a plain constructor are identical.
+    const auto plain = write(file);
+    CHECK(plain.find("is_member_template_instance") == std::string::npos);
+    CHECK_FALSE(read(plain).unit.root_ns.aggregates[0].constructors[0].is_member_template_instance);
+
+    ctor.is_copy_constructor = true;
+    ctor.is_member_template_instance = true;
+    const auto flagged = write(file);
+    auto position = flagged.find("is_member_template_instance");
+    REQUIRE(position != std::string::npos);
+    auto restored = read(flagged);
+    CHECK(restored.unit.root_ns.aggregates[0].constructors[0].is_member_template_instance);
+    CHECK(restored.unit.root_ns.aggregates[0].constructors[0].is_copy_constructor);
+    CHECK(write(restored) == flagged);
+
+    position += std::string("is_member_template_instance").size();
+    REQUIRE(static_cast<unsigned char>(flagged[position]) == 0xf5);
+    for (unsigned char invalid : {0x01, 0xf6}) {
+        auto malformed = flagged;
+        malformed[position] = static_cast<char>(invalid);
+        CHECK_THROWS_AS(read(malformed), kdi_parse_error);
+    }
+}
+
 TEST_CASE("CBOR: aggregate annotations default empty for legacy payloads", "[cbor][aggregate][annotations]") {
     kdi_file original;
     original.header.module_name = "legacy";
@@ -722,13 +762,19 @@ TEST_CASE("CBOR: nested callable type round-trips", "[cbor][type][callable]") {
 
 TEST_CASE("CBOR: file/path helpers work", "[cbor]") {
     auto f = make_aggregate_file();
-    std::string path = "/tmp/test_kdi_cbor_roundtrip.kdi";
+    std::string path = (std::filesystem::temp_directory_path() / "kdi-XXXXXX.kdi").string();
+    int fd = ::mkstemps(path.data(), 4);
+    REQUIRE(fd >= 0);
+    struct Cleanup {
+        std::string path;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); }
+    } cleanup{path};
+    REQUIRE(::close(fd) == 0);
     REQUIRE(kdi_write_cbor_file(f, path));
     kdi_file restored;
     REQUIRE_NOTHROW(restored = kdi_read_cbor_file(path));
     REQUIRE(restored.header.module_name == "geo");
     REQUIRE(restored.unit.root_ns.aggregates[0].name == "Point");
-    std::remove(path.c_str());
 }
 
 TEST_CASE("CBOR: template_origin round-trips on function", "[cbor][template]") {

@@ -8,6 +8,7 @@
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/DynamicLibrary.h>
 #include <functional>
@@ -589,6 +590,7 @@ TEST_CASE("imported aggregates holding a String are copyable and accept construc
         public:
             H() { _n = k::String("d"); }
             H(n : const k::String&) { _n = n; }
+            H(other : const H&) -> default;
             const name() : k::String { return _n; }
         }
         public struct S { public: n : k::String; }
@@ -616,5 +618,146 @@ TEST_CASE("imported aggregates holding a String are copyable and accept construc
         }
     )K", false, false));
     REQUIRE_FALSE(consumer->has_compilation_error());
+    std::filesystem::remove_all(directory, error);
+}
+
+TEST_CASE("imported trivially copyable aggregates copy from const sources through the exported bytewise constructor",
+          "[import][copy][const][regression]") {
+    auto directory = std::filesystem::current_path() / ".klang-imported-bytewise-copy";
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+    REQUIRE(std::filesystem::create_directory(directory));
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+    resolver->add_search_dir(directory.string());
+    auto producer = k::compiler::create(make_pic_target_machine());
+    producer->set_file_resolver(resolver);
+    producer->parse_source("imported-bytewise-copy-producer.k", R"K(
+        module imported_bytewise_copy;
+        public struct Inner { public: a : int; }
+        public struct Outer : public Inner { public: n : int; }
+        public makeOuter(a : int, n : int) : Outer {
+            value : Outer;
+            value.a = a;
+            value.n = n;
+            return value;
+        }
+        public readOuter(value : const Outer&) : int { return value.a * 10 + value.n; }
+    )K", false, false);
+    REQUIRE_FALSE(producer->has_compilation_error());
+    const auto library = directory / "libimported_bytewise_copy.so";
+    REQUIRE(producer->gen_shared_library(library.string()));
+    auto metadata = library;
+    metadata.replace_extension(".kdi");
+    resolver->add_explicit_path("imported_bytewise_copy", metadata);
+
+    auto consumer = k::compiler::create();
+    consumer->set_file_resolver(resolver);
+    consumer->parse_source("imported-bytewise-copy-consumer.k", R"K(
+        module imported_bytewise_copy_consumer;
+        import imported_bytewise_copy;
+        duplicate(source : const Outer&) : Outer {
+            copy : Outer = source;
+            return copy;
+        }
+        run() : int {
+            source : Outer = makeOuter(3, 4);
+            copy : Outer = duplicate(source);
+            return readOuter(copy);
+        }
+    )K", false, false);
+    REQUIRE_FALSE(consumer->has_compilation_error());
+    REQUIRE(consumer->verify_gen_code());
+
+    auto producer_type = std::dynamic_pointer_cast<k::model::struct_type>(
+        producer->get_unit()->get_root_namespace()->get_functions("makeOuter").front()->get_return_type());
+    REQUIRE(producer_type);
+    auto producer_struct = producer_type->get_struct();
+    auto duplicate = consumer->get_unit()->get_root_namespace()->get_functions("duplicate").front();
+    auto consumer_type = std::dynamic_pointer_cast<k::model::struct_type>(
+        k::model::type::canonical(duplicate->get_return_type()));
+    REQUIRE(consumer_type);
+    auto host = std::dynamic_pointer_cast<k::model::imported_aggregate>(consumer_type->get_struct());
+    REQUIRE(host);
+    REQUIRE(host->get_kdi_aggregate());
+    CHECK(host->get_mangled_name() == producer_type->name());
+
+    std::shared_ptr<k::model::constructor> producer_copy;
+    for (const auto& candidate : producer_struct->constructors()) {
+        if (!candidate->is_copy_constructor()) continue;
+        REQUIRE_FALSE(producer_copy);
+        producer_copy = candidate;
+    }
+    REQUIRE(producer_copy);
+    REQUIRE(producer_copy->is_generated_bytewise_copy());
+    REQUIRE(producer_copy->get_parameter_size() == 1);
+    CHECK(k::model::gen::scope_lookup::same_signature_type(
+        std::const_pointer_cast<k::model::type>(producer_copy->get_parameter(0)->get_type()),
+        producer_type->get_const()->get_reference()));
+
+    std::shared_ptr<k::model::imported_constructor> imported_copy;
+    for (const auto& candidate : host->constructors()) {
+        if (!candidate->is_copy_constructor()) continue;
+        REQUIRE_FALSE(imported_copy);
+        imported_copy = std::dynamic_pointer_cast<k::model::imported_constructor>(candidate);
+    }
+    REQUIRE(imported_copy);
+    REQUIRE(imported_copy->get_kdi_constructor());
+    REQUIRE(imported_copy->get_parameter_size() == 1);
+    CHECK(imported_copy->get_mangled_name() == producer_copy->get_mangled_name());
+    CHECK(imported_copy->get_kdi_constructor()->mangled_name == producer_copy->get_mangled_name());
+    CHECK(imported_copy->get_c2_mangled_name() == imported_copy->get_kdi_constructor()->mangled_name_c2);
+    CHECK(k::model::gen::scope_lookup::same_signature_type(
+        k::model::type::canonical(
+            std::const_pointer_cast<k::model::type>(imported_copy->get_parameter(0)->get_type())),
+        consumer_type->get_const()->get_reference()));
+
+    size_t exported_copies = 0;
+    for (const auto& constructor : host->get_kdi_aggregate()->constructors) {
+        if (!constructor.is_copy_constructor) continue;
+        ++exported_copies;
+        CHECK(constructor.mangled_name == producer_copy->get_mangled_name());
+        REQUIRE_FALSE(constructor.params.empty());
+        auto reference = std::get_if<kdi::kdi_ref_type>(&constructor.params.back().type.value);
+        REQUIRE(reference);
+        REQUIRE(reference->inner);
+        CHECK(std::get_if<kdi::kdi_const_type>(&reference->inner->value));
+    }
+    CHECK(exported_copies == 1);
+
+    auto producer_function = producer->get_context_for_test()->module().getFunction(
+        producer_copy->get_mangled_name());
+    auto consumer_function = consumer->get_context_for_test()->module().getFunction(
+        producer_copy->get_mangled_name());
+    REQUIRE(producer_function);
+    REQUIRE(consumer_function);
+    CHECK(consumer_function->getCallingConv() == producer_function->getCallingConv());
+    CHECK(consumer_function->getFunctionType()->getNumParams()
+        == producer_function->getFunctionType()->getNumParams());
+
+    // The const-source copy must call the provider entry instead of a consumer-local clone.
+    auto duplicate_function = consumer->get_context_for_test()->module().getFunction(
+        duplicate->get_mangled_name());
+    REQUIRE(duplicate_function);
+    size_t native_calls = 0;
+    for (const auto& block : *duplicate_function) {
+        for (const auto& instruction : block) {
+            if (auto call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+                call && call->getCalledFunction() == consumer_function) ++native_calls;
+        }
+    }
+    CHECK(native_calls > 0);
+
+    REQUIRE(ensure_libk_loaded());
+    std::string load_error;
+    auto load_failed = llvm::sys::DynamicLibrary::LoadLibraryPermanently(library.c_str(), &load_error);
+    INFO(load_error);
+    REQUIRE_FALSE(load_failed);
+    auto jit = consumer->to_jit();
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int (*)()>("run");
+    REQUIRE(run);
+    CHECK(run() == 34);
+    CHECK(run() == 34);
     std::filesystem::remove_all(directory, error);
 }
