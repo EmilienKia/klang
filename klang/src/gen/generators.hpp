@@ -454,6 +454,14 @@ protected:
     void finish_statement_guard();
     /** True for an owner-producing argument cast that borrows a fresh temporary. */
     static bool is_borrowed_owner_argument(const std::shared_ptr<expression>& arg);
+    /**
+     * Evaluate constructor arguments and call `ctor` on `this_ptr` for `new` forms.
+     * Struct prvalues (sret temporaries) are loaded and passed by value, and
+     * owning arguments are protected until the constructor takes them over.
+     */
+    void call_new_constructor(const lex::opt_any_lexeme& lexeme, const std::string& type_name,
+                              llvm::Function* ctor, llvm::Value* this_ptr,
+                              const std::vector<std::shared_ptr<expression>>& arguments);
     unsigned _function_cleanup_depth = 0;
     std::shared_ptr<variable_statement> _pending_return_result;
 

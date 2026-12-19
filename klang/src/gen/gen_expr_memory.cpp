@@ -977,14 +977,7 @@ void implementation_generator::visit_array_init_expression(array_init_expression
                 if (ctor) {
                     auto ctor_it = _context->_functions.find(ctor->shared_as<function>());
                     if (ctor_it != _context->_functions.end()) {
-                        std::vector<llvm::Value*> args;
-                        args.push_back(elem_ptr);
-                        for (auto& arg : expr.uniform_ctor_args()) {
-                            _value = nullptr;
-                            arg->accept(*this);
-                            if (_value) args.push_back(_value);
-                        }
-                        create_call_or_invoke(ctor_it->second->getFunctionType(), ctor_it->second, args, "");
+                        call_new_constructor(expr.first_lexeme(), st_type->to_string(), ctor_it->second, elem_ptr, expr.uniform_ctor_args());
                         _builder->CreateStore(_builder->getInt32(i + 1), size_ptr);
                     }
                 }
@@ -1334,6 +1327,58 @@ void implementation_generator::visit_designated_struct_init_expression(designate
     _value = struct_alloca;
 }
 
+void implementation_generator::call_new_constructor(const lex::opt_any_lexeme& lexeme, const std::string& type_name,
+        llvm::Function* ctor, llvm::Value* this_ptr,
+        const std::vector<std::shared_ptr<expression>>& arguments) {
+    std::vector<llvm::Value*> args;
+    args.push_back(this_ptr);
+
+    // The outer sret destination belongs to the constructed object, not to its arguments.
+    llvm::Value* saved_sret_destination = _sret_destination;
+    _sret_destination = nullptr;
+
+    bool needs_argument_cleanup = false;
+    for (const auto& arg : arguments) {
+        auto arg_type = arg->get_type() ? type::canonical(type::remove_const(arg->get_type())) : nullptr;
+        if (type::is_owner(arg_type)) needs_argument_cleanup = true;
+        if (is_borrowed_owner_argument(arg)) needs_argument_cleanup = true;
+        if (auto st = std::dynamic_pointer_cast<struct_type>(arg_type)) {
+            auto agg = st->get_struct();
+            auto un = agg ? nullptr : find_union_by_struct_type(_unit.get_root_namespace(), st);
+            if ((agg && agg->get_destructor())
+                || (un && un->has_nontrivial_destructor_alternative())) needs_argument_cleanup = true;
+        }
+        if (auto ct = std::dynamic_pointer_cast<callable_type>(arg_type)) {
+            if (ct->is_owner()) needs_argument_cleanup = true;
+        }
+    }
+
+    call_argument_cleanup_scope argument_cleanup(*this, needs_argument_cleanup);
+    for (const auto& arg : arguments) {
+        _value = nullptr;
+        arg->accept(*this);
+        if (!_value) {
+            _sret_destination = saved_sret_destination;
+            throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F030), lexeme,
+                "Internal error: a constructor argument for '{}' produced no LLVM value",
+                {type_name});
+        }
+        // A by-value struct prvalue (sret call result) is an alloca: pass it by value.
+        if (arg->get_type() && type::is_struct(arg->get_type())) {
+            if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(_value)) {
+                _value = _builder->CreateLoad(_context->get_llvm_type(type::remove_const(arg->get_type())),
+                                              alloca, "struct_arg_load");
+                cancel_temporary_cleanup(alloca);
+            }
+        }
+        args.push_back(argument_cleanup.track(arg->get_type(), _value));
+    }
+    _sret_destination = saved_sret_destination;
+
+    argument_cleanup.transfer();
+    create_call_or_invoke(ctor->getFunctionType(), ctor, args, "");
+}
+
 /**
  * Generate LLVM IR for a new expression: heap allocation + constructor call.
  *
@@ -1560,14 +1605,7 @@ void implementation_generator::visit_new_expression(new_expression& expr) {
                 if (ctor) {
                     auto ctor_it = _context->_functions.find(ctor->shared_as<function>());
                     if (ctor_it != _context->_functions.end()) {
-                        std::vector<llvm::Value*> args;
-                        args.push_back(elem_ptr);
-                        for (auto& arg : expr.uniform_ctor_args()) {
-                            _value = nullptr;
-                            arg->accept(*this);
-                            if (_value) args.push_back(_value);
-                        }
-                        create_call_or_invoke(ctor_it->second->getFunctionType(), ctor_it->second, args, "");
+                        call_new_constructor(expr.first_lexeme(), st_type->to_string(), ctor_it->second, elem_ptr, expr.uniform_ctor_args());
                     }
                 }
             } else if (type::is_primitive(elem_type)) {
@@ -1636,14 +1674,7 @@ void implementation_generator::visit_new_expression(new_expression& expr) {
                     if (ctor) {
                         auto ctor_it = _context->_functions.find(ctor->shared_as<function>());
                         if (ctor_it != _context->_functions.end()) {
-                            std::vector<llvm::Value*> args;
-                            args.push_back(elem_ptr);
-                            for (auto& arg : expr.uniform_ctor_args()) {
-                                _value = nullptr;
-                                arg->accept(*this);
-                                if (_value) args.push_back(_value);
-                            }
-                            create_call_or_invoke(ctor_it->second->getFunctionType(), ctor_it->second, args, "");
+                            call_new_constructor(expr.first_lexeme(), st_type->to_string(), ctor_it->second, elem_ptr, expr.uniform_ctor_args());
                         }
                     }
                 } else if (type::is_primitive(elem_type)) {
@@ -1724,28 +1755,17 @@ void implementation_generator::visit_new_expression(new_expression& expr) {
                 if (ctor) {
                     auto ctor_it = _context->_functions.find(ctor->shared_as<function>());
                     if (ctor_it != _context->_functions.end()) {
-                        std::vector<llvm::Value*> args;
-                        args.push_back(elem_ptr); // 'this' pointer for the element
-
+                        std::vector<std::shared_ptr<expression>> ctor_args;
                         if (elem_expr) {
-                            auto func_inv = std::dynamic_pointer_cast<function_invocation_expression>(elem_expr);
-                            if (func_inv) {
+                            if (auto func_inv = std::dynamic_pointer_cast<function_invocation_expression>(elem_expr)) {
                                 // Explicit constructor call: pass all arguments
-                                for (auto& arg : func_inv->arguments()) {
-                                    _value = nullptr;
-                                    arg->accept(*this);
-                                    if (_value) args.push_back(_value);
-                                }
+                                for (auto& arg : func_inv->arguments()) ctor_args.push_back(arg);
                             } else {
                                 // Implicit single-param constructor
-                                _value = nullptr;
-                                elem_expr->accept(*this);
-                                if (_value) args.push_back(_value);
+                                ctor_args.push_back(elem_expr);
                             }
                         }
-                        // else: default constructor (no extra args)
-
-                        create_call_or_invoke(ctor_it->second->getFunctionType(), ctor_it->second, args, "");
+                        call_new_constructor(expr.first_lexeme(), st_type->to_string(), ctor_it->second, elem_ptr, ctor_args);
                     }
                 }
             }
@@ -1777,14 +1797,7 @@ void implementation_generator::visit_new_expression(new_expression& expr) {
         if (ctor) {
             auto ctor_it = _context->_functions.find(ctor->shared_as<function>());
             if (ctor_it != _context->_functions.end()) {
-                std::vector<llvm::Value*> args;
-                args.push_back(raw_ptr);
-                for (auto& arg : expr.arguments()) {
-                    _value = nullptr;
-                    arg->accept(*this);
-                    if (_value) args.push_back(_value);
-                }
-                create_call_or_invoke(ctor_it->second->getFunctionType(), ctor_it->second, args, "");
+                call_new_constructor(expr.first_lexeme(), st_type->to_string(), ctor_it->second, raw_ptr, expr.arguments());
             }
         }
     } else if (type::is_primitive(alloc_type)) {
