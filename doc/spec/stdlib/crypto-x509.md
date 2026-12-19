@@ -10,6 +10,27 @@ nothing more. Explicit signature and direct-issuer checks are available separate
 (see [Signature and direct issuer checks](#signature-and-direct-issuer-checks)); they
 are not trust or chain validation either.
 
+## Dates
+
+Every public certificate date and evaluation input is a `k::time::Instant`
+(`k::time::Duration` for spans); no API takes or returns epoch numbers. Instants live on
+the continuous timeline, which counts inserted leap seconds, so a certificate time read as
+POSIX second `S` is `Instant::fromPosixTimestamp(PosixTimestamp::ofSeconds(S))`, not
+`Instant::ofEpochSecond(S)` (they differ by the number of leap seconds inserted since 1972).
+
+- **Reading.** Certificate times are whole UTC seconds without a second 60, so
+  `notBefore()` and `notAfter()` always have a zero nanosecond adjustment.
+- **Comparison.** `coversTime(at)` and the direct checks compare instants exactly:
+  `notAfter + 1 ns` and `notBefore - 1 ns` are outside the period, a fraction of a second
+  after `notAfter` is outside it, and an inserted leap second (`23:59:60`) after a
+  `23:59:59` `notAfter` is outside it. Nothing is truncated or rounded.
+- **Encoding.** `X509CertificateBuilder::validity(notBefore, notAfter)` refuses, with
+  `CryptoInvalidInputException`, an instant that has a fraction of a second or that is an
+  inserted leap second (it is neither truncated, rounded nor folded into 23:59:59), and a
+  `notAfter` before `notBefore`. A refused call leaves the previous validity unchanged.
+  Years outside 0001-9999 are refused when the certificate is built.
+- **Leap-second table.** Conversions use the runtime leap-second table in both directions.
+
 ## Loading
 
 ```k
@@ -48,9 +69,9 @@ X509Certificate::load(data, encoding: CryptoEncoding, policy: CryptoLoadPolicy)
 | `signatureAlgorithmsMatch()` | TBS and outer algorithm identifiers are byte-identical |
 | `signature()` | BIT STRING octets (the zero unused-bits octet is omitted) |
 | `issuerDer()`, `subjectDer()`, `issuer()`, `subject()` | Exact Name DER, or an `X509Name` |
-| `notBefore()`, `notAfter()` | Seconds since 1970-01-01T00:00:00Z |
+| `notBefore()`, `notAfter()` | `k::time::Instant` (see [Dates](#dates)) |
 | `notBeforeText()`, `notAfterText()` | The encoded time text |
-| `coversTime(seconds)` | `notBefore <= seconds <= notAfter`; the caller supplies the instant |
+| `coversTime(at)` | `notBefore <= at <= notAfter` on `k::time::Instant`, exactly (nanosecond precision); the caller supplies the instant |
 | `subjectPublicKeyInfoDer()`, `publicKeyAlgorithmOid()` | Exact SPKI, key algorithm OID |
 | `publicKey()` | New `PublicKey` owner; unsupported key types throw `CryptoUnsupportedException` |
 | `hasIssuerUniqueId()`, `issuerUniqueId()`, `hasSubjectUniqueId()`, `subjectUniqueId()` | BIT STRING content including the unused-bits octet |
@@ -117,8 +138,8 @@ transcoding. `build()` may return the empty Name.
 (IPv4/IPv6 text), `addIpOctets` (4 or 16 octets), `addRegisteredId`,
 `addDirectoryName` and `addOtherName`; `build()` requires one entry.
 
-**Certificates.** Configure `subject`, `validity(notBefore, notAfter)` (epoch
-seconds; UTCTime for 1950-2049, otherwise GeneralizedTime), `subjectPublicKey`,
+**Certificates.** Configure `subject`, `validity(notBefore, notAfter)` (`k::time::Instant`
+values; UTCTime for 1950-2049, otherwise GeneralizedTime), `subjectPublicKey`,
 `certificateAuthority([pathLength])` or `endEntity`, `keyUsage`,
 `addExtendedKeyUsage`, `subjectKeyIdentifier(bool)`, `subjectAltNames`,
 `issuerAltNames` and opaque `addExtension(oid, critical, value)`, then sign.
@@ -229,8 +250,8 @@ A malformed certificate or key throws `CryptoException`.
 
 ### Direct checks
 
-`X509DirectCheckPolicy::atTime(seconds)` creates a policy; the evaluation time (Unix
-seconds) is mandatory and never defaulted. Optional requirements:
+`X509DirectCheckPolicy::atTime(at)` creates a policy; the evaluation time (a
+`k::time::Instant`, for example from `SystemClock`) is mandatory and never defaulted. Optional requirements:
 `expectDnsName(name)`, `expectIpAddress(text)`, `requirePurpose(X509Purpose)`, and
 `clearSignatureAlgorithms()` / `allowSignatureAlgorithm(X509SignatureAlgorithm)` to
 restrict algorithms (all 14 supported algorithms are allowed by default).
@@ -247,7 +268,7 @@ fails the check (fail closed).
 |---|---|
 | SignatureAlgorithm | The outer and TBS algorithms are identical, canonically encoded, supported and allowed by the policy (SHA-1/MD5 are not representable). |
 | Signature | The issuer key verifies the signature (only evaluated if the algorithm passed). |
-| SubjectValidity / IssuerValidity | The evaluation time lies within notBefore..notAfter (inclusive) of each certificate. |
+| SubjectValidity / IssuerValidity | The evaluation instant lies within notBefore..notAfter (inclusive, exact comparison) of each certificate. |
 | IssuerName | The issuer Name is non-empty and byte-identical to the subject's issuer field. |
 | IssuerKeyIdentifier | AKI keyIdentifier/serial agree with the issuer's SKI/serial where both sides carry them. |
 | IssuerCa | The issuer is v3 with basicConstraints cA=true. |

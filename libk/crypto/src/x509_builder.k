@@ -361,7 +361,7 @@ private:
     _subject: unsigned byte[]!;
     _subjectEmpty: bool;
     _hasValidity: bool;
-    _notBefore: long;
+    _notBefore: long;   // whole POSIX seconds, validated by validity()
     _notAfter: long;
     _spki: unsigned byte[]!;
     _hasBasicConstraints: bool;
@@ -531,11 +531,18 @@ public:
         return this;
     }
 
-    /** Validity in seconds since the epoch; notBefore must not be after notAfter. */
-    validity(notBefore: long, notAfter: long) : X509CertificateBuilder& throws(CryptoException) {
-        if (notBefore > notAfter) throw CryptoInvalidInputException();
-        _notBefore = notBefore;
-        _notAfter = notAfter;
+    /**
+     * Validity period; notBefore must not be after notAfter. DER certificate times have a
+     * whole-second precision, so an instant with a fraction of a second, or an inserted leap
+     * second, is refused with CryptoInvalidInputException instead of being truncated or folded.
+     */
+    validity(notBefore: const k::time::Instant&, notAfter: const k::time::Instant&)
+            : X509CertificateBuilder& throws(CryptoException) {
+        first: long = x509InstantToPosix(notBefore);
+        last: long = x509InstantToPosix(notAfter);
+        if (notAfter < notBefore) throw CryptoInvalidInputException();
+        _notBefore = first;
+        _notAfter = last;
         _hasValidity = true;
         return this;
     }

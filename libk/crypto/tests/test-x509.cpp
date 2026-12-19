@@ -282,6 +282,9 @@ std::string testSource() {
     fixtures += kBytes("v1Der", der(v1.get()));
 
     static const char* body = R"K(
+    instant(seconds: long) : k::time::Instant {
+        return k::time::Instant::fromPosixTimestamp(k::time::PosixTimestamp::ofSeconds(seconds));
+    }
     same(a: const unsigned byte[], b: const unsigned byte[]) : bool {
         if (a.size != b.size) return false;
         i: unsigned int = 0u;
@@ -320,9 +323,9 @@ std::string testSource() {
                 !fromDer.serialNumberIsNegative() && fromDer.signatureAlgorithmOid() == String("1.2.840.10045.4.3.2") &&
                 fromDer.signatureAlgorithmsMatch() && fromDer.signatureAlgorithmName() == String("ecdsa-with-SHA256"))
                 result = result | 4;
-            if (fromDer.notBefore() == 1700000000L && fromDer.notAfter() == 2000000000L &&
+            if (fromDer.notBefore() == instant(1700000000L) && fromDer.notAfter() == instant(2000000000L) &&
                 fromDer.notBeforeText() == String("231114221320Z") && fromDer.notAfterText() == String("330518033320Z") &&
-                fromDer.coversTime(1800000000L) && !fromDer.coversTime(1600000000L) && !fromDer.coversTime(2100000000L))
+                fromDer.coversTime(instant(1800000000L)) && !fromDer.coversTime(instant(1600000000L)) && !fromDer.coversTime(instant(2100000000L)))
                 result = result | 8;
             if (same(fromDer.subjectDer(), richSubjectDer()) && same(fromDer.issuerDer(), richIssuerDer()) &&
                 fromDer.subject().toRfc4514() == richSubjectText() && fromDer.issuer().toRfc4514() == richIssuerText() &&
@@ -430,7 +433,7 @@ std::string testSource() {
             if (ed.publicKey().keyType() == AsymmetricKeyType::Ed25519 && same(ed.subjectPublicKeyInfoDer(), edSpki()) &&
                 ed.signatureAlgorithmOid() == String("1.3.101.112") && ed.signature().size == 64u) result = result | 1;
             s: unsigned byte[]! = ed.serialNumber();
-            if (s.size == 5u && s[0u] == 1 && s[4u] == 5 && ed.notBefore() == 1700000000L && ed.notAfter() == 4102444800L &&
+            if (s.size == 5u && s[0u] == 1 && s[4u] == 5 && ed.notBefore() == instant(1700000000L) && ed.notAfter() == instant(4102444800L) &&
                 ed.notAfterText() == String("21000101000000Z")) result = result | 2;
             if (ed.extensionCount() == 0u && !ed.hasBasicConstraints() && !ed.hasSubjectAltNames() &&
                 !ed.hasIssuerUniqueId() && !ed.hasSubjectUniqueId()) result = result | 4;

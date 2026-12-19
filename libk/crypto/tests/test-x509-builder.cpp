@@ -84,6 +84,9 @@ std::string testSource(const Fixtures& fixtures) {
     source += kBytes("leafSpki", publicDer(fixtures.leafKey.get()));
 
     static const char* body = R"K(
+    instant(seconds: long) : k::time::Instant {
+        return k::time::Instant::fromPosixTimestamp(k::time::PosixTimestamp::ofSeconds(seconds));
+    }
     same(a: const unsigned byte[], b: const unsigned byte[]) : bool {
         if (a.size != b.size) return false;
         i: unsigned int = 0u;
@@ -110,7 +113,7 @@ std::string testSource(const Fixtures& fixtures) {
         builder: X509CertificateBuilder! = new X509CertificateBuilder();
         subject: X509Name! = name(commonName);
         builder.subject(subject);
-        builder.validity(1700000000L, 4102444800L);
+        builder.validity(instant(1700000000L), instant(4102444800L));
         builder.certificateAuthority(0u);
         builder.keyUsage(usage(X509KeyUsageBit::KeyCertSign));
         return builder;
@@ -119,7 +122,7 @@ std::string testSource(const Fixtures& fixtures) {
         builder: X509CertificateBuilder! = new X509CertificateBuilder();
         subject: X509Name! = name(commonName);
         builder.subject(subject);
-        builder.validity(1700000000L, 2000000000L);
+        builder.validity(instant(1700000000L), instant(2000000000L));
         builder.endEntity();
         builder.keyUsage(usage(X509KeyUsageBit::DigitalSignature));
         return builder;
@@ -208,7 +211,7 @@ std::string testSource(const Fixtures& fixtures) {
             edBuilder.serial(serial);
             edRoot: X509Certificate! = edBuilder.selfSignEdDsa(edKey);
             s: unsigned byte[]! = edRoot.serialNumber();
-            if (s.size == 1u && s[0u] == 5 && edRoot.notBefore() == 1700000000L && edRoot.notAfter() == 4102444800L &&
+            if (s.size == 1u && s[0u] == 5 && edRoot.notBefore() == instant(1700000000L) && edRoot.notAfter() == instant(4102444800L) &&
                 edRoot.notAfterText() == String("21000101000000Z") && edRoot.notBeforeText() == String("231114221320Z") &&
                 edRoot.signatureAlgorithmOid() == String("1.3.101.113") &&
                 EdDsa::verify(edPub, edRoot.tbsDer(), edRoot.signature())) result = result | 8;
@@ -323,7 +326,7 @@ std::string testSource(const Fixtures& fixtures) {
             if (count == 2) result = result | 1;
 
             reversed: X509CertificateBuilder! = new X509CertificateBuilder();
-            try { reversed.validity(2L, 1L); } catch (e: CryptoInvalidInputException&) { result = result | 2; }
+            try { reversed.validity(instant(2L), instant(1L)); } catch (e: CryptoInvalidInputException&) { result = result | 2; }
 
             noCertSign: X509CertificateBuilder! = caBuilder(String("ca"));
             noCertSign.keyUsage(usage(X509KeyUsageBit::DigitalSignature));

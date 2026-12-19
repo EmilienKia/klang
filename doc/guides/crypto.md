@@ -768,7 +768,10 @@ subject: X509Name! = names.build();
 
 builder: X509CertificateBuilder;
 builder.subject(subject);
-builder.validity(1700000000L, 2000000000L);
+// Dates are k::time::Instant values; POSIX seconds go through PosixTimestamp.
+notBefore: k::time::Instant = k::time::Instant::fromPosixTimestamp(k::time::PosixTimestamp::ofSeconds(1700000000L));
+notAfter: k::time::Instant = k::time::Instant::fromPosixTimestamp(k::time::PosixTimestamp::ofSeconds(2000000000L));
+builder.validity(notBefore, notAfter);
 builder.certificateAuthority(0u);
 builder.keyUsage(X509KeyUsage::none().with(X509KeyUsageBit::KeyCertSign));
 root: X509Certificate! = builder.selfSignEdDsa(key);
@@ -807,7 +810,7 @@ Verification is explicit: there is no trust store, no implicit clock and no chai
 building. A passing result means only that the local checks passed.
 
 ```k
-policy: X509DirectCheckPolicy! = X509DirectCheckPolicy::atTime(nowSeconds);
+policy: X509DirectCheckPolicy! = X509DirectCheckPolicy::atTime(now);   // now: a k::time::Instant supplied by the caller
 policy.expectDnsName(String("www.example.org"));
 policy.requirePurpose(X509Purpose::TlsServer);
 

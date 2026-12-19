@@ -622,18 +622,28 @@ public:
         }
     }
 
-    /** Start of the validity period in seconds since 1970-01-01T00:00:00Z. */
-    const notBefore() : long throws(CryptoException) { return x509CertNumber(_native, 11, 0uL); }
-    const notAfter() : long throws(CryptoException) { return x509CertNumber(_native, 12, 0uL); }
+    /**
+     * Start of the validity period as an exact instant (certificates have whole-second
+     * precision, so the fraction is always zero).
+     */
+    const notBefore() : k::time::Instant throws(CryptoException) {
+        return x509InstantFromPosix(x509CertNumber(_native, 11, 0uL));
+    }
+    /** End of the validity period (inclusive), as an exact instant. */
+    const notAfter() : k::time::Instant throws(CryptoException) {
+        return x509InstantFromPosix(x509CertNumber(_native, 12, 0uL));
+    }
     /** The encoded time text (UTCTime or GeneralizedTime). */
     const notBeforeText() : String throws(CryptoException) { return x509CertString(_native, 13, 0uL); }
     const notAfterText() : String throws(CryptoException) { return x509CertString(_native, 14, 0uL); }
     /**
-     * True when notBefore <= seconds <= notAfter. This compares numbers only: the caller
-     * supplies the instant, and no trust or chain decision is implied.
+     * True when notBefore <= at <= notAfter, compared exactly on the instant timeline: one
+     * nanosecond past notAfter is outside the period, and an inserted leap second after a
+     * 23:59:59 notAfter is outside it too. The caller supplies the instant, and no trust or
+     * chain decision is implied.
      */
-    const coversTime(seconds: long) : bool throws(CryptoException) {
-        return notBefore() <= seconds && seconds <= notAfter();
+    const coversTime(at: const k::time::Instant&) : bool throws(CryptoException) {
+        return notBefore() <= at && at <= notAfter();
     }
 
     /**

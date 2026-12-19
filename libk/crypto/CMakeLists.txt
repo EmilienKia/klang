@@ -53,6 +53,7 @@ set(LIBK_CRYPTO_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_archive.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_legacy.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_io.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_time.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_builder.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_request.k

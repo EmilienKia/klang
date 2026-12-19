@@ -105,6 +105,9 @@ std::string testSource(const Fixtures& fixtures) {
     source += kBytes("osslRequest", opensslRequest(fixtures.leafKey.get()));
 
     static const char* body = R"K(
+    instant(seconds: long) : k::time::Instant {
+        return k::time::Instant::fromPosixTimestamp(k::time::PosixTimestamp::ofSeconds(seconds));
+    }
     same(a: const unsigned byte[], b: const unsigned byte[]) : bool {
         if (a.size != b.size) return false;
         i: unsigned int = 0u;
@@ -186,14 +189,14 @@ std::string testSource(const Fixtures& fixtures) {
     }
     plainIssuer() : X509CertificateBuilder! throws(CryptoException) {
         builder: X509CertificateBuilder! = new X509CertificateBuilder();
-        builder.validity(1700000000L, 2000000000L);
+        builder.validity(instant(1700000000L), instant(2000000000L));
         return builder;
     }
     rootBuilder(unlimited: bool) : X509CertificateBuilder! throws(CryptoException) {
         builder: X509CertificateBuilder! = new X509CertificateBuilder();
         subject: X509Name! = name(String("Root"));
         builder.subject(subject);
-        builder.validity(1700000000L, 4102444800L);
+        builder.validity(instant(1700000000L), instant(4102444800L));
         if (unlimited) builder.certificateAuthority();
         else builder.certificateAuthority(0u);
         builder.keyUsage(usage(X509KeyUsageBit::KeyCertSign));

@@ -285,10 +285,10 @@ private xvExtensionsUnderstood(cert: const X509Certificate&, purposeRequested: b
     return ok;
 }
 
-private xvCovers(cert: const X509Certificate&, time: long) : bool {
+private xvCovers(cert: const X509Certificate&, at: const k::time::Instant&) : bool {
     ok: bool = false;
     try {
-        ok = cert.coversTime(time);
+        ok = cert.coversTime(at);
     } catch (e: CryptoException&) {
         ok = false;
     }
@@ -464,7 +464,7 @@ private xvIpOctets(address: const String&) : unsigned byte[]! throws(CryptoExcep
 public final class X509DirectCheckPolicy {
     friend X509DirectCheckResult;
 private:
-    _time: long;
+    _time: k::time::Instant;
     _hasDns: bool;
     _dns: unsigned byte[]!;
     _hasIp: bool;
@@ -472,7 +472,7 @@ private:
     _purpose: int;
     _algorithms: unsigned int;
 
-    X509DirectCheckPolicy(time: long) : _time(time), _hasDns(false), _hasIp(false), _purpose(-1), _algorithms(16383u) {
+    X509DirectCheckPolicy(at: const k::time::Instant&) : _time(at), _hasDns(false), _hasIp(false), _purpose(-1), _algorithms(16383u) {
         _dns = xbEmpty();
         _ip = xbEmpty();
     }
@@ -490,9 +490,13 @@ public:
         }
     }
 
-    /** A policy evaluating validity at this instant (seconds since 1970-01-01T00:00:00Z). */
-    static atTime(seconds: long) : X509DirectCheckPolicy! {
-        return new X509DirectCheckPolicy(seconds);
+    /**
+     * A policy evaluating validity at this exact instant; sub-second values are compared
+     * precisely against the whole-second validity bounds. There is no default: the caller
+     * always supplies the instant (for example from k::time::SystemClock).
+     */
+    static atTime(at: const k::time::Instant&) : X509DirectCheckPolicy! {
+        return new X509DirectCheckPolicy(at);
     }
 
     /**
@@ -532,7 +536,7 @@ public:
         return this;
     }
 
-    const evaluationTime() : long { return _time; }
+    const evaluationTime() : k::time::Instant { return _time; }
     const hasDnsName() : bool { return _hasDns; }
     const hasIpAddress() : bool { return _hasIp; }
     const hasPurpose() : bool { return _purpose >= 0; }
@@ -566,10 +570,10 @@ private:
     _passed: unsigned int;
     _failed: unsigned int;
     _required: unsigned int;
-    _time: long;
+    _time: k::time::Instant;
 
-    X509DirectCheckResult(passed: unsigned int, failed: unsigned int, required: unsigned int, time: long)
-        : _passed(passed), _failed(failed), _required(required), _time(time) {}
+    X509DirectCheckResult(passed: unsigned int, failed: unsigned int, required: unsigned int, at: const k::time::Instant&)
+        : _passed(passed), _failed(failed), _required(required), _time(at) {}
     X509DirectCheckResult(other: const X509DirectCheckResult&) -> delete;
     operator =(other: const X509DirectCheckResult&) -> delete;
 public:
@@ -583,7 +587,7 @@ public:
         passed: unsigned int = 0u;
         failed: unsigned int = 0u;
         required: unsigned int = xvMandatoryChecks();
-        time: long = policy.evaluationTime();
+        at: k::time::Instant = policy.evaluationTime();
         bit: unsigned int = 0u;
         ok: bool = false;
 
@@ -599,11 +603,11 @@ public:
         }
 
         bit = xvCheckBit(X509DirectCheck::SubjectValidity);
-        ok = xvCovers(subject, time);
+        ok = xvCovers(subject, at);
         if (ok) passed = passed | bit; else failed = failed | bit;
 
         bit = xvCheckBit(X509DirectCheck::IssuerValidity);
-        ok = xvCovers(issuer, time);
+        ok = xvCovers(issuer, at);
         if (ok) passed = passed | bit; else failed = failed | bit;
 
         bit = xvCheckBit(X509DirectCheck::IssuerName);
@@ -645,11 +649,11 @@ public:
             if (ok) passed = passed | bit; else failed = failed | bit;
         }
 
-        return new X509DirectCheckResult(passed, failed, required, time);
+        return new X509DirectCheckResult(passed, failed, required, at);
     }
 
     /** The instant the validity periods were compared with. */
-    const evaluationTime() : long { return _time; }
+    const evaluationTime() : k::time::Instant { return _time; }
 
     const status(check: X509DirectCheck) : X509CheckStatus {
         bit: unsigned int = xvCheckBit(check);

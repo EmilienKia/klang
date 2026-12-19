@@ -239,6 +239,9 @@ std::string testSource(const Fixtures& f) {
     source += kBytes("leafSpki", publicDer(f.leafKey.get()));
 
     static const char* body = R"K(
+    instant(seconds: long) : k::time::Instant {
+        return k::time::Instant::fromPosixTimestamp(k::time::PosixTimestamp::ofSeconds(seconds));
+    }
     same(a: const unsigned byte[], b: const unsigned byte[]) : bool {
         if (a.size != b.size) return false;
         i: unsigned int = 0u;
@@ -249,7 +252,7 @@ std::string testSource(const Fixtures& f) {
         return X509Certificate::load(der);
     }
     at(seconds: long) : X509DirectCheckPolicy! {
-        return X509DirectCheckPolicy::atTime(seconds);
+        return X509DirectCheckPolicy::atTime(instant(seconds));
     }
     name(commonName: const String&) : X509Name! throws(CryptoException) {
         builder: X509NameBuilder;
@@ -275,12 +278,12 @@ std::string testSource(const Fixtures& f) {
             leafName: X509Name! = name(String("k.example.org"));
             ca: X509CertificateBuilder! = new X509CertificateBuilder();
             ca.subject(caName);
-            ca.validity(1700000000L, 4102444800L);
+            ca.validity(instant(1700000000L), instant(4102444800L));
             ca.certificateAuthority(0u);
             ca.keyUsage(usage(X509KeyUsageBit::KeyCertSign));
             leaf: X509CertificateBuilder! = new X509CertificateBuilder();
             leaf.subject(leafName);
-            leaf.validity(1700000000L, 2000000000L);
+            leaf.validity(instant(1700000000L), instant(2000000000L));
             leaf.endEntity();
             leaf.keyUsage(usage(X509KeyUsageBit::DigitalSignature));
             leaf.addExtendedKeyUsage(String("1.3.6.1.5.5.7.3.1"));
@@ -337,7 +340,7 @@ std::string testSource(const Fixtures& f) {
             p.expectIpAddress(String("192.0.2.7"));
             p.requirePurpose(X509Purpose::TlsServer);
             r: X509DirectCheckResult! = X509DirectCheckResult::evaluate(leaf, ca, p);
-            if (r.satisfiesPolicy() && !r.hasFailures() && r.evaluationTime() == 1800000000L &&
+            if (r.satisfiesPolicy() && !r.hasFailures() && r.evaluationTime() == instant(1800000000L) &&
                 r.status(X509DirectCheck::Identity) == X509CheckStatus::Passed &&
                 r.status(X509DirectCheck::Purpose) == X509CheckStatus::Passed &&
                 r.status(X509DirectCheck::Signature) == X509CheckStatus::Passed) result = result | 1;
@@ -571,6 +574,86 @@ std::string testSource(const Fixtures& f) {
         return result;
     }
 
+    // 1 parsed dates are exact continuous-timeline instants (leap offset applied),
+    // 2 coversTime is exact at and around both bounds, 4 policy times keep their fraction,
+    // 8 an inserted leap second is after a 23:59:59 notAfter, 16 builder refuses sub-second and
+    // leap-second instants and keeps its previous validity, 32 successful K-built round trip
+    dateTest() : int {
+        result: int = 0;
+        try {
+            nano: k::time::Duration = k::time::Duration::ofNanos(1L);
+            half: k::time::Duration = k::time::Duration::ofMillis(500L);
+            ca: X509Certificate! = load(caDer());
+            leaf: X509Certificate! = load(leafDer());
+            first: k::time::Instant = leaf.notBefore();
+            last: k::time::Instant = leaf.notAfter();
+            if (first == instant(1700000000L) && last == instant(2000000000L) &&
+                first.nanoAdjustment() == 0 && last.nanoAdjustment() == 0 &&
+                first.epochSeconds() - 1700000000L == 27L && first.toPosixSeconds() == 1700000000L &&
+                first != k::time::Instant::ofEpochSecond(1700000000L)) result = result | 1;
+
+            if (leaf.coversTime(first) && leaf.coversTime(last) && !leaf.coversTime(first.minus(nano)) &&
+                !leaf.coversTime(last.plus(nano)) && leaf.coversTime(first.plus(half)) &&
+                leaf.coversTime(last.minus(nano)) && !leaf.coversTime(last.plus(half))) result = result | 2;
+
+            exactPolicy: X509DirectCheckPolicy! = X509DirectCheckPolicy::atTime(last);
+            exactResult: X509DirectCheckResult! = X509DirectCheckResult::evaluate(leaf, ca, exactPolicy);
+            lateInstant: k::time::Instant = last.plus(nano);
+            latePolicy: X509DirectCheckPolicy! = X509DirectCheckPolicy::atTime(lateInstant);
+            lateResult: X509DirectCheckResult! = X509DirectCheckResult::evaluate(leaf, ca, latePolicy);
+            earlyInstant: k::time::Instant = first.minus(nano);
+            earlyPolicy: X509DirectCheckPolicy! = X509DirectCheckPolicy::atTime(earlyInstant);
+            earlyResult: X509DirectCheckResult! = X509DirectCheckResult::evaluate(leaf, ca, earlyPolicy);
+            if (exactResult.satisfiesPolicy() && exactResult.evaluationTime() == last &&
+                latePolicy.evaluationTime() == lateInstant && lateResult.evaluationTime() == lateInstant &&
+                lateResult.status(X509DirectCheck::SubjectValidity) == X509CheckStatus::Failed &&
+                earlyResult.status(X509DirectCheck::SubjectValidity) == X509CheckStatus::Failed &&
+                earlyResult.status(X509DirectCheck::Signature) == X509CheckStatus::Passed) result = result | 4;
+
+            // 2016-12-31 23:59:59 UTC, then the inserted leap second 23:59:60, then 2017-01-01.
+            lastSecond: k::time::Instant = instant(1483228799L);
+            leapSecond: k::time::Instant = lastSecond.plus(k::time::Duration::ofSeconds(1L));
+            nextDay: k::time::Instant = instant(1483228800L);
+            pair: EdKeyPair! = EdKeyPair::ed25519();
+            key: EdPrivateKey! = pair.privateKey();
+            builder: X509CertificateBuilder! = new X509CertificateBuilder();
+            subject: X509Name! = name(String("Leap CA"));
+            builder.subject(subject);
+            builder.validity(instant(1483228000L), lastSecond);
+            builder.certificateAuthority(0u);
+            builder.keyUsage(usage(X509KeyUsageBit::KeyCertSign));
+            leapCert: X509Certificate! = builder.selfSignEdDsa(key);
+            leapPolicy: X509DirectCheckPolicy! = X509DirectCheckPolicy::atTime(leapSecond);
+            leapResult: X509DirectCheckResult! = X509DirectCheckResult::evaluate(leapCert, leapCert, leapPolicy);
+            if (nextDay.minus(lastSecond) == k::time::Duration::ofSeconds(2L) && leapCert.notAfter() == lastSecond &&
+                leapCert.coversTime(lastSecond) && !leapCert.coversTime(leapSecond) && !leapCert.coversTime(nextDay) &&
+                leapResult.status(X509DirectCheck::SubjectValidity) == X509CheckStatus::Failed) result = result | 8;
+
+            refused: int = 0;
+            kept: X509CertificateBuilder! = new X509CertificateBuilder();
+            keptName: X509Name! = name(String("Kept"));
+            kept.subject(keptName);
+            kept.validity(instant(1700000000L), instant(1800000000L));
+            kept.certificateAuthority(0u);
+            kept.keyUsage(usage(X509KeyUsageBit::KeyCertSign));
+            try { kept.validity(instant(1700000000L).plus(nano), instant(1800000000L)); } catch (e: CryptoInvalidInputException&) { refused = refused + 1; }
+            try { kept.validity(instant(1700000000L), instant(1800000000L).plus(half)); } catch (e: CryptoInvalidInputException&) { refused = refused + 1; }
+            try { kept.validity(instant(1700000000L), leapSecond); } catch (e: CryptoInvalidInputException&) { refused = refused + 1; }
+            try { kept.validity(instant(1800000000L), instant(1700000000L)); } catch (e: CryptoInvalidInputException&) { refused = refused + 1; }
+            try { kept.validity(instant(1800000000L).plus(nano), instant(1700000000L)); } catch (e: CryptoInvalidInputException&) { refused = refused + 1; }
+            keptCert: X509Certificate! = kept.selfSignEdDsa(key);
+            if (refused == 5 && keptCert.notBefore() == instant(1700000000L) && keptCert.notAfter() == instant(1800000000L)) result = result | 16;
+
+            if (keptCert.notBeforeText() == String("231114221320Z") && keptCert.notAfterText() == String("270115080000Z") &&
+                leapCert.notAfterText() == String("161231235959Z")) result = result | 32;
+        } catch (x: CryptoException&) {
+            return -1;
+        } catch (t: k::time::TemporalException&) {
+            return -2;
+        }
+        return result;
+    }
+
     // Deterministic K-built chain for OpenSSL interoperability: 0 CA, 1 leaf.
     // Each certificate is used by reference only: assigning an owner would move it.
     interopByte(which: int, index: unsigned int) : int {
@@ -580,7 +663,7 @@ std::string testSource(const Fixtures& f) {
             caName: X509Name! = name(String("Interop CA"));
             ca: X509CertificateBuilder! = new X509CertificateBuilder();
             ca.subject(caName);
-            ca.validity(1700000000L, 4102444800L);
+            ca.validity(instant(1700000000L), instant(4102444800L));
             ca.certificateAuthority(0u);
             ca.keyUsage(usage(X509KeyUsageBit::KeyCertSign));
             one: unsigned byte[]! = new unsigned byte[1u];
@@ -592,7 +675,7 @@ std::string testSource(const Fixtures& f) {
                 leafName: X509Name! = name(String("interop.example.org"));
                 leaf: X509CertificateBuilder! = new X509CertificateBuilder();
                 leaf.subject(leafName);
-                leaf.validity(1700000000L, 2000000000L);
+                leaf.validity(instant(1700000000L), instant(2000000000L));
                 leaf.endEntity();
                 leaf.keyUsage(usage(X509KeyUsageBit::DigitalSignature));
                 leaf.addExtendedKeyUsage(String("1.3.6.1.5.5.7.3.1"));
@@ -654,6 +737,11 @@ TEST_CASE("X.509 direct issuer checks fail closed on every locally detectable de
 TEST_CASE("X.509 direct issuer checks fail closed on semantics they cannot enforce",
           "[crypto][x509][verify][rejection]") {
     CHECK(run("hardeningTest") == 63);
+}
+
+TEST_CASE("X.509 dates are exact k::time::Instant values and refuse lossy encoding",
+          "[crypto][x509][verify][time]") {
+    CHECK(run("dateTest") == 63);
 }
 
 TEST_CASE("X.509 signature verification and name checks agree with OpenSSL",
