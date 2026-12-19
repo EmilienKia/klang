@@ -41,6 +41,41 @@ Because all class bases are implicitly virtual, a class diamond always creates *
 of the common base in the most-derived class.
 The most-derived class is responsible for constructing and destructing the shared base (exactly once).
 
+### Lifetime of shared virtual bases
+Every class owns the storage of each virtual base of its inheritance closure. An object built on
+its own (on the stack, on the heap or as a member) therefore always holds a complete, persistent
+copy of its shared bases; classes that derive from virtual bases have a correspondingly larger layout.
+
+- The shared base must be constructed **once**, by the constructor of the most-derived class, before
+  any non-virtual base. The most-derived class's own base initializer selects the constructor and its
+  arguments; a base without an explicit initializer is default-constructed. Initializers written in
+  an intermediate class are not used when that class is a base of a larger object.
+- When a shared base depends on another shared base, the base depended upon must be constructed first.
+- The links to the shared bases must be in place before their constructors run. Construction
+  retains constructor-phase virtual dispatch; the complete object's virtual tables are finalized
+  after its base-object construction succeeds.
+- Destruction reverses construction: the destructor body runs, then members and non-virtual bases
+  are destroyed, then the shared bases in the reverse order of construction. Each shared base must
+  be destroyed exactly once, including while an exception unwinds a partially constructed or
+  partially destroyed object.
+- A copy owns its own shared bases and must never alias the storage of its source.
+
+```k
+class Base { public n : int; Base(v : int) : n(v) {} ~Base() {} }
+class Leaf : public Base { Leaf() : Base(73) {} }
+class Sibling : public Base { Sibling() : Base(1) {} }
+class Diamond : public Leaf, public Sibling { Diamond() : Base(5) {} }
+
+main() : int {
+    leaf : Leaf;       // Base constructed once with 73, destroyed once at scope exit
+    d : Diamond;       // one Base, constructed with 5; Leaf's and Sibling's initializers are ignored
+    return 0;
+}
+```
+
+An intermediate class used as a base of a larger object never constructs or destroys the shared
+bases itself.
+
 ## Cross-inheritance is forbidden
 struct may only inherit from struct; class only from class or interface; interface only from interface. Mixing otherwise is Error 30035.
 

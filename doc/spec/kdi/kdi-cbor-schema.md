@@ -300,6 +300,7 @@ Function = {
   "llvm_def"     : text,          -- mandatory LLVM IR prototype, e.g.
                                   -- "declare i32 @_ZN3foo3barEi(i32)"
   ?"doc"         : DocFunction
+  ?"redirect_target" : RedirectTarget
 }
 ```
 
@@ -332,9 +333,12 @@ Method = {
   ?"vtable_slot"     : uint,   -- omitted when -1
   "return_type"      : Type,
   "params"           : array[Param],
-  "mangled_name"     : text,   -- may be empty when deleted
-  "llvm_def"         : text,   -- empty for deleted methods; otherwise LLVM IR prototype
+  "mangled_name"     : text,   -- may be empty when deleted; provider linkage symbol of the
+                               -- emitted body (a same-mangling covariant twin keeps its own
+                               -- symbol, see kdi-schema-abstract.md)
+  "llvm_def"         : text,   -- empty for deleted methods; otherwise bodiless `declare` prototype
   ?"doc"             : DocFunction
+  ?"redirect_target" : RedirectTarget
 }
 ```
 
@@ -345,6 +349,28 @@ and use an updated reader to enforce copy restrictions; the extension is not
 fail-closed for old readers. If present, `is_deleted` and `is_private` must be
 booleans; other values must be rejected.
 
+### RedirectTarget
+
+```
+RedirectTarget = {
+  "symbol"          : text,
+  "is_member"       : bool,
+  ?"receiver_type"  : Type
+}
+```
+
+Both `symbol` and the boolean `is_member` are mandatory when the object is
+present. `receiver_type` preserves a validated receiver binding at effective
+argument zero, including a first explicit argument of a free source and a
+flattened chain whose endpoints are both free. It must be an aggregate reference
+type and is required whenever either endpoint has an implicit receiver.
+The callable linkage `mangled_name` and matching `llvm_def` remain distinct from
+the actual provider identity. An imported re-export retains the existing entry
+symbol rather than creating an alias to an external declaration.
+These fields have identical JSON keys and semantics;
+see the abstract schema's redirect provider contract. Schema version `0.1`
+is unchanged.
+
 ---
 
 ## Constructor
@@ -353,20 +379,34 @@ booleans; other values must be rejected.
 Constructor = {
   "visibility"           : Visibility,
   ?"is_copy_constructor" : bool,
+  ?"is_member_template_instance" : bool, -- absent means false
   ?"is_defaulted"        : bool,
   ?"is_deleted"          : bool,
   ?"is_private"          : bool,   -- private deleted constructor metadata; absent means false
   "params"               : array[Param],
   "mangled_name"         : text,     -- C1 variant; may be empty when deleted
-  "mangled_name_c2"      : text,     -- C2 variant; may be empty when deleted
+  "mangled_name_c2"      : text,     -- C2 (base-object) variant; empty when deleted or when the producer
+                                     -- exports no distinct C2 body (unavailable: do not infer or substitute)
   ?"throws_spec"         : array[Type], -- absent: unknown; empty: no checked exceptions
   "llvm_def"             : text,     -- empty for deleted constructors; otherwise C1 prototype
   ?"doc"                 : DocFunction
 }
 ```
 
+`is_member_template_instance` records a concrete member-constructor template's
+origin, independently of copy shape. Emit `true` for such a specialization;
+omit false. An imported copy-shaped instance remains callable explicitly but
+does not opt its class into implicit copying. Ordinary constructors declared in
+an aggregate template do not acquire this flag from their enclosing specialization.
+Preserve the flag on re-export and do not remove the concrete constructor record.
+JSON and CBOR use the same boolean; reject non-boolean values.
+Legacy absence retains the old interpretation. Older readers ignore the field,
+so reliable cross-module class copy gating requires regenerated providers and an
+updated importer. Schema version `0.1` is unchanged.
+
 Updated producers include `throws_spec` for concrete constructors with resolved
-contracts, including an empty array for an empty contract; unknown contracts
+contracts, including the inferred contract of a compiler-generated memberwise copy
+constructor (exported even if the copy is unused in the defining module), including an empty array for an empty contract; unknown contracts
 are omitted, including when an exception type cannot be exported. A template
 non-generic template signature may omit unresolved exception types because its
 source recipe remains authoritative. Generic aggregate signatures have no
@@ -392,11 +432,34 @@ Destructor = {
   ?"is_virtual"             : bool,
   ?"is_compiler_generated"  : bool,
   "mangled_name"            : text,  -- D1 variant
-  "mangled_name_d2"         : text,  -- D2 variant
+  "mangled_name_d2"         : text,  -- D2 variant; empty when the producer exports no distinct D2
+                                     -- body (unavailable: do not infer or substitute)
   "llvm_def"                : text,  -- mandatory LLVM IR prototype of D1 variant
   ?"doc"                    : DocFunction
 }
 ```
+
+### Constructor and destructor variants
+
+A class that owns shared virtual bases (a virtual base anywhere in its inheritance closure)
+exports two variants of each constructor and destructor with the same prototype:
+
+- C1/D1 (`mangled_name`): the complete-object variant.
+  It builds (C1) or releases (D1) the shared virtual bases the object owns and delegates the
+  rest to the base-object variant.
+- C2/D2 (`mangled_name_c2`, `mangled_name_d2`): the base-object variant. It assumes the virtual
+  bases are already live and linked by the complete-object variant.
+
+A consumer must call C2/D2 when it initializes or destroys such a class as a base subobject of
+another object, using the symbol exported by the provider and its `llvm_def`-derived prototype.
+When that entry is empty, the consumer must report a diagnostic asking for a rebuilt provider; it
+must not substitute the C1/D1 symbol. A consumer that only creates, copies or uses complete
+objects of an imported class does not need C2/D2. Classes without shared virtual bases export a
+single complete-object variant and an empty C2/D2 entry. Imported layouts remain authoritative:
+a consumer never recomputes the layout of an imported class. The schema version remains `0.1`.
+Persistent inline virtual-base storage changes intermediate class sizes. Affected libraries,
+descriptors and consumers must be rebuilt together; schema version `0.1` alone does not establish
+binary layout compatibility with older artifacts.
 
 ---
 
@@ -406,7 +469,7 @@ Destructor = {
 VtableSlot = {
   "slot_index"       : uint,
   "introducing_func" : text,    -- fq_name
-  "override_symbol"  : text,    -- mangled name; empty string if abstract
+  "override_symbol"  : text,    -- provider symbol; empty string if abstract
   ?"is_abstract"     : bool
 }
 ```
@@ -418,7 +481,7 @@ VtableSlot = {
 ```
 Thunk = {
   "slot_index"       : uint,
-  "real_func_symbol" : text,
+  "real_func_symbol" : text,    -- provider symbol of the concrete override
   "this_adjustment"  : int,
   ?"needs_thunk"     : bool
 }
@@ -606,7 +669,10 @@ Rules:
   A `generic<...>` method instead has an empty `source` and a `function_signature`,
   and its single erased synthesis is exported as a regular method of the host
   named `<name><generic>`.
-* Classic (non-generic) templates serialize their full `source` (the
+* Classic (non-generic) templates MUST omit `is_generic` or set it to `false`,
+  including bodyless intrinsic declarations with reconstructed source.
+  Missing parser-captured source does not change the template category.
+  Classic templates serialize their full `source` (the
   authoritative form used by the compiler to re-parse/re-instantiate the
   template cross-module) **and** a declaration-only `aggregate_signature` or
   `function_signature` matching `entity_kind`. The structured signature lets

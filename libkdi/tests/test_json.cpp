@@ -199,6 +199,46 @@ TEST_CASE("JSON preserves deleted private copy metadata and legacy defaults", "[
     CHECK_FALSE(restored.unit.root_ns.aggregates[0].methods[0].is_deleted);
 }
 
+TEST_CASE("JSON preserves member-template instance provenance and legacy absence",
+          "[json][constructor][copy][regression]") {
+    auto file = make_minimal_file();
+    kdi_aggregate agg;
+    agg.name = "Gen";
+    agg.fq_name = "test::json::Gen";
+    agg.constructors.emplace_back();
+    agg.constructors.emplace_back();
+    agg.constructors[1].is_copy_constructor = true;
+    agg.constructors[1].is_member_template_instance = true;
+    file.unit.root_ns.aggregates.push_back(agg);
+
+    std::ostringstream out;
+    kdi_write_json(file, out);
+    auto payload = nlohmann::json::parse(out.str());
+    const auto& ctors = payload.at("unit").at("root_ns").at("aggregates")[0].at("constructors");
+    CHECK_FALSE(ctors[0].contains("is_member_template_instance"));
+    CHECK(ctors[1].at("is_member_template_instance") == true);
+
+    auto restored = json_round_trip(file);
+    const auto& back = restored.unit.root_ns.aggregates[0].constructors;
+    CHECK_FALSE(back[0].is_member_template_instance);
+    CHECK(back[1].is_member_template_instance);
+    CHECK(back[1].is_copy_constructor);
+
+    for (const auto& invalid : {nlohmann::json(nullptr), nlohmann::json("true"),
+                               nlohmann::json(1)}) {
+        auto malformed = payload;
+        malformed["unit"]["root_ns"]["aggregates"][0]["constructors"][1]["is_member_template_instance"] = invalid;
+        std::istringstream input(malformed.dump());
+        CHECK_THROWS(kdi_read_json(input));
+    }
+
+    // A legacy payload without the field reads as an ordinary constructor.
+    payload["unit"]["root_ns"]["aggregates"][0]["constructors"][1].erase("is_member_template_instance");
+    std::istringstream legacy(payload.dump());
+    auto legacy_file = kdi_read_json(legacy);
+    CHECK_FALSE(legacy_file.unit.root_ns.aggregates[0].constructors[1].is_member_template_instance);
+}
+
 TEST_CASE("JSON rejects malformed deletion and privacy flags", "[json][copy][regression]") {
     auto file = make_minimal_file();
     kdi_aggregate agg;

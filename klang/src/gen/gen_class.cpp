@@ -61,36 +61,41 @@
 //
 // ─── Constructor variants ────────────────────────────────────────────────────
 //
-//    C1 (complete object constructor):
-//      - Sets all vptrs to the most-derived vtables.
-//      - Calls C2 variants of direct base constructors.
-//      - Executes the user-defined constructor body.
-//      - Used when constructing the most-derived object.
+//  A class owns one inline __vbase_X__ storage for every virtual base X of its
+//  closure. Classes with such a closure emit two constructor entries sharing the
+//  same prototype:
 //
-//    C2 (base subobject constructor):
-//      - Sets vptrs to intermediate vtables (as seen from the base's path).
-//      - Calls C2 variants of its own bases.
-//      - Executes the user-defined constructor body.
-//      - Used when a class is used as a base in a derived object.
+//    C2 (base-object constructor), the canonical body:
+//      - Does not clear the object and does not construct the virtual bases.
+//      - Relies on the virtual-base links wired by the complete-object constructor.
+//      - Calls the C2 variants of its non-virtual bases.
+//      - Executes the member initializers and the user-defined body.
+//      - Installs the vptrs of its own subobjects.
+//
+//    C1 (complete-object constructor), a thin wrapper:
+//      - Clears the object and wires every virtual-base link to its owned storage.
+//      - Constructs the owned virtual bases, dependency first, with the matching
+//        initializer arguments, then calls C2 with the incoming arguments.
+//      - Finalizes the vptrs of the shared virtual bases.
 //
 // ─── Destructor variants ─────────────────────────────────────────────────────
 //
-//    D1 (complete object destructor):
-//      - Resets vptrs to the most-derived vtables.
+//    D2 (base-object destructor), the canonical body:
 //      - Executes the user-defined destructor body.
-//      - Calls D2 variants of direct base destructors (reverse order).
+//      - Destroys members, then non-virtual bases through D2, in reverse order.
 //
-//    D2 (base subobject destructor):
-//      - Resets vptrs to intermediate vtables.
-//      - Executes the user-defined destructor body.
-//      - Calls D2 variants of its own base destructors (reverse order).
+//    D1 (complete-object destructor), a thin wrapper:
+//      - Calls D2, then destroys the owned virtual bases in reverse construction
+//        order, even when D2 throws.
 //
-// Note: D0 (deleting destructor) is NOT emitted — there is no new/delete yet.
+//  Classes without virtual bases keep a single C1/D1 entry.
+//  D0 is not emitted; owner cleanup destroys the object and releases its allocation.
 //
 
 #include "resolvers.hpp"
 #include "generators.hpp"
 #include "gen_helpers.hpp"
+#include "gen_redirect.hpp"
 
 #include <stdexcept>
 #include <optional>
@@ -1313,13 +1318,16 @@ struct subobject_location {
     std::optional<std::vector<subobject_step>> path;
 };
 
+enum class subobject_lookup { complete_object, live_receiver };
+
 static bool same_subobject_type(const aggregate& a, const aggregate& b) {
     return &a == &b || (a.get_struct_type() && a.get_struct_type() == b.get_struct_type());
 }
 
 static subobject_location locate_subobject_in(
     const aggregate& containing, const aggregate& target, const llvm::DataLayout& dl,
-    const std::unordered_set<const struct_type*>& ancestor_collectors = {}) {
+    const std::unordered_set<const struct_type*>& ancestor_collectors = {},
+    subobject_lookup lookup = subobject_lookup::complete_object) {
     if (same_subobject_type(containing, target)) {
         return {true, 0, true, std::vector<subobject_step>{}};
     }
@@ -1366,23 +1374,26 @@ static subobject_location locate_subobject_in(
     };
 
     const auto vbases = containing.get_all_virtual_base_structs();
+    const bool live_receiver = lookup == subobject_lookup::live_receiver;
     auto child_collectors = ancestor_collectors;
-    for (const auto& vbase : vbases) {
-        if (!vbase) continue;
-        if (has_field("__vbase_" + vbase->get_short_name() + "__")) {
-            child_collectors.insert(vbase->get_struct_type().get());
+    if (!live_receiver) {
+        for (const auto& vbase : vbases) {
+            if (!vbase) continue;
+            if (has_field("__vbase_" + vbase->get_short_name() + "__")) {
+                child_collectors.insert(vbase->get_struct_type().get());
+            }
         }
-    }
-    for (const auto& bs : containing.get_bases()) {
-        if (bs.base && bs.is_virtual
-            && base_field_location(bs).present) {
-            child_collectors.insert(bs.base->get_struct_type().get());
+        for (const auto& bs : containing.get_bases()) {
+            if (bs.base && bs.is_virtual
+                && base_field_location(bs).present) {
+                child_collectors.insert(bs.base->get_struct_type().get());
+            }
         }
     }
 
     subobject_location result;
     auto consider = [&](const aggregate& base, subobject_location edge) {
-        auto inner = locate_subobject_in(base, target, dl, child_collectors);
+        auto inner = locate_subobject_in(base, target, dl, child_collectors, lookup);
         if (!inner.present) return;
         subobject_location candidate{true, std::nullopt, edge.embedded && inner.embedded, std::nullopt};
         if (edge.offset && inner.offset) candidate.offset = *edge.offset + *inner.offset;
@@ -1402,11 +1413,15 @@ static subobject_location locate_subobject_in(
         const auto* base_type = bs.base->get_struct_type().get();
         const std::string vbase_name = "__vbase_" + bs.base->get_short_name() + "__";
         // Late promotion can leave non-virtual copies in imported layouts too.
-        if ((base_type && ancestor_collectors.count(base_type)) || has_field(vbase_name)) continue;
-        auto edge = base_field_location(bs);
+        if (!live_receiver
+            && ((base_type && ancestor_collectors.count(base_type)) || has_field(vbase_name))) continue;
+        auto edge = live_receiver && bs.is_virtual
+            ? field_location("__vbptr_" + bs.base->get_short_name() + "__", true)
+            : base_field_location(bs);
         if (!edge.present && bs.is_virtual) {
             edge = field_location("__vbptr_" + bs.base->get_short_name() + "__", true);
             if (!edge.present) edge = field_location("__vbptr_" + bs.sanitised_name() + "__", true);
+            if (!edge.present && live_receiver) edge = base_field_location(bs);
         }
         if (!edge.present && !bs.is_virtual) {
             auto* base_llvm = llvm::dyn_cast_or_null<llvm::StructType>(
@@ -1420,6 +1435,7 @@ static subobject_location locate_subobject_in(
     }
 
     for (const auto& vbase : vbases) {
+        if (live_receiver) break;
         if (!vbase) continue;
         const auto* base_type = vbase->get_struct_type().get();
         if (base_type && ancestor_collectors.count(base_type)) continue;
@@ -1459,6 +1475,12 @@ static receiver_adjustment resolve_subobject_adjustment_in(
     const aggregate& containing, const aggregate& receiver, const aggregate& owner,
     const llvm::DataLayout& dl, const subobject_location& receiver_location) {
     if (receiver_location.present && same_subobject_type(receiver, owner)) return {0, std::nullopt};
+    // A receiver can be in base role: its owned collector is then dead even though
+    // its complete layout has a physical offset for the inherited implementation.
+    auto relative = locate_subobject_in(receiver, owner, dl, {}, subobject_lookup::live_receiver);
+    if (receiver_location.present && relative.path && !relative.offset) {
+        return {std::nullopt, std::move(relative.path)};
+    }
     auto owner_location = locate_subobject_in(containing, owner, dl);
     if (receiver_location.offset && owner_location.offset) {
         return {static_cast<ptrdiff_t>(*receiver_location.offset)
@@ -1467,7 +1489,6 @@ static receiver_adjustment resolve_subobject_adjustment_in(
     // An inherited implementation can be reached through this receiver's
     // vbptr even when its address is not an offset in the complete object.
     if (receiver_location.present && owner_location.present) {
-        auto relative = locate_subobject_in(receiver, owner, dl);
         if (relative.path) return {std::nullopt, std::move(relative.path)};
     }
     const size_t receiver_offset = require_subobject_offset(containing, receiver, receiver_location);
@@ -1495,6 +1516,23 @@ static llvm::Value* emit_receiver_adjustment(
 }
 
 } // anonymous namespace
+
+llvm::Value* project_redirect_receiver(llvm::IRBuilder<>& builder, llvm::Value* receiver,
+                                      const function& fn, const llvm::DataLayout& layout) {
+    if (!has_redirect_contract(fn) || !implementation_receiver_type(fn)) return receiver;
+    auto source_type = source_receiver_type(fn);
+    auto source_object = source_type ? type::remove_const(source_type->get_subtype()) : nullptr;
+    auto source_struct = std::dynamic_pointer_cast<struct_type>(source_object);
+    auto source_owner = source_struct ? source_struct->get_struct() : nullptr;
+    auto provider_owner = implementation_receiver_owner(fn);
+    if (!source_owner || !provider_owner)
+        throw std::runtime_error("Redirect implementation has no resolved receiver aggregate");
+    const auto location = locate_subobject_in(*source_owner, *source_owner, layout);
+    const auto adjustment = resolve_subobject_adjustment_in(
+        *source_owner, *source_owner, *provider_owner, layout, location);
+    return emit_receiver_adjustment(builder, receiver,
+        llvm::PointerType::get(builder.getContext(), 0), adjustment);
+}
 
 llvm::Constant* materialize_annotation_array(
     annotation_holder& holder,
@@ -2458,20 +2496,23 @@ void implementation_generator::visit_klass(klass& klass) {
                 // leaving the other base slot pointing at the imported
                 // (anonymous) method.
                 llvm::Function* llvm_func = nullptr;
+                // A deleted override owns no body and must not inherit the base's.
+                bool deleted_override = false;
                 std::shared_ptr<aggregate> implementation_owner;
                 for (auto& primary_entry : vt->entries) {
                     if (primary_entry.introducing_func && base_entry.introducing_func
                         && have_same_virtual_signature(*primary_entry.introducing_func,
                                                        *base_entry.introducing_func)) {
-                        llvm_func = _context->lookup_llvm_function(primary_entry.func);
-                        if (primary_entry.func) implementation_owner = primary_entry.func->get_owner();
+                        llvm_func = _context->lookup_body_llvm_function(primary_entry.func);
+                        deleted_override = primary_entry.func && primary_entry.func->is_deleted();
+                        if (primary_entry.func) implementation_owner = implementation_receiver_owner(*primary_entry.func);
                         break;
                     }
                 }
-                if (!llvm_func) {
+                if (!llvm_func && !deleted_override) {
                     // Fallback: try the base entry's own function
-                    llvm_func = _context->lookup_llvm_function(base_entry.func);
-                    if (base_entry.func) implementation_owner = base_entry.func->get_owner();
+                    llvm_func = _context->lookup_body_llvm_function(base_entry.func);
+                    if (base_entry.func) implementation_owner = implementation_receiver_owner(*base_entry.func);
                 }
                 if (!llvm_func) {
                     sec_init.push_back(llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptr_ty)));
@@ -3377,7 +3418,8 @@ void implementation_generator::fill_primary_vtable(klass& klass) {
         vtable_init.push_back(rtti_slot);
 
         for (auto& entry : vt->entries) {
-            llvm::Function* llvm_func = _context->lookup_llvm_function(entry.func);
+            // A deleted slot occupant has no body of its own, even when a same-owner twin shares its symbol.
+            llvm::Function* llvm_func = _context->lookup_body_llvm_function(entry.func);
             if (!llvm_func) {
                 vtable_init.push_back(llvm::ConstantPointerNull::get(
                     llvm::cast<llvm::PointerType>(ptr_ty)));
@@ -3387,9 +3429,10 @@ void implementation_generator::fill_primary_vtable(klass& klass) {
             // Inherited receivers use either a final physical offset or a
             // validated path through the live virtual-base pointer.
             if (entry.func) {
-                auto owner = entry.func->get_owner();
+                auto owner = implementation_receiver_owner(*entry.func);
                 if (owner && owner.get() != static_cast<const aggregate*>(&klass)) {
-                    const auto location = locate_subobject_in(klass, *owner, dl);
+                    const auto location = locate_subobject_in(
+                        klass, *owner, dl, {}, subobject_lookup::live_receiver);
                     if (!location.present || (!location.offset && !location.path)) {
                         require_subobject_offset(klass, *owner, location);
                     }
@@ -3532,13 +3575,13 @@ void implementation_generator::fill_secondary_vtables(klass& klass) {
                 continue;
             }
 
-            llvm::Function* real_llvm_func = _context->lookup_llvm_function(ti.real_func);
+            llvm::Function* real_llvm_func = _context->lookup_body_llvm_function(ti.real_func);
             if (!real_llvm_func) {
                 sec_init.push_back(llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptr_ty)));
                 continue;
             }
 
-            auto owner = ti.real_func->get_owner();
+            auto owner = implementation_receiver_owner(*ti.real_func);
             if (!owner) {
                 throw std::runtime_error("Secondary vtable implementation has no declaring aggregate");
             }
@@ -3726,30 +3769,33 @@ void implementation_generator::fill_imported_base_vtables(klass& klass) {
                     // Names do not distinguish overloaded methods. The imported
                     // model retains slot identity and the inherited override chain.
                     llvm::Function* override_func = nullptr;
+                    // A deleted override owns no body and must not inherit the base's.
+                    bool deleted_override = false;
                     std::shared_ptr<aggregate> implementation_owner;
                     for (auto& entry : vt->entries) {
                         if (!entry.func || !base_entry) continue;
                         if (overrides(entry.func, base_entry->func)
                             || overrides(entry.func, base_entry->introducing_func)) {
-                            override_func = _context->lookup_llvm_function(entry.func);
-                            implementation_owner = entry.func->get_owner();
+                            override_func = _context->lookup_body_llvm_function(entry.func);
+                            deleted_override = entry.func->is_deleted();
+                            implementation_owner = implementation_receiver_owner(*entry.func);
                             break;
                         }
                     }
-                    if (!override_func && base_entry && base_entry->func
+                    if (!override_func && !deleted_override && base_entry && base_entry->func
                         && base_entry->func->is_abstract_func()) {
                         for (auto& entry : vt->entries) {
                             if (entry.func && !entry.func->is_abstract_func()
                                 && have_same_virtual_signature(*entry.func, *base_entry->func)) {
-                                override_func = _context->lookup_llvm_function(entry.func);
-                                implementation_owner = entry.func->get_owner();
+                                override_func = _context->lookup_body_llvm_function(entry.func);
+                                implementation_owner = implementation_receiver_owner(*entry.func);
                                 break;
                             }
                         }
                     }
-                    if (!override_func && base_entry && base_entry->func) {
-                        override_func = _context->lookup_llvm_function(base_entry->func);
-                        implementation_owner = base_entry->func->get_owner();
+                    if (!override_func && !deleted_override && base_entry && base_entry->func) {
+                        override_func = _context->lookup_body_llvm_function(base_entry->func);
+                        implementation_owner = implementation_receiver_owner(*base_entry->func);
                     }
 
                     if (!override_func) {

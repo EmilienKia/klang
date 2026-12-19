@@ -40,6 +40,11 @@
 namespace k::model::gen {
 // new, delete, owner_move, array_init, designated_struct_init
 
+static std::shared_ptr<owner_type> delete_owner_type(const std::shared_ptr<type>& value_type) {
+    if (!value_type) return nullptr;
+    return std::dynamic_pointer_cast<owner_type>(type::remove_const(type::canonical(value_type)));
+}
+
 void symbol_resolver::visit_delete_expression(delete_expression& expr) {
     if (expr.sub_expr()) expr.sub_expr()->accept(*this);
 }
@@ -59,7 +64,7 @@ void type_reference_resolver::visit_delete_expression(delete_expression& expr) {
         auto ref = std::dynamic_pointer_cast<reference_type>(sub_type);
         sub_type = ref->get_subtype();
     }
-    if (!type::is_owner(sub_type)) {
+    if (!delete_owner_type(sub_type)) {
         throw_error(static_cast<unsigned int>(k::diag::type_diag::ERR_DELETE_NOT_OWNER), expr.first_lexeme(),
             "'delete' can only be applied to an owner ('!') type, got '{}'",
             {sub->get_type() ? sub->get_type()->to_string() : "<null>"});
@@ -194,8 +199,26 @@ void type_reference_resolver::visit_array_init_expression(array_init_expression&
         // Update stored array size
         expr._array_size = arr_size;
 
+        // Adapted default arguments must not be mistaken for explicit nested uniform arguments.
+        if (!expr._nested_default && type::is_sized_array(elem_type) && arr_type->get_aggregate_leaf()) {
+            if (!expr._uniform_ctor_args.empty()) {
+                throw_error(static_cast<unsigned int>(k::diag::type_diag::ERR_ARRAY_ALLOC_TYPE_MISMATCH), expr.first_lexeme(),
+                    "Uniform constructor arguments cannot initialise the leaves of nested array '{}'; "
+                    "nested arrays are default-constructed",
+                    {arr_type->to_string()});
+                return;
+            }
+            expr._nested_default = true;
+        }
+        if (expr._nested_default && expr._uniform_constructor) return;
+
+        auto constructed_type = std::dynamic_pointer_cast<struct_type>(elem_type);
+        if (!constructed_type && expr._nested_default && !arr_type->has_zero_extent()) {
+            constructed_type = arr_type->get_aggregate_leaf();
+        }
+
         // Check for abstract types
-        if (auto st_type = std::dynamic_pointer_cast<struct_type>(elem_type)) {
+        if (auto st_type = constructed_type) {
             auto struct_model = st_type->get_struct();
             if (struct_model && struct_model->is_abstract()) {
                 throw_error(static_cast<unsigned int>(k::diag::type_diag::ERR_ARRAY_ALLOC_NOT_POINTER), expr.first_lexeme(),
@@ -206,11 +229,12 @@ void type_reference_resolver::visit_array_init_expression(array_init_expression&
         }
 
         // Resolve the constructor / type-check for the uniform args
-        if (auto st_type = std::dynamic_pointer_cast<struct_type>(elem_type)) {
+        if (auto st_type = constructed_type) {
             auto struct_model = st_type->get_struct();
             if (!struct_model) return;
             auto [best_ctor, adapted_args] = get_best_matching_constructor(
-                struct_model->constructors(), expr._uniform_ctor_args);
+                struct_model->constructors(),
+                bind_inner_constructor_arguments(struct_model, expr._uniform_ctor_args, expr));
             if (!best_ctor) {
                 throw_error(static_cast<unsigned int>(k::diag::type_diag::ERR_ARRAY_ALLOC_NOT_ARRAY), expr.first_lexeme(),
                     "No matching constructor for uniform array init of type '{}'",
@@ -939,8 +963,9 @@ void implementation_generator::visit_array_init_expression(array_init_expression
     // Write the element count into field 0
     llvm::Value* size_ptr = _builder->CreateStructGEP(struct_llvm, arr_alloca,
         sized_array_type::FIELD_SIZE, "arr_size");
-    const bool constructing_structs = expr.is_uniform()
-        && std::dynamic_pointer_cast<struct_type>(elem_type) && expr.uniform_constructor();
+    const bool nested_default = expr.is_uniform() && expr._nested_default;
+    const bool constructing_structs = nested_default || (expr.is_uniform()
+        && std::dynamic_pointer_cast<struct_type>(elem_type) && expr.uniform_constructor());
     _builder->CreateStore(
         llvm::ConstantInt::get(llvm::Type::getInt32Ty(_builder->getContext()),
             constructing_structs ? 0 : arr_size, false),
@@ -965,7 +990,74 @@ void implementation_generator::visit_array_init_expression(array_init_expression
     auto* llvm_arr_type = arr_type->get_llvm_data_array_type();
 
     // Step 2: For each element: evaluate expression, GEP to array slot, store value
-    if (expr.is_uniform()) {
+    if (nested_default) {
+        llvm::Function* ctor_fn = nullptr;
+        if (!arr_type->has_zero_extent()) {
+            auto leaf = arr_type->get_aggregate_leaf();
+            auto ctor = expr.uniform_constructor();
+            auto ctor_it = ctor ? _context->_functions.find(ctor->shared_as<function>())
+                                : _context->_functions.end();
+            if (ctor_it == _context->_functions.end()) {
+                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031), expr.first_lexeme(),
+                    "Internal error: LLVM declaration not found for the default constructor of type '{}'; "
+                    "the declaration pass must be run before the implementation pass",
+                    {leaf->to_string()});
+            }
+            ctor_fn = ctor_it->second;
+            if (!ctor_fn) {
+                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F032), expr.first_lexeme(),
+                    "Internal error: LLVM constructor function object is null for type '{}'",
+                    {leaf->to_string()});
+            }
+        }
+        llvm::Function* current_fn = _builder->GetInsertBlock()->getParent();
+        llvm::LLVMContext& llvm_ctx = _builder->getContext();
+        std::function<void(llvm::Value*, const std::shared_ptr<sized_array_type>&)> construct_array;
+        construct_array = [&](llvm::Value* array_ptr, const std::shared_ptr<sized_array_type>& array) {
+            auto* array_llvm = array->get_llvm_struct_type();
+            auto* count_ptr = _builder->CreateStructGEP(array_llvm, array_ptr,
+                sized_array_type::FIELD_SIZE, "arr_default_count");
+            _builder->CreateStore(_builder->getInt32(0), count_ptr);
+            if (array->get_size() == 0) return;
+            auto inner = std::dynamic_pointer_cast<sized_array_type>(
+                type::canonical(type::remove_const(array->get_subtype())));
+            auto* data = _builder->CreateStructGEP(array_llvm, array_ptr,
+                sized_array_type::FIELD_DATA, "arr_default_data");
+            auto* header = llvm::BasicBlock::Create(llvm_ctx, "arr_default.header", current_fn);
+            auto* body = llvm::BasicBlock::Create(llvm_ctx, "arr_default.body", current_fn);
+            auto* done = llvm::BasicBlock::Create(llvm_ctx, "arr_default.end", current_fn);
+            auto* preheader = _builder->GetInsertBlock();
+            _builder->CreateBr(header);
+            _builder->SetInsertPoint(header);
+            auto* index = _builder->CreatePHI(llvm::Type::getInt32Ty(llvm_ctx), 2, "arr_default.index");
+            index->addIncoming(_builder->getInt32(0), preheader);
+            auto* in_range = _builder->CreateICmpULT(index, _builder->getInt32(array->get_size()));
+            _builder->CreateCondBr(in_range, body, done);
+            _builder->SetInsertPoint(body);
+            llvm::Value* indices[] = {_builder->getInt32(0), index};
+            auto* element = _builder->CreateInBoundsGEP(array->get_llvm_data_array_type(), data,
+                indices, "arr_default.elem");
+            auto* published = _builder->CreateAdd(index, _builder->getInt32(1), "arr_default.next");
+            if (inner) {
+                // Publish the in-progress row so unwind can reach its constructed prefix.
+                _builder->CreateStore(published, count_ptr);
+                construct_array(element, inner);
+            } else {
+                std::vector<llvm::Value*> leaf_args{element};
+                for (auto& arg : expr.uniform_ctor_args()) {
+                    _value = nullptr;
+                    arg->accept(*this);
+                    if (_value) leaf_args.push_back(_value);
+                }
+                create_constructor_call(*expr.uniform_constructor(), ctor_fn, leaf_args);
+                _builder->CreateStore(published, count_ptr);
+            }
+            index->addIncoming(published, _builder->GetInsertBlock());
+            _builder->CreateBr(header);
+            _builder->SetInsertPoint(done);
+        };
+        construct_array(arr_alloca, arr_type);
+    } else if (expr.is_uniform()) {
         // ── Uniform mode: initialize all elements with the same ctor args ──
         for (size_t i = 0; i < arr_size; ++i) {
             llvm::Value* elem_ptr = _builder->CreateConstInBoundsGEP2_32(
@@ -984,7 +1076,7 @@ void implementation_generator::visit_array_init_expression(array_init_expression
                             arg->accept(*this);
                             if (_value) args.push_back(_value);
                         }
-                        create_call_or_invoke(ctor_it->second->getFunctionType(), ctor_it->second, args, "");
+                        create_constructor_call(*ctor, ctor_it->second, args);
                         _builder->CreateStore(_builder->getInt32(i + 1), size_ptr);
                     }
                 }
@@ -1295,7 +1387,7 @@ void implementation_generator::visit_designated_struct_init_expression(designate
                         if (a) a->accept(*this);
                         if (_value) args.push_back(_value);
                     }
-                    create_call_or_invoke(ctor_it->second->getFunctionType(), ctor_it->second, args, "");
+                    create_constructor_call(*m.resolved_constructor, ctor_it->second, args);
                 }
             } else if (type::is_primitive(mem_type) && !m.args.empty() && m.args[0]) {
                 _value = nullptr;
@@ -1567,7 +1659,7 @@ void implementation_generator::visit_new_expression(new_expression& expr) {
                             arg->accept(*this);
                             if (_value) args.push_back(_value);
                         }
-                        create_call_or_invoke(ctor_it->second->getFunctionType(), ctor_it->second, args, "");
+                        create_constructor_call(*ctor, ctor_it->second, args);
                     }
                 }
             } else if (type::is_primitive(elem_type)) {
@@ -1643,7 +1735,7 @@ void implementation_generator::visit_new_expression(new_expression& expr) {
                                 arg->accept(*this);
                                 if (_value) args.push_back(_value);
                             }
-                            create_call_or_invoke(ctor_it->second->getFunctionType(), ctor_it->second, args, "");
+                            create_constructor_call(*ctor, ctor_it->second, args);
                         }
                     }
                 } else if (type::is_primitive(elem_type)) {
@@ -1745,7 +1837,7 @@ void implementation_generator::visit_new_expression(new_expression& expr) {
                         }
                         // else: default constructor (no extra args)
 
-                        create_call_or_invoke(ctor_it->second->getFunctionType(), ctor_it->second, args, "");
+                        create_constructor_call(*ctor, ctor_it->second, args);
                     }
                 }
             }
@@ -1784,7 +1876,7 @@ void implementation_generator::visit_new_expression(new_expression& expr) {
                     arg->accept(*this);
                     if (_value) args.push_back(_value);
                 }
-                create_call_or_invoke(ctor_it->second->getFunctionType(), ctor_it->second, args, "");
+                create_constructor_call(*ctor, ctor_it->second, args);
             }
         }
     } else if (type::is_primitive(alloc_type)) {
@@ -1817,22 +1909,34 @@ void implementation_generator::visit_delete_expression(delete_expression& expr) 
     bool is_ref_to_owner = false;
     if (type::is_reference(sub_type)) {
         auto ref = std::dynamic_pointer_cast<reference_type>(sub_type);
-        own_type = std::dynamic_pointer_cast<owner_type>(ref->get_subtype());
+        own_type = delete_owner_type(ref->get_subtype());
         is_ref_to_owner = (own_type != nullptr);
     } else {
-        own_type = std::dynamic_pointer_cast<owner_type>(sub_type);
+        own_type = delete_owner_type(sub_type);
     }
 
     if (!own_type) { _value = nullptr; return; }
     auto alloc_type = own_type->get_owned_type();
 
-    // Get the alloca (address of the owner slot)
     _value = nullptr;
-    // We need the address (reference), not the value — so we evaluate the sub_expr
-    // as an lvalue (address). For a symbol_expression this gives us the alloca directly.
-    // Note: for both direct owner and reference-to-owner, accept() on a
-    // symbol_expression produces the alloca (address of the owner slot).
     sub->accept(*this);
+
+    if (!is_ref_to_owner) {
+        if (!_value) return;
+        auto& llvm_ctx = _builder->getContext();
+        auto* current = _builder->GetInsertBlock()->getParent();
+        auto* nonnull_bb = llvm::BasicBlock::Create(llvm_ctx, "delete_value_nonnull", current);
+        auto* done_bb = llvm::BasicBlock::Create(llvm_ctx, "delete_value_done", current);
+        _builder->CreateCondBr(_builder->CreateIsNotNull(_value, "delete_value_present"), nonnull_bb, done_bb);
+        _builder->SetInsertPoint(nonnull_bb);
+        emit_owner_object_destroy(_builder.get(), get_module(), _context->_functions,
+            _value, alloc_type, make_virtual_call_emitter());
+        _builder->CreateBr(done_bb);
+        _builder->SetInsertPoint(done_bb);
+        _value = nullptr;
+        return;
+    }
+
     owner_alloca = _value;
 
     if (!owner_alloca) { _value = nullptr; return; }

@@ -586,3 +586,484 @@ TEST_CASE("Sized global aggregate arrays default-construct and finalize their el
     jit->finalize_runtime();
     CHECK(order() == 321);
 }
+
+TEST_CASE("Nested sized aggregate arrays default-construct every leaf in index order",
+          "[gen][array][nested][constructor][lifecycle][regression]") {
+    const bool optimize = GENERATE(false, true);
+    auto jit = gen_jit(R"SRC(
+        module nested_aggregate_default;
+        attempts : int = 0;
+        drops : int = 0;
+        misordered : int = 0;
+        struct Tracked {
+            public id : int = 0;
+            public value : int = 1;
+            Tracked() { id = ++attempts; }
+            ~Tracked() {
+                if (id != attempts - drops) ++misordered;
+                ++drops;
+            }
+        }
+        reset() { attempts = 0; drops = 0; misordered = 0; }
+        square() : int {
+            reset();
+            {
+                grid : Tracked[2][2];
+                if (grid.size != 2u) return 10;
+                if (grid[0].size != 2u || grid[1].size != 2u) return 11;
+                if (grid[0][0].value != 1 || grid[1][1].value != 1) return 12;
+                if (grid[0][0].id != 1 || grid[0][1].id != 2) return 13;
+                if (grid[1][0].id != 3 || grid[1][1].id != 4) return 14;
+                if (attempts != 4 || drops != 0) return 15;
+            }
+            return attempts == 4 && drops == 4 && misordered == 0 ? 0 : 16;
+        }
+        rectangle() : int {
+            reset();
+            {
+                rows : Tracked[3][2];
+                if (rows.size != 2u) return 20;
+                if (rows[0].size != 3u || rows[1].size != 3u) return 21;
+                if (rows[0][0].id != 1 || rows[0][2].id != 3) return 22;
+                if (rows[1][0].id != 4 || rows[1][2].id != 6) return 23;
+                if (rows[1][2].value != 1) return 24;
+                if (attempts != 6 || drops != 0) return 25;
+            }
+            return attempts == 6 && drops == 6 && misordered == 0 ? 0 : 26;
+        }
+        column() : int {
+            reset();
+            {
+                tall : Tracked[1][3];
+                wide : Tracked[3][1];
+                if (tall.size != 3u || tall[0].size != 1u || tall[2].size != 1u) return 30;
+                if (wide.size != 1u || wide[0].size != 3u) return 31;
+                if (tall[2][0].id != 3 || wide[0][2].id != 6) return 32;
+                if (attempts != 6 || drops != 0) return 33;
+            }
+            return attempts == 6 && drops == 6 && misordered == 0 ? 0 : 34;
+        }
+        cuboid() : int {
+            reset();
+            {
+                cube : Tracked[2][3][2];
+                if (cube.size != 2u) return 40;
+                i : int = 0;
+                while (i < 2) {
+                    if (cube[i].size != 3u) return 41;
+                    j : int = 0;
+                    while (j < 3) {
+                        if (cube[i][j].size != 2u) return 42;
+                        k : int = 0;
+                        while (k < 2) {
+                            if (cube[i][j][k].id != (i * 3 + j) * 2 + k + 1) return 43;
+                            if (cube[i][j][k].value != 1) return 44;
+                            ++k;
+                        }
+                        ++j;
+                    }
+                    ++i;
+                }
+                if (attempts != 12 || drops != 0) return 45;
+            }
+            return attempts == 12 && drops == 12 && misordered == 0 ? 0 : 46;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    for (const auto* name : {"square", "rectangle", "column", "cuboid"}) {
+        INFO(name);
+        auto run = jit->lookup_symbol<int (*)()>(name);
+        REQUIRE(run);
+        CHECK(run() == 0);
+    }
+}
+
+TEST_CASE("Nested sized aggregate arrays destroy only completed leaves when a constructor throws",
+          "[gen][array][nested][constructor][exceptions][lifecycle][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module nested_aggregate_default_failure;
+        attempts : int = 0;
+        drops : int = 0;
+        order : int = 0;
+        failAt : int = 0;
+        struct Element {
+            id : int;
+            Element() {
+                id = ++attempts;
+                if (id == failAt) throw Exception(924);
+            }
+            ~Element() { ++drops; order = order * 10 + id; }
+        }
+        struct Holder {
+            values : Element[3][2];
+            Holder() {}
+        }
+        reset(failure : int) { attempts = 0; drops = 0; order = 0; failAt = failure; }
+        localAttempt(failure : int) : int {
+            reset(failure);
+            code : int = 0;
+            try { grid : Element[3][2]; }
+            catch (error : Throwable&) { code = error.getCode(); }
+            return code;
+        }
+        memberAttempt(failure : int) : int {
+            reset(failure);
+            code : int = 0;
+            try { holder : Holder; }
+            catch (error : Throwable&) { code = error.getCode(); }
+            return code;
+        }
+        attemptCount() : int { return attempts; }
+        dropCount() : int { return drops; }
+        destructionOrder() : int { return order; }
+    )SRC");
+    REQUIRE(jit);
+    auto attempts = jit->lookup_symbol<int (*)()>("attemptCount");
+    auto drops = jit->lookup_symbol<int (*)()>("dropCount");
+    auto order = jit->lookup_symbol<int (*)()>("destructionOrder");
+    REQUIRE(attempts);
+    REQUIRE(drops);
+    REQUIRE(order);
+    struct Expectation { int failAt; int code; int attempts; int drops; int order; };
+    const Expectation expectations[] = {
+        {0, 0, 6, 6, 654321},
+        {1, 924, 1, 0, 0},
+        {2, 924, 2, 1, 1},
+        {3, 924, 3, 2, 21},
+        {4, 924, 4, 3, 321},
+        {5, 924, 5, 4, 4321},
+        {6, 924, 6, 5, 54321},
+    };
+    for (const auto* name : {"localAttempt", "memberAttempt"}) {
+        auto run = jit->lookup_symbol<int (*)(int)>(name);
+        REQUIRE(run);
+        for (const auto& expected : expectations) {
+            INFO(name << " failAt=" << expected.failAt);
+            int code = -1;
+            REQUIRE_NOTHROW(code = run(expected.failAt));
+            INFO("attempts=" << attempts() << " drops=" << drops() << " order=" << order());
+            CHECK(code == expected.code);
+            CHECK(attempts() == expected.attempts);
+            CHECK(drops() == expected.drops);
+            CHECK(order() == expected.order);
+        }
+    }
+}
+
+TEST_CASE("Nested sized aggregate array members default-construct their leaves",
+          "[gen][array][nested][constructor][lifecycle][regression]") {
+    const bool optimize = GENERATE(false, true);
+    auto jit = gen_jit(R"SRC(
+        module nested_aggregate_default_member;
+        attempts : int = 0;
+        drops : int = 0;
+        misordered : int = 0;
+        class Element {
+            public id : int = 0;
+            public value : int = 1;
+            public Element() { id = ++attempts; }
+            public ~Element() {
+                if (id != attempts - drops) ++misordered;
+                ++drops;
+            }
+        }
+        class Holder {
+            public values : Element[2][3];
+            public Holder() {}
+        }
+        run() : int {
+            attempts = 0; drops = 0; misordered = 0;
+            {
+                holder : Holder;
+                if (holder.values.size != 3u) return 1;
+                if (holder.values[0].size != 2u || holder.values[2].size != 2u) return 2;
+                if (holder.values[0][0].id != 1 || holder.values[2][1].id != 6) return 3;
+                if (holder.values[1][1].value != 1) return 4;
+                if (attempts != 6 || drops != 0) return 5;
+            }
+            return attempts == 6 && drops == 6 && misordered == 0 ? 0 : 6;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int (*)()>("run");
+    REQUIRE(run);
+    CHECK(run() == 0);
+}
+
+TEST_CASE("Nested sized aggregate array members use synthesized default constructors",
+          "[gen][array][nested][constructor][lifecycle][regression]") {
+    const bool optimize = GENERATE(false, true);
+    auto jit = gen_jit(R"SRC(
+        module nested_aggregate_implicit_container;
+        attempts : int = 0;
+        drops : int = 0;
+        misordered : int = 0;
+        struct Element {
+            public id : int = 0;
+            public Element() { id = ++attempts; }
+            public ~Element() {
+                if (id != attempts - drops) ++misordered;
+                ++drops;
+            }
+        }
+        class Slot {
+            public id : int = 0;
+            public Slot() { id = ++attempts; }
+            public ~Slot() {
+                if (id != attempts - drops) ++misordered;
+                ++drops;
+            }
+        }
+        struct Cell { public value : int = 7; }
+        struct ImplicitHolder { public values : Element[2][3]; }
+        class ImplicitSlots { public values : Slot[2][3]; }
+        struct ImplicitCells { public cells : Cell[2][3]; }
+        reset() { attempts = 0; drops = 0; misordered = 0; }
+        structHolder() : int {
+            reset();
+            {
+                holder : ImplicitHolder;
+                if (holder.values.size != 3u) return 1;
+                if (holder.values[0].size != 2u || holder.values[2].size != 2u) return 2;
+                if (holder.values[0][0].id != 1 || holder.values[2][1].id != 6) return 3;
+                if (attempts != 6 || drops != 0) return 4;
+            }
+            return attempts == 6 && drops == 6 && misordered == 0 ? 0 : 5;
+        }
+        classHolder() : int {
+            reset();
+            {
+                holder : ImplicitSlots;
+                if (holder.values.size != 3u) return 1;
+                if (holder.values[0].size != 2u || holder.values[2].size != 2u) return 2;
+                if (holder.values[0][0].id != 1 || holder.values[2][1].id != 6) return 3;
+                if (attempts != 6 || drops != 0) return 4;
+            }
+            return attempts == 6 && drops == 6 && misordered == 0 ? 0 : 5;
+        }
+        defaultedLeaves() : int {
+            cells : ImplicitCells;
+            if (cells.cells.size != 3u || cells.cells[1].size != 2u) return 1;
+            if (cells.cells[0][0].value != 7 || cells.cells[2][1].value != 7) return 2;
+            return 0;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    for (const auto* name : {"structHolder", "classHolder", "defaultedLeaves"}) {
+        INFO(name);
+        auto run = jit->lookup_symbol<int (*)()>(name);
+        REQUIRE(run);
+        CHECK(run() == 0);
+    }
+}
+
+TEST_CASE("Nested global aggregate arrays default-construct and finalize their leaves",
+          "[gen][array][nested][global][lifecycle][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module nested_global_array_default_lifetime;
+        attempts : int = 0;
+        order : int = 0;
+        class Element {
+            id : int;
+            public Element() { id = ++attempts; }
+            public ~Element() { order = order * 10 + id; }
+            public get() : int { return id; }
+        }
+        grid : Element[2][3];
+        count() : int { return attempts; }
+        shape() : int {
+            if (grid.size != 3u) return 1;
+            if (grid[0].size != 2u || grid[2].size != 2u) return 2;
+            if (grid[0][0].get() != 1 || grid[2][1].get() != 6) return 3;
+            return 0;
+        }
+        destructionOrder() : int { return order; }
+    )SRC");
+    REQUIRE(jit);
+    auto count = jit->lookup_symbol<int (*)()>("count");
+    auto shape = jit->lookup_symbol<int (*)()>("shape");
+    auto order = jit->lookup_symbol<int (*)()>("destructionOrder");
+    REQUIRE(count);
+    REQUIRE(shape);
+    REQUIRE(order);
+    CHECK(count() == 6);
+    CHECK(shape() == 0);
+    CHECK(order() == 0);
+    jit->finalize_runtime();
+    CHECK(order() == 654321);
+}
+
+TEST_CASE("Nested sized aggregate arrays evaluate defaulted constructor parameters for every leaf",
+          "[gen][array][nested][constructor][lifecycle][regression]") {
+    const bool optimize = GENERATE(false, true);
+    auto jit = gen_jit(R"SRC(
+        module nested_aggregate_defaulted_parameter;
+        attempts : int = 0;
+        drops : int = 0;
+        failAt : int = 0;
+        struct Element {
+            public id : int = 0;
+            public value : int = 0;
+            public Element(number : int = 7) {
+                id = ++attempts;
+                value = number;
+                if (id == failAt) throw Exception(931);
+            }
+            public ~Element() { ++drops; }
+        }
+        struct Holder { public values : Element[2][3]; }
+        reset(failure : int) { attempts = 0; drops = 0; failAt = failure; }
+        local() : int {
+            reset(0);
+            {
+                grid : Element[2][3];
+                if (grid.size != 3u || grid[0].size != 2u || grid[2].size != 2u) return 1;
+                if (grid[0][0].value != 7 || grid[2][1].value != 7) return 2;
+                if (grid[0][0].id != 1 || grid[2][1].id != 6) return 3;
+                if (attempts != 6 || drops != 0) return 4;
+            }
+            return attempts == 6 && drops == 6 ? 0 : 5;
+        }
+        member() : int {
+            reset(0);
+            {
+                holder : Holder;
+                if (holder.values.size != 3u || holder.values[1].size != 2u) return 1;
+                if (holder.values[0][1].value != 7 || holder.values[2][0].value != 7) return 2;
+                if (attempts != 6 || drops != 0) return 3;
+            }
+            return attempts == 6 && drops == 6 ? 0 : 4;
+        }
+        failure() : int {
+            reset(4);
+            code : int = 0;
+            try { grid : Element[2][3]; }
+            catch (error : Throwable&) { code = error.getCode(); }
+            return code == 931 && attempts == 4 && drops == 3 ? 0 : 1;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    for (const auto* name : {"local", "member", "failure"}) {
+        INFO(name);
+        auto run = jit->lookup_symbol<int (*)()>(name);
+        REQUIRE(run);
+        CHECK(run() == 0);
+    }
+}
+
+TEST_CASE("Nested sized aggregate arrays reject uniform constructor arguments",
+          "[gen][array][nested][constructor][regression]") {
+    REQUIRE_THROWS(gen_jit_throws(R"SRC(
+        module nested_aggregate_uniform_arguments;
+        struct Element { public Element(number : int) {} }
+        test() { grid : Element[2](5)[3]; }
+    )SRC"));
+}
+
+TEST_CASE("Nested sized aggregate arrays finish replacement after multiple destructor failures",
+          "[gen][array][nested][lifetime][exceptions][regression]") {
+    const bool optimize = GENERATE(false, true);
+    auto jit = gen_jit(R"SRC(
+        module nested_aggregate_replaced_throw;
+        armed : bool = false;
+        oldSeen : int = 0;
+        oldDrops : int = 0;
+        newDrops : int = 0;
+
+        struct Tracked {
+            public value : int = 1;
+            Tracked() {}
+            ~Tracked() {
+                if (value == 1) {
+                    ++oldDrops;
+                    ++oldSeen;
+                    if (armed && (oldSeen == 2 || oldSeen == 3)) throw FatalError(940);
+                } else {
+                    ++newDrops;
+                }
+            }
+        }
+
+        make() : Tracked[2][2] {
+            result : Tracked[2][2];
+            result[0][0].value = 7;
+            result[0][1].value = 8;
+            result[1][0].value = 9;
+            result[1][1].value = 10;
+            return result;
+        }
+
+        test() : int {
+            oldSeen = 0; oldDrops = 0; newDrops = 0; armed = false;
+            code : int = 0;
+            {
+                destination : Tracked[2][2];
+                armed = true;
+                try { destination = make(); }
+                catch (error : FatalError&) { code = error.getCode(); }
+                armed = false;
+                if (code != 940) return 1;
+                if (oldDrops != 4) return 2;
+                if (newDrops != 0) return 3;
+                if (destination[0][0].value != 7 || destination[0][1].value != 8) return 4;
+                if (destination[1][0].value != 9 || destination[1][1].value != 10) return 5;
+            }
+            if (oldDrops != 4) return 6;
+            return newDrops == 4 ? 0 : 7;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test);
+    CHECK(test() == 0);
+}
+
+TEST_CASE("Nested sized aggregate arrays validate their default constructor",
+          "[gen][array][nested][constructor][regression]") {
+    SECTION("no matching default constructor") {
+        REQUIRE_THROWS(gen_jit_throws(R"SRC(
+            module nested_array_missing_default_constructor;
+            class Value { public Value(number : int) {} }
+            test() { values : Value[2][2]; }
+        )SRC"));
+    }
+    SECTION("private default constructor") {
+        REQUIRE_THROWS(gen_jit_throws(R"SRC(
+            module nested_array_private_default_constructor;
+            class Value { private Value() {} }
+            test() { values : Value[2][2]; }
+        )SRC"));
+    }
+    SECTION("abstract class") {
+        REQUIRE_THROWS(gen_jit_throws(R"SRC(
+            module nested_array_abstract_default_constructor;
+            abstract class Value { public abstract get() : int; }
+            test() { values : Value[2][2]; }
+        )SRC"));
+    }
+    SECTION("member without a matching default constructor") {
+        REQUIRE_THROWS(gen_jit_throws(R"SRC(
+            module nested_member_missing_default_constructor;
+            class Value { public Value(number : int) {} }
+            class Holder { public values : Value[2][2]; public Holder() {} }
+            test() { holder : Holder; }
+        )SRC"));
+    }
+    SECTION("zero extent does not require default construction") {
+        auto jit = gen_jit(R"SRC(
+            module nested_array_empty_without_default_constructor;
+            class Value { public Value(number : int) {} }
+            test() : int {
+                noRows : Value[2][0];
+                emptyRows : Value[0][2];
+                if (noRows.size != 0u) return 1;
+                if (emptyRows.size != 2u || emptyRows[0].size != 0u || emptyRows[1].size != 0u) return 2;
+                return 0;
+            }
+        )SRC");
+        REQUIRE(jit);
+        auto run = jit->lookup_symbol<int (*)()>("test");
+        REQUIRE(run);
+        CHECK(run() == 0);
+    }
+}

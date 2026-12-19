@@ -1062,6 +1062,42 @@ TEST_CASE("Application chain — delegating implementation invokes a custom abst
     REQUIRE(main(argc, (char**)argv) == 103);
 }
 
+TEST_CASE("Application chain — delegating implementation behind a polymorphic prefix base",
+          "[libk][application][application-chain]") {
+    auto jit = jit_k(R"SRC(
+        module __app_chain_delegate_prefix__;
+
+        interface Prefix {
+            tag() : int;
+        }
+
+        abstract class Layer1 : public Prefix, public k::Application {
+            public main() -> delete;
+            public main() : int -> delete;
+            public main(args : const String[]) : int -> delete;
+            public main(args : const String[]) : int {
+                return main(args.size);
+            }
+            protected abstract main(n : int) : int;
+        }
+
+        class Application : public Layer1 {
+            public override tag() : int {
+                return 7;
+            }
+            protected main(n : int) : int {
+                return 100 + n + tag();
+            }
+        }
+        )SRC");
+    REQUIRE(jit);
+
+    static const int argc = 3;
+    static const char* argv[] = {"prog", "a", "b", nullptr};
+    auto main = jit->lookup_main_entry_symbol< int(*)(int, char**) >();
+    REQUIRE(main(argc, (char**)argv) == 110);
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // 8. Phase 4 — multi-level abstract chain (2 abstract classes)
 // ═════════════════════════════════════════════════════════════════════════════

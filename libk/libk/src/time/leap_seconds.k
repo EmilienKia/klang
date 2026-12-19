@@ -47,6 +47,8 @@ public:
         _mode = mode;
     }
 
+    PosixLeapSecondPolicy(other: const PosixLeapSecondPolicy&) -> default;
+
     static reject() : PosixLeapSecondPolicy& {
         return _rejectPolicyInstance;
     }

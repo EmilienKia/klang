@@ -42,6 +42,8 @@ public:
         _name = String();
     }
 
+    ZoneId(other: const ZoneId&) -> default;
+
     // ── Factories ────────────────────────────────────────────────────────────
 
     /**

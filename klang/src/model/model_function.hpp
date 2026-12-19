@@ -220,9 +220,21 @@ protected:
     /**
      * Resolved redirect target function.
      * After chained resolution, this points to the final concrete implementation.
-     * Set by symbol_resolver (redirect resolution phase).
+     * Bound by symbol resolution; validated and flattened by type resolution.
      */
     std::shared_ptr<function> _redirect_target = nullptr;
+    /** Actual receiver at effective argument zero, retained across member/free edges. */
+    std::shared_ptr<type> _redirect_receiver_type;
+
+public:
+    struct imported_redirect_contract {
+        std::string symbol;
+        bool is_member = false;
+        std::shared_ptr<type> receiver_type;
+    };
+
+protected:
+    std::optional<imported_redirect_contract> _imported_redirect_contract;
 
     std::shared_ptr<type> _return_type;
     std::shared_ptr<generic_source_type> _generic_source_return_type;
@@ -437,6 +449,17 @@ public:
     std::shared_ptr<function> get_redirect_target() const { return _redirect_target; }
     /** Set the resolved redirect target function. */
     void set_redirect_target(std::shared_ptr<function> f) { _redirect_target = std::move(f); }
+    const std::shared_ptr<type>& get_redirect_receiver_type() const { return _redirect_receiver_type; }
+    void set_redirect_receiver_type(std::shared_ptr<type> receiver) {
+        _redirect_receiver_type = std::move(receiver);
+    }
+
+    const std::optional<imported_redirect_contract>& get_imported_redirect_contract() const {
+        return _imported_redirect_contract;
+    }
+    void set_imported_redirect_contract(imported_redirect_contract contract) {
+        _imported_redirect_contract = std::move(contract);
+    }
 
     /** True if this function is virtual (dispatched through vtable). Set by symbol_resolver. */
     bool is_virtual() const { return _is_virtual; }
@@ -648,6 +671,18 @@ protected:
     // with "LLVM declaration not found for constructor of type ...").
     bool _base_inits_injected = false;
 
+    // The exception contract of a generated memberwise copy follows the sub-object copies it makes.
+    bool _analyses_copy_throws = false;
+    bool _copy_throws_declared = false;
+    bool _copy_throws_analysed = false;
+    bool _analysing_copy_throws = false;
+
+    // Implicit struct copy whose source form (const or mutable) is chosen from
+    // its subobjects; an explicit declaration keeps the form it was written with.
+    bool _copy_source_form_flexible = false;
+    // Why a generated copy had to be deleted (diagnostic advice).
+    std::string _copy_unavailable_reason;
+
     constructor(std::shared_ptr<aggregate> parent) :
         function(parent) {}
 
@@ -666,6 +701,14 @@ public:
 
     bool is_copy_constructor() const { return _is_copy_constructor; }
     void set_copy_constructor(bool v) { _is_copy_constructor = v; }
+    bool has_parent_parameter() const {
+        return !_parameters.empty() && _parameters.front()->get_short_name() == "__parent__";
+    }
+    std::shared_ptr<parameter> copy_source_parameter() const {
+        const size_t offset = has_parent_parameter() ? 1 : 0;
+        return _parameters.size() == offset + 1 ? _parameters[offset] : nullptr;
+    }
+    size_t argument_parameter_offset(size_t argument_count) const;
     bool is_memberwise_copy() const { return _is_memberwise_copy; }
     void set_memberwise_copy(bool v) { _is_memberwise_copy = v; }
     /** True for a generated copy constructor that is a plain memcpy of the object. */
@@ -679,6 +722,28 @@ public:
     /** Guards template injection together with inits_injected(), which covers symbol resolution. */
     bool are_base_inits_injected() const { return _base_inits_injected; }
     void set_base_inits_injected(bool v) { _base_inits_injected = v; }
+
+    /**
+     * True for a generated memberwise copy whose exception contract depends on the sub-object
+     * copies it emits. An explicit clause on the defaulted declaration stays authoritative: it is
+     * validated against those copies, never replaced.
+     */
+    bool analyses_copy_throws() const { return _analyses_copy_throws; }
+    void set_analyses_copy_throws(bool v) { _analyses_copy_throws = v; }
+    bool copy_throws_declared() const { return _copy_throws_declared; }
+    void set_copy_throws_declared(bool v) { _copy_throws_declared = v; }
+    bool copy_throws_analysed() const { return _copy_throws_analysed; }
+    void set_copy_throws_analysed(bool v) { _copy_throws_analysed = v; }
+    bool is_analysing_copy_throws() const { return _analysing_copy_throws; }
+    void set_analysing_copy_throws(bool v) { _analysing_copy_throws = v; }
+
+    bool is_copy_source_form_flexible() const { return _copy_source_form_flexible; }
+    void set_copy_source_form_flexible(bool v) { _copy_source_form_flexible = v; }
+    const std::string& get_copy_unavailable_reason() const { return _copy_unavailable_reason; }
+    void set_copy_unavailable_reason(std::string reason) { _copy_unavailable_reason = std::move(reason); }
+
+    /** True for an instance of a member-template constructor (never an ordinary copy). */
+    bool is_member_template_instance() const;
 };
 
 class destructor : public function {

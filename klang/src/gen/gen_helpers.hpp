@@ -27,6 +27,7 @@
 #include "../model/model.hpp"
 #include "../model/context.hpp"
 #include "../model/imported.hpp"
+#include "../model/mangler.hpp"
 #include "../parse/ast.hpp"
 #include "../../../libkdi/src/kdi_aggregates.hpp"
 
@@ -35,6 +36,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <unordered_set>
 #include <vector>
 
@@ -47,6 +49,85 @@ inline bool is_enum_backing_const_reference(const std::shared_ptr<enum_type>& so
     if (!ref || !type::is_const(ref->get_subtype())) return false;
     auto object = source->get_object_type();
     return object && type::remove_const(ref->get_subtype()) == object;
+}
+
+/** Remove resolved/const wrappers without erasing strong typedef identity. */
+inline std::shared_ptr<type> unqualified_nominal_type(std::shared_ptr<type> value_type) {
+    while (value_type) {
+        auto next = type::remove_const(value_type);
+        if (auto unresolved = std::dynamic_pointer_cast<unresolved_type>(next);
+            unresolved && unresolved->is_resolved()) {
+            next = unresolved->get_resolved();
+        } else if (auto unresolved = std::dynamic_pointer_cast<unresolved_callable_type>(next);
+                   unresolved && unresolved->is_resolved()) {
+            next = unresolved->get_resolved();
+        }
+        if (next == value_type) break;
+        value_type = next;
+    }
+    return value_type;
+}
+
+inline const union_alternative* find_union_alternative_for_argument(
+    const union_type_def& definition, const std::shared_ptr<type>& argument_type) {
+    auto argument = unqualified_nominal_type(argument_type);
+    for (const auto* alternative : definition.all_alternatives_ptrs()) {
+        if (!alternative || !alternative->resolved_type) continue;
+        if (type::are_equal(unqualified_nominal_type(alternative->resolved_type), argument))
+            return alternative;
+    }
+    if (type::is_reference(argument) || type::is_drain(argument)) {
+        argument = unqualified_nominal_type(argument->get_subtype());
+        for (const auto* alternative : definition.all_alternatives_ptrs()) {
+            if (!alternative || !alternative->resolved_type) continue;
+            if (type::are_equal(unqualified_nominal_type(alternative->resolved_type), argument))
+                return alternative;
+        }
+    }
+    return nullptr;
+}
+
+inline bool same_union_declaration(const std::shared_ptr<type>& left,
+                                   const std::shared_ptr<type>& right) {
+    // A typedef may convert to its underlying union, but layout equality never
+    // establishes compatibility between distinct union declarations.
+    auto left_union = std::dynamic_pointer_cast<struct_type>(
+        type::remove_const(type::canonical(left)));
+    auto right_union = std::dynamic_pointer_cast<struct_type>(
+        type::remove_const(type::canonical(right)));
+    return left_union && right_union && left_union->get_union()
+        && left_union->get_union() == right_union->get_union();
+}
+
+/**
+ * Peel the layers a caller ignores when it transfers a by-value argument: one outer
+ * const, then typedef and resolved-type layers. The wrapper kind and its nominal
+ * subtype stay intact.
+ */
+inline std::shared_ptr<type> by_value_parameter_type(std::shared_ptr<type> parameter_type) {
+    parameter_type = type::remove_const(parameter_type);
+    for (unsigned depth = 0; parameter_type && depth < 64; ++depth) {
+        if (auto alias = std::dynamic_pointer_cast<alias_type>(parameter_type)) {
+            parameter_type = alias->get_underlying();
+        } else if (auto resolved_type = std::dynamic_pointer_cast<unresolved_type>(parameter_type);
+                   resolved_type && resolved_type->is_resolved()) {
+            parameter_type = resolved_type->get_resolved();
+        } else if (auto resolved_callable = std::dynamic_pointer_cast<unresolved_callable_type>(parameter_type);
+                   resolved_callable && resolved_callable->is_resolved()) {
+            parameter_type = resolved_callable->get_resolved();
+        } else {
+            break;
+        }
+    }
+    return parameter_type;
+}
+
+/** The callee owns an owner parameter from entry, whether it is spelled directly or through a typedef. */
+inline bool callee_cleans_owner_parameter(const std::shared_ptr<type>& parameter_type) {
+    auto owned = by_value_parameter_type(parameter_type);
+    if (type::is_owner(owned)) return true;
+    auto callable = std::dynamic_pointer_cast<callable_type>(owned);
+    return callable && callable->is_owner();
 }
 
 /** Resolve a named ABI field against the final layout, not LLVM type identity. */
@@ -121,6 +202,23 @@ llvm::Constant* materialize_annotation_array(
 using virtual_call_emitter = std::function<llvm::Value*(llvm::FunctionType*, llvm::Value*,
     const std::vector<llvm::Value*>&, const std::string&)>;
 
+inline void emit_value_cleanup(
+    llvm::IRBuilder<>* builder, llvm::Module& mod,
+    const std::map<std::shared_ptr<function>, llvm::Function*>& functions,
+    llvm::Value* storage, const std::shared_ptr<type>& value_type,
+    const virtual_call_emitter& emit_call = {});
+
+inline void emit_array_elements_cleanup(
+    llvm::IRBuilder<>* builder, llvm::Module& mod,
+    const std::map<std::shared_ptr<function>, llvm::Function*>& functions,
+    llvm::Value* storage, const std::shared_ptr<array_type>& array,
+    const virtual_call_emitter& emit_call);
+
+inline llvm::Function* get_or_create_owned_container_cleanup_function(
+    llvm::Module& mod,
+    const std::map<std::shared_ptr<function>, llvm::Function*>& functions,
+    const std::shared_ptr<type>& value_type);
+
 /**
  * Return true if the given aggregate is ::k::Object (the root base class).
  * The root namespace is named after the module (e.g. "k" for module k),
@@ -148,6 +246,24 @@ inline bool same_conversion_type(const std::shared_ptr<type>& lhs,
     return left_aggregate && right_aggregate
         && !left_aggregate->get_fq_name().empty()
         && left_aggregate->get_fq_name() == right_aggregate->get_fq_name();
+}
+
+/**
+ * True when a borrow of `src_referent` can be statically upcast to a borrow of
+ * `tgt_referent`: a strict nominal base (direct, transitive, imported or
+ * virtual), without dropping const from the referent. Referent constness only
+ * is compared; callers pass the subtype of an owner, never the owner slot.
+ */
+inline bool is_static_base_borrow(const std::shared_ptr<type>& src_referent,
+                                  const std::shared_ptr<type>& tgt_referent) {
+    if (!src_referent || !tgt_referent) return false;
+    if (type::is_const(src_referent) && !type::is_const(tgt_referent)) return false;
+    auto src_struct = std::dynamic_pointer_cast<struct_type>(type::remove_const(src_referent));
+    auto tgt_struct = std::dynamic_pointer_cast<struct_type>(type::remove_const(tgt_referent));
+    if (!src_struct || !tgt_struct) return false;
+    auto src_aggregate = src_struct->get_struct();
+    auto tgt_aggregate = tgt_struct->get_struct();
+    return src_aggregate && tgt_aggregate && src_aggregate->is_derived_from(tgt_aggregate);
 }
 
 /**
@@ -197,6 +313,39 @@ inline bool should_merge_aggregate_symbols(const k::model::aggregate& agg)
     return agg.is_instantiation() || agg.is_template();
 }
 
+inline llvm::Value* emit_load_dispatch_vptr(
+    llvm::IRBuilder<>* builder,
+    aggregate& st,
+    llvm::Value* this_ptr)
+{
+    llvm::LLVMContext& llvm_ctx = builder->getContext();
+    llvm::Type* ptr_ty = llvm::PointerType::get(llvm_ctx, 0);
+
+    auto struct_type = st.get_struct_type();
+    auto* struct_llvm_type = struct_type ? struct_type->get_llvm_type() : nullptr;
+    if (!struct_llvm_type) return nullptr;
+
+    // Determine the vptr field index. Locally-declared aggregates always put
+    // the (primary) vptr at field 0. Imported aggregates carry the actual
+    // index in their KDI layout metadata (still field 0 in every case seen so
+    // far, but resolved properly rather than assumed).
+    uint32_t vptr_field_index = 0;
+    if (auto* imp_agg = dynamic_cast<imported_aggregate*>(&st)) {
+        if (const auto* kdi_agg = imp_agg->get_kdi_aggregate()) {
+            for (const auto& lf : kdi_agg->layout) {
+                if (auto* vp = std::get_if<kdi::kdi_layout_vptr>(&lf)) {
+                    vptr_field_index = vp->llvm_field_index;
+                    break;
+                }
+            }
+        }
+    }
+
+    llvm::Value* vptr_addr = builder->CreateStructGEP(
+        struct_llvm_type, this_ptr, vptr_field_index, "dtor_vptr_addr");
+    return builder->CreateLoad(ptr_ty, vptr_addr, "dtor_vptr");
+}
+
 /**
  * Emit a virtual (vtable-dispatched) call to the destructor of the object
  * pointed to by `this_ptr`, whose static type is `st`.
@@ -238,29 +387,8 @@ inline llvm::Value* emit_virtual_destructor_call(
     llvm::LLVMContext& llvm_ctx = builder->getContext();
     llvm::Type* ptr_ty = llvm::PointerType::get(llvm_ctx, 0);
 
-    auto struct_type = st.get_struct_type();
-    auto* struct_llvm_type = struct_type ? struct_type->get_llvm_type() : nullptr;
-    if (!struct_llvm_type) return this_ptr;
-
-    // Determine the vptr field index. Locally-declared aggregates always put
-    // the (primary) vptr at field 0. Imported aggregates carry the actual
-    // index in their KDI layout metadata (still field 0 in every case seen so
-    // far, but resolved properly rather than assumed).
-    uint32_t vptr_field_index = 0;
-    if (auto* imp_agg = dynamic_cast<imported_aggregate*>(&st)) {
-        if (const auto* kdi_agg = imp_agg->get_kdi_aggregate()) {
-            for (const auto& lf : kdi_agg->layout) {
-                if (auto* vp = std::get_if<kdi::kdi_layout_vptr>(&lf)) {
-                    vptr_field_index = vp->llvm_field_index;
-                    break;
-                }
-            }
-        }
-    }
-
-    llvm::Value* vptr_addr = builder->CreateStructGEP(
-        struct_llvm_type, this_ptr, vptr_field_index, "dtor_vptr_addr");
-    llvm::Value* vptr = builder->CreateLoad(ptr_ty, vptr_addr, "dtor_vptr");
+    llvm::Value* vptr = emit_load_dispatch_vptr(builder, st, this_ptr);
+    if (!vptr) return this_ptr;
 
     // Vtable layout is { RTTI ptr, slot0 (dtor) fn ptr, slot1 fn ptr, … }:
     // the destructor is always at byte offset `ptr_size` (one pointer past RTTI).
@@ -274,6 +402,56 @@ inline llvm::Value* emit_virtual_destructor_call(
     auto* fn_type = llvm::FunctionType::get(ptr_ty, {ptr_ty}, false);
     if (emit_call) return emit_call(fn_type, fn_ptr, {this_ptr}, "");
     return builder->CreateCall(fn_type, fn_ptr, {this_ptr});
+}
+
+/**
+ * Shared release of a virtual-destructor owner: `void(object, vptr_before_D1)`.
+ *
+ * The destructor entry returns the complete allocation on normal exit, and that root is
+ * freed. When it throws, the object may already be partially destroyed and the caller may
+ * only hold a secondary subobject, so the complete root is resolved from the vtable captured
+ * before the call (cold path, no allocation), freed exactly once, and the original
+ * exception is resumed. The hot path is one invoke and one free.
+ */
+inline llvm::Function* get_or_create_virtual_owner_destroy_function(llvm::Module& mod)
+{
+    constexpr const char* name = "__k_owner_destroy_virtual";
+    if (auto* existing = mod.getFunction(name)) return existing;
+    auto& ctx = mod.getContext();
+    auto* ptr_ty = llvm::PointerType::get(ctx, 0);
+    auto* i8_ty = llvm::Type::getInt8Ty(ctx);
+    auto* void_ty = llvm::Type::getVoidTy(ctx);
+    auto* fn_ty = llvm::FunctionType::get(void_ty, {ptr_ty, ptr_ty}, false);
+    auto* fn = llvm::Function::Create(fn_ty, llvm::Function::InternalLinkage, name, mod);
+    auto personality = mod.getOrInsertFunction("__gxx_personality_v0",
+        llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), true));
+    fn->setPersonalityFn(llvm::cast<llvm::Constant>(personality.getCallee()));
+    auto free_fn = mod.getOrInsertFunction("free", llvm::FunctionType::get(void_ty, {ptr_ty}, false));
+    auto root_fn = mod.getOrInsertFunction("__k_owner_complete_root",
+        llvm::FunctionType::get(ptr_ty, {ptr_ty, ptr_ty}, false));
+    if (auto* root = llvm::dyn_cast<llvm::Function>(root_fn.getCallee())) root->setDoesNotThrow();
+
+    auto* entry = llvm::BasicBlock::Create(ctx, "entry", fn);
+    auto* normal = llvm::BasicBlock::Create(ctx, "destroyed", fn);
+    auto* unwind = llvm::BasicBlock::Create(ctx, "destroy_unwind", fn);
+    llvm::IRBuilder<> builder(entry);
+    auto* object = fn->getArg(0);
+    auto* vptr = fn->getArg(1);
+    auto* slot = builder.CreateInBoundsGEP(i8_ty, vptr, builder.getInt64(8), "dtor_slot_addr");
+    auto* dtor = builder.CreateLoad(ptr_ty, slot, "dtor_fn_ptr");
+    auto* dtor_ty = llvm::FunctionType::get(ptr_ty, {ptr_ty}, false);
+    auto* root = builder.CreateInvoke(dtor_ty, dtor, normal, unwind, {object}, "complete_root");
+    builder.SetInsertPoint(normal);
+    builder.CreateCall(free_fn, {root});
+    builder.CreateRetVoid();
+    builder.SetInsertPoint(unwind);
+    auto* exception = builder.CreateLandingPad(
+        llvm::StructType::get(ctx, {ptr_ty, llvm::Type::getInt32Ty(ctx)}), 0);
+    exception->setCleanup(true);
+    auto* unwound_root = builder.CreateCall(root_fn, {object, vptr}, "unwound_root");
+    builder.CreateCall(free_fn, {unwound_root});
+    builder.CreateResume(exception);
+    return fn;
 }
 
 inline llvm::Function* get_or_create_destroy_and_free_function(
@@ -337,96 +515,28 @@ inline void emit_owner_object_destroy(
     // Const qualifies access, not destruction; aliases may also hide it.
     auto object_type = type::remove_const(type::canonical(alloc_type));
 
-    // Handle array types: call destructors on each element in reverse order
-    if (auto sized_arr = std::dynamic_pointer_cast<sized_array_type>(object_type)) {
-        // ── Sized (static) array: unrolled destructor loop ──
-        auto elem_type = sized_arr->get_subtype();
-        if (auto st_type = std::dynamic_pointer_cast<struct_type>(elem_type)) {
-            auto st = st_type->get_struct();
-            auto dtor = st ? st->get_destructor() : nullptr;
-            if (dtor) {
-                auto dtor_it = functions.find(dtor->shared_as<function>());
-                if (dtor_it != functions.end()) {
-                    auto* struct_llvm = sized_arr->get_llvm_struct_type();
-                    auto* llvm_arr_type = sized_arr->get_llvm_data_array_type();
-                    llvm::Value* data_ptr = builder->CreateStructGEP(struct_llvm, ptr_value,
-                        sized_array_type::FIELD_DATA, "arr_dtor_data");
-                    size_t arr_size = sized_arr->get_size();
-                    // Call destructors in REVERSE order
-                    for (size_t ri = arr_size; ri > 0; --ri) {
-                        size_t i = ri - 1;
-                        llvm::Value* elem_ptr = builder->CreateConstInBoundsGEP2_32(
-                            llvm_arr_type, data_ptr, 0, i, "arr_dtor_elem_" + std::to_string(i));
-                        if (emit_call) emit_call(dtor_it->second->getFunctionType(),
-                            dtor_it->second, {elem_ptr}, "");
-                        else builder->CreateCall(dtor_it->second, {elem_ptr});
-                    }
-                }
-            }
-        }
-    } else if (auto unsized_arr = std::dynamic_pointer_cast<array_type>(object_type)) {
-        // ── Unsized (dynamic) array: IR loop for destructors ──
-        auto elem_type = unsized_arr->get_subtype();
-        if (auto st_type = std::dynamic_pointer_cast<struct_type>(elem_type)) {
-            auto st = st_type->get_struct();
-            auto dtor = st ? st->get_destructor() : nullptr;
-            if (dtor) {
-                auto dtor_it = functions.find(dtor->shared_as<function>());
-                if (dtor_it != functions.end()) {
-                    auto* struct_llvm = unsized_arr->get_llvm_struct_type();
-                    auto* llvm_arr_type = unsized_arr->get_llvm_data_array_type();
-                    auto* i32_ty = llvm::Type::getInt32Ty(llvm_ctx);
+    if (type::is_array(object_type)
+        || (type::is_struct(object_type) && std::dynamic_pointer_cast<struct_type>(object_type)->get_union())) {
+        auto* cleanup = get_or_create_owned_container_cleanup_function(mod, functions, object_type);
+        if (emit_call) emit_call(cleanup->getFunctionType(), cleanup, {ptr_value}, "");
+        else builder->CreateCall(cleanup, {ptr_value});
+        return;
+    }
 
-                    // Load count from field 0
-                    llvm::Value* count_ptr = builder->CreateStructGEP(struct_llvm, ptr_value,
-                        array_type::FIELD_SIZE, "dynarr_dtor_count_ptr");
-                    llvm::Value* count_val = builder->CreateLoad(i32_ty, count_ptr, "dynarr_dtor_count");
-
-                    llvm::Value* data_ptr = builder->CreateStructGEP(struct_llvm, ptr_value,
-                        array_type::FIELD_DATA, "dynarr_dtor_data");
-
-                    // Emit reverse-order IR loop: for (i = count; i > 0; --i) dtor(&data[i-1])
-                    auto* fn = builder->GetInsertBlock()->getParent();
-                    auto* loop_header = llvm::BasicBlock::Create(llvm_ctx, "dynarr_dtor_hdr", fn);
-                    auto* loop_body   = llvm::BasicBlock::Create(llvm_ctx, "dynarr_dtor_body", fn);
-                    auto* loop_end    = llvm::BasicBlock::Create(llvm_ctx, "dynarr_dtor_end", fn);
-
-                    auto* pre_bb = builder->GetInsertBlock();
-                    builder->CreateBr(loop_header);
-
-                    // Header: %ri = phi [count, pre], [%ri_next, body]; if ri > 0 goto body else end
-                    builder->SetInsertPoint(loop_header);
-                    llvm::PHINode* ri_phi = builder->CreatePHI(i32_ty, 2, "dynarr_dtor_ri");
-                    ri_phi->addIncoming(count_val, pre_bb);
-                    llvm::Value* cmp = builder->CreateICmpUGT(ri_phi,
-                        llvm::ConstantInt::get(i32_ty, 0), "dynarr_dtor_cmp");
-                    builder->CreateCondBr(cmp, loop_body, loop_end);
-
-                    // Body: index = ri - 1; dtor(&data[index]); ri_next = index
-                    builder->SetInsertPoint(loop_body);
-                    llvm::Value* idx = builder->CreateSub(ri_phi,
-                        llvm::ConstantInt::get(i32_ty, 1), "dynarr_dtor_idx");
-                    llvm::Value* indices[] = {llvm::ConstantInt::get(i32_ty, 0), idx};
-                    llvm::Value* elem_ptr = builder->CreateGEP(
-                        llvm_arr_type, data_ptr, indices, "dynarr_dtor_elem");
-                    if (emit_call) emit_call(dtor_it->second->getFunctionType(),
-                        dtor_it->second, {elem_ptr}, "");
-                    else builder->CreateCall(dtor_it->second, {elem_ptr});
-                    ri_phi->addIncoming(idx, builder->GetInsertBlock());
-                    builder->CreateBr(loop_header);
-
-                    builder->SetInsertPoint(loop_end);
-                }
-            }
-        }
-    } else if (auto st_type = std::dynamic_pointer_cast<struct_type>(object_type)) {
+    if (auto st_type = std::dynamic_pointer_cast<struct_type>(object_type)) {
         // Call destructor if struct (single object). If the static type has a
         // vtable (class/interface reaching ::k::Object), dispatch virtually so
         // the most-derived override runs even though the owner is statically
         // typed as a base (e.g. deleting/releasing through an interface owner).
         auto st = st_type->get_struct();
         if (st && st->has_vtable()) {
-            complete_ptr = emit_virtual_destructor_call(builder, *st, ptr_value, emit_call);
+            if (auto* vptr = emit_load_dispatch_vptr(builder, *st, ptr_value)) {
+                // The shared helper frees the complete allocation on both exits.
+                auto* release = get_or_create_virtual_owner_destroy_function(mod);
+                if (emit_call) emit_call(release->getFunctionType(), release, {ptr_value, vptr}, "");
+                else builder->CreateCall(release, {ptr_value, vptr});
+                return;
+            }
         } else {
             auto dtor = st ? st->get_destructor() : nullptr;
             if (dtor) {
@@ -565,54 +675,308 @@ inline void emit_sized_array_elements_cleanup(
     const std::shared_ptr<sized_array_type>& arr_type,
     const virtual_call_emitter& emit_call = {})
 {
-    auto elem_type = type::canonical(type::remove_const(arr_type->get_subtype()));
-    auto* struct_llvm = arr_type->get_llvm_struct_type();
-    auto* llvm_arr_type = arr_type->get_llvm_data_array_type();
-    if (!struct_llvm || !llvm_arr_type) return;
-    size_t arr_size = arr_type->get_size();
+    emit_array_elements_cleanup(builder, mod, functions, arr_alloca, arr_type, emit_call);
+}
 
-    llvm::Value* data_ptr = builder->CreateStructGEP(struct_llvm, arr_alloca,
-        sized_array_type::FIELD_DATA, "arr_cleanup_data");
+// The caller publishes the outer count; nested header stores cannot throw.
+inline void emit_nested_sized_array_default_headers(
+    llvm::IRBuilder<>* builder, llvm::Value* storage,
+    const std::shared_ptr<sized_array_type>& array)
+{
+    auto inner = array->get_default_nested_array();
+    auto* layout = array->get_llvm_struct_type();
+    auto* inner_layout = inner ? inner->get_llvm_struct_type() : nullptr;
+    if (!inner_layout || !layout || array->get_size() == 0) return;
 
-    if (auto st_type = std::dynamic_pointer_cast<struct_type>(elem_type)) {
-        // Struct elements: call destructors in reverse order
-        auto st = st_type->get_struct();
-        auto dtor = st ? st->get_destructor() : nullptr;
-        if (!dtor) return;
-        auto dtor_it = functions.find(dtor->shared_as<function>());
-        if (dtor_it == functions.end()) return;
-        // The count tracks the successfully constructed prefix during initialization.
-        // Decrement before destruction so an unwinding destructor is not repeated.
-        auto* count_ptr = builder->CreateStructGEP(struct_llvm, arr_alloca,
-            sized_array_type::FIELD_SIZE, "arr_cleanup_count_ptr");
-        auto* fn = builder->GetInsertBlock()->getParent();
-        auto* test_bb = llvm::BasicBlock::Create(builder->getContext(), "arr_cleanup_test", fn);
-        auto* destroy_bb = llvm::BasicBlock::Create(builder->getContext(), "arr_cleanup_destroy", fn);
-        auto* done_bb = llvm::BasicBlock::Create(builder->getContext(), "arr_cleanup_done", fn);
-        builder->CreateBr(test_bb);
-        builder->SetInsertPoint(test_bb);
-        auto* count = builder->CreateLoad(builder->getInt32Ty(), count_ptr, "arr_cleanup_count");
-        builder->CreateCondBr(builder->CreateICmpNE(count, builder->getInt32(0)), destroy_bb, done_bb);
-        builder->SetInsertPoint(destroy_bb);
-        auto* index = builder->CreateSub(count, builder->getInt32(1), "arr_cleanup_index");
-        builder->CreateStore(index, count_ptr);
-        auto* elem_ptr = builder->CreateInBoundsGEP(llvm_arr_type, data_ptr,
-            {builder->getInt32(0), index}, "arr_dtor_element");
-        if (emit_call) emit_call(dtor_it->second->getFunctionType(),
-            dtor_it->second, {elem_ptr}, "");
-        else builder->CreateCall(dtor_it->second, {elem_ptr});
-        builder->CreateBr(test_bb);
-        builder->SetInsertPoint(done_bb);
-    } else if (auto own_elem = std::dynamic_pointer_cast<owner_type>(elem_type)) {
-        // Owner elements: conditional destroy+free each in reverse order
-        for (size_t ri = arr_size; ri > 0; --ri) {
-            size_t i = ri - 1;
-            llvm::Value* elem_ptr = builder->CreateConstInBoundsGEP2_32(
-                llvm_arr_type, data_ptr, 0, i, "arr_own_" + std::to_string(i));
-            emit_owner_cleanup_if_nonnull(builder, mod, functions,
-                elem_ptr, own_elem->get_owned_type(),
-                "arr_own_cleanup_" + std::to_string(i), emit_call);
+    auto& ctx = builder->getContext();
+    auto* fn = builder->GetInsertBlock()->getParent();
+    auto* data = builder->CreateStructGEP(layout, storage, array_type::FIELD_DATA, "nested_hdr_data");
+    auto* entry = builder->GetInsertBlock();
+    auto* loop = llvm::BasicBlock::Create(ctx, "nested_hdr_loop", fn);
+    auto* done = llvm::BasicBlock::Create(ctx, "nested_hdr_done", fn);
+    builder->CreateBr(loop);
+    builder->SetInsertPoint(loop);
+    auto* index = builder->CreatePHI(builder->getInt32Ty(), 2, "nested_hdr_index");
+    index->addIncoming(builder->getInt32(0), entry);
+    auto* element = builder->CreateInBoundsGEP(array->get_llvm_data_array_type(), data,
+        {builder->getInt32(0), index}, "nested_hdr_element");
+    builder->CreateStore(builder->getInt32(static_cast<uint32_t>(inner->get_size())),
+        builder->CreateStructGEP(inner_layout, element, array_type::FIELD_SIZE, "nested_hdr_count"));
+    emit_nested_sized_array_default_headers(builder, element, inner);
+    auto* next = builder->CreateAdd(index, builder->getInt32(1), "nested_hdr_next");
+    index->addIncoming(next, builder->GetInsertBlock());
+    builder->CreateCondBr(
+        builder->CreateICmpULT(next, builder->getInt32(static_cast<uint32_t>(array->get_size()))),
+        loop, done);
+    builder->SetInsertPoint(done);
+}
+
+inline bool value_cleanup_has_pending_children(const std::shared_ptr<type>& value_type) {
+    auto bare = type::remove_const(type::canonical(value_type));
+    if (type::is_sized_array(bare)) return true;
+    auto st = std::dynamic_pointer_cast<struct_type>(bare);
+    return st && st->get_union();
+}
+
+inline void emit_array_elements_cleanup(
+    llvm::IRBuilder<>* builder, llvm::Module& mod,
+    const std::map<std::shared_ptr<function>, llvm::Function*>& functions,
+    llvm::Value* storage, const std::shared_ptr<array_type>& array,
+    const virtual_call_emitter& emit_call)
+{
+    auto element = type::remove_const(type::canonical(array->get_subtype()));
+    if (!value_type_needs_cleanup(element)) return;
+    auto* layout = array->get_llvm_struct_type();
+    auto* data_type = array->get_llvm_data_array_type();
+    auto* count_ptr = builder->CreateStructGEP(layout, storage, array_type::FIELD_SIZE);
+    auto* data = builder->CreateStructGEP(layout, storage, array_type::FIELD_DATA);
+    auto* fn = builder->GetInsertBlock()->getParent();
+    auto* test = llvm::BasicBlock::Create(builder->getContext(), "arr_cleanup_test", fn);
+    auto* destroy = llvm::BasicBlock::Create(builder->getContext(), "arr_cleanup_destroy", fn);
+    auto* done = llvm::BasicBlock::Create(builder->getContext(), "arr_cleanup_done", fn);
+    builder->CreateBr(test);
+    builder->SetInsertPoint(test);
+    auto* count = builder->CreateLoad(builder->getInt32Ty(), count_ptr);
+    builder->CreateCondBr(builder->CreateICmpNE(count, builder->getInt32(0)), destroy, done);
+    builder->SetInsertPoint(destroy);
+    auto* index = builder->CreateSub(count, builder->getInt32(1));
+    // Nested containers retain their own progress. Keep them reachable if a
+    // child's destructor throws; leaf slots are disarmed before destruction.
+    const bool pending_children = value_cleanup_has_pending_children(element);
+    if (!pending_children) builder->CreateStore(index, count_ptr);
+    auto* child = builder->CreateInBoundsGEP(data_type, data,
+        {builder->getInt32(0), index}, "arr_cleanup_element");
+    emit_value_cleanup(builder, mod, functions, child, element, emit_call);
+    if (pending_children) builder->CreateStore(index, count_ptr);
+    builder->CreateBr(test);
+    builder->SetInsertPoint(done);
+}
+
+// The live word of a union lives at byte 4 of its { i64, [N x i8] } header.
+inline llvm::Value* union_live_state_slot(llvm::IRBuilder<>* builder, llvm::Value* storage) {
+    return builder->CreateConstGEP1_64(builder->getInt8Ty(), storage, 4, "union_live_state");
+}
+
+inline void emit_union_value_cleanup(
+    llvm::IRBuilder<>* builder, llvm::Module& mod,
+    const std::map<std::shared_ptr<function>, llvm::Function*>& functions,
+    llvm::Value* storage, union_type_def& definition,
+    const virtual_call_emitter& emit_call = {});
+inline void emit_value_cleanup(
+    llvm::IRBuilder<>* builder, llvm::Module& mod,
+    const std::map<std::shared_ptr<function>, llvm::Function*>& functions,
+    llvm::Value* storage, const std::shared_ptr<type>& value_type,
+    const virtual_call_emitter& emit_call)
+{
+    auto bare = type::remove_const(type::canonical(value_type));
+    if (auto owner = std::dynamic_pointer_cast<owner_type>(bare)) {
+        emit_owner_cleanup_if_nonnull(builder, mod, functions, storage,
+            owner->get_owned_type(), "value_owner_cleanup", emit_call);
+    } else if (auto callable = std::dynamic_pointer_cast<callable_type>(bare)) {
+        if (callable->is_owner()) {
+            emit_owned_callable_cleanup_if_nonnull(builder, mod, storage,
+                llvm::cast<llvm::StructType>(callable->get_llvm_type()), "value_callable_cleanup", emit_call);
         }
+    } else if (auto array = std::dynamic_pointer_cast<sized_array_type>(bare)) {
+        emit_array_elements_cleanup(builder, mod, functions, storage, array, emit_call);
+    } else if (auto st = std::dynamic_pointer_cast<struct_type>(bare)) {
+        if (auto un = st->get_union()) {
+            emit_union_value_cleanup(builder, mod, functions, storage, *un, emit_call);
+        } else if (auto agg = st->get_struct(); agg && agg->get_destructor()) {
+            auto dtor = functions.find(agg->get_destructor()->shared_as<function>());
+            if (dtor == functions.end())
+                throw std::runtime_error("Missing destructor declaration during value cleanup");
+            if (agg->has_vtable()) {
+                auto* fn = builder->GetInsertBlock()->getParent();
+                auto* destroy = llvm::BasicBlock::Create(builder->getContext(), "value_destroy", fn);
+                auto* done = llvm::BasicBlock::Create(builder->getContext(), "value_destroy_done", fn);
+                auto* ptr_type = llvm::PointerType::get(builder->getContext(), 0);
+                auto* vptr = builder->CreateLoad(ptr_type, storage);
+                builder->CreateCondBr(builder->CreateIsNotNull(vptr), destroy, done);
+                builder->SetInsertPoint(destroy);
+                emit_virtual_destructor_call(builder, *agg, storage, emit_call);
+                builder->CreateBr(done);
+                builder->SetInsertPoint(done);
+            } else if (emit_call) {
+                emit_call(dtor->second->getFunctionType(), dtor->second, {storage}, "");
+            } else {
+                builder->CreateCall(dtor->second, {storage});
+            }
+        } else if (auto agg = st->get_struct(); agg && struct_releases_fields_without_destructor(*agg)) {
+            // Owners of a destructor-less struct are released field by field, in reverse order.
+            std::vector<std::pair<unsigned, std::shared_ptr<type>>> fields;
+            for (const auto& entry : agg->variables()) {
+                auto member = std::dynamic_pointer_cast<member_variable_definition>(entry.second);
+                if (!member || !type_releases_fields_without_destructor(member->get_type())) continue;
+                if (auto field = st->get_member(member->get_short_name()))
+                    fields.emplace_back(static_cast<unsigned>(field->index), member->get_type());
+            }
+            std::sort(fields.begin(), fields.end(),
+                [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (auto it = fields.rbegin(); it != fields.rend(); ++it) {
+                auto* field_ptr = builder->CreateStructGEP(st->get_llvm_type(), storage, it->first);
+                emit_value_cleanup(builder, mod, functions, field_ptr, it->second, emit_call);
+            }
+        }
+    }
+}
+
+inline llvm::Function* get_or_create_union_cleanup_function(
+    llvm::Module& mod,
+    const std::map<std::shared_ptr<function>, llvm::Function*>& functions,
+    union_type_def& definition)
+{
+    const auto name = "__klang_union_cleanup_" + definition.get_mangled_name();
+    if (auto* existing = mod.getFunction(name)) return existing;
+    auto& ctx = mod.getContext();
+    auto* ptr = llvm::PointerType::get(ctx, 0);
+    auto* signature = llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), {ptr}, false);
+    auto* cleanup = llvm::Function::Create(signature, llvm::Function::InternalLinkage, name, mod);
+    auto personality = mod.getOrInsertFunction("__gxx_personality_v0",
+        llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), true));
+    cleanup->setPersonalityFn(llvm::cast<llvm::Constant>(personality.getCallee()));
+    auto* entry = llvm::BasicBlock::Create(ctx, "entry", cleanup);
+    auto* unwind = llvm::BasicBlock::Create(ctx, "cleanup_unwind", cleanup);
+    llvm::IRBuilder<> builder(entry);
+    virtual_call_emitter invoke = [&](llvm::FunctionType* type, llvm::Value* callee,
+                                     const std::vector<llvm::Value*>& args, const std::string&) -> llvm::Value* {
+        auto* next = llvm::BasicBlock::Create(ctx, "cleanup_continue", cleanup);
+        auto* call = builder.CreateInvoke(type, callee, next, unwind, args);
+        builder.SetInsertPoint(next);
+        return call;
+    };
+    emit_union_value_cleanup(&builder, mod, functions, cleanup->getArg(0), definition, invoke);
+    builder.CreateRetVoid();
+    builder.SetInsertPoint(unwind);
+    auto* exception = builder.CreateLandingPad(llvm::StructType::get(ctx, {ptr, builder.getInt32Ty()}), 0);
+    exception->setCleanup(true);
+    // Finish a retained array/nested-union prefix without revisiting disarmed leaves.
+    emit_union_value_cleanup(&builder, mod, functions, cleanup->getArg(0), definition);
+    builder.CreateResume(exception);
+    return cleanup;
+}
+
+inline std::string value_cleanup_symbol_key(const std::shared_ptr<type>& value_type) {
+    auto bare = type::remove_const(type::canonical(value_type));
+    if (auto st = std::dynamic_pointer_cast<struct_type>(bare)) {
+        if (auto un = st->get_union()) return un->get_mangled_name();
+        if (auto aggregate = st->get_struct()) return aggregate->get_mangled_name();
+    }
+    if (auto array = std::dynamic_pointer_cast<array_type>(bare)) {
+        auto sized = std::dynamic_pointer_cast<sized_array_type>(array);
+        return "array_" + (sized ? std::to_string(sized->get_size()) : "dynamic")
+            + "_" + value_cleanup_symbol_key(array->get_subtype());
+    }
+    if (auto owner = std::dynamic_pointer_cast<owner_type>(bare))
+        return "owner_" + value_cleanup_symbol_key(owner->get_owned_type());
+    if (auto callable = std::dynamic_pointer_cast<callable_type>(bare)) {
+        if (callable->is_unbound_member()) return "unbound_callable";
+        return callable->is_owner() ? "owned_callable" : "borrowed_callable";
+    }
+    return bare->to_string();
+}
+
+inline llvm::Function* get_or_create_owned_container_cleanup_function(
+    llvm::Module& mod,
+    const std::map<std::shared_ptr<function>, llvm::Function*>& functions,
+    const std::shared_ptr<type>& value_type)
+{
+    const auto name = "__klang_owned_cleanup_" + value_cleanup_symbol_key(value_type);
+    if (auto* existing = mod.getFunction(name)) return existing;
+    auto& ctx = mod.getContext();
+    auto* ptr = llvm::PointerType::get(ctx, 0);
+    auto* signature = llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), {ptr}, false);
+    auto* cleanup = llvm::Function::Create(signature, llvm::Function::InternalLinkage, name, mod);
+    auto personality = mod.getOrInsertFunction("__gxx_personality_v0",
+        llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), true));
+    cleanup->setPersonalityFn(llvm::cast<llvm::Constant>(personality.getCallee()));
+    auto free = mod.getOrInsertFunction("free", signature);
+    auto* entry = llvm::BasicBlock::Create(ctx, "entry", cleanup);
+    auto* unwind = llvm::BasicBlock::Create(ctx, "cleanup_unwind", cleanup);
+    llvm::IRBuilder<> builder(entry);
+    virtual_call_emitter invoke = [&](llvm::FunctionType* type, llvm::Value* callee,
+                                     const std::vector<llvm::Value*>& args, const std::string&) -> llvm::Value* {
+        auto* next = llvm::BasicBlock::Create(ctx, "cleanup_continue", cleanup);
+        auto* call = builder.CreateInvoke(type, callee, next, unwind, args);
+        builder.SetInsertPoint(next);
+        return call;
+    };
+    auto destroy = [&](const virtual_call_emitter& emit_call) {
+        if (auto array = std::dynamic_pointer_cast<array_type>(value_type))
+            emit_array_elements_cleanup(&builder, mod, functions, cleanup->getArg(0), array, emit_call);
+        else
+            emit_value_cleanup(&builder, mod, functions, cleanup->getArg(0), value_type, emit_call);
+    };
+    destroy(invoke);
+    builder.CreateCall(free, {cleanup->getArg(0)});
+    builder.CreateRetVoid();
+    builder.SetInsertPoint(unwind);
+    auto* exception = builder.CreateLandingPad(llvm::StructType::get(ctx, {ptr, builder.getInt32Ty()}), 0);
+    exception->setCleanup(true);
+    destroy({});
+    builder.CreateCall(free, {cleanup->getArg(0)});
+    builder.CreateResume(exception);
+    return cleanup;
+}
+
+inline void emit_transferred_value_reset(
+    llvm::IRBuilder<>* builder, llvm::Value* storage, const std::shared_ptr<type>& value_type)
+{
+    auto bare = type::remove_const(type::canonical(value_type));
+    if (auto st = std::dynamic_pointer_cast<struct_type>(bare); st && st->get_union()) {
+        auto* disc = builder->CreateStructGEP(st->get_llvm_type(), storage, 0);
+        builder->CreateStore(builder->getInt32(-1), disc);
+        builder->CreateStore(builder->getInt32(0), union_live_state_slot(builder, storage));
+    } else if (type::is_sized_array(bare)) {
+        builder->CreateStore(llvm::Constant::getNullValue(bare->get_llvm_type()), storage);
+    }
+}
+
+inline void emit_union_value_transfer(
+    llvm::IRBuilder<>* builder, llvm::Value* destination, union_type_def& destination_type,
+    llvm::Value* source, union_type_def& source_type, bool move,
+    const std::function<void(llvm::Value*, llvm::Value*, const std::shared_ptr<type>&)>& copy_value)
+{
+    auto* source_layout = source_type.get_struct_type()->get_llvm_type();
+    auto* destination_layout = destination_type.get_struct_type()->get_llvm_type();
+    auto* source_disc = builder->CreateStructGEP(source_layout, source, 0);
+    auto* destination_disc = builder->CreateStructGEP(destination_layout, destination, 0);
+    auto* source_live = union_live_state_slot(builder, source);
+    auto* destination_live = union_live_state_slot(builder, destination);
+    auto* disc = builder->CreateLoad(builder->getInt32Ty(), source_disc);
+    llvm::Value* live = builder->CreateLoad(builder->getInt32Ty(), source_live);
+    if (!move) {
+        // A copied escaped default is a constructed value in the destination.
+        live = builder->CreateSelect(builder->CreateICmpEQ(live, builder->getInt32(2)),
+            builder->getInt32(1), live);
+    }
+    builder->CreateStore(builder->getInt32(-1), destination_disc);
+    builder->CreateStore(builder->getInt32(0), destination_live);
+    auto* fn = builder->GetInsertBlock()->getParent();
+    auto* done = llvm::BasicBlock::Create(builder->getContext(), "union_transfer_done", fn);
+    auto* dispatch = builder->CreateSwitch(disc, done);
+    for (const auto* alternative : destination_type.all_alternatives_ptrs()) {
+        if (!source_type.get_alternative_by_global_index(alternative->index)) continue;
+        auto* branch = llvm::BasicBlock::Create(builder->getContext(),
+            "union_transfer_" + alternative->name, fn);
+        dispatch->addCase(builder->getInt32(alternative->index), branch);
+        builder->SetInsertPoint(branch);
+        auto* source_payload = builder->CreateStructGEP(source_layout, source, 1);
+        auto* destination_payload = builder->CreateStructGEP(destination_layout, destination, 1);
+        if (move) {
+            auto* payload_type = alternative->resolved_type->get_llvm_type();
+            builder->CreateStore(builder->CreateLoad(payload_type, source_payload), destination_payload);
+        } else {
+            copy_value(destination_payload, source_payload, alternative->resolved_type);
+        }
+        builder->CreateStore(disc, destination_disc);
+        builder->CreateStore(live, destination_live);
+        builder->CreateBr(done);
+    }
+    builder->SetInsertPoint(done);
+    if (move) {
+        builder->CreateStore(builder->getInt32(-1), source_disc);
+        builder->CreateStore(builder->getInt32(0), source_live);
     }
 }
 
@@ -628,11 +992,13 @@ inline void emit_sized_array_elements_cleanup(
  * copy that has no copy constructor at all).
  */
 inline bool aggregate_type_is_trivially_copyable(const std::shared_ptr<type>& t) {
-    auto nt = type::remove_const(t);
+    auto nt = type::remove_const(type::canonical(t));
     if (!nt) return true;
 
     // An owner directly owns heap memory — never bytewise copyable.
     if (std::dynamic_pointer_cast<owner_type>(nt)) return false;
+    if (auto callable = std::dynamic_pointer_cast<callable_type>(nt); callable && callable->is_owner())
+        return false;
 
     // A sized array is trivially copyable iff its element type is.
     if (auto arr = std::dynamic_pointer_cast<sized_array_type>(nt)) {
@@ -643,7 +1009,12 @@ inline bool aggregate_type_is_trivially_copyable(const std::shared_ptr<type>& t)
     if (!st_type) return true; // primitives, pointers, references, ...
 
     auto st = st_type->get_struct();
-    if (!st) return true; // union / unresolved struct type: handled elsewhere
+    if (!st) {
+        if (auto un = st_type->get_union())
+            for (const auto* alternative : un->all_alternatives_ptrs())
+                if (!aggregate_type_is_trivially_copyable(alternative->resolved_type)) return false;
+        return true;
+    }
 
     // A user or intrinsic destructor, or a copy constructor, signals that the
     // type manages its own resources and must not be copied bytewise.
@@ -678,12 +1049,14 @@ inline bool aggregate_type_is_trivially_copyable(const std::shared_ptr<type>& t)
  * bytewise-copy; a destructor that frees a raw pointer member is not).
  */
 inline bool aggregate_type_has_resource_field(const std::shared_ptr<type>& t) {
-    auto nt = type::remove_const(t);
+    auto nt = type::remove_const(type::canonical(t));
     if (!nt) return false;
 
     if (type::is_owner(nt) || type::is_pointer(nt) || type::is_link(nt) || type::is_view(nt)) {
         return true;
     }
+    if (auto callable = std::dynamic_pointer_cast<callable_type>(nt); callable && callable->is_owner())
+        return true;
 
     if (auto arr = std::dynamic_pointer_cast<sized_array_type>(nt)) {
         return aggregate_type_has_resource_field(arr->get_subtype());
@@ -693,7 +1066,13 @@ inline bool aggregate_type_has_resource_field(const std::shared_ptr<type>& t) {
     if (!st_type) return false;
 
     auto st = st_type->get_struct();
-    if (!st) return false;
+    if (!st) {
+        // Union resources follow the union copy policy: alternative 0 (also the default
+        // state) is checked at runtime, owners in other alternatives make the union
+        // statically move-only. Other noncopyable payloads are rejected by the runtime copy.
+        if (st_type->get_union()) return value_type_is_move_only(nt);
+        return false;
+    }
 
     // An explicitly deleted copy constructor makes every aggregate embedding the type
     // non-copyable: a bytewise copy would bypass the deletion.
@@ -725,6 +1104,105 @@ inline bool aggregate_type_has_resource_field(const std::shared_ptr<type>& t) {
     return false;
 }
 
+/** True for the implicit root base ::k::Object, which is never a copy obstacle (local or imported). */
+inline bool is_implicit_root_object(const aggregate& agg) {
+    return is_k_object(agg)
+        || (agg.get_short_name() == "Object"
+            && (agg.get_fq_name() == "k::Object" || agg.get_fq_name() == "::k::Object"));
+}
+
+inline std::shared_ptr<union_type_def> find_union_by_struct_type(
+    const std::shared_ptr<ns>& start_ns,
+    const std::shared_ptr<struct_type>& st);
+
+inline std::shared_ptr<aggregate> find_class_without_copy(const std::shared_ptr<type>& t,
+                                                          const std::shared_ptr<ns>& root = nullptr);
+
+/**
+ * The virtual bases of the closure of @p agg in construction order: the virtual bases of a base
+ * come before that base, and each one appears once. Destruction runs in the reverse order.
+ */
+inline std::vector<std::shared_ptr<aggregate>> virtual_base_construction_order(const aggregate& agg) {
+    std::vector<std::shared_ptr<aggregate>> order;
+    std::unordered_set<const aggregate*> expanded;
+    std::unordered_set<const aggregate*> listed;
+    std::function<void(const aggregate&)> visit = [&](const aggregate& current) {
+        if (!expanded.insert(&current).second) return;
+        for (const auto& bs : current.get_bases()) {
+            if (!bs.base) continue;
+            visit(*bs.base);
+            if (bs.is_virtual && listed.insert(bs.base.get()).second) order.push_back(bs.base);
+        }
+    };
+    visit(agg);
+    return order;
+}
+
+/** First class without copy constructor among the bases and members of @p st (not @p st itself). */
+inline std::shared_ptr<aggregate> find_subobject_class_without_copy(const aggregate& st,
+                                                                    const std::shared_ptr<ns>& root = nullptr) {
+    for (auto& bs : st.get_bases()) {
+        if (bs.base && bs.base->get_struct_type()) {
+            if (auto found = find_class_without_copy(bs.base->get_struct_type(), root)) return found;
+        }
+    }
+    // The shared virtual bases of the closure are copied by the most-derived copy as well.
+    for (const auto& vbase : st.get_all_virtual_base_structs()) {
+        if (vbase && vbase->get_struct_type()) {
+            if (auto found = find_class_without_copy(vbase->get_struct_type(), root)) return found;
+        }
+    }
+    for (auto& entry : st.variables()) {
+        auto mv = std::dynamic_pointer_cast<member_variable_definition>(entry.second);
+        if (!mv) continue;
+        if (auto found = find_class_without_copy(mv->get_type(), root)) return found;
+    }
+    return nullptr;
+}
+
+/**
+ * First class reachable by value from @p t (through arrays, unions, struct bases and members)
+ * that has no copy constructor. A class is never copied implicitly, even bytewise: it needs a
+ * copy constructor (user-written, explicitly defaulted or @CopyConstructor). A struct with its
+ * own user-written copy constructor is responsible for its sub-objects, and structs keep their
+ * implicit copy rules. @p root locates union definitions that are not linked to their type yet.
+ */
+inline std::shared_ptr<aggregate> find_class_without_copy(const std::shared_ptr<type>& t,
+                                                          const std::shared_ptr<ns>& root) {
+    auto nt = type::remove_const(type::canonical(t));
+    if (!nt) return nullptr;
+    if (auto arr = std::dynamic_pointer_cast<sized_array_type>(nt)) {
+        return find_class_without_copy(arr->get_subtype(), root);
+    }
+    auto st_type = std::dynamic_pointer_cast<struct_type>(nt);
+    auto st = st_type ? st_type->get_struct() : nullptr;
+    if (!st) {
+        if (!st_type) return nullptr;
+        auto un = st_type->get_union();
+        if (!un && root) un = find_union_by_struct_type(root, st_type);
+        if (!un) return nullptr;
+        for (const auto* alt : un->all_alternatives_ptrs()) {
+            if (!alt || !alt->resolved_type) continue;
+            if (auto found = find_class_without_copy(alt->resolved_type, root)) return found;
+        }
+        return nullptr;
+    }
+    auto copy = st->get_copy_constructor();
+    if (st->is_class()) return copy || is_implicit_root_object(*st) ? nullptr : st;
+    if (copy && !copy->is_compiler_generated()) return nullptr;
+    return find_subobject_class_without_copy(*st, root);
+}
+
+/** Advice appended to a "not copyable" diagnostic when a class without copy constructor is the cause. */
+inline std::string class_copy_opt_in_advice(const std::shared_ptr<type>& t,
+                                            const std::shared_ptr<ns>& root = nullptr) {
+    auto cls = find_class_without_copy(t, root);
+    if (!cls) return {};
+    return "; class '" + cls->get_short_name() + "' is never copied implicitly: declare a defaulted copy "
+           "constructor ('" + cls->get_short_name() + "(other: const " + cls->get_short_name()
+           + "&) -> default;') or annotate it with @CopyConstructor";
+}
+
 /** How a member or base sub-object is copied by a synthesized memberwise copy constructor. */
 enum class member_copy_kind {
     plain,        ///< copied bytewise
@@ -732,7 +1210,48 @@ enum class member_copy_kind {
     blocked       ///< owns or aliases a resource: cannot be copied implicitly
 };
 
-inline bool aggregate_needs_memberwise_copy(const aggregate& st);
+inline bool aggregate_needs_memberwise_copy(const aggregate& st, const std::shared_ptr<constructor>& copy);
+
+/** Every ordinary (non member-template) copy overload of @p agg, in declaration order. */
+inline std::vector<std::shared_ptr<constructor>> ordinary_copy_constructors(const aggregate& agg) {
+    std::vector<std::shared_ptr<constructor>> copies;
+    for (const auto& ctor : agg.constructors()) {
+        if (ctor && !ctor->is_member_template_instance() && agg.is_copy_constructor(*ctor))
+            copies.push_back(ctor);
+    }
+    return copies;
+}
+
+/**
+ * The member-template copy candidates that compete with the ordinary copies of @p agg: the
+ * recipes callable with one argument, and the specializations a provider materialized (an
+ * imported specialization stands for the provider's recipe). Shared by every copy selection,
+ * so a direct copy and a generated sub-object copy rank the same set.
+ */
+inline std::vector<std::shared_ptr<constructor>> copy_recipe_candidates(const aggregate& agg) {
+    std::vector<std::shared_ptr<constructor>> recipes;
+    for (const auto& declaration : agg.constructors()) {
+        if (!declaration) continue;
+        if (declaration->is_template()) {
+            const auto& params = declaration->parameters();
+            const size_t first = declaration->has_parent_parameter() ? 1 : 0;
+            bool callable = params.size() > first;
+            // A trailing pack can expand to nothing, like a defaulted parameter.
+            for (size_t i = first + 1; callable && i < params.size(); ++i)
+                callable = params[i]->has_default_expr() || params[i]->is_pack_expansion();
+            if (callable) recipes.push_back(declaration);
+        } else if (declaration->is_member_template_instance()
+                   && std::dynamic_pointer_cast<imported_constructor>(declaration)
+                   && agg.is_copy_constructor(*declaration)) {
+            recipes.push_back(declaration);
+        }
+    }
+    return recipes;
+}
+
+inline bool aggregate_needs_memberwise_copy(const aggregate& st) {
+    return aggregate_needs_memberwise_copy(st, st.get_copy_constructor());
+}
 
 inline member_copy_kind member_copy_kind_of(const std::shared_ptr<type>& t) {
     auto nt = type::canonical(type::remove_const(t));
@@ -751,9 +1270,26 @@ inline member_copy_kind member_copy_kind_of(const std::shared_ptr<type>& t) {
     if (!st_type) return member_copy_kind::plain;
     auto agg = st_type->get_struct();
     if (!agg) return member_copy_kind::blocked; // unions are handled by their own lifecycle
-    if (auto copy = agg->get_copy_constructor()) {
-        if (copy->is_deleted()) return member_copy_kind::blocked;
-        if (!copy->is_compiler_generated() || copy->is_memberwise_copy()) return member_copy_kind::constructed;
+    const auto copies = ordinary_copy_constructors(*agg);
+    if (agg->is_class() && copies.empty() && !is_implicit_root_object(*agg)) {
+        return member_copy_kind::blocked;
+    }
+    // A member-template recipe may accept a source that the ordinary copies delete or bypass:
+    // the selection decides, so neither an all-deleted set nor a trivial bytewise fallback
+    // may classify the sub-object before the recipe competes.
+    if (!copies.empty() && !copy_recipe_candidates(*agg).empty()) return member_copy_kind::constructed;
+    if (!copies.empty()) {
+        // Every overload explicitly deleted: nothing can copy it. A generated copy that
+        // turned out unavailable stays a copied sub-object, so that unavailability
+        // propagates to its container instead of being copied bytewise.
+        // Otherwise the leaf selection of each generated copy decides which overload applies.
+        if (std::all_of(copies.begin(), copies.end(), [](const auto& c) {
+                return c->is_deleted() && c->get_copy_unavailable_reason().empty(); }))
+            return member_copy_kind::blocked;
+        if (std::any_of(copies.begin(), copies.end(), [](const auto& c) {
+                return (!c->is_deleted() && (!c->is_compiler_generated() || c->is_memberwise_copy()))
+                    || !c->get_copy_unavailable_reason().empty(); }))
+            return member_copy_kind::constructed;
     }
     if (aggregate_needs_memberwise_copy(*agg)) return member_copy_kind::constructed;
     return aggregate_type_has_resource_field(nt) ? member_copy_kind::blocked : member_copy_kind::plain;
@@ -763,12 +1299,14 @@ inline member_copy_kind member_copy_kind_of(const std::shared_ptr<type>& t) {
  * True when a local struct or class must copy its sub-objects through their own copy
  * constructors: at least one base or member needs one (for instance a k::String), and
  * every other base or member can be copied bytewise. A bytewise copy of such a type would
- * duplicate the owned resources. It holds when the type has no copy constructor, or only
- * a compiler-generated bytewise one, which is then upgraded to a memberwise copy.
+ * duplicate the owned resources. The selected generated copy is upgraded independently
+ * of any other copy overloads. A null copy requests implicit struct synthesis.
  */
-inline bool aggregate_needs_memberwise_copy(const aggregate& st) {
-    if (st.is_imported() || !(st.is_struct() || st.is_class()) || st.has_virtual_bases()) return false;
-    if (auto copy = st.get_copy_constructor()) {
+inline bool aggregate_needs_memberwise_copy(const aggregate& st, const std::shared_ptr<constructor>& copy) {
+    if (st.is_imported() || !(st.is_struct() || st.is_class())) return false;
+    // A class is upgraded only when its copy constructor was explicitly requested.
+    if (st.is_class() && !copy) return false;
+    if (copy) {
         if (copy->is_deleted() || !copy->is_compiler_generated() || copy->is_memberwise_copy()) return false;
     }
     bool constructed = false;
@@ -780,6 +1318,11 @@ inline bool aggregate_needs_memberwise_copy(const aggregate& st) {
     for (const auto& bs : st.get_bases()) {
         if (bs.base && bs.base->get_struct_type() && !classify(bs.base->get_struct_type())) return false;
     }
+    // The most-derived copy also copies the shared virtual bases of its closure.
+    for (const auto& vbase : st.get_all_virtual_base_structs()) {
+        if (vbase && vbase->get_struct_type() && !classify(vbase->get_struct_type())) return false;
+        if (vbase && !is_implicit_root_object(*vbase)) constructed = true;
+    }
     for (const auto& entry : st.variables()) {
         auto mv = std::dynamic_pointer_cast<member_variable_definition>(entry.second);
         if (!mv || entry.first.rfind("__", 0) == 0) continue;
@@ -788,14 +1331,153 @@ inline bool aggregate_needs_memberwise_copy(const aggregate& st) {
     return constructed;
 }
 
+/** One base or member sub-object visited, in order, by a generated memberwise copy constructor. */
+struct memberwise_copy_step {
+    generated_copy_step_key key;       ///< identity: base ordinal or member definition
+    std::string field;                 ///< sub-object name in the LLVM struct type (layout label only)
+    std::shared_ptr<type> value_type;  ///< canonical type without top-level const, arrays kept
+    bool const_member = false;         ///< const member or const type: copied from a const source
+    bool construct = false;            ///< copied by its own copy constructor, else only cleanup-tracked
+};
+
+/** The aggregate whose copy constructor copies @p value_type (array elements included), if any. */
+inline std::shared_ptr<aggregate> memberwise_copy_leaf(std::shared_ptr<type> value_type) {
+    value_type = type::canonical(type::remove_const(value_type));
+    while (auto array = std::dynamic_pointer_cast<sized_array_type>(value_type)) {
+        value_type = type::canonical(type::remove_const(array->get_subtype()));
+    }
+    auto member_type = std::dynamic_pointer_cast<struct_type>(value_type);
+    auto agg = member_type ? member_type->get_struct() : nullptr;
+    return agg && !ordinary_copy_constructors(*agg).empty() ? agg : nullptr;
+}
+
+/**
+ * The ordered sub-objects of @p st that a generated memberwise copy constructor handles: the
+ * shared virtual bases, then bases, then members in declaration order. Code emission and the
+ * exception-contract inference of that constructor both walk this list, so they cannot
+ * disagree on what is copied.
+ */
+inline std::vector<memberwise_copy_step> memberwise_copy_steps(const aggregate& st) {
+    std::vector<memberwise_copy_step> steps;
+    // A const member, a const type or a const array element at any depth reads its source as const.
+    auto const_through_arrays = [](std::shared_ptr<type> t) {
+        const auto is_const_type = [](const std::shared_ptr<type>& x) {
+            return type::is_const(x) || type::is_const(type::canonical(x));
+        };
+        bool readonly = is_const_type(t);
+        t = type::canonical(type::remove_const(t));
+        while (auto array = std::dynamic_pointer_cast<sized_array_type>(t)) {
+            readonly = readonly || is_const_type(array->get_subtype());
+            t = type::canonical(type::remove_const(array->get_subtype()));
+        }
+        return readonly;
+    };
+    auto add_step = [&](const generated_copy_step_key& id, const std::string& field,
+                        const std::shared_ptr<type>& field_type, bool readonly, bool force_copy = false) {
+        if (!st.get_struct_type() || !st.get_struct_type()->get_member(field)) return;
+        const auto kind = member_copy_kind_of(field_type);
+        const auto bare_type = type::canonical(type::remove_const(field_type));
+        // Plain bytes are already copied, but their cleanup must start at the ordered step.
+        if (!force_copy && kind == member_copy_kind::plain && value_type_needs_cleanup(bare_type)) {
+            steps.push_back({id, field, bare_type, false, false});
+            return;
+        }
+        if ((!force_copy && kind != member_copy_kind::constructed) || !memberwise_copy_leaf(field_type)) return;
+        steps.push_back({id, field, bare_type, readonly || const_through_arrays(field_type), true});
+    };
+    // The shared virtual bases of the closure are copied once, first and dependencies before
+    // dependents, by the complete-object copy only; the base-object copy leaves them alone.
+    size_t base_ordinal = st.get_bases().size();
+    for (const auto& vbase : virtual_base_construction_order(st)) {
+        const auto id = generated_copy_step_key::of_base(base_ordinal++);
+        if (vbase && vbase->get_struct_type()) {
+            add_step(id, "__vbase_" + vbase->get_short_name() + "__", vbase->get_struct_type(), false, true);
+        }
+    }
+    base_ordinal = 0;
+    for (const auto& bs : st.get_bases()) {
+        const auto id = generated_copy_step_key::of_base(base_ordinal++);
+        if (bs.base && bs.base->get_struct_type()) {
+            add_step(id, "__base_" + bs.sanitised_name() + "__", bs.base->get_struct_type(), false);
+        }
+    }
+    for (const auto& entry : st.variables()) {
+        auto mv = std::dynamic_pointer_cast<member_variable_definition>(entry.second);
+        if (!mv || entry.first.rfind("__", 0) == 0) continue;
+        add_step(generated_copy_step_key::of_member(mv.get()), entry.first, mv->get_type(), mv->is_const());
+    }
+    return steps;
+}
+
+/**
+ * True when the constructors and destructors of @p agg exist in two variants: the
+ * complete-object one (C1/D1), which owns and builds the virtual bases of the closure, and
+ * the base-object one (C2/D2), which treats them as already live because the most-derived
+ * object owns the shared copies.
+ */
+inline bool needs_base_object_variants(const aggregate& agg) {
+    return !agg.get_all_virtual_base_structs().empty();
+}
+
+/**
+ * The base-object (C2/D2) LLVM function of a constructor or destructor of a class that
+ * needs variants. It is declared on first use with the prototype, calling convention and
+ * attributes of the complete-object function. Imported functions only ever use the symbol
+ * published by their provider, so a missing provider entry yields nullptr instead of a
+ * guessed name or a complete-object fallback.
+ */
+inline llvm::Function* ensure_base_object_function(context& ctx, const std::shared_ptr<function>& fn) {
+    if (!fn) return nullptr;
+    if (auto* found = ctx.lookup_base_object_function(fn)) return found;
+    llvm::Function* complete = ctx.lookup_llvm_function(fn);
+    if (!complete) return nullptr;
+
+    std::string symbol;
+    if (auto imported_ctor = std::dynamic_pointer_cast<imported_constructor>(fn)) {
+        symbol = imported_ctor->get_c2_mangled_name();
+    } else if (auto imported_dtor = std::dynamic_pointer_cast<imported_destructor>(fn)) {
+        symbol = imported_dtor->get_d2_mangled_name();
+    } else if (auto model_ctx = fn->get_context()) {
+        if (auto ctor = std::dynamic_pointer_cast<constructor>(fn)) {
+            symbol = mangler(model_ctx).mangle_constructor_c2(*ctor);
+        } else if (auto dtor = std::dynamic_pointer_cast<destructor>(fn)) {
+            symbol = mangler(model_ctx).mangle_destructor_d2(*dtor);
+        }
+    }
+    if (symbol.empty()) return nullptr;
+
+    auto& module = ctx.module();
+    llvm::Function* base_object = nullptr;
+    if (auto* existing = module.getNamedValue(symbol)) {
+        base_object = llvm::dyn_cast<llvm::Function>(existing);
+        if (!base_object || base_object->getFunctionType() != complete->getFunctionType()) return nullptr;
+    } else {
+        base_object = llvm::Function::Create(complete->getFunctionType(), llvm::Function::ExternalLinkage,
+                                             symbol, module);
+        base_object->setCallingConv(complete->getCallingConv());
+        base_object->setAttributes(complete->getAttributes());
+        if (complete->hasComdat()) apply_instantiation_linkage(module, base_object, symbol);
+    }
+    ctx.register_base_object_function(fn, base_object);
+    return base_object;
+}
+
 } // namespace k::model::gen
 
 namespace k::model::gen {
 
 // ── Forward declarations for helpers defined in specific gen_*.cpp files ────
 
+/** Which vptr slots an emitted vptr store covers. */
+enum class vptr_store_scope {
+    complete_object,  ///< the object, its embedded bases and its live virtual bases
+    base_object,      ///< the object and its embedded non-virtual bases only
+    virtual_bases     ///< the live virtual bases only
+};
+
 /** Emit vptr store (defined in gen_class.cpp). */
-void emit_vptr_store(llvm::IRBuilder<>& builder, klass& st, llvm::Value* this_ptr, std::shared_ptr<context> ctx);
+void emit_vptr_store(llvm::IRBuilder<>& builder, klass& st, llvm::Value* this_ptr, std::shared_ptr<context> ctx,
+    vptr_store_scope scope = vptr_store_scope::complete_object);
 
 /** Emit virtual dispatch call (defined in gen_class.cpp). */
 llvm::Value* emit_virtual_dispatch_call(llvm::IRBuilder<>& builder, klass& st, llvm::Value* this_ptr,
@@ -1075,7 +1757,8 @@ inline void collect_zero_state_leaves(const std::shared_ptr<type>& t, const std:
     if (!st) { profile.valid = false; return; }
     auto agg = st->get_struct();
     if (!agg) {
-        auto nested = find_union_by_struct_type(root, st);
+        auto nested = st->get_union();
+        if (!nested) nested = find_union_by_struct_type(root, st);
         if (!nested) profile.valid = false;
         else if (nested->has_nontrivial_destructor_alternative()) profile.leaves.push_back({steps, bare});
         return;
@@ -1132,15 +1815,165 @@ inline bool union_first_alternative_tracks_default(
     return profile.valid && !profile.leaves.empty();
 }
 
+// Releases the resource slots of an unconstructed (zero-filled but escaped) union
+// alternative field by field, like the generator's default-state cleanup: neither the
+// constructor nor the destructor of the alternative ever ran.
+inline void emit_default_payload_cleanup(
+    llvm::IRBuilder<>* builder, llvm::Module& mod,
+    const std::map<std::shared_ptr<function>, llvm::Function*>& functions,
+    llvm::Value* storage, const std::shared_ptr<type>& payload_type,
+    const virtual_call_emitter& emit_call)
+{
+    auto bare = type::canonical(type::remove_const(type::canonical(payload_type)));
+    if (auto array = std::dynamic_pointer_cast<sized_array_type>(bare)) {
+        auto element = type::remove_const(type::canonical(array->get_subtype()));
+        if (!value_type_needs_cleanup(element)) return;
+        auto* layout = array->get_llvm_struct_type();
+        auto* data_type = array->get_llvm_data_array_type();
+        auto* count_ptr = builder->CreateStructGEP(layout, storage, array_type::FIELD_SIZE);
+        auto* data = builder->CreateStructGEP(layout, storage, array_type::FIELD_DATA);
+        auto* fn = builder->GetInsertBlock()->getParent();
+        auto* test = llvm::BasicBlock::Create(builder->getContext(), "default_arr_test", fn);
+        auto* destroy = llvm::BasicBlock::Create(builder->getContext(), "default_arr_destroy", fn);
+        auto* done = llvm::BasicBlock::Create(builder->getContext(), "default_arr_done", fn);
+        builder->CreateBr(test);
+        builder->SetInsertPoint(test);
+        auto* count = builder->CreateLoad(builder->getInt32Ty(), count_ptr);
+        builder->CreateCondBr(builder->CreateICmpNE(count, builder->getInt32(0)), destroy, done);
+        builder->SetInsertPoint(destroy);
+        auto* index = builder->CreateSub(count, builder->getInt32(1));
+        builder->CreateStore(index, count_ptr);
+        auto* child = builder->CreateInBoundsGEP(data_type, data,
+            {builder->getInt32(0), index}, "default_arr_element");
+        emit_default_payload_cleanup(builder, mod, functions, child, element, emit_call);
+        builder->CreateBr(test);
+        builder->SetInsertPoint(done);
+        return;
+    }
+    auto st = std::dynamic_pointer_cast<struct_type>(bare);
+    if (st && st->get_struct()) {
+        auto profile = zero_state_of(st, nullptr, false);
+        if (!profile.valid)
+            throw std::runtime_error("Cannot release the default state of '" + st->to_string()
+                + "' field by field");
+        for (auto leaf = profile.leaves.rbegin(); leaf != profile.leaves.rend(); ++leaf) {
+            llvm::Value* slot = storage;
+            for (const auto& [step_type, index] : leaf->steps)
+                slot = builder->CreateStructGEP(step_type->get_llvm_type(), slot, index, "default_field");
+            emit_value_cleanup(builder, mod, functions, slot, leaf->leaf_type, emit_call);
+        }
+        return;
+    }
+    emit_value_cleanup(builder, mod, functions, storage, payload_type, emit_call);
+}
+
+// Mirrors the generator's union cleanup: a default (zero-filled) first alternative is not
+// an object, an escaped default one releases its owned slots field by field, and the
+// union is left inactive.
+inline void emit_union_value_cleanup(
+    llvm::IRBuilder<>* builder, llvm::Module& mod,
+    const std::map<std::shared_ptr<function>, llvm::Function*>& functions,
+    llvm::Value* storage, union_type_def& definition,
+    const virtual_call_emitter& emit_call)
+{
+    auto* layout = definition.get_struct_type()->get_llvm_type();
+    auto* disc_ptr = builder->CreateStructGEP(layout, storage, 0);
+    auto* live_ptr = union_live_state_slot(builder, storage);
+    auto* disc = builder->CreateLoad(builder->getInt32Ty(), disc_ptr);
+    auto* fn = builder->GetInsertBlock()->getParent();
+    auto* done = llvm::BasicBlock::Create(builder->getContext(), "union_cleanup_done", fn);
+    const auto* first = definition.get_alternative_by_global_index(0);
+    auto first_type = first && first->resolved_type
+        ? type::canonical(type::remove_const(type::canonical(first->resolved_type))) : nullptr;
+    auto first_callable = std::dynamic_pointer_cast<callable_type>(first_type);
+    const bool first_is_resource = has_default_nested_union(definition) || type::is_owner(first_type)
+        || (first_callable && first_callable->is_owner());
+    const bool tracks_default = union_first_alternative_tracks_default(definition, nullptr);
+    auto* dispatch = builder->CreateSwitch(disc, done);
+    for (const auto* alternative : definition.all_alternatives_ptrs()) {
+        if (!value_type_needs_cleanup(alternative->resolved_type)) continue;
+        auto* branch = llvm::BasicBlock::Create(builder->getContext(),
+            "union_cleanup_" + alternative->name, fn);
+        dispatch->addCase(builder->getInt32(alternative->index), branch);
+        builder->SetInsertPoint(branch);
+        auto* payload = builder->CreateStructGEP(layout, storage, 1);
+        const bool pending_children = value_cleanup_has_pending_children(alternative->resolved_type);
+        if (alternative->index == 0 && !first_is_resource) {
+            auto* state = builder->CreateLoad(builder->getInt32Ty(), live_ptr);
+            if (tracks_default) {
+                auto* escaped = llvm::BasicBlock::Create(builder->getContext(), "union_cleanup_escaped", fn);
+                auto* regular = llvm::BasicBlock::Create(builder->getContext(), "union_cleanup_regular", fn);
+                builder->CreateCondBr(builder->CreateICmpEQ(state, builder->getInt32(2)), escaped, regular);
+                builder->SetInsertPoint(escaped);
+                emit_default_payload_cleanup(builder, mod, functions, payload,
+                    alternative->resolved_type, emit_call);
+                builder->CreateBr(done);
+                builder->SetInsertPoint(regular);
+            }
+            // A default, unconstructed first alternative owns nothing.
+            auto* live = llvm::BasicBlock::Create(builder->getContext(), "union_cleanup_live", fn);
+            builder->CreateCondBr(builder->CreateICmpEQ(state, builder->getInt32(0)), done, live);
+            builder->SetInsertPoint(live);
+        }
+        if (!pending_children) builder->CreateStore(builder->getInt32(-1), disc_ptr);
+        emit_value_cleanup(builder, mod, functions, payload, alternative->resolved_type, emit_call);
+        builder->CreateBr(done);
+    }
+    builder->SetInsertPoint(done);
+    builder->CreateStore(builder->getInt32(-1), disc_ptr);
+    builder->CreateStore(builder->getInt32(0), live_ptr);
+}
+
+inline bool copy_constructor_requires_binding_checks(const std::shared_ptr<constructor>& ctor) {
+    if (!ctor) return false;
+    const auto owner = ctor->get_owner();
+    // A bytewise body does not waive an explicitly requested copy's contract.
+    return !ctor->is_generated_bytewise_copy() || ctor->is_defaulted()
+        || (owner && owner->is_class());
+}
+
+/**
+ * True when any ordinary copy overload of @p agg must be ranked at a copy site. A generic
+ * member constructor recipe also competes there, so a bytewise copy cannot bypass it.
+ */
+inline bool copy_constructors_require_binding_checks(const aggregate& agg) {
+    const auto copies = ordinary_copy_constructors(agg);
+    for (const auto& copy : copies) {
+        if (copy_constructor_requires_binding_checks(copy)) return true;
+    }
+    return !copies.empty() && !copy_recipe_candidates(agg).empty();
+}
+
 // Copy-initialising an aggregate from an lvalue of its own type chooses among its
 // copy constructors only: a converting overload such as `C(base : Base&)` must
 // never outrank `C(other : const C&)` because of a cheaper upcast weight.
+// Member-template instances are not part of this set: the selection adds the
+// member-template recipes itself, so the outcome never depends on which
+// specializations an earlier expression happened to create.
 inline std::vector<std::shared_ptr<constructor>> copy_constructors_of(const aggregate& agg) {
-    std::vector<std::shared_ptr<constructor>> copies;
-    for (const auto& ctor : agg.constructors()) {
-        if (ctor && agg.is_copy_constructor(*ctor)) copies.push_back(ctor);
+    return ordinary_copy_constructors(agg);
+}
+
+/**
+ * The ordinary copy constructor a generated copy assignment applies: the one whose
+ * source constness matches the assignment's `other` parameter, else the first copy.
+ */
+inline std::shared_ptr<constructor> generated_assignment_copy_source(const aggregate& agg,
+                                                                      const function& assignment) {
+    bool source_const = true;
+    if (!assignment.parameters().empty()) {
+        const auto source_type = type::canonical(assignment.parameters().back()->get_type());
+        if (source_type && type::is_reference(source_type))
+            source_const = type::is_const(source_type->get_subtype());
     }
-    return copies;
+    for (const auto& copy : ordinary_copy_constructors(agg)) {
+        auto source = copy->copy_source_parameter();
+        if (!source) continue;
+        const auto declared = type::canonical(source->get_type());
+        if (declared && type::is_reference(declared)
+            && type::is_const(declared->get_subtype()) == source_const) return copy;
+    }
+    return agg.get_copy_constructor();
 }
 
 // Only one union leaf and otherwise trivial scalar fields can be copied without
@@ -1188,6 +2021,20 @@ inline std::shared_ptr<union_type_def> scalar_union_wrapper(
         return finish(result);
     };
     return classify(agg, false);
+}
+
+/**
+ * True when @p expr produces a struct prvalue: a constructed temporary or a call returning
+ * the struct by value. Such a source is moved or elided into its destination whether or not
+ * its type registers a cleanup, so no copy constructor ever runs for it.
+ */
+inline bool is_struct_prvalue_expression(const std::shared_ptr<expression>& expr) {
+    if (!expr) return false;
+    if (std::dynamic_pointer_cast<temporary_construction_expression>(expr)) return true;
+    if (!std::dynamic_pointer_cast<function_invocation_expression>(expr)
+        && !std::dynamic_pointer_cast<callable_invocation_expression>(expr)) return false;
+    const auto type = expr->get_type();
+    return type && !type::is_reference(type) && !type::is_drain(type);
 }
 
 /**

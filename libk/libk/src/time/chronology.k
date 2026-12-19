@@ -64,6 +64,8 @@ public:
         _value = value;
     }
 
+    ChronologyId(other: const ChronologyId&) -> default;
+
     static of(value: const String&) : ChronologyId throws(InvalidTemporalValueException) {
         if (value.empty()) {
             throw InvalidTemporalValueException(501);
@@ -146,6 +148,8 @@ public:
         _id = id;
         _calName = calName;
     }
+
+    Era(other: const Era&) -> default;
 
     static of(id: const String&) : Era throws(InvalidTemporalValueException) {
         if (id.empty()) {

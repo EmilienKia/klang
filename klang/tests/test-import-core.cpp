@@ -1585,6 +1585,296 @@ TEST_CASE("KDI preserves imported default and copy constructor exception contrac
         }, "rejects a placeholder nested in a concrete constructor contract"));
 }
 
+TEST_CASE("KDI round-trips inferred generated copy exception contracts",
+          "[import][constructor][exceptions][copy][regression]") {
+    TmpKdi lib(R"K(
+        module gencopycontracts;
+        public class Failure : public Exception {}
+        public struct Leaf {
+            Leaf() {}
+            Leaf(other: const Leaf&) throws(Failure) {}
+        }
+        public struct Holder { l: Leaf; Holder() {} }
+        public struct Quiet { n: int; Quiet() {} }
+    )K", true);
+    auto metadata = kdi::kdi_read_cbor_file(lib.kdi_path);
+    auto find_copy = [&](const std::string& name) -> const kdi::kdi_constructor* {
+        for (const auto& agg : metadata.unit.root_ns.aggregates) {
+            if (agg.name != name) continue;
+            for (const auto& ctor : agg.constructors)
+                if (ctor.is_copy_constructor) return &ctor;
+        }
+        return nullptr;
+    };
+    // Holder is never copied in the library: the inferred contract is still exported.
+    auto holder_copy = find_copy("Holder");
+    REQUIRE(holder_copy);
+    REQUIRE(holder_copy->throws_spec);
+    REQUIRE(holder_copy->throws_spec->size() == 1);
+    CHECK(std::get<kdi::kdi_aggregate_ref>((*holder_copy->throws_spec)[0].value).fq_name
+          == "gencopycontracts::Failure");
+    if (auto quiet_copy = find_copy("Quiet")) {
+        REQUIRE(quiet_copy->throws_spec);
+        CHECK(quiet_copy->throws_spec->empty());
+    }
+
+    auto consumer = [&](const kdi::kdi_file& meta, const char* name, const char* body) {
+        REQUIRE(kdi::kdi_write_cbor_file(meta, lib.kdi_path));
+        auto compiler = k::compiler::create();
+        auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+        resolver->add_explicit_path("gencopycontracts", lib.kdi_path);
+        resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+        compiler->set_file_resolver(resolver);
+        compiler->parse_source(name, body, false, false);
+        return compiler;
+    };
+    const std::string handled = R"K(
+        module gencopycontracts_handled;
+        import gencopycontracts;
+        use(h: const gencopycontracts::Holder&) throws(gencopycontracts::Failure) {
+            copy: gencopycontracts::Holder(h);
+        }
+    )K";
+    const std::string unhandled = R"K(
+        module gencopycontracts_unhandled;
+        import gencopycontracts;
+        use(h: const gencopycontracts::Holder&) {
+            copy: gencopycontracts::Holder(h);
+        }
+    )K";
+    CHECK_NOTHROW(consumer(metadata, "gencopycontracts_handled.k", handled.c_str()));
+    CHECK_THROWS_MATCHES(consumer(metadata, "gencopycontracts_unhandled.k", unhandled.c_str()),
+        k::log::compiler_error,
+        Catch::Matchers::Predicate<k::log::compiler_error>([](const auto& error) {
+            return error.get_diagnostic().code == static_cast<unsigned int>(
+                k::diag::exception_diag::ERR_UNCAUGHT_EXCEPTION);
+        }, "rejects an imported inferred generated copy contract"));
+
+    const std::string local_holder = R"K(
+        module gencopycontracts_local;
+        import gencopycontracts;
+        struct Outer { l: gencopycontracts::Leaf; Outer() {} }
+        use() {
+            a: Outer;
+            b: Outer = a;
+        }
+    )K";
+    CHECK_THROWS_MATCHES(consumer(metadata, "gencopycontracts_local.k", local_holder.c_str()),
+        k::log::compiler_error,
+        Catch::Matchers::Predicate<k::log::compiler_error>([](const auto& error) {
+            return error.get_diagnostic().code == static_cast<unsigned int>(
+                k::diag::exception_diag::ERR_UNCAUGHT_EXCEPTION);
+        }, "rejects a local holder copy of an imported throwing leaf"));
+
+    // A leaf copy without contract data is unknown, and so is the holder copy built on it.
+    for (auto& agg : metadata.unit.root_ns.aggregates) {
+        if (agg.name != "Leaf") continue;
+        for (auto& ctor : agg.constructors)
+            if (ctor.is_copy_constructor) ctor.throws_spec.reset();
+    }
+    auto unknown = consumer(metadata, "gencopycontracts_local.k", local_holder.c_str());
+    auto outer = unknown->get_unit()->get_root_namespace()->get_aggregate("Outer");
+    REQUIRE(outer);
+    auto first_copy = outer->get_copy_constructor();
+    REQUIRE(first_copy);
+    CHECK(first_copy->is_throws_spec_unknown());
+}
+
+TEST_CASE("Imported selected leaf copy contracts follow the ranked source form",
+          "[import][constructor][exceptions][copy][ranked-copy][regression]") {
+    TmpKdi lib(R"K(
+        module rankedcopycontracts;
+        public class Failure : public Exception {}
+        public struct Leaf {
+            Leaf() {}
+            Leaf(other: const Leaf&) -> delete;
+            Leaf(other: Leaf&) throws(Failure) {}
+        }
+        public struct Holder { l: Leaf; Holder() {} }
+    )K", true);
+    auto consumer = [&](const char* name, const char* body) {
+        auto compiler = k::compiler::create();
+        auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+        resolver->add_explicit_path("rankedcopycontracts", lib.kdi_path);
+        resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+        compiler->set_file_resolver(resolver);
+        compiler->parse_source(name, body, false, false);
+        return compiler;
+    };
+    const auto uncaught = Catch::Matchers::Predicate<k::log::compiler_error>([](const auto& error) {
+        return error.get_diagnostic().code == static_cast<unsigned int>(
+            k::diag::exception_diag::ERR_UNCAUGHT_EXCEPTION);
+    }, "rejects the selected mutable leaf copy contract");
+    const std::string handled = R"K(
+        module rankedcopycontracts_handled;
+        import rankedcopycontracts;
+        struct Outer { l: rankedcopycontracts::Leaf; Outer() {} }
+        use() throws(rankedcopycontracts::Failure) {
+            a: Outer;
+            b: Outer = a;
+            h: rankedcopycontracts::Holder;
+            c: rankedcopycontracts::Holder = h;
+        }
+    )K";
+    const std::string unhandled_local = R"K(
+        module rankedcopycontracts_local;
+        import rankedcopycontracts;
+        struct Outer { l: rankedcopycontracts::Leaf; Outer() {} }
+        use() {
+            a: Outer;
+            b: Outer = a;
+        }
+    )K";
+    const std::string unhandled_imported = R"K(
+        module rankedcopycontracts_imported;
+        import rankedcopycontracts;
+        use() {
+            h: rankedcopycontracts::Holder;
+            c: rankedcopycontracts::Holder = h;
+        }
+    )K";
+    CHECK_NOTHROW(consumer("rankedcopycontracts_handled.k", handled.c_str()));
+    CHECK_THROWS_MATCHES(consumer("rankedcopycontracts_local.k", unhandled_local.c_str()),
+        k::log::compiler_error, uncaught);
+    CHECK_THROWS_MATCHES(consumer("rankedcopycontracts_imported.k", unhandled_imported.c_str()),
+        k::log::compiler_error, uncaught);
+}
+
+TEST_CASE("An imported class is copyable only through a dedicated copy constructor",
+          "[import][constructor][copy][class-copy][ranked-copy][regression]") {
+    // 'probe' materializes the copy-shaped specialization of each member-template constructor.
+    TmpKdi lib(R"K(
+        module importedclassgate;
+        public class Gen {
+        public:
+            n : int;
+            Gen() { n = 1; }
+            template<typename U> Gen(other : U&) { n = 2; }
+        }
+        public class Dedicated {
+        public:
+            n : int;
+            Dedicated() { n = 1; }
+            Dedicated(other : const Dedicated&) { n = other.n; }
+            template<typename U> Dedicated(other : U&) { n = 3; }
+        }
+        public probe() : int {
+            a : Gen;
+            p : Gen! = new Gen(a);
+            d : Dedicated;
+            q : Dedicated! = new Dedicated(d);
+            return p.n + q.n;
+        }
+    )K", true);
+    auto metadata = kdi::kdi_read_cbor_file(lib.kdi_path);
+    // Every valid constructor stays exported; the provenance flag marks the materialized instances.
+    auto count = [&](const std::string& name, bool instance, bool copy_shaped) {
+        for (const auto& agg : metadata.unit.root_ns.aggregates) {
+            if (agg.name != name) continue;
+            return std::count_if(agg.constructors.begin(), agg.constructors.end(),
+                [&](const auto& ctor) {
+                    return ctor.is_member_template_instance == instance
+                        && ctor.is_copy_constructor == copy_shaped;
+                });
+        }
+        return std::ptrdiff_t{-1};
+    };
+    CHECK(count("Gen", true, true) == 1);
+    CHECK(count("Gen", false, true) == 0);
+    CHECK(count("Dedicated", true, true) == 1);
+    CHECK(count("Dedicated", false, true) == 1);
+
+    auto consumer = [&](const char* name, const char* body) {
+        auto compiler = k::compiler::create();
+        auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+        resolver->add_explicit_path("importedclassgate", lib.kdi_path);
+        resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+        compiler->set_file_resolver(resolver);
+        compiler->parse_source(name, body, false, false);
+        return compiler;
+    };
+    CHECK_THROWS_AS(consumer("importedclassgate_generic.k", R"K(
+        module importedclassgate_generic;
+        import importedclassgate;
+        use() { a : importedclassgate::Gen; b : importedclassgate::Gen = a; }
+    )K"), k::log::compiler_error);
+    CHECK_NOTHROW(consumer("importedclassgate_dedicated.k", R"K(
+        module importedclassgate_dedicated;
+        import importedclassgate;
+        use() {
+            a : importedclassgate::Dedicated;
+            b : importedclassgate::Dedicated = a;
+        }
+    )K"));
+
+    // A consumer never clones the imported records: it re-exports only its own callables and
+    // lists the provider as a dependency, so the canonical provenance stays in the provider file.
+    {
+        auto compiler = consumer("importedclassgate_reexport.k", R"K(
+            module importedclassgate_reexport;
+            import importedclassgate;
+            public reuse(g : importedclassgate::Gen&, d : importedclassgate::Dedicated&) : int { return g.n + d.n; }
+        )K");
+        auto unit = compiler->get_unit();
+        k::model::kdi_builder exporter(*compiler->get_context_for_test());
+        unit->accept(exporter);
+        auto output = exporter.take();
+        CHECK(std::find(output.header.dependencies.begin(), output.header.dependencies.end(),
+                        "importedclassgate") != output.header.dependencies.end());
+        CHECK(std::none_of(output.unit.root_ns.aggregates.begin(), output.unit.root_ns.aggregates.end(),
+            [](const auto& agg) { return agg.name == "Gen" || agg.name == "Dedicated"; }));
+        const auto reexport_path = (lib.dir() / "importedclassgate_reexport.kdi").string();
+        REQUIRE(kdi::kdi_write_cbor_file(output, reexport_path));
+
+        // A second-level consumer resolves the provider through the re-exporting module and
+        // still sees the original provenance: explicit construction binds, implicit copy of
+        // the generic-only class stays rejected, and the dedicated copy stays available.
+        auto second = [&](const char* name, const char* body) {
+            auto compiler = k::compiler::create();
+            auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+            resolver->add_explicit_path("importedclassgate_reexport", reexport_path);
+            resolver->add_explicit_path("importedclassgate", lib.kdi_path);
+            resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+            compiler->set_file_resolver(resolver);
+            compiler->parse_source(name, body, false, false);
+            return compiler;
+        };
+        CHECK_NOTHROW(second("importedclassgate_second_new.k", R"K(
+            module importedclassgate_second_new;
+            import importedclassgate_reexport;
+            import importedclassgate;
+            use() {
+                a : importedclassgate::Gen;
+                p : importedclassgate::Gen! = new importedclassgate::Gen(a);
+                d : importedclassgate::Dedicated;
+                e : importedclassgate::Dedicated = d;
+            }
+        )K"));
+        CHECK_THROWS_AS(second("importedclassgate_second_copy.k", R"K(
+            module importedclassgate_second_copy;
+            import importedclassgate_reexport;
+            import importedclassgate;
+            use() { a : importedclassgate::Gen; b : importedclassgate::Gen = a; }
+        )K"), k::log::compiler_error);
+    }
+
+    // A legacy file carries no provenance: the shape alone still makes the entry a copy.
+    for (auto& agg : metadata.unit.root_ns.aggregates)
+        for (auto& ctor : agg.constructors) ctor.is_member_template_instance = false;
+    const auto legacy_path = (lib.dir() / "importedclassgate_legacy.kdi").string();
+    REQUIRE(kdi::kdi_write_cbor_file(metadata, legacy_path));
+    auto legacy = k::compiler::create();
+    auto legacy_resolver = std::make_shared<k::path_lookup_file_resolver>();
+    legacy_resolver->add_explicit_path("importedclassgate", legacy_path);
+    legacy_resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+    legacy->set_file_resolver(legacy_resolver);
+    CHECK_NOTHROW(legacy->parse_source("importedclassgate_legacy_use.k", R"K(
+        module importedclassgate_legacy_use;
+        import importedclassgate;
+        use() { a : importedclassgate::Gen; b : importedclassgate::Gen = a; }
+    )K", false, false));
+}
+
 TEST_CASE("KDI completes late aliases in imported function and method contracts",
           "[import][exceptions][alias][regression]") {
     TmpKdi lib(R"K(
@@ -2150,6 +2440,69 @@ TEST_CASE("KDI imports keep same simple-name classes of different namespaces dis
     REQUIRE(rt);
     CHECK(lt != rt);
     CHECK_FALSE(lt->isLayoutIdentical(rt));
+}
+
+TEST_CASE("KDI link conversion preserves const pointees and non-null mutable bindings",
+          "[import][imported-link][model][regression]") {
+    const bool is_const = GENERATE(false, true);
+    auto context = k::model::context::create();
+    auto unit = k::model::unit::create(context);
+    auto inner = kdi::kdi_type::make_int(32);
+    if (is_const)
+        inner = kdi::kdi_type{kdi::kdi_const_type{std::make_shared<kdi::kdi_type>(inner)}};
+    auto subtype = std::make_shared<kdi::kdi_type>(inner);
+    auto link = k::model::kdi_type_to_model_type(
+        kdi::kdi_type{kdi::kdi_link_type{subtype}}, *unit, context);
+    auto pointer = k::model::kdi_type_to_model_type(
+        kdi::kdi_type{kdi::kdi_ptr_type{subtype}}, *unit, context);
+    REQUIRE(link);
+    REQUIRE(pointer);
+    auto expected = context->from_string("int");
+    REQUIRE(expected);
+    if (is_const) expected = expected->get_const();
+    CHECK(k::model::type::are_equal(link, expected->get_link()));
+    CHECK(k::model::type::is_link(link));
+    CHECK(k::model::type::is_mutable_indirection(link));
+    CHECK(k::model::type::is_strong_indirection(link));
+    CHECK_FALSE(k::model::type::is_nullable_indirection(link));
+    CHECK(k::model::type::is_const(link->get_subtype()) == is_const);
+    CHECK(k::model::type::is_pointer(pointer));
+    CHECK(k::model::type::is_nullable_indirection(pointer));
+    CHECK_FALSE(k::model::type::are_equal(link, pointer));
+}
+
+TEST_CASE("imported link parameters results and producer redirects retain their contracts",
+          "[import][imported-link][e2e][regression]") {
+    auto result = build_exec_with_lib(R"K(
+        module importedlinks;
+        public:
+        accept(value : int+) : int { return *value; }
+        keep(value : int+) : int+ { return value; }
+        acceptConst(value : const int+) : int { return *value; }
+        keepConst(value : const int+) : const int+ { return value; }
+        redirectedAccept(value : int+) : int -> accept;
+        redirectedKeep(value : int+) : int+ -> keep;
+    )K", R"K(
+        module importedlinksconsumer;
+        import importedlinks;
+        main() : int {
+            value : int = 40;
+            mutableLink : int+ = &value;
+            if (importedlinks::accept(mutableLink) != 40) return 1;
+            returned : int+ = importedlinks::keep(mutableLink);
+            *returned = 41;
+            if (importedlinks::redirectedAccept(mutableLink) != 41) return 2;
+            redirected : int+ = importedlinks::redirectedKeep(mutableLink);
+            *redirected = 42;
+            readonlyLink : const int+ = mutableLink;
+            if (importedlinks::acceptConst(readonlyLink) != 42) return 3;
+            readonlyResult : const int+ = importedlinks::keepConst(readonlyLink);
+            return *readonlyResult;
+        }
+    )K");
+    INFO(result.out);
+    INFO(result.err);
+    CHECK(result.exit_code == 42);
 }
 
 TEST_CASE("imported parameter defaults preserve primitive and enum arguments",
@@ -4008,13 +4361,16 @@ TEST_CASE("import enum — constructor extension copies an imported constant tab
 
 TEST_CASE("import transitive missing — missing transitive KDI is a fatal error",
           "[import][transitive][import-transitive-missing]") {
-    // Build lib1 (IFoo) — use build_shared_library helper
-    std::string so1 = build_shared_library(R"K(
+    TmpDir workspace;
+    TmpKdi original(R"K(
         module ifoo_lib;
         interface IFoo { f() : int; }
     )K");
+    const std::string so1 = (workspace.path / "ifoo.so").string();
+    std::filesystem::copy_file(original.so_path, so1);
     std::filesystem::path kdi1_p(so1); kdi1_p.replace_extension(".kdi");
     std::string kdi1 = kdi1_p.string();
+    std::filesystem::copy_file(original.kdi_path, kdi1);
     REQUIRE(std::filesystem::is_regular_file(kdi1));
 
     // Create a canonical-name symlink so the linker can find -lifoo_lib
@@ -4022,9 +4378,9 @@ TEST_CASE("import transitive missing — missing transitive KDI is a fatal error
     std::filesystem::path ifoo_symlink = so1_dir / "libifoo_lib.so";
     {
         std::error_code ec;
-        std::filesystem::remove(ifoo_symlink, ec);
         std::filesystem::create_symlink(
             std::filesystem::path(so1).filename(), ifoo_symlink, ec);
+        REQUIRE_FALSE(ec);
     }
 
     // Build lib2 (Bar : IFoo) with lib1 available in its resolver
@@ -4045,10 +4401,7 @@ TEST_CASE("import transitive missing — missing transitive KDI is a fatal error
         };
         // Build bar_lib with ifoo_lib accessible
         // We re-use the helpers' pattern manually to set the resolver
-        char tmp2[] = "/tmp/klang_lib_test_XXXXXX";
-        int fd2 = ::mkstemp(tmp2); ::close(fd2);
-        so2 = std::string(tmp2) + ".so";
-        std::filesystem::remove(tmp2);
+        so2 = (workspace.path / "bar.so").string();
 
         auto bar_comp = k::compiler::create(make_pic_target_machine());
         auto r2 = std::make_shared<k::path_lookup_file_resolver>();

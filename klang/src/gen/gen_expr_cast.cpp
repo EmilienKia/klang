@@ -138,6 +138,14 @@ void type_reference_resolver::visit_cast_expression(cast_expression& expr) {
     {
         auto canon_tgt = type::canonical(target_type);
         auto canon_src = type::canonical(source_type);
+        // Adapted casts retain a nominal expression type over a canonical target.
+        // Repeated resolution must preserve that type without skipping validation.
+        auto expression_type = expr.get_type();
+        auto canon_expression = type::canonical(expression_type);
+        if (expression_type != canon_expression
+            && type::are_equal(canon_expression, canon_tgt)) {
+            declared_cast_type = expression_type;
+        }
         if (canon_tgt != target_type) {
             declared_cast_type = target_type;
             target_type = canon_tgt;
@@ -260,6 +268,28 @@ void type_reference_resolver::visit_cast_expression(cast_expression& expr) {
                 // Same struct type: allowed (e.g. ptr<T>→lnk<T>).
             }
             // If source or target does not point to a struct/class: allowed (opaque ptr reinterpret).
+        }
+
+        else if (auto src_owner = std::dynamic_pointer_cast<owner_type>(
+                     type::remove_const(type::canonical(effective_source)));
+                 src_owner && (type::is_pointer(target_type) || type::is_link(target_type) ||
+                               type::is_view(target_type) || type::is_reference(target_type)) &&
+                 [&]() {
+                     auto src_st = std::dynamic_pointer_cast<struct_type>(
+                         type::remove_const(src_owner->get_owned_type()));
+                     auto tgt_inner = type::remove_const(type::is_reference(target_type)
+                         ? target_type->get_subtype() : target_type);
+                     auto tgt_st = type::is_reference(target_type)
+                         ? std::dynamic_pointer_cast<struct_type>(tgt_inner)
+                         : get_indir_struct(tgt_inner);
+                     if (!src_st || !tgt_st || !src_st->get_struct() || !tgt_st->get_struct()) return false;
+                     auto src_agg = src_st->get_struct();
+                     auto tgt_agg = tgt_st->get_struct();
+                     if (src_agg == tgt_agg || !src_agg->has_rtti() || !tgt_agg->has_rtti()) return false;
+                     return tgt_agg->is_derived_from(src_agg) ||
+                            src_agg->is_interface() || tgt_agg->is_interface();
+                 }()) {
+            expr.set_null_is_fatal(target_is_nonnull(target_type));
         }
 
         // ── Case: indirection/null source → bool target ───────────────────────
@@ -1362,6 +1392,16 @@ void implementation_generator::visit_cast_expression(cast_expression& expr) {
                 track_borrowed_owner_rvalue(expr, effective_source, _value, true);
             }
 
+            // A nullable owner borrowed as a non-null link must fail before any
+            // base-offset or vbptr adjustment can manufacture a non-null address.
+            if (expr.null_is_fatal() && type::is_link(target_type) &&
+                type::is_owner(effective_source)) {
+                set_debug_location(expr.first_lexeme());
+                auto* fatal = get_or_declare_fatal_null_function("__k_fatal_null_assignation");
+                emit_null_check(_value, fatal, "owner_link_upcast", _null_failure_bb);
+                set_debug_location(expr.first_lexeme());
+            }
+
             llvm::BasicBlock* null_predecessor = nullptr;
             llvm::BasicBlock* upcast_merge = nullptr;
             const bool nullable_source = type::is_pointer(effective_source)
@@ -1675,6 +1715,8 @@ void implementation_generator::visit_cast_expression(cast_expression& expr) {
                 if (type::is_any_indirection(inner)) effective = inner;
                 else return std::dynamic_pointer_cast<struct_type>(type::remove_const(inner));
             }
+            if (auto own = std::dynamic_pointer_cast<owner_type>(type::remove_const(effective)))
+                return std::dynamic_pointer_cast<struct_type>(type::remove_const(own->get_owned_type()));
             if (auto lnk = std::dynamic_pointer_cast<link_type>(effective))
                 return std::dynamic_pointer_cast<struct_type>(type::remove_const(lnk->get_linked_type()));
             if (auto view_var = std::dynamic_pointer_cast<view_type>(effective))
@@ -1684,11 +1726,15 @@ void implementation_generator::visit_cast_expression(cast_expression& expr) {
             return nullptr;
         };
         auto src_st_type = get_pointed_struct(source_type);
-        auto tgt_st_type = get_pointed_struct(target_type);
+        auto tgt_st_type = type::is_owner(type::remove_const(target_type))
+            ? std::shared_ptr<struct_type>{} : get_pointed_struct(target_type);
         if (src_st_type && tgt_st_type) {
             auto src_st = src_st_type->get_struct();
             auto tgt_st = tgt_st_type->get_struct();
-            bool is_dynamic = src_st && tgt_st &&
+            auto borrowed_owner = type::is_reference(source_type)
+                ? type::remove_const(source_type->get_subtype()) : type::remove_const(source_type);
+            const bool same_type_owner_borrow = src_st == tgt_st && type::is_owner(borrowed_owner);
+            bool is_dynamic = src_st && tgt_st && !same_type_owner_borrow &&
                 ((tgt_st->is_derived_from(src_st)) ||
                  src_st->is_interface() || tgt_st->is_interface()) &&
                 src_st->has_rtti() && tgt_st->has_rtti();

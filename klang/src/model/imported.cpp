@@ -351,18 +351,38 @@ search_in_kdi(const kdi::kdi_file& kdi, const k::name& name)
         if (skip >= parts.size()) return {};
 
         const kdi::kdi_namespace* ns_ptr = &kdi.unit.root_ns;
+        const kdi::kdi_aggregate* agg_ptr = nullptr;
 
-        // Navigate intermediate namespaces (parts[skip] .. parts[end-2])
         for (std::size_t i = skip; i + 1 < parts.size(); ++i) {
+            if (agg_ptr) {
+                const kdi::kdi_aggregate* child = nullptr;
+                for (const auto& nested : agg_ptr->nested) {
+                    if (nested.name == parts[i]) { child = &nested; break; }
+                }
+                if (!child) return {};
+                agg_ptr = child;
+                continue;
+            }
             const kdi::kdi_namespace* child = nullptr;
             for (const auto& c : ns_ptr->namespaces) {
                 if (c.name == parts[i]) { child = &c; break; }
             }
-            if (!child) return {};
-            ns_ptr = child;
+            if (child) {
+                ns_ptr = child;
+            } else {
+                for (const auto& agg : ns_ptr->aggregates) {
+                    if (agg.name == parts[i]) { agg_ptr = &agg; break; }
+                }
+                if (!agg_ptr) return {};
+            }
         }
 
         const std::string& sym = parts.back();
+        if (agg_ptr) {
+            for (const auto& a : agg_ptr->nested)
+                if (a.name == sym) return {nullptr, nullptr, &a, nullptr, nullptr};
+            return {};
+        }
         for (const auto& f : ns_ptr->functions)
             if (f.name == sym) return { &f, nullptr, nullptr, nullptr, nullptr };
         for (const auto& v : ns_ptr->variables)
@@ -814,7 +834,9 @@ unit::get_or_create_imported_function(const kdi::kdi_function* kdi_fn,
 {
     if (!kdi_fn) return nullptr;
 
-    // Check cache
+    // Re-exports may share one native entry while retaining independent source
+    // signatures, names, defaults and receiver bindings; the descriptor
+    // pointer identifies each source declaration.
     auto it = _imported_functions.find(kdi_fn);
     if (it != _imported_functions.end()) return it->second;
 
@@ -836,6 +858,7 @@ unit::get_or_create_imported_function(const kdi::kdi_function* kdi_fn,
 
     // Parameters
     attach_params(*fn, kdi_fn->params, *this, ctx);
+    if (kdi_fn->redirect_target) apply_kdi_redirect_target(*fn, *kdi_fn->redirect_target, *this, ctx);
 
     // Visibility
     fn->set_visibility(kdi_fn->visibility == kdi::kdi_visibility::public_ ? PUBLIC : PROTECTED);
@@ -1014,6 +1037,16 @@ unit::get_or_create_imported_aggregate(const k::name& fq_name,
         _imported_aggregates[canonical_key] = agg;
     }
 
+    if (!kdi_agg->enclosing_fq_name.empty()) {
+        auto enclosing = get_or_create_imported_aggregate(
+            fq_to_abs_kname(kdi_agg->enclosing_fq_name), ctx);
+        if (!enclosing) {
+            throw std::runtime_error("Missing enclosing aggregate in KDI for " + canonical_key);
+        }
+        agg->set_parent(enclosing);
+        enclosing->add_aggregate_reference(kdi_agg->name, agg);
+    }
+
     // ── Resolve base classes FIRST ────────────────────────────────────────
     // We MUST intern the LLVM types of base classes before interning the
     // derived type, because the derived type's llvm_def references the base
@@ -1103,6 +1136,21 @@ unit::get_or_create_imported_aggregate(const k::name& fq_name,
                         .field_type = mtype
                     });
                 }
+            } else if constexpr (std::is_same_v<T, kdi::kdi_layout_parent_ref>) {
+                auto parent = get_or_create_imported_aggregate(fq_to_abs_kname(lf.parent_fq_name), ctx);
+                if (!parent || parent != agg->get_enclosing_aggregate() || !agg->is_inner()) {
+                    throw std::runtime_error("Invalid enclosing aggregate in KDI layout for " + canonical_key);
+                }
+                auto parent_type = parent->get_struct_type()->get_reference();
+                auto field = std::dynamic_pointer_cast<member_variable_definition>(
+                    agg->append_variable("__parent__"));
+                field->set_type(parent_type);
+                agg->_parent_field = field;
+                named_fields.push_back(struct_type::field{
+                    .index = static_cast<std::size_t>(lf.llvm_field_index),
+                    .name = "__parent__",
+                    .field_type = parent_type
+                });
             } else if constexpr (std::is_same_v<T, kdi::kdi_layout_base_subobject>) {
                 // Register as __base_<sanitised_fq_name>__ so that visit_cast_expression
                 // can GEP into the right sub-object for static upcast (Derived → Base).
@@ -1203,6 +1251,12 @@ unit::get_or_create_imported_aggregate(const k::name& fq_name,
         auto ic = imported_constructor::make_shared(agg, &kc);
         ic->assign_name(fq_to_abs_kname(kdi_agg->fq_name.empty() ? kdi_agg->name : kdi_agg->fq_name));
         attach_params(*ic, kc.params, *this, ctx);
+        if (agg->is_inner()) {
+            if (!agg->get_parent_field()) {
+                throw std::runtime_error("Missing enclosing-instance layout in KDI for " + canonical_key);
+            }
+            ic->insert_parameter("__parent__", agg->get_parent_field()->get_type(), 0);
+        }
         ic->set_visibility(kc.is_private ? PRIVATE :
             (kc.visibility == kdi::kdi_visibility::public_ ? PUBLIC : PROTECTED));
         ic->set_copy_constructor(kc.is_copy_constructor);
@@ -1246,6 +1300,7 @@ unit::get_or_create_imported_aggregate(const k::name& fq_name,
         auto ret = kdi_type_to_model_type(km.return_type, *this, ctx);
         if (ret) im->set_return_type(ret);
         attach_params(*im, km.params, *this, ctx);
+        if (km.redirect_target) apply_kdi_redirect_target(*im, *km.redirect_target, *this, ctx);
         im->set_visibility(km.is_private ? PRIVATE :
             (km.visibility == kdi::kdi_visibility::public_ ? PUBLIC : PROTECTED));
         if (km.is_virtual)     { im->set_virtual(true); }

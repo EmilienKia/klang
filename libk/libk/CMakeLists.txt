@@ -965,7 +965,7 @@ macro(libk_add_test_sharded TARGET TIMEOUT SHARDS)
 endmacro()
 
 # ── libk RTTI & Exception tests ──────────────────────────────────────────────
-libk_add_test_sharded(libk-tests-rtti-exceptions 120 2
+libk_add_test_sharded(libk-tests-rtti-exceptions 120 4
     tests/test-exceptions.cpp
     tests/test-rtti.cpp
     tests/test-rtti-constructors.cpp
@@ -1012,7 +1012,7 @@ klang_scale_ctest_timeout(_libk_test_timeout 120)
 set_tests_properties(libk-tests-application-ffi-c23 PROPERTIES TIMEOUT "${_libk_test_timeout}")
 
 # ── libk foundational types & memory tests ───────────────────────────────────
-libk_add_test_sharded(libk-tests-types 120 3
+libk_add_test_sharded(libk-tests-types 120 4
     tests/test-expected.cpp
     tests/test-optional.cpp
     tests/test-shared.cpp
@@ -1028,6 +1028,7 @@ libk_add_test_sharded(libk-tests-types 120 3
 # Fixture libraries: K libraries (a registry and two plugins whose global objects
 # register themselves in the registry) plus C libraries producing load errors.
 set(MODFX_DIR ${LIBK_OUTPUT_DIR}/module-fixtures)
+file(MAKE_DIRECTORY "${MODFX_DIR}")
 set(MODFX_SRC ${CMAKE_CURRENT_SOURCE_DIR}/tests/modules)
 set(MODFX_KLANGC $<TARGET_FILE:klangc>
     -I ${LIBK_OUTPUT_DIR} -L ${LIBK_OUTPUT_DIR} -I ${MODFX_DIR} -L ${MODFX_DIR})
@@ -1121,8 +1122,13 @@ libk_add_test_sharded(libk-tests-io 120 2
 )
 
 # ── libk text stream I/O tests ───────────────────────────────────────────────
-libk_add_test(libk-tests-io-text 120
+# PrintStream (39 cases, each compiling and JITting a K program) has its own
+# executable so that the text/codec group keeps a comfortable budget margin.
+libk_add_test(libk-tests-io-print-stream 120
     tests/test-io-print-stream.cpp
+)
+
+libk_add_test(libk-tests-io-text 120
     tests/test-io-text-codecs.cpp
     tests/test-io-codecs.cpp
     tests/test-io-buffered-reader.cpp
@@ -1139,13 +1145,34 @@ libk_add_test_sharded(libk-tests-collections-sequential 120 3
 )
 
 # ── libk associative collection tests (Set, Map) ─────────────────────────────
-libk_add_test(libk-tests-collections-associative 120
+add_executable(libk-tests-collections-associative
     tests/test-set.cpp
     tests/test-map.cpp
 )
+target_link_libraries(libk-tests-collections-associative klang-test-helpers Catch2::Catch2WithMain dl)
+add_dependencies(libk-tests-collections-associative libk_stdlib)
+target_compile_definitions(libk-tests-collections-associative PRIVATE
+    LIBK_KDI_DIR="${LIBK_OUTPUT_DIR}"
+    LIBK_LIB_DIR="${LIBK_OUTPUT_DIR}"
+    LIBK_TIME_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/time/fixtures"
+)
+# The complement retains untagged and multi-family cases without duplication.
+add_test(NAME libk-tests-collections-associative-set-shard-0
+         COMMAND libk-tests-collections-associative "[set]" --order lex --rng-seed 42
+                 --shard-count 2 --shard-index 0)
+add_test(NAME libk-tests-collections-associative-set-shard-1
+         COMMAND libk-tests-collections-associative "[set]" --order lex --rng-seed 42
+                 --shard-count 2 --shard-index 1)
+add_test(NAME libk-tests-collections-associative-non-set
+         COMMAND libk-tests-collections-associative "~[set]")
+set_tests_properties(
+    libk-tests-collections-associative-set-shard-0
+    libk-tests-collections-associative-set-shard-1
+    libk-tests-collections-associative-non-set
+    PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
 
 # ── libk threading and I/O tests ─────────────────────────────────────────────
-libk_add_test_sharded(libk-thread-io-tests 120 2
+libk_add_test_sharded(libk-thread-io-tests 120 3
     # ── Time, threads, futures ────────────────────────────────────────────
     tests/test-thread-basic.cpp
     tests/test-future.cpp

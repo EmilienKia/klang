@@ -133,6 +133,10 @@ definition. It must not occur in a concrete declaration, including recursively
 within constructor exception types. `erased_param` remains valid in a generic
 synthesis.
 
+Importers must preserve indirection kinds and their nested const qualifiers.
+In particular, `link` denotes a non-null, rebindable `T+`, not a nullable `T*`.
+Their shared LLVM pointer representation does not make the types interchangeable.
+
 ---
 
 ## KdiUnit
@@ -297,7 +301,25 @@ KdiTemplateDef {
 
 Rules:
 
-* Classic `template<...>` definitions export their full `source` (the
+* Reconstructed function-template source recipes preserve `static` status,
+  const-member qualification and the canonical compiler
+  `::k::annotations::Intrinsic` annotation, including bodyless declarations.
+  Intrinsic annotation type names are resolved lexically, including `using`
+  aliases, and emitted fully qualified; their argument syntax is preserved
+  without evaluating dependent expressions or resolving template bodies.
+  Reconstruction of a function recipe, classic `template<...>` or `generic<...>`,
+  and of a verbatim recipe's leading annotations, does not copy arbitrary
+  annotations whose private declarations or dependencies may be absent from the
+  consumer. It keeps only the canonical Intrinsic, native (`@k::ffi::Extern`)
+  declarations and parameter `@k::ffi::CString` annotations, each resolved
+  against its canonical declaration.
+  The source-only intrinsic annotation remains source text, not a runtime applied
+  annotation record.
+* Classic `template<...>` definitions MUST NOT set `is_generic = true`, including
+  bodyless intrinsic declarations whose source is reconstructed from the model
+  rather than captured by the parser. Missing captured source does not change
+  the template category.
+  Classic definitions export their full `source` (the
   authoritative form used by the compiler to re-parse/re-instantiate the
   template cross-module) **and** a declaration-only `aggregate_signature` or
   `function_signature` matching `entity_kind`. The structured signature lets
@@ -542,6 +564,15 @@ KdiLayoutField = one of:
     size_bits: uint }          -- total bit-size of the block
 ```
 
+Importers must retain nested aggregates' `enclosing_fq_name` relationship and
+use `parent_ref.llvm_field_index` for the hidden enclosing-instance field.
+Constructor `params` describe explicit source parameters, excluding the hidden
+parent. A non-static inner constructor's native `llvm_def` still includes that
+parent argument after the destination receiver. Copy invocation supplies it
+from the source object's parent field, without changing the provider ABI.
+Static nested aggregates have no hidden parent. These rules use the existing
+schema version `0.1`; they introduce no fields or encoding changes.
+
 ---
 
 ## KdiVtable
@@ -560,7 +591,7 @@ KdiVtable {
 KdiVtableSlot {
   slot_index       : uint
   introducing_func : string        -- fq_name of the introducing function
-  override_symbol  : string        -- mangled name of the concrete implementation
+  override_symbol  : string        -- provider symbol of the concrete implementation
                                    -- (empty string if abstract)
   is_abstract      : bool
 }
@@ -575,7 +606,7 @@ KdiSecondaryVtable {
 
 KdiThunk {
   slot_index      : uint
-  real_func_symbol: string         -- mangled name of concrete override
+  real_func_symbol: string         -- provider symbol of concrete override
   this_adjustment : int            -- bytes to subtract from 'this'
   needs_thunk     : bool
 }
@@ -683,6 +714,7 @@ KdiFunction {
                                    -- Used by importing compilers to reconstruct
                                    -- the exact LLVM Function declaration.
   doc          : KdiDocFunction?
+  redirect_target : KdiRedirectTarget?
 }
 
 KdiParam {
@@ -753,14 +785,53 @@ KdiMethod {
   vtable_slot    : int             -- -1 if not virtual
   return_type    : KdiType
   params         : [KdiParam]     -- excluding 'this'
-  mangled_name   : string          -- may be empty when deleted
+  mangled_name   : string          -- may be empty when deleted; the linkage symbol of the
+                                   -- emitted body (see "Provider symbol of covariant twins")
   llvm_def       : string          -- empty when deleted, else prototype (with implicit 'this'
                                    -- as first arg), e.g.
                                    -- "declare i32 @_ZN2ns5Adder3addEi
                                    --   (%struct.ns.Adder* %this, i32)"
   doc            : KdiDocFunction?
+  redirect_target : KdiRedirectTarget?
 }
 ```
+
+### Redirect provider contract
+
+```
+KdiRedirectTarget {
+  symbol        : string         -- nonempty final native body symbol
+  is_member     : bool           -- final provider has an implicit receiver
+  receiver_type : KdiType?        -- actual receiver binding at effective argument zero
+}
+```
+
+The containing function or method retains its source signature, parameter names,
+defaults, and visibility. Its `mangled_name` names the callable linkage entry,
+and `llvm_def` declares that entry using the actual body prototype and
+attributes. For a locally defined provider the source symbol is a data alias
+to the same body address, not an executable adapter. A re-export of an imported
+declaration retains that existing entry symbol; it must not create an LLVM
+alias to an undefined declaration or an executable forwarding stub.
+`symbol` identifies the final provider independently; it need not name a public
+declaration. Neither field contains a process address.
+
+`receiver_type` is required when the source or provider has an implicit receiver.
+It is a reference to an aggregate, optionally const-qualified inside the
+reference, and denotes the provider's first effective parameter. Effective
+parameters are the implicit receiver, when present, followed by explicit
+parameters. A free source therefore binds its first explicit parameter.
+The receiver binding must also be retained through flattened member/free chains,
+even if both endpoint declarations are free functions.
+
+Producers must validate every source redirect edge before flattening. Consumers
+must preserve this symbolic receiver binding, resolve its nominal type, and
+project the source effective argument zero to the provider's same or ancestor
+subobject before ordinary typed calls. They must reject missing, unresolved, or
+incompatible receiver contracts rather than use the source owner as a fallback.
+Other effective parameters and the result retain exact semantic types.
+Descriptors without `redirect_target` keep their previous nonredirect behavior.
+JSON and CBOR carry the same optional object; the schema version remains `0.1`.
 
 ---
 
@@ -770,12 +841,15 @@ KdiMethod {
 KdiConstructor {
   visibility         : "public" | "protected"
   is_copy_constructor: bool
+  is_member_template_instance : bool -- optional, absent means false
   is_defaulted       : bool
   is_deleted         : bool
   is_private         : bool        -- absent means false; private deleted constructor metadata
   params             : [KdiParam]
   mangled_name       : string      -- C1 variant; may be empty when deleted
-  mangled_name_c2    : string      -- C2 variant; may be empty when deleted
+  mangled_name_c2    : string      -- C2 variant; empty when deleted or when the producer
+                                   -- exports no distinct C2 body (variant unavailable:
+                                   -- consumers must not infer or substitute another symbol)
   throws_spec        : [KdiType]?  -- absent: unknown; present empty: no checked exceptions
   llvm_def           : string      -- empty when deleted, else C1 prototype, e.g.
                                    -- "declare void @_ZN7CounterC1Ev
@@ -784,7 +858,25 @@ KdiConstructor {
 }
 ```
 
-For a concrete constructor with a resolved contract the producer must include
+`is_member_template_instance` preserves the origin of a concrete constructor
+specialization. Producers emit it as `true` for instances of a member-constructor
+template and may omit it when false. It is independent of copy-shaped parameter
+types and `is_copy_constructor`: a copy-shaped member-template instance is still
+available for explicit construction, but does not constitute a dedicated class
+copy opt-in. A constructor declared ordinarily inside an aggregate template is
+not a member-template instance merely because its enclosing type is specialized.
+Importers and re-exporters must preserve this distinction without hiding the
+concrete callable or changing its native prototype, variants or exception contract.
+
+The optional field must be a boolean in JSON and CBOR. Legacy descriptors without
+it retain the prior origin interpretation; consumers cannot recover missing
+provenance from a parameter shape or mangled name. Regenerate providers and use an
+updated importer to enforce dedicated class copy opt-in across these instances.
+Older readers ignore this additive field. The schema remains `0.1`; this is not a
+fail-closed compatibility change.
+
+For a concrete constructor with a resolved contract (including the inferred contract of a
+compiler-generated memberwise copy constructor) the producer must include
 `throws_spec`, including an empty array for a known empty checked-exception
 contract. It must omit the field if the contract is unknown. Entries use the
 same type encoding as function and method exception specifications. If a
@@ -835,7 +927,9 @@ KdiDestructor {
   is_virtual     : bool
   is_compiler_generated : bool
   mangled_name   : string          -- D1 variant
-  mangled_name_d2: string          -- D2 (base-subobject) variant
+  mangled_name_d2: string          -- D2 (base-subobject) variant; empty when the producer
+                                   -- exports no distinct D2 body (variant unavailable:
+                                   -- consumers must not infer or substitute another symbol)
   llvm_def       : string          -- LLVM IR prototype of the D1 variant, e.g.
                                    -- "declare void @_ZN7CounterD1Ev
                                    --   (%struct.Counter* %this)"
@@ -880,6 +974,22 @@ KdiVariable {
   It must not be empty except for a deleted method or constructor, which has
   no implementation and may also have an empty `mangled_name`. This field carries the exact LLVM IR text emitted
   by the exporting compiler and is authoritative for ABI-faithful import.
+  Function, method, constructor and destructor `llvm_def` values are always a
+  parseable bodiless `declare` prototype with external linkage (never a
+  `define` header or an ODR linkage); they keep the calling convention, the
+  return/parameter attributes (`sret`, `byval`, extension attributes) and the
+  function attributes, written inline.
+* **Provider symbol of covariant twins.** Two methods of one aggregate may
+  share the same mangling when only their return types differ (covariant
+  overrides, e.g. one `write(const char[])` returning each of two bases). They
+  are distinct bodies, so the exporter writes the symbol of the body actually
+  emitted for each method: `KdiMethod.mangled_name`, the `llvm_def` symbol,
+  `KdiVtableSlot.override_symbol` and `KdiThunk.real_func_symbol` all carry that
+  symbol, which may include an LLVM disambiguation suffix (`.N`) for the later
+  twin. Consumers use the recorded symbol as is; they must not derive, strip or
+  guess it, and must not bind two distinct methods to one body by name. A
+  recorded symbol that is already declared incompatibly is a compile-time
+  error, not a silent rename.
 * The `dependencies` field in `KdiHeader` is **optional** (omitted when the
   module has no imports).  When present, it lists the canonical module names
   of all direct imports of the compiled module in declaration order.  A

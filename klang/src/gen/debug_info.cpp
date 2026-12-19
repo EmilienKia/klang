@@ -269,7 +269,7 @@ llvm::DIScope* debug_info_emitter::attach_function_debug_scope(function& fn, llv
     auto* sp = _builder->createFunction(
         loc.file ? static_cast<llvm::DIScope*>(loc.file) : static_cast<llvm::DIScope*>(_compile_unit),
         fn.get_short_name(),
-        fn.get_mangled_name(),
+        llvm_fn->hasName() ? llvm_fn->getName().str() : fn.get_mangled_name(),
         loc.file ? loc.file : _fallback_file,
         loc.line,
         fn_type,

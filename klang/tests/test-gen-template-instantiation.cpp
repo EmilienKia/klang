@@ -32,9 +32,11 @@
 #include <catch2/catch_all.hpp>
 #include <set>
 #include <sstream>
+#include <string_view>
 
 #include "helpers.hpp"
 #include "../src/errors.hpp"
+#include "../src/model/context.hpp"
 #include "../src/model/template.hpp"
 #include "../src/model/template_instantiator.hpp"
 
@@ -61,6 +63,77 @@ TEST_CASE("[A] M5: template struct instantiation via type reference",
     auto get_value = jit->lookup_symbol<int(*)()>("_KFN29gen_template_instantiation_019get_valueEv");
     REQUIRE(get_value != nullptr);
     CHECK(get_value() == 42);
+}
+
+TEST_CASE("Imported template interface accepts a local noncopyable argument before layout",
+          "[gen][template][instantiation][local-interface-base][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module template_local_iterator_base;
+        struct Payload {
+            public:
+            value : int;
+            Payload(input : int) : value(input) {}
+            Payload(other : const Payload&) -> delete;
+        }
+        class Reader : public ConstIterator<Payload> {
+            private:
+            item : const Payload&;
+            public:
+            Reader(value : const Payload&) : item(value) {}
+            next() : OptionalConstRef<Payload> {
+                return OptionalConstRef<Payload>(item);
+            }
+        }
+        run() : int {
+            payload : Payload(17);
+            reader : Reader(payload);
+            view : ConstIterator<Payload>& = reader;
+            result : OptionalConstRef<Payload> = view.next();
+            if (!result.hasValue() || &result.get() != &payload) return 1;
+            payload.value = 42;
+            return result.get().value == 42 ? 42 : 2;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run);
+    CHECK(run() == 42);
+}
+
+TEST_CASE("Inherited default dispatches through a nested nominal template base",
+          "[gen][template][instantiation][inherited-default-nominal-base][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module inherited_default_nominal_base;
+        template<typename K, typename V>
+        interface Pair {
+            const key() : const K&;
+            const value() : const V&;
+        }
+        template<typename T>
+        interface Channel {
+            const read() : int;
+        }
+        template<typename K, typename V>
+        interface Nested : public Channel<Pair<K,V>> {
+            default const result() : int { return read(); }
+        }
+        class Reader : public Nested<int,int> {
+            private:
+            value : int;
+            public:
+            Reader(input : int) : value(input) {}
+            const override read() : int { return value; }
+        }
+        run() : int {
+            reader : Reader(42);
+            view : const Nested<int,int>& = reader;
+            return view.result();
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run);
+    CHECK(run() == 42);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -432,6 +505,206 @@ TEST_CASE("[M] Same-named templates in different namespaces are distinct types",
     CHECK(run() == 41);
 }
 
+namespace {
+
+constexpr std::string_view nested_template_registration_source = R"SRC(
+    module nested_template_registration;
+
+    namespace left {
+        template<typename T>
+        struct Host {
+            static struct Nested {
+                value: T;
+                Nested(x: T): value(x) {}
+                const read(): T { return value; }
+            }
+            union Storage { value: T; error: int; }
+            nested: Nested;
+            storage: Storage;
+            Host(x: T): nested(x) { storage.value = x; }
+            const read(): T { return nested.read() + storage.value; }
+            static readNested(n: Nested&): T { return n.value; }
+        }
+    }
+    namespace right {
+        template<typename T>
+        struct Host {
+            static struct Nested {
+                value: T;
+                extra: int;
+                Nested(x: T): value(x), extra(3) {}
+                const read(): T { return value + (T) extra; }
+            }
+            union Storage { value: T; error: long; }
+            nested: Nested;
+            storage: Storage;
+            Host(x: T): nested(x) { storage.value = x; }
+            const read(): T { return nested.read() + storage.value; }
+            static readNested(n: Nested&): T { return n.value; }
+        }
+    }
+
+    run(): int {
+        a: left::Host<int>(5);
+        repeated: left::Host<int>(7);
+        wide: left::Host<long>(4294967296l);
+        b: right::Host<int>(11);
+        if (a.read() != 10 || repeated.read() != 14 || b.read() != 25) return -1;
+        if (wide.read() != 8589934592l) return -2;
+        if (left::Host<int>::readNested(a.nested) != 5) return -3;
+        if (right::Host<int>::readNested(b.nested) != 11) return -4;
+        a.nested.value = 13;
+        if (a.read() != 18 || repeated.read() != 14 || b.read() != 25) return -5;
+        return 42;
+    }
+)SRC";
+
+} // namespace
+
+TEST_CASE("Nested template storage registration preserves lexical host identity",
+          "[gen][template][instantiation][nested-registration][ns-collision]") {
+    auto comp = compile_model(nested_template_registration_source);
+    REQUIRE(comp != nullptr);
+    auto root = comp->get_unit()->get_root_namespace();
+    auto left = root->get_child_namespace("left");
+    auto right = root->get_child_namespace("right");
+    REQUIRE(left != nullptr);
+    REQUIRE(right != nullptr);
+    auto left_int = left->get_aggregate("Host__int");
+    auto left_long = left->get_aggregate("Host__long");
+    auto right_int = right->get_aggregate("Host__int");
+    REQUIRE(left_int != nullptr);
+    REQUIRE(left_long != nullptr);
+    REQUIRE(right_int != nullptr);
+
+    std::set<const k::model::aggregate*> hosts;
+    std::set<const k::model::struct_type*> nested_types;
+    std::set<llvm::Type*> nested_llvm_types;
+    std::set<const k::model::struct_type*> union_types;
+    std::set<llvm::Type*> union_llvm_types;
+    std::set<const k::model::enum_type*> kind_types;
+    for (const auto& host : {left_int, left_long, right_int}) {
+        INFO(host->get_fq_name());
+        hosts.insert(host.get());
+        auto nested = host->get_aggregate("Nested");
+        auto storage = host->get_union("Storage");
+        REQUIRE(nested != nullptr);
+        REQUIRE(storage != nullptr);
+        CHECK(nested->get_enclosing_aggregate() == host);
+        auto nested_type = nested->get_struct_type();
+        auto union_type = storage->get_struct_type();
+        REQUIRE(nested_type != nullptr);
+        REQUIRE(union_type != nullptr);
+        REQUIRE(nested_type->get_llvm_type() != nullptr);
+        REQUIRE(union_type->get_llvm_type() != nullptr);
+        CHECK(nested_type->get_struct() == nested);
+        const auto prefix = host->get_name().without_root_prefix().to_string() + "::";
+        CHECK(nested_type->name() == prefix + "Nested");
+        CHECK(union_type->name() == prefix + "Storage");
+        CHECK(root->get_context()->from_string(nested_type->name()) == nested_type);
+        CHECK(root->get_context()->from_string(union_type->name()) == union_type);
+        auto nested_field = host->get_variable("nested");
+        auto storage_field = host->get_variable("storage");
+        REQUIRE(nested_field != nullptr);
+        REQUIRE(storage_field != nullptr);
+        CHECK(nested_field->get_type() == nested_type);
+        CHECK(storage_field->get_type() == union_type);
+        auto kind = storage->get_kind_enum();
+        REQUIRE(kind != nullptr);
+        REQUIRE(kind->get_enum_type() != nullptr);
+        CHECK(kind->get_fq_name() == storage->get_fq_name() + "::Kind");
+        nested_types.insert(nested_type.get());
+        nested_llvm_types.insert(nested_type->get_llvm_type());
+        union_types.insert(union_type.get());
+        union_llvm_types.insert(union_type->get_llvm_type());
+        kind_types.insert(kind->get_enum_type().get());
+    }
+    CHECK(hosts.size() == 3);
+    CHECK(nested_types.size() == 3);
+    CHECK(nested_llvm_types.size() == 3);
+    CHECK(union_types.size() == 3);
+    CHECK(union_llvm_types.size() == 3);
+    CHECK(kind_types.size() == 3);
+    auto primary = left->get_aggregate("Host");
+    REQUIRE(primary != nullptr);
+    REQUIRE(primary->get_tpl_info() != nullptr);
+    CHECK(primary->get_tpl_info()->instantiations.size() == 2);
+}
+
+TEST_CASE("Namespace homonym nested template constructors and references execute independently",
+          "[gen][template][instantiation][nested-registration][ns-collision]") {
+    auto jit = gen_jit(nested_template_registration_source);
+    REQUIRE(jit != nullptr);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run() == 42);
+}
+
+TEST_CASE("Erased generic nested storage registration preserves lexical host identity",
+          "[gen][template][instantiation][generic][nested-registration][ns-collision]") {
+    auto comp = compile_model(R"SRC(
+        module nested_generic_registration;
+        namespace left {
+            generic<typename T>
+            struct Host {
+                static struct Nested { value: int; }
+                union Storage { value: int; error: int; }
+                pointer: T*;
+            }
+        }
+        namespace right {
+            generic<typename T>
+            struct Host {
+                static struct Nested { value: long; }
+                union Storage { value: long; error: int; }
+                pointer: T*;
+            }
+        }
+        private force() {
+            a: left::Host<int>;
+            b: right::Host<int>;
+        }
+    )SRC");
+    REQUIRE(comp != nullptr);
+    auto root = comp->get_unit()->get_root_namespace();
+    std::set<const k::model::struct_type*> nested_types;
+    std::set<llvm::Type*> nested_llvm_types;
+    std::set<const k::model::struct_type*> union_types;
+    for (const auto& ns_name : {"left", "right"}) {
+        auto scope = root->get_child_namespace(ns_name);
+        REQUIRE(scope != nullptr);
+        auto primary = scope->get_aggregate("Host");
+        REQUIRE(primary != nullptr);
+        REQUIRE(primary->get_tpl_info() != nullptr);
+        const auto& cache = primary->get_tpl_info()->instantiations;
+        auto synthesis = cache.find("<generic_synthesis>");
+        REQUIRE(synthesis != cache.end());
+        auto host_ptr = std::get_if<std::shared_ptr<k::model::aggregate>>(&synthesis->second);
+        REQUIRE(host_ptr != nullptr);
+        auto host = *host_ptr;
+        REQUIRE(host != nullptr);
+        REQUIRE(host->is_instantiation());
+        auto nested = host->get_aggregate("Nested");
+        auto storage = host->get_union("Storage");
+        REQUIRE(nested != nullptr);
+        REQUIRE(storage != nullptr);
+        REQUIRE(nested->get_struct_type() != nullptr);
+        REQUIRE(storage->get_struct_type() != nullptr);
+        REQUIRE(nested->get_struct_type()->get_llvm_type() != nullptr);
+        const auto prefix = host->get_name().without_root_prefix().to_string() + "::";
+        CHECK(nested->get_struct_type()->name() == prefix + "Nested");
+        CHECK(storage->get_struct_type()->name() == prefix + "Storage");
+        CHECK(root->get_context()->from_string(prefix + "Nested") == nested->get_struct_type());
+        CHECK(root->get_context()->from_string(prefix + "Storage") == storage->get_struct_type());
+        nested_types.insert(nested->get_struct_type().get());
+        nested_llvm_types.insert(nested->get_struct_type()->get_llvm_type());
+        union_types.insert(storage->get_struct_type().get());
+    }
+    CHECK(nested_types.size() == 2);
+    CHECK(nested_llvm_types.size() == 2);
+    CHECK(union_types.size() == 2);
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 //  [N] Namespace-qualified enum as a template argument
 //
@@ -660,6 +933,276 @@ TEST_CASE("Instantiated name qualifies a namespaced type argument",
     REQUIRE(!box_name.empty());
     // '::' is encoded as "_N" by the injective identifier escaper.
     CHECK(box_name.find("a_NItem") != std::string::npos);
+}
+
+namespace {
+
+std::vector<std::shared_ptr<k::model::type>> qualifier_variants(
+    const std::shared_ptr<k::model::type>& shape) {
+    using namespace k::model;
+    std::vector<std::shared_ptr<type>> result;
+    if (auto inner = shape->get_subtype()) {
+        for (const auto& variant : qualifier_variants(inner)) {
+            auto wrapped = type::make_pinned_wrapper(shape, variant);
+            result.push_back(wrapped);
+            result.push_back(wrapped->get_const());
+        }
+    } else {
+        result = {shape, shape->get_const()};
+    }
+    return result;
+}
+
+std::shared_ptr<k::model::type> repin_qualifier_graph(
+    const std::shared_ptr<k::model::type>& original) {
+    using namespace k::model;
+    if (auto inner = original->get_subtype()) {
+        return type::make_pinned_wrapper(original, repin_qualifier_graph(inner));
+    }
+    return original;
+}
+
+std::string qualifier_slot_source(bool readonly_first) {
+    const std::string readonly = R"SRC(
+        readonly(box : const Box&) : bool {
+            return &slot(box.owner) == &box.owner;
+        }
+    )SRC";
+    const std::string referent = R"SRC(
+        referent(value : const Resource!&) : bool {
+            return &slot(value) == &value;
+        }
+    )SRC";
+    return std::string(R"SRC(
+        module qualifier_slot_identity;
+        struct Resource {
+            public value : int;
+            Resource(v : int) : value(v) {}
+        }
+        struct Box { public owner : Resource! = null; }
+        template<typename T>
+        slot(value : T&) : T& { return value; }
+    )SRC") + (readonly_first ? readonly + referent : referent + readonly) + R"SRC(
+        run() : int {
+            box : Box;
+            box.owner = new Resource(41);
+            source : const Resource! = new Resource(17);
+    )SRC" + (readonly_first ? R"SRC(
+            if (!readonly(box)) return -1;
+            if (!referent(source)) return -2;
+    )SRC" : R"SRC(
+            if (!referent(source)) return -2;
+            if (!readonly(box)) return -1;
+    )SRC") + R"SRC(
+            slot(source) = new Resource(73);
+            if (source->value != 73 || box.owner->value != 41) return -3;
+            if (!readonly(box) || !referent(source)) return -4;
+            return 42;
+        }
+    )SRC";
+}
+
+} // namespace
+
+TEST_CASE("Template keys and concrete names preserve every const wrapper boundary",
+          "[model][template][instantiation][template-qualifier-identity][regression]") {
+    using namespace k::model;
+    auto comp = compile_model(R"SRC(
+        module qualifier_identity_model;
+        struct Resource {}
+        typedef Handle : Resource!;
+        typedef OtherHandle : Resource!;
+        alias ResourceName : Resource;
+        alias HandleName : Handle;
+        resource(value : ResourceName&) {}
+        handle(value : HandleName&) {}
+    )SRC");
+    REQUIRE(comp != nullptr);
+    auto root = comp->get_unit()->get_root_namespace();
+    auto resource = root->get_aggregate("Resource")->get_struct_type();
+    auto handle = root->get_alias("Handle")->get_alias_type();
+    auto other_handle = root->get_alias("OtherHandle")->get_alias_type();
+    REQUIRE(resource != nullptr);
+    REQUIRE(handle != nullptr);
+    REQUIRE(other_handle != nullptr);
+
+    auto key = [](const std::shared_ptr<type>& t) {
+        return build_instantiation_key({template_argument::make_type(t)});
+    };
+    auto name = [](const std::shared_ptr<type>& t) {
+        return build_instantiated_name("probe", {template_argument::make_type(t)});
+    };
+    auto readonly_slot = resource->get_owner()->get_const();
+    auto const_referent = resource->get_const()->get_owner();
+    CHECK_FALSE(type::are_equal(readonly_slot, const_referent));
+    CHECK(key(readonly_slot) != key(const_referent));
+    CHECK(name(readonly_slot) != name(const_referent));
+    CHECK(key(readonly_slot) == "<const (qualifier_identity_model::Resource!)>");
+    CHECK(key(const_referent) == "<const qualifier_identity_model::Resource!>");
+    CHECK(name(readonly_slot) == "probe__const_s_bqualifier_uidentity_umodel_NResource_o_q");
+    CHECK(name(const_referent) == "probe__const_squalifier_uidentity_umodel_NResource_o");
+
+    std::vector<std::shared_ptr<type>> types = qualifier_variants(resource);
+    const std::vector<std::shared_ptr<type>> shapes{
+        resource->get_pointer(), resource->get_reference(), resource->get_link(),
+        resource->get_view(), resource->get_owner(), resource->get_drain(),
+        resource->get_array(), resource->get_array(3),
+        resource->get_pointer()->get_reference(),
+        resource->get_link()->get_reference(),
+        resource->get_view()->get_reference(),
+        resource->get_owner()->get_reference(),
+        resource->get_drain()->get_reference(),
+        resource->get_array()->get_owner(),
+        resource->get_array(3)->get_owner(),
+        resource->get_pointer()->get_pointer(),
+        resource->get_owner()->get_pointer()
+    };
+    for (const auto& shape : shapes) {
+        auto variants = qualifier_variants(shape);
+        types.insert(types.end(), variants.begin(), variants.end());
+    }
+    for (const auto& nominal : {handle, other_handle}) {
+        auto variants = qualifier_variants(nominal);
+        types.insert(types.end(), variants.begin(), variants.end());
+        variants = qualifier_variants(nominal->get_reference());
+        types.insert(types.end(), variants.begin(), variants.end());
+    }
+    REQUIRE(types.size() == 118);
+
+    std::set<std::string> keys, names, pack_keys, pack_names;
+    for (size_t i = 0; i < types.size(); ++i) {
+        const auto& t = types[i];
+        INFO(type_display_name(t));
+        keys.insert(key(t));
+        names.insert(name(t));
+        auto pack = template_argument::make_pack({t, resource});
+        pack_keys.insert(build_instantiation_key({pack}));
+        pack_names.insert(build_instantiated_name("probe", {pack}));
+        auto equal = repin_qualifier_graph(t);
+        REQUIRE(type::are_equal(t, equal));
+        CHECK(key(t) == key(equal));
+        CHECK(name(t) == name(equal));
+        if (t->get_subtype()) CHECK(t != equal);
+        for (size_t j = 0; j < i; ++j) {
+            CHECK_FALSE(type::are_equal(t, types[j]));
+        }
+    }
+    CHECK(keys.size() == types.size());
+    CHECK(names.size() == types.size());
+    CHECK(pack_keys.size() == types.size());
+    CHECK(pack_names.size() == types.size());
+
+    CHECK_FALSE(type::are_equal(handle, resource->get_owner()));
+    CHECK_FALSE(type::are_equal(handle, other_handle));
+    CHECK(key(handle) != key(resource->get_owner()));
+    CHECK(name(handle) != name(resource->get_owner()));
+    auto soft_resource = root->get_function("resource")->get_parameter("value")->get_type()->get_subtype();
+    auto soft_handle = root->get_function("handle")->get_parameter("value")->get_type()->get_subtype();
+    CHECK(type::are_equal(resource, soft_resource));
+    CHECK(type::are_equal(handle, soft_handle));
+    CHECK(key(resource) == key(soft_resource));
+    CHECK(name(resource) == name(soft_resource));
+    CHECK(key(handle) == key(soft_handle));
+    CHECK(name(handle) == name(soft_handle));
+    CHECK(build_instantiated_name("Box", {template_argument::make_type(
+        root->get_context()->from_type(primitive_type::INT))}) == "Box__int");
+}
+
+TEST_CASE("Ordinary T reference specializations preserve caller slots in both orders",
+          "[gen][model][template][instantiation][template-qualifier-identity][regression]") {
+    using namespace k::model;
+    const bool readonly_first = GENERATE(true, false);
+    INFO("readonly specialization first: " << readonly_first);
+    const auto source = qualifier_slot_source(readonly_first);
+    auto comp = compile_model(source);
+    REQUIRE(comp != nullptr);
+    auto root = comp->get_unit()->get_root_namespace();
+    auto resource = root->get_aggregate("Resource")->get_struct_type();
+    auto readonly_slot = resource->get_owner()->get_const();
+    auto const_referent = resource->get_const()->get_owner();
+    auto primary = root->get_function("slot");
+    REQUIRE(primary != nullptr);
+    REQUIRE(primary->get_tpl_info() != nullptr);
+    const auto& cache = primary->get_tpl_info()->instantiations;
+    REQUIRE(cache.size() == 2);
+    std::set<std::string> concrete_names, mangled_names;
+    for (const auto& [caller_name, expected] :
+         std::vector<std::pair<std::string, std::shared_ptr<type>>>{
+             {"readonly", readonly_slot}, {"referent", const_referent}}) {
+        const auto key = build_instantiation_key({template_argument::make_type(expected)});
+        auto found = cache.find(key);
+        REQUIRE(found != cache.end());
+        const auto* entry = std::get_if<std::shared_ptr<function>>(&found->second);
+        REQUIRE(entry != nullptr);
+        auto concrete = *entry;
+        REQUIRE(concrete != nullptr);
+        concrete_names.insert(concrete->get_short_name());
+        mangled_names.insert(concrete->get_mangled_name());
+        REQUIRE(concrete->get_tpl_args().size() == 1);
+        CHECK(type::are_equal(concrete->get_tpl_args()[0].type_arg, expected));
+        const auto expected_ref = expected->get_reference();
+        CHECK(type::are_equal(concrete->get_parameter("value")->get_type(), expected_ref));
+        CHECK(type::are_equal(concrete->get_return_type(), expected_ref));
+        auto body = concrete->get_existing_block();
+        REQUIRE(body != nullptr);
+        REQUIRE(body->get_statements().size() == 1);
+        auto returned = std::dynamic_pointer_cast<return_statement>(body->get_statements()[0]);
+        REQUIRE(returned != nullptr);
+        auto parameter = std::dynamic_pointer_cast<symbol_expression>(returned->get_expression());
+        REQUIRE(parameter != nullptr);
+        CHECK(parameter->get_variable_def() == concrete->get_parameter("value"));
+
+        auto caller = root->get_function(caller_name);
+        REQUIRE(caller != nullptr);
+        auto caller_body = caller->get_existing_block();
+        REQUIRE(caller_body != nullptr);
+        REQUIRE(caller_body->get_statements().size() == 1);
+        auto result = std::dynamic_pointer_cast<return_statement>(caller_body->get_statements()[0]);
+        REQUIRE(result != nullptr);
+        auto comparison = std::dynamic_pointer_cast<equal_expression>(result->get_expression());
+        REQUIRE(comparison != nullptr);
+        auto actual = std::dynamic_pointer_cast<address_of_expression>(comparison->left());
+        auto original = std::dynamic_pointer_cast<address_of_expression>(comparison->right());
+        REQUIRE(actual != nullptr);
+        REQUIRE(original != nullptr);
+        auto call = std::dynamic_pointer_cast<function_invocation_expression>(actual->sub_expr());
+        REQUIRE(call != nullptr);
+        REQUIRE(call->arguments().size() == 1);
+        CHECK(type::are_equal(call->arguments()[0]->get_type(), expected_ref));
+        CHECK(type::are_equal(call->get_type(), expected_ref));
+        CHECK(type::are_equal(original->sub_expr()->get_type(), expected_ref));
+        auto callee = std::dynamic_pointer_cast<symbol_expression>(call->callee_expr());
+        REQUIRE(callee != nullptr);
+        CHECK(callee->get_function() == concrete);
+    }
+    CHECK(concrete_names.size() == 2);
+    CHECK(mangled_names.size() == 2);
+
+    auto jit = gen_jit(source);
+    REQUIRE(jit != nullptr);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run() == 42);
+}
+
+TEST_CASE("Ordinary T reference specialization cannot mutate a const owner slot",
+          "[gen][template][instantiation][template-qualifier-identity][negative][regression]") {
+    const bool readonly_first = GENERATE(true, false);
+    INFO("readonly specialization first: " << readonly_first);
+    auto source = qualifier_slot_source(readonly_first) + R"SRC(
+        reject(box : const Box&) {
+            slot(box.owner) = new Resource(9);
+        }
+    )SRC";
+    try {
+        gen_jit_throws(source);
+        FAIL("A reference to a const owner slot must not become writable");
+    } catch (const k::log::compiler_error& error) {
+        CHECK(error.get_diagnostic().code ==
+              static_cast<unsigned int>(k::diag::operator_diag::ERR_OVERLOAD_CALL_NO_MATCH));
+        CHECK(error.get_diagnostic().message.find("Cannot assign to a const variable")
+              != std::string::npos);
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1583,4 +2126,383 @@ TEST_CASE("Nested template value destruction propagates after releasing owned st
         REQUIRE(count);
         REQUIRE(count() == 1);
     }
+}
+
+TEST_CASE("Nested template formal binds to its concrete declaration",
+          "[gen][template][instantiation][nested-formal-binding][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module nested_formal_binding;
+        template<typename T>
+        struct Host {
+            static struct Nested {
+                value: T;
+                Nested(x: T): value(x) {}
+            }
+            nested: Nested;
+            Host(x: T): nested(x) {}
+            static readNested(n: Nested&): T { return n.value; }
+        }
+        run(): int {
+            h: Host<int>(7);
+            return Host<int>::readNested(h.nested);
+        }
+    )SRC");
+    REQUIRE(jit != nullptr);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run() == 7);
+}
+
+namespace {
+
+constexpr std::string_view nested_formal_binding_source = R"SRC(
+    module nested_signature_binding;
+    typedef Token: int;
+    struct Control {
+        static struct Nested {
+            value: int;
+            Nested(x: int): value(x) {}
+        }
+    }
+    template<typename T>
+    struct Host {
+        static struct Nested {
+            value: T;
+            Nested(x: T): value(x) {}
+            static same(n: Nested&): Nested& { return n; }
+        }
+        nested: Nested;
+        Host(x: T): nested(x) {}
+        Host(n: Nested&): nested(n.value) {}
+        static readNested(n: Nested&): T { return n.value; }
+        static same(n: Nested&): Nested& { return n; }
+        static constSame(n: const Nested&): const Nested& { return n; }
+        static apply(n: Nested&, callback: *(Nested&): T): T { return callback(n); }
+        static readControl(n: Control::Nested&): int { return n.value; }
+        static token(n: Token): Token { return n; }
+    }
+    run(): int {
+        first: Host<int>(7);
+        repeated: Host<int>(11);
+        wide: Host<long>(4294967296l);
+        copied: Host<int>(first.nested);
+        control: Control::Nested(19);
+        if (Host<int>::readNested(first.nested) != 7) return -1;
+        if (Host<int>::readNested(Host<int>::same(repeated.nested)) != 11) return -2;
+        if (Host<long>::readNested(Host<long>::same(wide.nested)) != 4294967296l) return -3;
+        if (Host<int>::constSame(first.nested).value != 7) return -4;
+        if (Host<int>::apply(first.nested, Host<int>::readNested) != 7) return -5;
+        if (Host<int>::readNested(copied.nested) != 7) return -6;
+        if (Host<int>::readControl(control) != 19) return -7;
+        Host<int>::same(first.nested).value = 13;
+        if (Host<int>::readNested(first.nested) != 13) return -8;
+        if (Host<int>::readNested(repeated.nested) != 11) return -9;
+        return 42;
+    }
+)SRC";
+
+} // namespace
+
+TEST_CASE("Nested signature rebinding preserves declaration and qualifier identity",
+          "[model][template][instantiation][nested-formal-binding][regression]") {
+    using namespace k::model;
+    auto comp = compile_model(nested_formal_binding_source);
+    REQUIRE(comp != nullptr);
+    auto root = comp->get_unit()->get_root_namespace();
+    auto primary = root->get_aggregate("Host");
+    auto host_int = root->get_aggregate("Host__int");
+    auto host_long = root->get_aggregate("Host__long");
+    REQUIRE(primary != nullptr);
+    REQUIRE(host_int != nullptr);
+    REQUIRE(host_long != nullptr);
+    auto primary_nested = primary->get_aggregate("Nested");
+    auto control_host = root->get_aggregate("Control");
+    REQUIRE(control_host != nullptr);
+    auto control = control_host->get_aggregate("Nested");
+    REQUIRE(primary_nested != nullptr);
+    REQUIRE(control != nullptr);
+    auto token_decl = root->get_alias("Token");
+    REQUIRE(token_decl != nullptr);
+    auto token = token_decl->get_alias_type();
+    REQUIRE(token != nullptr);
+
+    for (const auto& host : {host_int, host_long}) {
+        INFO(host->get_short_name());
+        auto nested = host->get_aggregate("Nested");
+        REQUIRE(nested != nullptr);
+        auto nested_type = nested->get_struct_type();
+        REQUIRE(nested_type != nullptr);
+        CHECK(nested_type != primary_nested->get_struct_type());
+        auto read = host->get_function("readNested");
+        REQUIRE(read != nullptr);
+        auto read_type = read->get_parameter("n")->get_type();
+        REQUIRE(type::is_reference(read_type));
+        CHECK(read_type->get_subtype() == nested_type);
+        CHECK(read->get_return_type() == nested->get_variable("value")->get_type());
+        for (const auto& owner : {host, nested}) {
+            auto same = owner->get_function("same");
+            REQUIRE(same != nullptr);
+            REQUIRE(type::is_reference(same->get_return_type()));
+            CHECK(same->get_return_type()->get_subtype() == nested_type);
+            CHECK(same->get_parameter("n")->get_type()->get_subtype() == nested_type);
+        }
+        auto const_same = host->get_function("constSame");
+        REQUIRE(const_same != nullptr);
+        for (const auto& qualified : {const_same->get_return_type(),
+                                     const_same->get_parameter("n")->get_type()}) {
+            REQUIRE(type::is_reference(qualified));
+            REQUIRE(type::is_const(qualified->get_subtype()));
+            CHECK(qualified->get_subtype()->get_subtype() == nested_type);
+        }
+        auto apply = host->get_function("apply");
+        REQUIRE(apply != nullptr);
+        auto callback = std::dynamic_pointer_cast<callable_type>(
+            apply->get_parameter("callback")->get_type());
+        REQUIRE(callback != nullptr);
+        CHECK(callback->get_addresser() == callable_type::addresser::pointer);
+        REQUIRE(callback->get_parameter_types().size() == 1);
+        CHECK(callback->get_parameter_types()[0]->get_subtype() == nested_type);
+        CHECK(callback->get_return_type() == read->get_return_type());
+        bool nested_constructor = false;
+        for (const auto& ctor : host->constructors()) {
+            if (auto n = ctor->get_parameter("n")) {
+                nested_constructor = true;
+                CHECK(n->get_type()->get_subtype() == nested_type);
+            }
+        }
+        CHECK(nested_constructor);
+        CHECK(host->get_function("readControl")->get_parameter("n")->get_type()->get_subtype()
+              == control->get_struct_type());
+        CHECK(host->get_function("token")->get_parameter("n")->get_type() == token);
+        CHECK(host->get_function("token")->get_return_type() == token);
+    }
+    CHECK(host_int->get_aggregate("Nested")->get_struct_type()
+          != host_long->get_aggregate("Nested")->get_struct_type());
+    REQUIRE(primary->get_tpl_info() != nullptr);
+    CHECK(primary->get_tpl_info()->instantiations.size() == 2);
+    CHECK(primary->get_function("readNested")->get_parameter("n")->get_type()->get_subtype()
+          == primary_nested->get_struct_type());
+
+    auto old_nested = host_int->get_aggregate("Nested");
+    auto new_nested = host_long->get_aggregate("Nested");
+    type_rebinding_map rebound_types{
+        {old_nested->get_struct_type().get(), new_nested->get_struct_type()}};
+    callable_type_builder builder(root->get_context());
+    builder.member_of(old_nested);
+    builder.addresser(callable_type::addresser::link);
+    builder.return_type(old_nested->get_struct_type()->get_reference());
+    builder.append_parameter_type(token);
+    builder.throws({old_nested->get_struct_type()});
+    auto original_callable = builder.build();
+    auto original = type::make_pinned_const(original_callable);
+    auto rebound = substitute_type(original, {}, rebound_types);
+    REQUIRE(type::is_const(rebound));
+    auto callable = std::dynamic_pointer_cast<member_function_reference_type>(rebound->get_subtype());
+    REQUIRE(callable != nullptr);
+    CHECK(callable->get_member_of() == new_nested);
+    CHECK(callable->get_addresser() == callable_type::addresser::link);
+    CHECK(callable->get_return_type()->get_subtype() == new_nested->get_struct_type());
+    CHECK(callable->get_parameter_types()[0] == token);
+    CHECK(callable->get_throws()[0] == new_nested->get_struct_type());
+    CHECK(original_callable->get_return_type()->get_subtype() == old_nested->get_struct_type());
+    CHECK(original_callable->get_throws()[0] == old_nested->get_struct_type());
+    CHECK(std::dynamic_pointer_cast<member_function_reference_type>(original_callable)->get_member_of()
+          == old_nested);
+    CHECK(substitute_type(control->get_struct_type(), {}, rebound_types) == control->get_struct_type());
+    CHECK(substitute_type(token, {}, rebound_types) == token);
+}
+
+TEST_CASE("Distinct and repeated nested signature specializations execute independently",
+          "[gen][template][instantiation][nested-formal-binding][regression]") {
+    auto jit = gen_jit(nested_formal_binding_source);
+    REQUIRE(jit != nullptr);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run() == 42);
+}
+
+namespace {
+
+constexpr std::string_view primary_nested_binding_source = R"SRC(
+    module primary_nested_binding;
+    namespace left {
+        template<typename T>
+        struct Host {
+            static struct Nested {
+                value: T;
+                Nested(x: T): value(x) {}
+                const read(): T { return value; }
+            }
+            union Storage { value: T; error: int; }
+            nested: Nested;
+            storage: Storage;
+            Host(x: T): nested(x) { storage.value = x; }
+            const read(): T { return nested.read() + storage.value; }
+            static readNested(n: Nested&): T { return n.value; }
+            static same(n: Nested&): Nested& { return n; }
+        }
+    }
+    namespace right {
+        template<typename T>
+        struct Host {
+            static struct Nested {
+                value: T;
+                extra: int;
+                Nested(x: T): value(x), extra(3) {}
+                const read(): T { return value + (T) extra; }
+            }
+            union Storage { value: T; error: long; }
+            nested: Nested;
+            storage: Storage;
+            Host(x: T): nested(x) { storage.value = x; }
+            const read(): T { return nested.read() + storage.value; }
+            static readNested(n: Nested&): T { return n.value; }
+            static same(n: Nested&): Nested& { return n; }
+        }
+    }
+)SRC";
+
+constexpr std::string_view primary_nested_binding_run = R"SRC(
+    run(): int {
+        first: left::Host<int>(5);
+        repeated: left::Host<int>(7);
+        wide: left::Host<long>(4294967296l);
+        other: right::Host<int>(11);
+        otherRepeated: right::Host<int>(13);
+        otherWide: right::Host<long>(8589934592l);
+        if (first.read() != 10 || repeated.read() != 14) return -1;
+        if (other.read() != 25 || otherRepeated.read() != 29) return -2;
+        if (wide.read() != 8589934592l || otherWide.read() != 17179869187l) return -3;
+        if (left::Host<int>::readNested(first.nested) != 5) return -4;
+        if (right::Host<int>::readNested(other.nested) != 11) return -5;
+        left::Host<int>::same(first.nested).value = 17;
+        right::Host<long>::same(otherWide.nested).value = 8589934593l;
+        if (first.read() != 22 || repeated.read() != 14 || other.read() != 25) return -6;
+        if (wide.read() != 8589934592l || otherWide.read() != 17179869188l) return -7;
+        if (left::Host<long>::readNested(wide.nested) != 4294967296l) return -8;
+        if (right::Host<long>::readNested(otherWide.nested) != 8589934593l) return -9;
+        return 42;
+    }
+)SRC";
+
+} // namespace
+
+TEST_CASE("Uninstantiated namespace homonyms bind primary nested formals lexically",
+          "[model][template][instantiation][primary-nested-binding][regression]") {
+    using namespace k::model;
+    auto comp = compile_model(primary_nested_binding_source);
+    REQUIRE(comp != nullptr);
+    auto root = comp->get_unit()->get_root_namespace();
+    std::set<const struct_type*> nested_types;
+    for (const auto& ns_name : {"left", "right"}) {
+        INFO(ns_name);
+        auto scope = root->get_child_namespace(ns_name);
+        REQUIRE(scope != nullptr);
+        auto primary = scope->get_aggregate("Host");
+        REQUIRE(primary != nullptr);
+        REQUIRE(primary->is_template());
+        REQUIRE(primary->get_tpl_info() != nullptr);
+        CHECK(primary->get_tpl_info()->instantiations.empty());
+        auto nested = primary->get_aggregate("Nested");
+        REQUIRE(nested != nullptr);
+        CHECK(nested->get_enclosing_aggregate() == primary);
+        auto nested_type = nested->get_struct_type();
+        REQUIRE(nested_type != nullptr);
+        CHECK(nested_type->get_struct() == nested);
+        CHECK(nested_type->get_llvm_type() == nullptr);
+        for (const auto& fn_name : {"readNested", "same"}) {
+            auto fn = primary->get_function(fn_name);
+            REQUIRE(fn != nullptr);
+            auto param = fn->get_parameter("n");
+            REQUIRE(param != nullptr);
+            REQUIRE(type::is_reference(param->get_type()));
+            CHECK(param->get_type()->get_subtype() == nested_type);
+        }
+        auto result = primary->get_function("same")->get_return_type();
+        REQUIRE(type::is_reference(result));
+        CHECK(result->get_subtype() == nested_type);
+        nested_types.insert(nested_type.get());
+    }
+    CHECK(nested_types.size() == 2);
+}
+
+TEST_CASE("Namespace primary bindings produce distinct and cached nested specialization storage",
+          "[model][template][instantiation][primary-nested-binding][regression]") {
+    using namespace k::model;
+    auto source = std::string(primary_nested_binding_source) + std::string(primary_nested_binding_run);
+    auto comp = compile_model(source);
+    REQUIRE(comp != nullptr);
+    auto root = comp->get_unit()->get_root_namespace();
+    std::set<const struct_type*> nested_types;
+    std::set<const struct_type*> storage_types;
+    for (const auto& ns_name : {"left", "right"}) {
+        INFO(ns_name);
+        auto scope = root->get_child_namespace(ns_name);
+        REQUIRE(scope != nullptr);
+        auto primary = scope->get_aggregate("Host");
+        REQUIRE(primary != nullptr);
+        REQUIRE(primary->get_tpl_info() != nullptr);
+        CHECK(primary->get_tpl_info()->instantiations.size() == 2);
+        auto primary_nested = primary->get_aggregate("Nested");
+        REQUIRE(primary_nested != nullptr);
+        auto primary_read = primary->get_function("readNested");
+        REQUIRE(primary_read != nullptr);
+        auto primary_param = primary_read->get_parameter("n");
+        REQUIRE(primary_param != nullptr);
+        REQUIRE(type::is_reference(primary_param->get_type()));
+        CHECK(primary_param->get_type()->get_subtype() == primary_nested->get_struct_type());
+        for (const auto& host_name : {"Host__int", "Host__long"}) {
+            INFO(host_name);
+            auto host = scope->get_aggregate(host_name);
+            REQUIRE(host != nullptr);
+            auto nested = host->get_aggregate("Nested");
+            auto storage = host->get_union("Storage");
+            REQUIRE(nested != nullptr);
+            REQUIRE(storage != nullptr);
+            auto nested_type = nested->get_struct_type();
+            auto storage_type = storage->get_struct_type();
+            REQUIRE(nested_type != nullptr);
+            REQUIRE(storage_type != nullptr);
+            CHECK(nested->get_enclosing_aggregate() == host);
+            CHECK(nested_type->get_struct() == nested);
+            CHECK(nested_type != primary_nested->get_struct_type());
+            REQUIRE(nested_type->get_llvm_type() != nullptr);
+            REQUIRE(storage_type->get_llvm_type() != nullptr);
+            auto nested_field = host->get_variable("nested");
+            auto storage_field = host->get_variable("storage");
+            REQUIRE(nested_field != nullptr);
+            REQUIRE(storage_field != nullptr);
+            CHECK(nested_field->get_type() == nested_type);
+            CHECK(storage_field->get_type() == storage_type);
+            for (const auto& fn_name : {"readNested", "same"}) {
+                auto fn = host->get_function(fn_name);
+                REQUIRE(fn != nullptr);
+                auto param = fn->get_parameter("n");
+                REQUIRE(param != nullptr);
+                REQUIRE(type::is_reference(param->get_type()));
+                CHECK(param->get_type()->get_subtype() == nested_type);
+            }
+            auto result = host->get_function("same")->get_return_type();
+            REQUIRE(type::is_reference(result));
+            CHECK(result->get_subtype() == nested_type);
+            auto read = host->get_function("readNested");
+            auto value = nested->get_variable("value");
+            REQUIRE(value != nullptr);
+            CHECK(read->get_return_type() == value->get_type());
+            nested_types.insert(nested_type.get());
+            storage_types.insert(storage_type.get());
+        }
+    }
+    CHECK(nested_types.size() == 4);
+    CHECK(storage_types.size() == 4);
+}
+
+TEST_CASE("Namespace primary nested references preserve independent runtime storage",
+          "[gen][template][instantiation][primary-nested-binding][regression]") {
+    auto source = std::string(primary_nested_binding_source) + std::string(primary_nested_binding_run);
+    auto jit = gen_jit(source);
+    REQUIRE(jit != nullptr);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run() == 42);
 }

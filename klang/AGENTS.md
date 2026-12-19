@@ -57,6 +57,10 @@ materialised: an aggregate can refer to a union or alias declared in a later
 namespace. Pointer return subtypes also need lexical signature resolution before
 any function body uses them; matching LLVM pointer shapes does not establish K
 type identity.
+Imported re-exports sharing a linkage entry must each be registered in the
+declaration pass's model-to-LLVM map. A symbol-only lookup is not registration:
+source declarations retain independent defaults and receiver ordinals. Preserve
+the provider prototype's calling convention and ABI attributes, including sret.
 Imported generic aggregate facades and their erased synthesis share a source
 name. Namespace lookup must retain the facade; the import cache retains the
 concrete synthesis. Nested template arguments can be semantically resolved
@@ -137,6 +141,9 @@ Resolved composite wrappers can be freshly pinned nodes; enclosing owner/const
 wrappers must pin them too rather than leave their subtype weak and unowned.
 Recursive template signatures may be semantically resolved before LLVM layout;
 retain complete const/reference chains when no unresolved nodes remain.
+Lexically bound primary-template nested declarations are authoritative even
+without LLVM layout. Never replace them with a context short-name registry hit:
+namespace homonyms must retain their own primary declaration before cloning.
 Imported definition namespaces retain declaration-origin lookup for peer
 templates even when type resolution enters the namespace without its aggregate.
 Late signature-created local specializations must complete their member
@@ -156,6 +163,15 @@ rather than return an unresolved call that raises a secondary type/constructor e
 Private dependency signatures retain rooted type references. Concrete aggregate
 types are emitted with source template arguments, never only their internal
 instantiation-cache names.
+Template cache keys and concrete short names share `type_display_name()`.
+Its `const` operand is grouped when composite: `const (T!)` is a readonly
+owner slot, while `const T!` is an owner of a const referent. Preserve every
+wrapper boundary, including beneath references and arrays; ABI type mangling
+cannot replace this nominal encoding because it deliberately erases typedefs.
+Leaf-qualified and unqualified wrapper names remain unchanged. Composite-const
+specializations acquire corrected internal names; rebuild their KDI producers
+and consumers together, including generated nested declarations. The existing
+structural template-argument mangling and KDI schema are not changed by grouping.
 
 Nullable class upcasts must preserve null before adjusting a base-subobject
 address or loading a virtual-base pointer. Owner cleanup must never receive a
@@ -311,43 +327,47 @@ Use this mapping to choose the smallest relevant executable first:
 | `klang-tests-model` | model/documentation/materializer/phase checks |
 | `klang-tests-gen-core` | general codegen + literals + variable init |
 | `klang-tests-gen-resolution` | symbol resolution, visibility, multi-source; CTest shards 0–1 |
-| `klang-tests-gen-extern-intrinsics` | extern C, compiler intrinsics, varargs |
-| `klang-tests-gen-functions` | callables/lambda/func-ref; CTest shards 0–2 |
+| `klang-tests-gen-extern-intrinsics` | extern C, compiler intrinsics, varargs; CTest shards 0–1 |
+| `klang-tests-gen-functions` | callables/lambda/func-ref; CTest shards 0-4 |
 | `klang-tests-gen-control` | statements/control-flow/init-order/static ctor-dtor |
-| `klang-tests-gen-exceptions` | throw/catch/contracts/rethrow/unwinding |
+| `klang-tests-gen-exceptions` | throw/catch/contracts/rethrow/unwinding; CTest shards 0-5 |
 | `klang-tests-gen-ternary` | ternary expression behavior matrix |
-| `klang-tests-gen-arithmetic-int8-16` | 8/16-bit integer arithmetic (byte..uint16); CTest shards 0–1 |
+| `klang-tests-gen-arithmetic-int8-16` | 8/16-bit integer arithmetic (byte..uint16); CTest shards 0–2 |
 | `klang-tests-gen-arithmetic-int32-64` | 32/64-bit integer arithmetic (int32..uint64) |
-| `klang-tests-gen-arithmetic-float` | float/double/bool/incr-decr arithmetic |
+| `klang-tests-gen-arithmetic-float` | float/double/bool/incr-decr arithmetic; CTest shards 0–1 |
 | `klang-tests-gen-operators` | operator overload/comparison/spaceship/assign |
 | `klang-tests-gen-casts` | scalar casts and indirection casts; CTest shards 0–1 |
-| `klang-tests-gen-types-enums-unions` | enums, typed enums, and union hierarchies; CTest shards 0–4 |
-| `klang-tests-gen-types-const` | const semantics (`test-gen-const.cpp`) |
+| `klang-tests-gen-types-enums-unions` | enums, typed enums, and union hierarchies; CTest shards 0–7 |
+| `klang-tests-gen-types-const` | const semantics (`test-gen-const.cpp`); CTest shards 0–1 |
 | `klang-tests-gen-types-null` | null semantics (`test-gen-null-semantics.cpp`) |
-| `klang-tests-gen-types-meta-designated` | annotations and designated init (`test-gen-annotation-meta.cpp`, `test-gen-designated-init.cpp`) |
-| `klang-tests-gen-aliases` | alias/typedef/callable-alias |
+| `klang-tests-gen-types-meta-designated` | annotations and designated init (`test-gen-annotation-meta.cpp`, `test-gen-designated-init.cpp`); CTest shards 0–1 |
+| `klang-tests-gen-aliases` | alias/typedef/callable-alias; CTest shards 0–2 |
 | `klang-tests-gen-classes` | class basics/inheritance/upcasts |
 | `klang-tests-gen-virtuality` | virtual/interface/override/diamond |
-| `klang-tests-gen-memory-ownership` | owner/drain/indirection; CTest shards 0–1 |
-| `klang-tests-gen-arrays` | fixed/dynamic arrays and foreach |
-| `klang-tests-gen-oop-lifecycle` | lifecycle and RVO; CTest shards 0–1 |
-| `klang-tests-gen-oop-temporary` | named return + temporary construction |
-| `klang-tests-gen-scoping` | using/friend |
+| `klang-tests-gen-memory-ownership` | owner/drain/indirection; CTest shards 0–2 |
+| `klang-tests-gen-arrays` | fixed/dynamic arrays and foreach; CTest shards 0–4 |
+| `klang-tests-gen-oop-lifecycle` | lifecycle and RVO; CTest shards 0–2 |
+| `klang-tests-gen-oop-temporary` | named return + temporary construction; CTest shards 0–2 |
+| `klang-tests-gen-scoping` | using/friend; CTest shards 0–2 |
 | `klang-tests-gen-templates-core` | template functions/instantiation/mangling/members; CTest shards 0–1 |
 | `klang-tests-gen-templates-deduction` | template deduction/constraints/packs/value params; CTest shards 0–4 |
 | `klang-tests-gen-generics` | generic (type-erased) declarations, restrictions, single synthesis |
-| `klang-tests-import-core` | KDI import core, namespaces, enums, transitive; CTest shards 0–3 |
+| `klang-tests-import-core` | KDI import core, namespaces, enums, transitive; CTest shards 0–15 |
 | `klang-tests-import-templates` | KDI cross-module template instantiation; CTest shards 0–14 |
-| `klang-tests-import-interop` | KDI aliases, typedefs, callables, prod-lib |
-| `klangc-tests` | CLI/integration behavior |
+| `klang-tests-import-interop` | KDI aliases, typedefs, callables, prod-lib; CTest shards 0-1 |
+| `klangc-tests` | CLI/integration behavior; CTest shards 0–1 |
 
 Grouping policy:
 - keep thematic coherence,
 - keep per-executable runtime under timeout budget,
 - register new/redistributed files with `klang_gen_test(<target> 120 ...)`.
 - `SHARD_COUNT 5` follows the same scheme with shards `0` to `4`
-  (`gen-types-enums-unions`, `gen-templates-deduction`).
-- `SHARD_COUNT 4` likewise registers shards `0` to `3` (`import-core`).
+  (`gen-templates-deduction`, `gen-arrays`).
+- `SHARD_COUNT 8` keeps the enum/union suite's executable and source selection
+  unchanged, registering shards `0` to `7` with the same lexical order, RNG seed
+  and 120-second timeout.
+- `SHARD_COUNT 16` registers shards `0` to `15` (`import-core`) with the same
+  executable, sources, lexical order, RNG seed and 120-second timeout.
 - `SHARD_COUNT 3` keeps heavy-suite executable names and build dependencies
   unchanged, but replaces their unsharded CTest entry with
   `<target>-shard-0`, `<target>-shard-1`, and `<target>-shard-2`.
@@ -357,6 +377,9 @@ Grouping policy:
 - `SHARD_COUNT 2` likewise registers `<target>-shard-0` and
   `<target>-shard-1`, preserving the executable/build target name and 120-second
   per-entry timeout while running each normally enabled Catch2 case once.
+- `SHARD_COUNT 6` gives the exception suite six serial entries,
+  `<target>-shard-0` through `<target>-shard-5`, without changing its executable,
+  sources, case selection, lexical order, RNG seed or 120-second timeout.
 - `SHARD_COUNT 15` gives the import-template suite fifteen serial entries,
   `<target>-shard-0` through `<target>-shard-14`, without changing its executable,
   dependencies, case selection, lexical order, RNG seed or 120-second timeout.

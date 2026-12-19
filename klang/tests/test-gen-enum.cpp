@@ -2357,6 +2357,47 @@ TEST_CASE("Typed enum — constructor and implicit initializer failures diagnose
           != std::string::npos);
 }
 
+TEST_CASE("Typed enum — a protected member-template constructor follows the enumeration site",
+          "[gen][enum][typed][initializer][ranked-copy][regression]") {
+    const std::string value = R"(
+        struct Value {
+            Value() : id(0) {}
+        protected:
+            id : int;
+            template<typename U> Value(v : U) : id(v) {}
+        }
+    )";
+    SECTION("an enum declared in a derived aggregate may select it") {
+        test_logger logger;
+        CHECK(compile_collect_diagnostics("module k;" + value + R"(
+            struct Derived : Value { enum E : Value { FIRST(1); SECOND(2L); } }
+        )", nullptr, logger));
+    }
+    SECTION("an unrelated enum reports the access before the recipe body") {
+        test_logger logger;
+        CHECK_FALSE(compile_collect_diagnostics(R"(module k;
+            struct Value {
+                Value() : id(0) {}
+            protected:
+                id : int;
+                template<typename U> Value(v : U) : id(v) { v.nonexistent(); }
+            }
+            enum E : Value { FIRST(1); }
+        )", nullptr, logger));
+        REQUIRE_FALSE(logger.diagnostics.empty());
+        CHECK(logger.diagnostics.front().code == static_cast<unsigned int>(
+            k::diag::function_diag::ERR_FUNC_CTOR_VISIBILITY_MISMATCH));
+    }
+    SECTION("an unrelated enum is rejected for a valid recipe as well") {
+        test_logger logger;
+        CHECK_FALSE(compile_collect_diagnostics("module k;" + value + "enum E : Value { FIRST(1); }",
+                                                nullptr, logger));
+        REQUIRE_FALSE(logger.diagnostics.empty());
+        CHECK(logger.diagnostics.back().code == static_cast<unsigned int>(
+            k::diag::function_diag::ERR_FUNC_CTOR_VISIBILITY_MISMATCH));
+    }
+}
+
 TEST_CASE("Typed enum — mixed local initializers on an imported base diagnose",
           "[gen][enum][typed][initializer][import][regression]") {
     TmpKdi lib(R"(

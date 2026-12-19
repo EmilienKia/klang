@@ -20,6 +20,9 @@
 
 #include "helpers.hpp"
 
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Module.h>
+
 TEST_CASE( "Simple method", "[gen]" ) {
 
     SECTION("Simple int() method") {
@@ -1815,6 +1818,989 @@ TEST_CASE("Array assignment: partial copy (dest < src), unchanged tail", "[gen][
     auto test = jit->lookup_symbol<int(*)()>("test");
     REQUIRE(test != nullptr);
     REQUIRE(test() == 6);
+}
+
+namespace {
+
+// Loading a pointer from { i32 count, [N x T] } reinterprets the header as an address.
+bool loads_pointer_from_array_storage(llvm::Module& module) {
+    for (auto& function : module) {
+        for (auto& block : function) {
+            for (auto& instruction : block) {
+                auto* load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+                if (!load || !load->getType()->isPointerTy()) continue;
+                auto* slot = llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()->stripPointerCasts());
+                auto* layout = slot ? llvm::dyn_cast<llvm::StructType>(slot->getAllocatedType()) : nullptr;
+                if (layout && layout->getNumElements() == 2
+                    && layout->getElementType(0)->isIntegerTy(32) && layout->getElementType(1)->isArrayTy())
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::unique_ptr<k::model::gen::jit> gen_jit_array_call_assignment(std::string_view src, const char* file,
+                                                              bool optimize) {
+    if (!ensure_libk_loaded()) return nullptr;
+    auto comp = k::compiler::create();
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+    comp->set_file_resolver(resolver);
+    comp->parse_source(file, src, optimize, false);
+    if (loads_pointer_from_array_storage(comp->get_context_for_test()->module())) {
+        UNSCOPED_INFO("a sized-array result slot is loaded as a pointer");
+        return nullptr;
+    }
+    return comp->to_jit();
+}
+
+} // namespace
+
+TEST_CASE("Array assignment: a returned primitive array copies its header-bounded payload",
+          "[gen][array][assign][call][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_call_assign_primitive;
+
+        calls : int = 0;
+
+        pair(a : int, b : int) : int[2] {
+            calls += 1;
+            result : int[2]{a, b};
+            return result;
+        }
+
+        test() : int {
+            exact : int[2];
+            exact = pair(3, 4);
+            wide : int[3]{9, 9, 9};
+            wide = pair(5, 6);
+            narrow : int[1]{7};
+            narrow = pair(8, 9);
+            outer : int[2];
+            inner : int[2];
+            outer = inner = pair(1, 2);
+            if (exact.size != 2u || exact[0] != 3 || exact[1] != 4) return 1;
+            if (wide.size != 3u || wide[0] != 5 || wide[1] != 6 || wide[2] != 9) return 2;
+            if (narrow.size != 1u || narrow[0] != 8) return 3;
+            if (inner[0] != 1 || inner[1] != 2 || outer[0] != 1 || outer[1] != 2) return 4;
+            if (calls != 4) return 5;
+            return 0;
+        }
+    )SRC", "gen_array_call_assign_primitive.k", optimize);
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test != nullptr);
+    REQUIRE(test() == 0);
+}
+
+TEST_CASE("Array assignment: a returned pointer-bearing struct array keeps its elements intact",
+          "[gen][array][assign][call][struct][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_call_assign_struct_pointer;
+
+        struct Slot {
+            target : int* = null;
+            tag : int = 0;
+        }
+
+        struct Box {
+            slots : Slot[2];
+        }
+
+        makeSlots(first : int&, second : int&) : Slot[2] {
+            result : Slot[2];
+            result[0].target = &first;
+            result[0].tag = 10;
+            result[1].target = &second;
+            result[1].tag = 20;
+            return result;
+        }
+
+        refill(target : Slot[2]&, first : int&, second : int&) {
+            target = makeSlots(first, second);
+        }
+
+        test() : int {
+            a : int = 100;
+            b : int = 200;
+            local : Slot[2];
+            local = makeSlots(a, b);
+            *local[0].target += 1;
+            *local[1].target += 2;
+            if (a != 101 || b != 202 || local[0].tag != 10 || local[1].tag != 20) return 1;
+
+            box : Box();
+            box.slots = makeSlots(b, a);
+            *box.slots[0].target += 10;
+            *box.slots[1].target += 20;
+            if (a != 121 || b != 212 || box.slots[0].tag != 10 || box.slots[1].tag != 20) return 2;
+
+            viaRef : Slot[2];
+            refill(viaRef, a, b);
+            *viaRef[0].target += 100;
+            *viaRef[1].target += 200;
+            if (a != 221 || b != 412 || viaRef[0].tag != 10 || viaRef[1].tag != 20) return 3;
+            return 0;
+        }
+    )SRC", "gen_array_call_assign_struct_pointer.k", optimize);
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test != nullptr);
+    REQUIRE(test() == 0);
+}
+
+TEST_CASE("Array result: resource elements stay alive until consumption and are released once",
+          "[gen][array][call][lifetime][array-result-lifetime][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_result_lifetime;
+
+        entry : int = -1;
+        released : int = 0;
+
+        struct Tracked {
+            public value : int = 1;
+            Tracked() {}
+            ~Tracked() { if (value >= 7) ++released; }
+        }
+
+        make() : Tracked[2] {
+            result : Tracked[2];
+            result[0].value = 7;
+            result[1].value = 8;
+            return result;
+        }
+
+        consume(values : Tracked[2]&) : int {
+            entry = released;
+            return values[0].value == 7 && values[1].value == 8 ? 0 : 1;
+        }
+
+        consumeThrow(values : Tracked[2]&) : int {
+            entry = released;
+            throw Exception(9);
+        }
+
+        test() : int {
+            after : int = -1;
+            {
+                destination : Tracked[2];
+                if (consume(destination = make()) != 0) return 1;
+                after = released;
+            }
+            if (entry != 0) return 2;
+            if (after != 0) return 3;
+            return released == 2 ? 0 : 4;
+        }
+
+        testThrow() : int {
+            entry = -1;
+            released = 0;
+            after : int = -1;
+            caught : bool = false;
+            {
+                destination : Tracked[2];
+                try { consumeThrow(destination = make()); }
+                catch (error : Throwable&) { caught = true; }
+                after = released;
+            }
+            if (!caught) return 1;
+            if (entry != 0) return 2;
+            if (after != 0) return 3;
+            return released == 2 ? 0 : 4;
+        }
+    )SRC", "gen_array_result_lifetime.k", optimize);
+    REQUIRE(jit);
+    for (const auto* name : {"test", "testThrow"}) {
+        INFO(name);
+        auto test = jit->lookup_symbol<int(*)()>(name);
+        REQUIRE(test != nullptr);
+        CHECK(test() == 0);
+    }
+}
+
+TEST_CASE("Array result: returning one of two local arrays destroys only the other in the callee",
+          "[gen][array][call][lifetime][array-result-lifetime][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_result_pick;
+
+        entry : int = -1;
+        released : int = 0;
+
+        struct Tracked {
+            public value : int = 1;
+            Tracked() {}
+            ~Tracked() { if (value >= 7) ++released; }
+        }
+
+        pick(first : bool) : Tracked[2] {
+            a : Tracked[2];
+            b : Tracked[2];
+            a[0].value = 7;  a[1].value = 8;
+            b[0].value = 20; b[1].value = 21;
+            if (first) return a;
+            return b;
+        }
+
+        consume(values : Tracked[2]&) : int {
+            entry = released;
+            return values[0].value;
+        }
+
+        run(first : bool, expected : int) : int {
+            entry = -1;
+            released = 0;
+            seen : int = -1;
+            after : int = -1;
+            {
+                destination : Tracked[2];
+                seen = consume(destination = pick(first));
+                after = released;
+            }
+            if (seen != expected) return 1;
+            if (entry != 2) return 2;
+            if (after != 2) return 3;
+            return released == 4 ? 0 : 4;
+        }
+
+        testFirst() : int { return run(true, 7); }
+        testSecond() : int { return run(false, 20); }
+    )SRC", "gen_array_result_pick.k", optimize);
+    REQUIRE(jit);
+    for (const auto* name : {"testFirst", "testSecond"}) {
+        INFO(name);
+        auto test = jit->lookup_symbol<int(*)()>(name);
+        REQUIRE(test != nullptr);
+        CHECK(test() == 0);
+    }
+}
+
+TEST_CASE("Array result: returning a reference-bound array copies its elements",
+          "[gen][array][call][lifetime][array-result-lifetime][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_result_reference_copy;
+
+        entry : int = -1;
+        released : int = 0;
+
+        struct Tracked {
+            public value : int = 1;
+            Tracked() {}
+            ~Tracked() { if (value >= 7) ++released; }
+        }
+
+        copyOf(source : Tracked[2]&) : Tracked[2] { return source; }
+
+        consume(values : Tracked[2]&) : int {
+            entry = released;
+            values[0].value = 30;
+            return 0;
+        }
+
+        test() : int {
+            source : Tracked[2];
+            source[0].value = 7;
+            source[1].value = 8;
+            after : int = -1;
+            {
+                destination : Tracked[2];
+                if (consume(destination = copyOf(source)) != 0) return 1;
+                after = released;
+            }
+            if (entry != 0) return 2;
+            if (after != 0) return 3;
+            if (source[0].value != 7 || source[1].value != 8) return 4;
+            return released == 2 ? 0 : 5;
+        }
+    )SRC", "gen_array_result_reference_copy.k", optimize);
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test != nullptr);
+    CHECK(test() == 0);
+}
+
+TEST_CASE("Array result: a throwing local destructor after the result is published destroys it once",
+          "[gen][array][call][lifetime][exceptions][array-result-lifetime][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_result_unwind;
+
+        released : int = 0;
+        badDrops : int = 0;
+
+        struct Tracked {
+            public value : int = 1;
+            Tracked() {}
+            ~Tracked() { if (value >= 7) ++released; }
+        }
+
+        struct BadGuard {
+            BadGuard() {}
+            ~BadGuard() { ++badDrops; throw FatalError(930); }
+        }
+
+        guardBeforeResult() : Tracked[2] {
+            bad : BadGuard = BadGuard();
+            result : Tracked[2];
+            result[0].value = 7;
+            result[1].value = 8;
+            return result;
+        }
+
+        guardAfterResult() : Tracked[2] {
+            result : Tracked[2];
+            result[0].value = 7;
+            result[1].value = 8;
+            bad : BadGuard = BadGuard();
+            return result;
+        }
+
+        run(mode : int) : int {
+            released = 0;
+            badDrops = 0;
+            code : int = 0;
+            {
+                destination : Tracked[2];
+                try {
+                    if (mode == 0) destination = guardBeforeResult();
+                    else destination = guardAfterResult();
+                } catch (error : FatalError&) {
+                    code = error.getCode();
+                }
+            }
+            if (code != 930) return 1;
+            if (badDrops != 1) return 2;
+            return released == 2 ? 0 : 3;
+        }
+
+        testBefore() : int { return run(0); }
+        testAfter() : int { return run(1); }
+    )SRC", "gen_array_result_unwind.k", optimize);
+    REQUIRE(jit);
+    for (const auto* name : {"testBefore", "testAfter"}) {
+        INFO(name);
+        auto test = jit->lookup_symbol<int(*)()>(name);
+        REQUIRE(test != nullptr);
+        CHECK(test() == 0);
+    }
+}
+
+TEST_CASE("Array result: assignment onto a narrower or wider destination releases the tail exactly once",
+          "[gen][array][call][lifetime][array-result-lifetime][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_result_extents;
+
+        released : int = 0;
+
+        struct Tracked {
+            public value : int = 1;
+            Tracked() {}
+            ~Tracked() { if (value >= 7) ++released; }
+        }
+
+        make() : Tracked[2] {
+            result : Tracked[2];
+            result[0].value = 7;
+            result[1].value = 8;
+            return result;
+        }
+
+        testNarrow() : int {
+            released = 0;
+            after : int = -1;
+            {
+                destination : Tracked[1];
+                destination = make();
+                after = released;
+                if (destination[0].value != 7) return 1;
+            }
+            if (after != 1) return 2;
+            return released == 2 ? 0 : 3;
+        }
+
+        testWide() : int {
+            released = 0;
+            after : int = -1;
+            {
+                destination : Tracked[3];
+                destination[2].value = 9;
+                destination = make();
+                after = released;
+                if (destination[0].value != 7 || destination[1].value != 8 || destination[2].value != 9) return 1;
+            }
+            if (after != 0) return 2;
+            return released == 3 ? 0 : 3;
+        }
+    )SRC", "gen_array_result_extents.k", optimize);
+    REQUIRE(jit);
+    for (const auto* name : {"testNarrow", "testWide"}) {
+        INFO(name);
+        auto test = jit->lookup_symbol<int(*)()>(name);
+        REQUIRE(test != nullptr);
+        CHECK(test() == 0);
+    }
+}
+
+TEST_CASE("Array result: a copyable drained array keeps independent source and destination values",
+          "[gen][array][lifetime][array-result-lifetime][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_result_drain;
+
+        released : int = 0;
+
+        struct Tracked {
+            public value : int = 1;
+            Tracked() {}
+            ~Tracked() { if (value >= 7) ++released; }
+        }
+
+        test() : int {
+            {
+                source : Tracked[2];
+                source[0].value = 7;
+                source[1].value = 8;
+                destination : Tracked[2];
+                destination = #source;
+                if (released != 0) return 1;
+                if (destination[0].value != 7 || destination[1].value != 8) return 2;
+                if (source[0].value != 7 || source[1].value != 8) return 3;
+            }
+            return released == 4 ? 0 : 4;
+        }
+    )SRC", "gen_array_result_drain.k", optimize);
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test != nullptr);
+    CHECK(test() == 0);
+}
+
+TEST_CASE("Array result: replaced elements are destroyed at their original address",
+          "[gen][array][call][lifetime][array-result-lifetime][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_result_replaced_receiver;
+
+        wrong : int = 0;
+        replaced : int = 0;
+
+        struct Tracked {
+            public value : int = 1;
+            public self : Tracked*;
+            Tracked() { self = &this; }
+            ~Tracked() {
+                if (value == 1) {
+                    ++replaced;
+                    if (self != &this) ++wrong;
+                }
+            }
+        }
+
+        make() : Tracked[2] {
+            result : Tracked[2];
+            result[0].value = 7;
+            result[1].value = 8;
+            return result;
+        }
+
+        test() : int {
+            {
+                destination : Tracked[2];
+                destination = make();
+                if (destination[0].value != 7 || destination[1].value != 8) return 1;
+                if (replaced != 2) return 2;
+                if (wrong != 0) return 3;
+            }
+            return replaced == 2 && wrong == 0 ? 0 : 4;
+        }
+    )SRC", "gen_array_result_replaced_receiver.k", optimize);
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test != nullptr);
+    CHECK(test() == 0);
+}
+
+TEST_CASE("Array result: throwing destructors of replaced elements complete the assignment",
+          "[gen][array][call][lifetime][exceptions][array-result-lifetime][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_result_replaced_throw;
+
+        order : int = 0;
+        wrong : int = 0;
+        failA : int = -1;
+        failB : int = -1;
+
+        struct Tracked {
+            public value : int = 1;
+            public self : Tracked*;
+            Tracked() { self = &this; }
+            ~Tracked() {
+                order = order * 10 + value;
+                if (value <= 3 && self != &this) ++wrong;
+                if (value == failA || value == failB) throw FatalError(950);
+            }
+        }
+
+        make() : Tracked[3] {
+            result : Tracked[3];
+            result[0].value = 7;
+            result[1].value = 8;
+            result[2].value = 9;
+            return result;
+        }
+
+        run(a : int, b : int) : int {
+            order = 0; wrong = 0; failA = -1; failB = -1;
+            code : int = 0;
+            {
+                destination : Tracked[3];
+                destination[0].value = 1;
+                destination[1].value = 2;
+                destination[2].value = 3;
+                failA = a; failB = b;
+                try { destination = make(); }
+                catch (error : FatalError&) { code = error.getCode(); }
+                failA = -1; failB = -1;
+                if (code != 950) return 1;
+                if (order != 123) return 2;
+                if (wrong != 0) return 3;
+                if (destination[0].value != 7 || destination[1].value != 8 || destination[2].value != 9) return 4;
+            }
+            if (wrong != 0) return 5;
+            return order == 123987 ? 0 : 6;
+        }
+    )SRC", "gen_array_result_replaced_throw.k", optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)(int, int)>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run(1, -1) == 0);
+    CHECK(run(2, -1) == 0);
+    CHECK(run(3, -1) == 0);
+    CHECK(run(1, 3) == 0);
+}
+
+TEST_CASE("Array result: owner elements move through results and drains exactly once",
+          "[gen][array][call][owner][lifetime][exceptions][array-result-lifetime][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_result_owners;
+
+        sum : int = 0;
+        drops : int = 0;
+        badDrops : int = 0;
+
+        struct Box {
+            public value : int = 0;
+            Box(v : int) { value = v; }
+            ~Box() { sum += value; ++drops; }
+        }
+
+        struct BadGuard {
+            BadGuard() {}
+            ~BadGuard() { ++badDrops; throw FatalError(930); }
+        }
+
+        make() : Box![2] {
+            result : Box![2]{new Box(7), new Box(8)};
+            return result;
+        }
+
+        guarded() : Box![2] {
+            result : Box![2]{new Box(7), new Box(8)};
+            bad : BadGuard = BadGuard();
+            return result;
+        }
+
+        run(mode : int) : int {
+            sum = 0; drops = 0; badDrops = 0;
+            {
+                destination : Box![2]{new Box(1), new Box(2)};
+                if (mode == 0) {
+                    destination = make();
+                } else if (mode == 1) {
+                    source : Box![2]{new Box(7), new Box(8)};
+                    destination = #source;
+                    if (source.size != 0) return 1;
+                } else {
+                    code : int = 0;
+                    try { destination = guarded(); }
+                    catch (error : FatalError&) { code = error.getCode(); }
+                    if (code != 930 || badDrops != 1) return 2;
+                    if (drops != 2 || sum != 15) return 3;
+                    if (destination[0]->value != 1 || destination[1]->value != 2) return 4;
+                }
+                if (mode != 2) {
+                    if (drops != 2 || sum != 3) return 5;
+                    if (destination[0]->value != 7 || destination[1]->value != 8) return 6;
+                }
+            }
+            return drops == 4 && sum == 18 ? 0 : 7;
+        }
+    )SRC", "gen_array_result_owners.k", optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)(int)>("run");
+    REQUIRE(run != nullptr);
+    for (int mode : {0, 1, 2}) {
+        INFO(mode);
+        CHECK(run(mode) == 0);
+    }
+}
+
+TEST_CASE("Array result: draining an owner array into itself keeps its elements",
+          "[gen][array][owner][lifetime][array-result-lifetime][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_result_self_drain;
+
+        sum : int = 0;
+        drops : int = 0;
+
+        struct Box {
+            public value : int = 0;
+            Box(v : int) { value = v; }
+            ~Box() { sum += value; ++drops; }
+        }
+
+        run() : int {
+            sum = 0; drops = 0;
+            {
+                values : Box![2]{new Box(7), new Box(8)};
+                values = #values;
+                if (values.size != 2) return 1;
+                if (drops != 0) return 2;
+                if (values[0]->value != 7 || values[1]->value != 8) return 3;
+            }
+            return drops == 2 && sum == 15 ? 0 : 4;
+        }
+    )SRC", "gen_array_result_self_drain.k", optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run() == 0);
+}
+
+TEST_CASE("Array result: a throwing tail destructor of a drained owner array loses no owner",
+          "[gen][array][owner][lifetime][exceptions][array-result-lifetime][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_result_tail_throw;
+
+        sum : int = 0;
+        drops : int = 0;
+        failOn : int = -1;
+
+        struct Box {
+            public value : int = 0;
+            Box(v : int) { value = v; }
+            ~Box() {
+                sum += value; ++drops;
+                if (value == failOn) throw FatalError(960);
+            }
+        }
+
+        run() : int {
+            sum = 0; drops = 0; failOn = -1;
+            code : int = 0;
+            {
+                destination : Box![1]{new Box(1)};
+                source : Box![2]{new Box(7), new Box(8)};
+                failOn = 8;
+                try { destination = #source; }
+                catch (error : FatalError&) { code = error.getCode(); }
+                failOn = -1;
+                if (code != 960) return 1;
+                if (destination.size != 1 || destination[0]->value != 1) return 2;
+            }
+            return drops == 3 && sum == 16 ? 0 : 3;
+        }
+    )SRC", "gen_array_result_tail_throw.k", optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run() == 0);
+}
+
+TEST_CASE("Array result: assigning an owner array lvalue is rejected as not copyable",
+          "[gen][array][owner][array-result-lifetime][error]") {
+    REQUIRE_THROWS(gen_jit_throws(R"SRC(
+        module gen_array_result_owner_lvalue;
+        struct Box {
+            public value : int = 0;
+            Box(v : int) { value = v; }
+        }
+        test() : int {
+            source : Box![2]{new Box(1), new Box(2)};
+            destination : Box![2]{new Box(3), new Box(4)};
+            destination = source;
+            return 0;
+        }
+    )SRC"));
+}
+
+TEST_CASE("Array result: assigning a resource array to itself copies and releases nothing",
+          "[gen][array][call][lifetime][array-result-lifetime][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_result_self_assign;
+
+        copies : int = 0;
+        drops : int = 0;
+
+        struct Item {
+            public value : int = 1;
+            Item() {}
+            Item(other : const Item&) : value(other.value) { ++copies; }
+            ~Item() { ++drops; }
+        }
+
+        run() : int {
+            copies = 0; drops = 0;
+            {
+                values : Item[2];
+                values[0].value = 7;
+                values[1].value = 8;
+                values = values;
+                if (copies != 0 || drops != 0) return 1;
+                values = #values;
+                if (copies != 0 || drops != 0) return 2;
+                if (values[0].value != 7 || values[1].value != 8) return 3;
+            }
+            return drops == 2 && copies == 0 ? 0 : 4;
+        }
+    )SRC", "gen_array_result_self_assign.k", optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run() == 0);
+}
+
+TEST_CASE("Array result: a throwing element copy leaves the destination and source intact",
+          "[gen][array][call][lifetime][exceptions][array-result-lifetime][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_result_copy_throw;
+
+        failCopy : bool = false;
+        drops : int = 0;
+        dropSum : int = 0;
+
+        struct Item {
+            public value : int = 1;
+            Item() {}
+            Item(other : const Item&) : value(other.value) { if (failCopy && other.value == 9) throw FatalError(970); }
+            ~Item() { ++drops; dropSum += value; }
+        }
+
+        run() : int {
+            drops = 0; dropSum = 0; failCopy = false;
+            code : int = 0;
+            {
+                source : Item[3];
+                source[0].value = 7;
+                source[1].value = 8;
+                source[2].value = 9;
+                destination : Item[3];
+                destination[0].value = 1;
+                destination[1].value = 2;
+                destination[2].value = 3;
+                failCopy = true;
+                try { destination = source; }
+                catch (error : FatalError&) { code = error.getCode(); }
+                failCopy = false;
+                if (code != 970) return 1;
+                if (drops != 2 || dropSum != 15) return 2;
+                if (destination[0].value != 1 || destination[1].value != 2 || destination[2].value != 3) return 3;
+                if (source[0].value != 7 || source[1].value != 8 || source[2].value != 9) return 4;
+            }
+            return drops == 8 && dropSum == 45 ? 0 : 5;
+        }
+    )SRC", "gen_array_result_copy_throw.k", optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run() == 0);
+}
+
+TEST_CASE("Array result: a drained owner array can receive a new result",
+          "[gen][array][call][owner][lifetime][array-result-lifetime][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_result_reuse_owners;
+
+        sum : int = 0;
+        drops : int = 0;
+
+        struct Box {
+            public value : int = 0;
+            Box(v : int) { value = v; }
+            ~Box() { sum += value; ++drops; }
+        }
+
+        makeTwo() : Box![2] {
+            result : Box![2]{new Box(5), new Box(6)};
+            return result;
+        }
+
+        makeOne() : Box![1] {
+            result : Box![1]{new Box(5)};
+            return result;
+        }
+
+        run(mode : int) : int {
+            sum = 0; drops = 0;
+            {
+                source : Box![2]{new Box(7), new Box(8)};
+                destination : Box![2]{new Box(1), new Box(2)};
+                destination = #source;
+                if (source.size != 0 || drops != 2 || sum != 3) return 1;
+                if (mode == 0) source = makeTwo(); else source = makeOne();
+                if (drops != 2 || sum != 3) return 2;
+                expected : int = 1;
+                if (mode == 0) expected = 2;
+                if (source.size != expected || source[0]->value != 5) return 3;
+                if (mode == 0 && source[1]->value != 6) return 4;
+            }
+            if (mode == 0) return drops == 6 && sum == 29 ? 0 : 5;
+            return drops == 5 && sum == 23 ? 0 : 6;
+        }
+    )SRC", "gen_array_result_reuse_owners.k", optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)(int)>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run(0) == 0);
+    CHECK(run(1) == 0);
+}
+
+TEST_CASE("Array result: a throwing destructor of the only live element still installs the wider result",
+          "[gen][array][call][owner][lifetime][exceptions][array-result-lifetime][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_result_partial_live_throw;
+
+        sum : int = 0;
+        drops : int = 0;
+        failOn : int = -1;
+
+        struct Box {
+            public value : int = 0;
+            Box(v : int) { value = v; }
+            ~Box() {
+                sum += value; ++drops;
+                if (value == failOn) throw FatalError(970);
+            }
+        }
+
+        makeOne() : Box![1] {
+            result : Box![1]{new Box(5)};
+            return result;
+        }
+
+        makeWide() : Box![2] {
+            result : Box![2]{new Box(3), new Box(4)};
+            return result;
+        }
+
+        run() : int {
+            sum = 0; drops = 0; failOn = -1;
+            code : int = 0;
+            {
+                source : Box![2]{new Box(7), new Box(8)};
+                destination : Box![2]{new Box(1), new Box(2)};
+                destination = #source;
+                source = makeOne();
+                if (source.size != 1 || drops != 2 || sum != 3) return 1;
+                failOn = 5;
+                try { source = makeWide(); }
+                catch (error : FatalError&) { code = error.getCode(); }
+                failOn = -1;
+                if (code != 970) return 2;
+                if (drops != 3 || sum != 8) return 3;
+                if (source.size != 2 || source[0]->value != 3 || source[1]->value != 4) return 4;
+                if (destination.size != 2 || destination[0]->value != 7 || destination[1]->value != 8) return 5;
+            }
+            return drops == 7 && sum == 30 ? 0 : 6;
+        }
+    )SRC", "gen_array_result_partial_live_throw.k", optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run() == 0);
+}
+
+TEST_CASE("Array result: a drained array of destructible elements does not destroy absent elements",
+          "[gen][array][call][owner][lifetime][array-result-lifetime][regression][jit]") {
+    const bool optimize = GENERATE(false, true);
+    CAPTURE(optimize);
+    auto jit = gen_jit_array_call_assignment(R"SRC(
+        module gen_array_result_reuse_slots;
+
+        slotDrops : int = 0;
+
+        struct Box {
+            public value : int = 0;
+            Box(v : int) { value = v; }
+        }
+
+        struct Slot {
+            public box : Box!;
+            public id : int = 0;
+            Slot() {}
+            ~Slot() { ++slotDrops; }
+        }
+
+        make() : Slot[2] {
+            result : Slot[2];
+            result[0].id = 5;
+            result[1].id = 6;
+            return result;
+        }
+
+        run() : int {
+            slotDrops = 0;
+            {
+                source : Slot[2];
+                source[0].id = 7;
+                source[1].id = 8;
+                destination : Slot[2];
+                destination[0].id = 1;
+                destination[1].id = 2;
+                destination = #source;
+                if (source.size != 0 || slotDrops != 2) return 1;
+                source = make();
+                if (slotDrops != 2) return 2;
+                if (source.size != 2 || source[0].id != 5 || source[1].id != 6) return 3;
+            }
+            return slotDrops == 6 ? 0 : 4;
+        }
+    )SRC", "gen_array_result_reuse_slots.k", optimize);
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run != nullptr);
+    CHECK(run() == 0);
 }
 
 TEST_CASE("Array ref variable: unbound (no init) must be rejected", "[gen][array][ref][error]") {

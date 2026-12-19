@@ -25,6 +25,7 @@
 #include "resolvers.hpp"
 #include "gen_callable_helpers.hpp"
 #include "gen_helpers.hpp"
+#include "gen_redirect.hpp"
 
 #include "../model/expressions.hpp"
 #include "../model/constant_evaluator.hpp"
@@ -208,6 +209,15 @@ type_reference_resolver::adapt_callable_type(
                 auto sym = std::dynamic_pointer_cast<symbol_expression>(expr);
                 if (sym && sym->is_function()) {
                     if (tgt_frt->is_unbound_member()) {
+                        auto source_member = std::dynamic_pointer_cast<member_function_reference_type>(src_frt);
+                        auto target_member = std::dynamic_pointer_cast<member_function_reference_type>(tgt_frt);
+                        if (has_redirect_contract(*sym->get_function()) && source_member && target_member
+                            && source_member->get_member_of() != target_member->get_member_of()) {
+                            throw_error(static_cast<unsigned int>(k::diag::callable_diag::ERR_CALLABLE_COVARIANCE_NEEDS_ADJUSTMENT),
+                                expr->first_lexeme(),
+                                "Redirected member '{}' requires its implementation receiver type for an unbound member reference",
+                                {sym->get_function()->get_fq_name()});
+                        }
                         // Unbound member function reference: keeps the historical bare
                         // function-pointer representation, produced directly by impl_gen.
                         return expr;
@@ -665,20 +675,17 @@ type_reference_resolver::adapt_from_owner(
     // Step 2: owner<T> → ptr<T>/lnk<T>/view<T>: borrow as observer pointer/link/view
     // owner<T> → lnk<T> / view<T>: borrow as link or view (same LLVM representation)
     if (type::is_link(type_nc) || type::is_view(type_nc)) {
-        auto tgt_sub_nc = type::remove_const(type_nc->get_subtype());
-        if (src_sub_nc == tgt_sub_nc || types_match_array_const_compatible(src_sub_nc, tgt_sub_nc)) {
-            auto cast = cast_expression::make_shared(expr, type_nc);
+        auto tgt_sub = type_nc->get_subtype();
+        auto tgt_sub_nc = type::remove_const(tgt_sub);
+        const bool same_referent = src_sub_nc == tgt_sub_nc ||
+            types_match_array_const_compatible(src_sub_nc, tgt_sub_nc);
+        if (same_referent || is_static_base_borrow(src_sub, tgt_sub)) {
+            // A derived owner borrowed as a non-null link is null-checked by the
+            // cast before any base-offset or virtual-base adjustment.
+            const bool nonnull_upcast = !same_referent && type::is_link(type_nc);
+            auto cast = cast_expression::make_shared(expr, type_nc, nonnull_upcast);
             cast->set_type(type_nc);
             return cast;
-        }
-        // Upcast: owner<Derived> → lnk<Base> / view<Base>
-        auto src_st = std::dynamic_pointer_cast<struct_type>(src_sub_nc);
-        auto tgt_st = std::dynamic_pointer_cast<struct_type>(tgt_sub_nc);
-        if (src_st && tgt_st && src_st->get_struct() && tgt_st->get_struct() &&
-            src_st->get_struct()->is_derived_from(tgt_st->get_struct())) {
-            auto upcast = cast_expression::make_shared(expr, type_nc);
-            upcast->set_type(type_nc);
-            return upcast;
         }
     }
     // Step 3: owner<T> → ref<T>: borrow owned object as reference
@@ -879,24 +886,17 @@ type_reference_resolver::adapt_from_ref_owner(
     // Step 2: ref<owner<T>> → ptr<T>/lnk<T>/view<T>: load owner, borrow as observer
     // ref<owner<T>> → lnk<T> / view<T>: load owner, borrow as link or view
     if (type::is_link(type_nc) || type::is_view(type_nc)) {
-        auto tgt_sub_nc = type::remove_const(type_nc->get_subtype());
-        if (own_sub_nc == tgt_sub_nc || types_match_array_const_compatible(own_sub_nc, tgt_sub_nc)) {
+        auto tgt_sub = type_nc->get_subtype();
+        auto tgt_sub_nc = type::remove_const(tgt_sub);
+        const bool same_referent = own_sub_nc == tgt_sub_nc ||
+            types_match_array_const_compatible(own_sub_nc, tgt_sub_nc);
+        if (same_referent || is_static_base_borrow(inner_nc->get_subtype(), tgt_sub)) {
+            const bool nonnull_upcast = !same_referent && type::is_link(type_nc);
             auto loaded = load_value_expression::make_shared(expr);
             loaded->set_type(inner_nc);
-            auto cast = cast_expression::make_shared(loaded, type_nc);
+            auto cast = cast_expression::make_shared(loaded, type_nc, nonnull_upcast);
             cast->set_type(type_nc);
             return cast;
-        }
-        // Upcast: ref<owner<Derived>> → lnk<Base> / view<Base>
-        auto src_st = std::dynamic_pointer_cast<struct_type>(own_sub_nc);
-        auto tgt_st = std::dynamic_pointer_cast<struct_type>(tgt_sub_nc);
-        if (src_st && tgt_st && src_st->get_struct() && tgt_st->get_struct() &&
-            src_st->get_struct()->is_derived_from(tgt_st->get_struct())) {
-            auto loaded = load_value_expression::make_shared(expr);
-            loaded->set_type(inner_nc);
-            auto upcast = cast_expression::make_shared(loaded, type_nc);
-            upcast->set_type(type_nc);
-            return upcast;
         }
     }
     // Step 3: ref<owner<T>> → ref<T>: load owner pointer, borrow as reference
@@ -1031,6 +1031,7 @@ type_reference_resolver::adapt_from_reference(
             if (type::is_const(inner) && compute_cast_weight(expr, type_nc) == CAST_IMPOSSIBLE) return {};
             auto parent = expr->parent<element>();
             auto loaded = adapt_reference_load_value(expr);
+            if (!loaded) return {};
             // Now adapt the loaded indirection to the target indirection type
             auto adapted = adapt_type(loaded, type_nc);
             if (adapted) adapted->set_parent(parent);
@@ -1075,6 +1076,18 @@ type_reference_resolver::adapt_from_reference(
             auto adapted = adapt_enum_type(loaded, type_nc);
             if (adapted) adapted->set_parent(parent);
             return adapted;
+        }
+        switch (match_fixed_array_reference(src_sub, tgt_sub)) {
+        case fixed_array_reference_match::incompatible:
+            return {};
+        case fixed_array_reference_match::exact:
+        case fixed_array_reference_match::widening: {
+            auto cast = cast_expression::make_shared(expr, type_nc);
+            cast->set_type(type_nc);
+            return cast;
+        }
+        case fixed_array_reference_match::not_applicable:
+            break;
         }
         // Exact match: ref<T> → ref<T> (structural equality, not just pointer identity)
         if (type::are_equal(src_sub_nc, tgt_sub_nc) && type::is_const(src_sub) == type::is_const(tgt_sub)) {

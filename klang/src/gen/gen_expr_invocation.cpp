@@ -18,6 +18,7 @@
 #include "resolvers.hpp"
 #include "generators.hpp"
 #include "gen_helpers.hpp"
+#include "gen_redirect.hpp"
 #include "gen_callable_helpers.hpp"
 #include "ffi_validation.hpp"
 #include <exception>
@@ -1635,6 +1636,13 @@ void type_reference_resolver::visit_function_invocation_expression(function_invo
             }
         }
 
+        // Transparent function aliases keep their source declaration bound even
+        // when lookup by the alias spelling finds no function-holder entry.
+        if (all_candidates.empty() && callee->is_function()
+            && !callee->get_function()->is_template()) {
+            append_unique_candidate(callee->get_function());
+        }
+
         std::shared_ptr<expression> this_candidate;
         std::vector<std::shared_ptr<expression>> rest_args;
 
@@ -2075,31 +2083,8 @@ void type_reference_resolver::visit_function_invocation_expression(function_invo
             }
         }
 
-        // Step 4: If callee is a function pointer: validate argument types
+        // Step 4: No function candidate: try temporary object construction.
         if (all_candidates.empty()) {
-            if (callee->is_function() && !callee->get_function()->is_template()) {
-                auto already_func = callee->get_function();
-                expr.set_type(already_func->get_return_type());
-                const auto& params = already_func->parameters();
-                for (size_t n = 0; n < expr.arguments().size() && n < params.size(); ++n) {
-                    auto arg = expr.arguments().at(n);
-                    auto w = compute_cast_weight(arg, params[n]->get_type());
-                    if (w != CAST_IMPOSSIBLE) {
-                        auto cast = adapt_type(arg, params[n]->get_type());
-                        if (cast && cast != arg) expr.assign_argument(n, cast);
-                    }
-                }
-                // Phase 3: annotate — already_func is resolved but we have no member_callee here
-                {
-                    auto mc = std::dynamic_pointer_cast<member_of_object_expression>(expr.callee_expr());
-                    annotate_dispatch_info(expr, already_func, mc);
-                }
-                // Exception contract check
-                check_call_contract(*already_func, expr.first_lexeme());
-                record_generic_cstring_obligations(already_func, expr.arguments(), expr.first_lexeme());
-                return;
-            }
-
             // ── Temporary anonymous object construction: S(args...) ────────────
             // The callee name does not resolve to any function. Try to resolve it
             // as a struct/class type. If found, this is a temporary construction
@@ -2169,6 +2154,13 @@ void type_reference_resolver::visit_function_invocation_expression(function_invo
                 "No function named '{}' found in the current scope; "
                 "check the spelling or add the appropriate declaration",
                 {func_name});
+        }
+
+        // A forward call can precede the redirect declaration's normal visit.
+        // Resolve its source defaults and every redirect edge before selecting
+        // arguments; provider defaults must never replace source defaults.
+        for (const auto& candidate : all_candidates) {
+            if (has_redirect_contract(*candidate)) candidate->accept(*this);
         }
 
         // Step 5: Perform overload resolution via get_best_matching_function
@@ -2341,7 +2333,7 @@ llvm::Value* implementation_generator::call_argument_cleanup_scope::track(
         auto agg = st->get_struct();
         auto un = agg ? nullptr : find_union_by_struct_type(_gen._unit.get_root_namespace(), st);
         needs_cleanup = (agg && agg->get_destructor())
-            || (un && un->has_nontrivial_destructor_alternative());
+            || (un && value_type_needs_cleanup(bare_type));
     }
     if (auto ct = std::dynamic_pointer_cast<callable_type>(bare_type)) {
         needs_cleanup = ct->is_owner();
@@ -2356,6 +2348,7 @@ llvm::Value* implementation_generator::call_argument_cleanup_scope::track(
     if (type::is_struct(bare_type) && value->getType()->isPointerTy()) {
         auto* source = value;
         value = _gen._builder->CreateLoad(llvm_type, source, "argument_value");
+        emit_transferred_value_reset(_gen._builder.get(), source, bare_type);
         _gen.cancel_temporary_cleanup(source);
     } else if (type::is_fat_callable(bare_type) && value->getType()->isPointerTy()) {
         value = _gen._builder->CreateLoad(llvm_type, value, "argument_callable");
@@ -2367,7 +2360,7 @@ llvm::Value* implementation_generator::call_argument_cleanup_scope::track(
 }
 
 void implementation_generator::call_argument_cleanup_scope::track_storage(
-    const std::shared_ptr<type>& value_type, llvm::Value* storage) {
+    const std::shared_ptr<type>& value_type, llvm::Value* storage, llvm::Function* static_destructor) {
     if (!_enabled || !value_type || !storage) return;
     auto* func = _gen._builder->GetInsertBlock()->getParent();
     llvm::IRBuilder<> entry_builder(&func->getEntryBlock(), func->getEntryBlock().begin());
@@ -2375,6 +2368,7 @@ void implementation_generator::call_argument_cleanup_scope::track_storage(
     entry_builder.CreateStore(entry_builder.getFalse(), live);
     _gen._builder->CreateStore(_gen._builder->getTrue(), live);
     _entries.push_back({storage, live, value_type});
+    _entries.back().static_destructor = static_destructor;
 }
 
 void implementation_generator::call_argument_cleanup_scope::track_borrowed_owner(
@@ -2508,11 +2502,59 @@ void implementation_generator::call_argument_cleanup_scope::track_variable(
     if (_enabled && variable) _entries.push_back({nullptr, nullptr, nullptr, variable});
 }
 
+llvm::AllocaInst* implementation_generator::call_argument_cleanup_scope::track_temporary(
+    const expression_temporary_cleanup& temporary) {
+    if (!_enabled || !temporary.alloca) return nullptr;
+    auto* func = _gen._builder->GetInsertBlock()->getParent();
+    llvm::IRBuilder<> entry_builder(&func->getEntryBlock(), func->getEntryBlock().begin());
+    auto* live = entry_builder.CreateAlloca(entry_builder.getInt1Ty(), nullptr, "temporary_live");
+    entry_builder.CreateStore(entry_builder.getFalse(), live);
+    _gen._builder->CreateStore(temporary.live ? temporary.live : _gen._builder->getTrue(), live);
+    _entries.push_back({temporary.alloca, live, nullptr});
+    _entries.back().temporary = temporary;
+    return live;
+}
+
 void implementation_generator::call_argument_cleanup_scope::transfer() {
     // The callee owns by-value arguments from entry, including when its body throws.
     for (const auto& entry : _entries) {
         if (entry.live && !entry.borrowed) _gen._builder->CreateStore(_gen._builder->getFalse(), entry.live);
     }
+}
+
+implementation_generator::cleanup_fault_guard::cleanup_fault_guard(
+    implementation_generator& gen, llvm::BasicBlock* retry, bool has_catch)
+    : _gen(gen), _retry(retry), _has_catch(has_catch) {
+    auto* func = gen._builder->GetInsertBlock()->getParent();
+    _lpad = llvm::BasicBlock::Create(gen._context->llvm_context(), "cleanup_fault_lpad", func);
+    cleanup_lpad_context context{};
+    context.lpad_bb = _lpad;
+    context.cleanup_code_bb = retry;
+    context.continuation = cleanup_lpad_context::RESUME;
+    context.depth = ++gen._lpad_depth_counter;
+    gen._cleanup_lpad_stack.push(context);
+}
+
+implementation_generator::cleanup_fault_guard::~cleanup_fault_guard() {
+    if (_open) _gen._cleanup_lpad_stack.pop();
+}
+
+void implementation_generator::cleanup_fault_guard::close() {
+    _open = false;
+    _gen._cleanup_lpad_stack.pop();
+    auto& llvm_ctx = _gen._context->llvm_context();
+    auto* ptr_ty = llvm::PointerType::get(llvm_ctx, 0);
+    auto* i32_ty = llvm::Type::getInt32Ty(llvm_ctx);
+    auto* resume_bb = _gen._builder->GetInsertBlock();
+    _gen._builder->SetInsertPoint(_lpad);
+    auto* lpad = _gen._builder->CreateLandingPad(llvm::StructType::get(llvm_ctx, {ptr_ty, i32_ty}),
+                                               _has_catch ? 1 : 0, "cleanup_fault_exception");
+    lpad->setCleanup(true);
+    if (_has_catch) lpad->addClause(llvm::ConstantPointerNull::get(ptr_ty));
+    _gen._builder->CreateStore(_gen._builder->CreateExtractValue(lpad, 0), _gen._exc_ptr_slot);
+    _gen._builder->CreateStore(_gen._builder->CreateExtractValue(lpad, 1), _gen._exc_sel_slot);
+    _gen._builder->CreateBr(_retry);
+    _gen._builder->SetInsertPoint(resume_bb);
 }
 
 implementation_generator::call_argument_cleanup_scope::~call_argument_cleanup_scope() noexcept(false) {
@@ -2545,6 +2587,7 @@ implementation_generator::call_argument_cleanup_scope::~call_argument_cleanup_sc
     _gen._builder->CreateBr(_context.cleanup_code_bb);
     _gen._builder->SetInsertPoint(_context.cleanup_code_bb);
     auto pending_metadata = _gen.save_pending_exception_metadata();
+    cleanup_fault_guard fault(_gen, _context.cleanup_code_bb, _has_local_catch);
     for (auto it = _entries.rbegin(); it != _entries.rend(); ++it) {
         if (it->variable) {
             _gen.emit_scope_variable_cleanup({it->variable}, "pending_result", true);
@@ -2555,10 +2598,21 @@ implementation_generator::call_argument_cleanup_scope::~call_argument_cleanup_sc
         auto* live = _gen._builder->CreateLoad(_gen._builder->getInt1Ty(), it->live);
         _gen._builder->CreateCondBr(live, destroy_bb, next_bb);
         _gen._builder->SetInsertPoint(destroy_bb);
-        _gen._builder->CreateStore(_gen._builder->getFalse(), it->live);
-        if (it->borrowed) {
+        const bool pending_temporary = it->temporary && it->temporary->array_type;
+        if (!pending_temporary) _gen._builder->CreateStore(_gen._builder->getFalse(), it->live);
+        if (it->temporary) {
+            auto temporary = *it->temporary;
+            temporary.live = nullptr;
+            _gen.emit_expression_temporary_cleanup(temporary);
+            if (pending_temporary) _gen._builder->CreateStore(_gen._builder->getFalse(), it->live);
+        } else if (it->borrowed) {
             emit_owner_cleanup_if_nonnull(_gen._builder.get(), _gen.get_module(), _gen._context->_functions,
                 it->storage, it->value_type, "argument_borrowed_owner", _gen.make_virtual_call_emitter());
+        } else if (it->static_destructor) {
+            // The destructor of a subobject in base role is selected statically: its vptr may not
+            // describe a complete object yet, and the complete destructor would release shared bases.
+            _gen.make_virtual_call_emitter()(it->static_destructor->getFunctionType(), it->static_destructor,
+                                             {it->storage}, "");
         } else if (auto own = std::dynamic_pointer_cast<owner_type>(it->value_type)) {
             emit_owner_cleanup_if_nonnull(_gen._builder.get(), _gen.get_module(), _gen._context->_functions,
                 it->storage, own->get_owned_type(), "argument_owner", _gen.make_virtual_call_emitter());
@@ -2583,6 +2637,7 @@ implementation_generator::call_argument_cleanup_scope::~call_argument_cleanup_sc
         _gen._builder->CreateBr(next_bb);
         _gen._builder->SetInsertPoint(next_bb);
     }
+    fault.close();
     _gen.restore_pending_exception_metadata(pending_metadata);
     if (_context.continuation == cleanup_lpad_context::CHAIN_TO_OUTER_CLEANUP) {
         _gen._builder->CreateBr(_context.chain_target_bb);
@@ -2637,17 +2692,8 @@ void implementation_generator::visit_function_invocation_expression(function_inv
     bool needs_argument_cleanup = false;
     for (const auto& arg : expr.arguments()) {
         auto arg_type = arg->get_type() ? type::canonical(type::remove_const(arg->get_type())) : nullptr;
-        if (type::is_owner(arg_type)) needs_argument_cleanup = true;
         if (is_borrowed_owner_argument(arg)) needs_argument_cleanup = true;
-        if (auto st = std::dynamic_pointer_cast<struct_type>(arg_type)) {
-            auto agg = st->get_struct();
-            auto un = agg ? nullptr : find_union_by_struct_type(_unit.get_root_namespace(), st);
-            if ((agg && agg->get_destructor())
-                || (un && un->has_nontrivial_destructor_alternative())) needs_argument_cleanup = true;
-        }
-        if (auto ct = std::dynamic_pointer_cast<callable_type>(arg_type)) {
-            if (ct->is_owner()) needs_argument_cleanup = true;
-        }
+        if (value_type_needs_cleanup(arg_type) && !type::is_sized_array(arg_type)) needs_argument_cleanup = true;
     }
     call_argument_cleanup_scope argument_cleanup(*this, needs_argument_cleanup);
 
@@ -2668,7 +2714,7 @@ void implementation_generator::visit_function_invocation_expression(function_inv
     // For functions that return non-primitive types via sret, _value after the call
     // is the sret alloca pointer (already written by the callee).
     // If the struct has a destructor and this is a temporary, track it for cleanup.
-    auto handle_sret_result = [&](llvm::Value* sret_ptr_val) {
+    auto handle_sret_result = [&](llvm::Value* sret_ptr_val, bool foreign_abi = false) {
         _value = sret_ptr_val;
 
         // If the sret destination was consumed from _sret_destination (variable init),
@@ -2681,10 +2727,22 @@ void implementation_generator::visit_function_invocation_expression(function_inv
         // Track for temporary cleanup if the struct has a destructor
         if (!expr.get_type()) return;
         auto ret_type_nc = type::remove_const(type::canonical(expr.get_type()));
+        if (auto array = std::dynamic_pointer_cast<sized_array_type>(ret_type_nc)) {
+            if (!foreign_abi && value_type_needs_cleanup(array))
+                if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(sret_ptr_val)) {
+                    expression_temporary_cleanup temporary{alloca, nullptr, array};
+                    _expression_temporaries.push_back(temporary);
+                }
+            return;
+        }
         auto ret_st = std::dynamic_pointer_cast<struct_type>(ret_type_nc);
         if (!ret_st) return;
         auto st = ret_st->get_struct();
-        if (st) {
+        if (auto un = ret_st->get_union(); un && value_type_needs_cleanup(ret_st)) {
+            if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(sret_ptr_val)) {
+                _expression_temporaries.push_back({alloca, nullptr, nullptr, un});
+            }
+        } else if (st) {
             auto dtor = st->get_destructor();
             if (dtor) {
                 auto dtor_fn = dtor->shared_as<k::model::function>();
@@ -3346,6 +3404,10 @@ void implementation_generator::visit_function_invocation_expression(function_inv
         }
     }
     // ── Direct call (non-virtual, or qualified, or free function) ────────────
+    if (function && has_redirect_contract(*function) && !args.empty()) {
+        args[0] = project_redirect_receiver(*_builder, args[0], *function,
+            _context->module().getDataLayout());
+    }
     bool call_uses_sret = llvm_func->getReturnType()->isVoidTy()
         && expr.get_type() && needs_sret_return(expr.get_type());
     if (call_uses_sret) {
@@ -3360,7 +3422,7 @@ void implementation_generator::visit_function_invocation_expression(function_inv
         auto* result = create_call_or_invoke(llvm_func->getFunctionType(), llvm_func, args);
         auto* destination = get_sret_ptr_for_call();
         _builder->CreateStore(result, destination);
-        handle_sret_result(destination);
+        handle_sret_result(destination, true);
     } else {
         argument_cleanup.transfer();
         _value = create_call_or_invoke(llvm_func->getFunctionType(), llvm_func, args);
@@ -3515,7 +3577,8 @@ void type_reference_resolver::visit_new_expression(new_expression& expr) {
                 return;
             }
             auto [best_ctor, adapted_args] = get_best_matching_constructor(
-                struct_model->constructors(), expr._uniform_ctor_args);
+                struct_model->constructors(),
+                bind_inner_constructor_arguments(struct_model, expr._uniform_ctor_args, expr));
             if (!best_ctor) {
                 throw_error(static_cast<unsigned int>(k::diag::type_diag::ERR_ARRAY_ALLOC_NOT_ARRAY), expr.first_lexeme(),
                     "No matching constructor for uniform array init of type '{}'",
@@ -3892,7 +3955,8 @@ void type_reference_resolver::visit_new_expression(new_expression& expr) {
                 "Cannot 'new' abstract class '{}': abstract classes cannot be directly instantiated",
                 {st->get_short_name()});
         }
-        auto [best_ctor, adapted_args] = get_best_matching_constructor(st->constructors(), expr.arguments());
+        auto [best_ctor, adapted_args] = get_best_matching_constructor(st->constructors(),
+            bind_inner_constructor_arguments(st, expr.arguments(), expr));
         if (!best_ctor) {
             auto diag = k::log::diagnostic::make_error(static_cast<unsigned int>(k::diag::type_diag::ERR_NEW_ARRAY_BAD_INIT),
                 "!!! No matching constructor found for 'new {}': none of the available constructors "

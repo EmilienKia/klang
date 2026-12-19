@@ -1456,6 +1456,72 @@ TEST_CASE("Parse function declaration with empty throws clause", "[parser][funct
     REQUIRE(decl->throws_spec.empty());
 }
 
+TEST_CASE("Parse defaulted and deleted constructors retain throws clauses", "[parser][function][throws][alias]") {
+    using aliasing_t = k::parse::ast::function_decl::aliasing_spec_t;
+
+    SECTION("defaulted with types") {
+        test_logger log;
+        k::source src{"S(other: const S&) throws(ErrorA, ErrorB) -> default;"};
+        k::parse::parser parser(log, src);
+        auto decl = parser.parse_function_decl();
+
+        REQUIRE(decl);
+        CHECK(decl->aliasing_spec == aliasing_t::DEFAULT);
+        REQUIRE(decl->has_throws_clause);
+        REQUIRE(decl->throws_spec.size() == 2);
+        CHECK(decl->throws_spec[0]->names[0].content == "ErrorA");
+        CHECK(decl->throws_spec[1]->names[0].content == "ErrorB");
+    }
+
+    SECTION("defaulted with empty clause") {
+        test_logger log;
+        k::source src{"S(other: const S&) throws() -> default;"};
+        k::parse::parser parser(log, src);
+        auto decl = parser.parse_function_decl();
+
+        REQUIRE(decl);
+        CHECK(decl->aliasing_spec == aliasing_t::DEFAULT);
+        REQUIRE(decl->has_throws_clause);
+        CHECK(decl->throws_spec.empty());
+    }
+
+    SECTION("deleted with types") {
+        test_logger log;
+        k::source src{"S(other: const S&) throws(ErrorA) -> delete;"};
+        k::parse::parser parser(log, src);
+        auto decl = parser.parse_function_decl();
+
+        REQUIRE(decl);
+        CHECK(decl->aliasing_spec == aliasing_t::DELETE);
+        REQUIRE(decl->has_throws_clause);
+        REQUIRE(decl->throws_spec.size() == 1);
+        CHECK(decl->throws_spec[0]->names[0].content == "ErrorA");
+    }
+
+    SECTION("deleted with empty clause") {
+        test_logger log;
+        k::source src{"S(other: const S&) throws() -> delete;"};
+        k::parse::parser parser(log, src);
+        auto decl = parser.parse_function_decl();
+
+        REQUIRE(decl);
+        CHECK(decl->aliasing_spec == aliasing_t::DELETE);
+        REQUIRE(decl->has_throws_clause);
+        CHECK(decl->throws_spec.empty());
+    }
+
+    SECTION("defaulted without clause") {
+        test_logger log;
+        k::source src{"S(other: const S&) -> default;"};
+        k::parse::parser parser(log, src);
+        auto decl = parser.parse_function_decl();
+
+        REQUIRE(decl);
+        CHECK(decl->aliasing_spec == aliasing_t::DEFAULT);
+        CHECK_FALSE(decl->has_throws_clause);
+    }
+}
+
 TEST_CASE("Parse callable type specifier with throws clause", "[parser][type][callable][throws]") {
     test_logger log;
     k::source src{"*(int):int throws(MyError)"};

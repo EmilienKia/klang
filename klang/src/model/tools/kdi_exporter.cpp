@@ -33,6 +33,7 @@
 #include "../../gen/resolvers_scope_lookup.hpp"
 #include "../../gen/resolvers_symbol.hpp"
 #include "../../gen/resolvers_aggregate.hpp"
+#include "../../gen/gen_redirect.hpp"
 
 #include "../../compiler.hpp"
 
@@ -310,22 +311,43 @@ static bool is_synthetic_member_name(const std::string& name) {
  * without trailing newline, suitable for storage in kdi::*::llvm_def.
  * Returns an empty string if @p fn is null.
  */
-std::string llvm_fn_prototype(const llvm::Function* fn) {
+std::string llvm_fn_prototype(const llvm::Function* fn, const std::string& symbol = {}) {
     if (!fn) return {};
+    // Always print a detached external prototype: a function with a body would print as a
+    // bodiless `define` (and possibly `linkonce_odr`) that no consumer can parse back. The
+    // calling convention, return/parameter attributes (sret, byval, ext) and argument names
+    // are printed by LLVM; the function attributes are appended inline below, because a
+    // detached function cannot reference module-level attribute groups (`#N`).
+    auto prototype = std::unique_ptr<llvm::Function>(llvm::Function::Create(
+        fn->getFunctionType(), llvm::GlobalValue::ExternalLinkage,
+        symbol.empty() ? fn->getName() : llvm::StringRef(symbol)));
+    prototype->setAttributes(fn->getAttributes().removeFnAttributes(fn->getContext()));
+    prototype->setCallingConv(fn->getCallingConv());
+    for (unsigned index = 0; index < fn->arg_size(); ++index)
+        prototype->getArg(index)->setName(fn->getArg(index)->getName());
     std::string out;
     llvm::raw_string_ostream os(out);
-    fn->print(os, /*AAW=*/nullptr, /*IsForDebug=*/false, /*IsDeclaration=*/true);
+    prototype->print(os, /*AAW=*/nullptr, /*IsForDebug=*/false, /*IsDeclaration=*/true);
     os.flush();
-    // The print() output contains a full definition or declaration block.
-    // We only want the first line (the prototype), stripped of trailing whitespace.
+    // The print() output contains the prototype line; keep only the first line.
     auto nl = out.find('\n');
     if (nl != std::string::npos) out.resize(nl);
-    // Trim trailing whitespace / '{'
     while (!out.empty() && (out.back() == ' ' || out.back() == '{'))
         out.pop_back();
     while (!out.empty() && out.back() == ' ')
         out.pop_back();
+    if (auto function_attributes = fn->getAttributes().getFnAttrs(); function_attributes.hasAttributes())
+        out += " " + function_attributes.getAsString(/*InAttrGrp=*/false);
     return out;
+}
+
+// Symbol of the body actually emitted for @p fn. LLVM auto-renames the later of two
+// same-owner covariant twins (identical mangling), so the model name is not enough.
+std::string provider_symbol(const context& ctx, const std::shared_ptr<function>& fn) {
+    if (!fn) return {};
+    if (!fn->is_external() && !fn->is_redirected() && !dynamic_cast<const destructor*>(fn.get()))
+        if (auto* emitted = ctx.registered_llvm_function(fn)) return emitted->getName().str();
+    return fn->get_mangled_name();
 }
 
 /**
@@ -1039,6 +1061,7 @@ kdi::kdi_aggregate kdi_builder::build_generic_template_aggregate_signature(const
         kc.visibility = ctor->get_visibility() == PRIVATE ? kdi::kdi_visibility::protected_
                                                           : to_kdi_vis(ctor->get_visibility());
         kc.is_copy_constructor = agg.is_copy_constructor(*ctor);
+        kc.is_member_template_instance = ctor->is_member_template_instance();
         kc.is_defaulted = ctor->is_defaulted();
         kc.is_deleted = ctor->is_deleted();
         kc.is_private = ctor->get_visibility() == PRIVATE;
@@ -1306,7 +1329,7 @@ std::optional<kdi::kdi_vtable> kdi_builder::build_vtable(const aggregate& agg) c
                                 ? entry.introducing_func->get_fq_name() : "";
         slot.is_abstract      = entry.func && entry.func->is_abstract_func();
         slot.override_symbol  = (!slot.is_abstract && entry.func)
-                                ? entry.func->get_mangled_name() : "";
+                                ? provider_symbol(_ctx, entry.func) : "";
         kvt.slots.push_back(std::move(slot));
     }
 
@@ -1328,7 +1351,7 @@ std::optional<kdi::kdi_vtable> kdi_builder::build_vtable(const aggregate& agg) c
         for (auto& ti : sec.slot_thunks) {
             kdi::kdi_thunk kt;
             kt.slot_index       = static_cast<uint32_t>(ti.slot_index);
-            kt.real_func_symbol = ti.real_func ? ti.real_func->get_mangled_name() : "";
+            kt.real_func_symbol = ti.real_func ? provider_symbol(_ctx, ti.real_func) : "";
             kt.this_adjustment  = static_cast<int32_t>(sec.base_offset);
             kt.needs_thunk      = ti.needs_thunk;
             ksec.thunks.push_back(std::move(kt));
@@ -2002,6 +2025,24 @@ void kdi_builder::visit_function(function& fn) {
     if (fn.is_redirected() && fn.get_redirect_target()) {
         llvm_lookup_name = fn.get_redirect_target()->get_mangled_name();
     }
+    std::string linkage_name = fn.get_mangled_name();
+    if (!fn.is_redirected()) {
+        // Two same-owner covariant twins share one mangled name: export each body's own symbol.
+        llvm_lookup_name = linkage_name = provider_symbol(_ctx, fn.shared_as<function>());
+    }
+    if (fn.is_redirected() && gen::implementation_provider_is_external(fn)) {
+        auto* target = _ctx.module().getFunction(llvm_lookup_name);
+        if (target) linkage_name = target->getName().str();
+    }
+    std::optional<kdi::kdi_redirect_target> redirect_target;
+    if (gen::has_redirect_contract(fn)) {
+        kdi::kdi_redirect_target target;
+        target.symbol = gen::implementation_provider_symbol(fn);
+        target.is_member = gen::implementation_provider_is_member(fn);
+        if (auto receiver = gen::implementation_receiver_type(fn))
+            target.receiver_type = to_kdi_type(receiver);
+        redirect_target = std::move(target);
+    }
 
     // Build template origin for concrete instantiations
     std::optional<kdi::kdi_template_origin> tpl_origin;
@@ -2035,11 +2076,12 @@ void kdi_builder::visit_function(function& fn) {
         km.vtable_slot     = fn.get_vtable_slot();
         km.return_type     = to_kdi_type(std::const_pointer_cast<type>(fn.get_return_type()));
         km.params          = to_kdi_params(fn);
-        km.mangled_name    = fn.get_mangled_name();
+        km.mangled_name    = linkage_name;
         {
             auto* llvm_fn = _ctx.module().getFunction(llvm_lookup_name);
-            km.llvm_def = llvm_fn_prototype(llvm_fn);
+            km.llvm_def = llvm_fn_prototype(llvm_fn, km.mangled_name);
         }
+        km.redirect_target = redirect_target;
         km.template_origin = tpl_origin;
         // Export throws spec
         for (const auto& t : fn.get_throws_spec()) {
@@ -2059,11 +2101,12 @@ void kdi_builder::visit_function(function& fn) {
         kf.is_operator  = fn.is_operator();
         kf.return_type  = to_kdi_type(std::const_pointer_cast<type>(fn.get_return_type()));
         kf.params       = to_kdi_params(fn);
-        kf.mangled_name = fn.get_mangled_name();
+        kf.mangled_name = linkage_name;
         {
             auto* llvm_fn = _ctx.module().getFunction(llvm_lookup_name);
-            kf.llvm_def = llvm_fn_prototype(llvm_fn);
+            kf.llvm_def = llvm_fn_prototype(llvm_fn, kf.mangled_name);
         }
+        kf.redirect_target = redirect_target;
         kf.template_origin = tpl_origin;
         // Export throws spec
         for (const auto& t : fn.get_throws_spec()) {
@@ -2072,6 +2115,15 @@ void kdi_builder::visit_function(function& fn) {
         kf.doc = to_kdi_doc_function(fn);
         _ns_stack.back()->functions.push_back(std::move(kf));
     }
+}
+
+// The base-object variants (C2/D2) exist only for classes owning shared virtual bases. A C2/D2
+// entry is advertised only when this module really defines that symbol; a declaration is not
+// a definition.
+static std::string defined_variant_symbol(llvm::Module& module, const std::string& symbol) {
+    if (symbol.empty()) return {};
+    const auto* function = module.getFunction(symbol);
+    return function && !function->isDeclaration() ? symbol : std::string{};
 }
 
 void kdi_builder::visit_constructor(constructor& ctor) {
@@ -2096,12 +2148,17 @@ void kdi_builder::visit_constructor(constructor& ctor) {
     kc.is_defaulted        = ctor.is_defaulted();
     kc.is_deleted          = ctor.is_deleted();
     kc.is_private          = ctor.get_visibility() == PRIVATE;
+    // Provenance survives re-export: a consumer must not take the instance for a declared copy.
+    kc.is_member_template_instance = ctor.is_member_template_instance();
     kc.params              = to_kdi_params(ctor);
     kc.mangled_name        = ctor.get_mangled_name();
-    if (auto ctx = ctor.get_context())
-        kc.mangled_name_c2 = mangler(ctx).mangle_constructor_c2(ctor);
-    else
-        kc.mangled_name_c2 = kc.mangled_name;
+    if (auto imported = dynamic_cast<const imported_constructor*>(&ctor);
+        imported && imported->get_kdi_constructor()) {
+        kc.mangled_name_c2 = imported->get_c2_mangled_name();
+    } else if (auto ctx = ctor.get_context()) {
+        kc.mangled_name_c2 = defined_variant_symbol(
+            _ctx.module(), mangler(ctx).mangle_constructor_c2(ctor));
+    }
     {
         auto* llvm_fn = _ctx.module().getFunction(kc.mangled_name);
         kc.llvm_def = llvm_fn_prototype(llvm_fn);
@@ -2138,10 +2195,13 @@ void kdi_builder::visit_destructor(destructor& dtor) {
     kd.is_compiler_generated = dtor.is_compiler_generated();
     kd.vtable_slot           = dtor.get_vtable_slot();
     kd.mangled_name          = dtor.get_mangled_name();
-    if (auto ctx = dtor.get_context())
-        kd.mangled_name_d2 = mangler(ctx).mangle_destructor_d2(dtor);
-    else
-        kd.mangled_name_d2 = kd.mangled_name;
+    if (auto imported = dynamic_cast<const imported_destructor*>(&dtor);
+        imported && imported->get_kdi_destructor()) {
+        kd.mangled_name_d2 = imported->get_d2_mangled_name();
+    } else if (auto ctx = dtor.get_context()) {
+        kd.mangled_name_d2 = defined_variant_symbol(
+            _ctx.module(), mangler(ctx).mangle_destructor_d2(dtor));
+    }
     {
         auto* llvm_fn = _ctx.module().getFunction(kd.mangled_name);
         kd.llvm_def = llvm_fn_prototype(llvm_fn);
@@ -2509,6 +2569,8 @@ kdi::kdi_template_def kdi_builder::build_template_def(
             }
         }
     }
+    // Missing parser source does not imply generic semantics: classic bodyless
+    // declarations can have their source recipe reconstructed from the model.
     def.is_generic = is_generic;
 
     auto definition_ns = entity ? gen::scope_lookup::enclosing_namespace(*entity) : nullptr;

@@ -54,6 +54,8 @@ protected:
     std::shared_ptr<constructor> _default_constructor;
     /** Resolved array size (set during type resolution for uniform mode). */
     size_t _array_size = 0;
+    /** Retained when default arguments replace the original empty argument list. */
+    bool _nested_default = false;
 
     array_init_expression() = default;
     array_init_expression(const array_init_expression&) = delete;
@@ -144,6 +146,7 @@ public:
         c->_uniform_constructor = _uniform_constructor;
         c->_default_constructor = _default_constructor;
         c->_array_size = _array_size;
+        c->_nested_default = _nested_default;
         auto sym = _constructed_symbol
             ? std::dynamic_pointer_cast<symbol_expression>(_constructed_symbol->clone())
             : nullptr;

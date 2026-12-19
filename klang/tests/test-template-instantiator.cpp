@@ -162,6 +162,67 @@ TEST_CASE("[C] M4: instantiate template struct Box<int>",
     CHECK(name.find("int") != std::string::npos);
 }
 
+TEST_CASE("Nested template base retains its pre-layout nominal argument",
+          "[milestone4][instantiator][nested-nominal-base][regression]") {
+    auto comp = compile_model(R"SRC(
+        module nested_nominal_base_model;
+        template<typename K, typename V>
+        interface Pair {
+            const key() : const K&;
+            const value() : const V&;
+        }
+        template<typename T>
+        interface Channel {
+            const read() : int;
+        }
+        template<typename K, typename V>
+        interface Nested : public Channel<Pair<K,V>> {}
+    )SRC");
+    REQUIRE(comp);
+
+    auto unit = comp->get_unit();
+    REQUIRE(unit);
+    auto root = unit->get_root_namespace();
+    REQUIRE(root);
+    auto ctx = comp->get_context_for_test();
+    REQUIRE(ctx);
+    auto pair_template = root->get_aggregate("Pair");
+    auto channel_template = root->get_aggregate("Channel");
+    auto nested_template = root->get_aggregate("Nested");
+    REQUIRE(pair_template);
+    REQUIRE(channel_template);
+    REQUIRE(nested_template);
+
+    auto int_type = ctx->from_type(k::model::primitive_type::INT);
+    REQUIRE(int_type);
+    std::vector<k::model::template_argument> args{
+        k::model::template_argument::make_type(int_type),
+        k::model::template_argument::make_type(int_type)};
+    test_logger logger;
+
+    auto pair = k::model::template_instantiator::instantiate_aggregate(
+        *pair_template, args, root, *unit, ctx, logger);
+    REQUIRE(pair);
+    if (auto pair_type = pair->get_struct_type()) {
+        REQUIRE_FALSE(pair_type->get_llvm_type());
+    }
+
+    auto nested = k::model::template_instantiator::instantiate_aggregate(
+        *nested_template, args, root, *unit, ctx, logger);
+    REQUIRE(nested);
+    auto pair_type = pair->get_struct_type();
+    REQUIRE(pair_type);
+    REQUIRE_FALSE(pair_type->get_llvm_type());
+    const auto& bases = nested->get_bases();
+    REQUIRE(bases.size() == 1);
+    REQUIRE(bases.front().base);
+    const auto& channel = bases.front().base;
+    CHECK(channel->get_tpl_definition() == channel_template);
+    const auto& channel_args = channel->get_tpl_args();
+    REQUIRE(channel_args.size() == 1);
+    CHECK(channel_args.front().type_arg == pair_type);
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 //  [D] Template instantiator: instantiate template function with T=int
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2051,7 +2112,8 @@ TEST_CASE("[P] M7: generic flag survives shared-lib generation and KDI export",
     REQUIRE(tpl_before->get_tpl_info() != nullptr);
     CHECK(tpl_before->get_tpl_info()->is_generic);
 
-    const auto out_so = (std::filesystem::temp_directory_path() / "klang_m7_p.so").string();
+    TmpDir workspace;
+    const auto out_so = (workspace.path / "klang_m7_p.so").string();
     REQUIRE(comp->gen_shared_library(out_so));
 
     auto tpl_after = root_ns->get_aggregate("LinkedList");
@@ -2075,8 +2137,9 @@ TEST_CASE("[P] M7: generic flag survives shared-lib generation and KDI export",
 
 TEST_CASE("[Q] M7: generic KDI export with file-backed source and absolute path",
           "[milestone7][generic][e2e][pic]") {
-    const auto src_path = (std::filesystem::temp_directory_path() / "klang_m7_q.k").string();
-    const auto out_so = (std::filesystem::temp_directory_path() / "klang_m7_q.so").string();
+    TmpDir workspace;
+    const auto src_path = (workspace.path / "klang_m7_q.k").string();
+    const auto out_so = (workspace.path / "klang_m7_q.so").string();
 
     {
         std::ofstream os(src_path);
