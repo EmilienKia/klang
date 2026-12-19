@@ -2250,7 +2250,8 @@ order. Preserve the shared source API and distinguish simulation from crypto use
 - [x] Direct complete X.509 CRLs: build, load, verify against an explicit issuer and look up a
   certificate at an explicit instant; delta/indirect/IDP fail closed (`crypto-x509-crl.md`).
 - [ ] CRL delta, indirect and partitioned support.
-- [ ] Offline OCSP request creation and response verification with explicit issuer and time.
+- [x] Offline OCSP request creation and response verification with explicit issuer and time
+  (local checks only; see `crypto-x509-ocsp.md`).
 - [ ] Consider OCSP network transport and system trust integration in a higher-level PKI/TLS
   component; define responder authorization, caching and failure policies there.
 - [ ] PKCS#12 certificate-chain import/export; certificate bags are currently

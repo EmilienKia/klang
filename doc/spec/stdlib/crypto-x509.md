@@ -238,7 +238,7 @@ the table above.
 
 Provided by `src/x509_verify.k` and `X509Certificate`. **This is not certificate
 path validation and makes no trust decision**: no trust store, no chain building, no
-revocation (see [direct complete CRLs](crypto-x509-crl.md) for explicit CRL lookup), no implicit clock, no network access.
+revocation (see [direct complete CRLs](crypto-x509-crl.md) and [offline OCSP checks](crypto-x509-ocsp.md) for explicit revocation checks), no implicit clock, no network access.
 
 ### Bare signature verification
 
@@ -290,7 +290,7 @@ is only validated, not enforced, unless a name is requested.
 ## Limitations
 
 Not provided: chain building and path validation, trust
-stores, revocation beyond [direct complete CRLs](crypto-x509-crl.md) (OCSP, delta and indirect CRLs), SCEP/EST/ACME enrollment,
+stores, revocation beyond [direct complete CRLs](crypto-x509-crl.md) and [offline OCSP checks](crypto-x509-ocsp.md) (delta and indirect CRLs, OCSP transport, delegated responders, response issuance), SCEP/EST/ACME enrollment,
 RSA PKCS#1 v1.5 and SHA-1/SHA-3 signature algorithms, name constraints and
 policy extensions as typed builders (use `addExtension`), PKCS#12 certificate bags, PEM bundles (one certificate per
 input), fingerprints (hash `der()` instead), name canonicalization and

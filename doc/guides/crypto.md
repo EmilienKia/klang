@@ -825,3 +825,29 @@ Unknown critical extensions, a wrong key, an expired certificate or a non-CA iss
 `satisfiesPolicy()` false; inspect `result.status(X509DirectCheck::Signature)` and the
 other checks for details. See
 [Signature and direct issuer checks](../spec/stdlib/crypto-x509.md#signature-and-direct-issuer-checks).
+
+### Checking an OCSP response offline
+
+OCSP support is a local check only: it builds requests, parses responses and verifies a
+response against an explicit issuer certificate and an explicit instant. It does not contact
+a responder, read a clock, use a system trust store or issue responses; moving the request and
+response bytes is up to the caller. A good status only repeats what the issuer signed.
+
+```k
+request: X509OcspRequest! = X509OcspRequest::build(leaf, issuer, X509OcspDigest::Sha256, nonce);
+// ... send request.der() and receive responseDer by your own means ...
+response: X509OcspResponse! = X509OcspResponse::load(responseDer);
+policy: X509OcspVerifyPolicy! = X509OcspVerifyPolicy::atTime(now);   // now: a k::time::Instant
+policy.requireNonce(nonce);
+policy.skew(time::Duration::ofSeconds(60L));
+
+verified: X509OcspVerifiedResponse! = X509OcspVerifiedResponse::verify(response, leaf, issuer, policy);
+if (verified.isRevoked()) {
+    // revoked at verified.revocationTime()
+}
+```
+
+Responses signed by a delegated responder, with critical extensions or with several
+entries are refused as unsupported; stale, future-produced or nonce-mismatching responses
+fail with distinct exceptions. See the
+[OCSP specification](../spec/stdlib/crypto-x509-ocsp.md).

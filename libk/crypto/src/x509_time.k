@@ -11,12 +11,12 @@
 module k::crypto;
 
 // Shared conversions between the whole POSIX seconds of the native X.509 layer and the
-// k::time::Instant values of the public API. Certificate times are UTC calendar
+// k::time::Instant values of the public API. Certificate, CRL and OCSP times are UTC calendar
 // seconds without a fraction and never carry second 60, so every parsed value is an exact
 // POSIX second. POSIX seconds are converted through k::time::PosixTimestamp, never with
 // Instant::ofEpochSecond (which counts continuous seconds, leap seconds included).
 
-/** The exact instant of a whole POSIX second read from a certificate structure. */
+/** The exact instant of a whole POSIX second read from a certificate, CRL or OCSP structure. */
 private x509InstantFromPosix(seconds: long) : k::time::Instant {
     return k::time::Instant::fromPosixTimestamp(k::time::PosixTimestamp::ofSeconds(seconds));
 }
