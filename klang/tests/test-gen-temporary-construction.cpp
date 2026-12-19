@@ -321,3 +321,142 @@ test() : int {
 }
 )SRC"));
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Struct-returning calls as by-value arguments of a temporary construction
+// ─────────────────────────────────────────────────────────────────────────────
+
+TEST_CASE("Temporary construction: sret call result as by-value argument",
+          "[gen][temporary_ctor][sret][regression]") {
+    auto jit = gen_jit(R"SRC(
+module gen_temporary_construction_sret_arg;
+
+struct P {
+    a : long;
+    b : long;
+    P(x : long, y : long) : a(x), b(y) {}
+    static make() : P { return P(3, 4); }
+}
+
+struct O {
+    e : long;
+    p : P;
+    O(v : long, q : P) : e(v), p(q) {}
+    static build() : O { return O(1, P::make()); }
+}
+
+test() : long {
+    o : O = O::build();
+    return o.e * 100 + o.p.a * 10 + o.p.b;
+}
+)SRC");
+    REQUIRE(jit);
+    auto test_fn = jit->lookup_symbol<long(*)()>("test");
+    REQUIRE(test_fn);
+    CHECK(test_fn() == 134);
+}
+
+TEST_CASE("Temporary construction: nested constructor with destructible sret argument",
+          "[gen][temporary_ctor][sret][lifecycle][regression]") {
+    auto jit = gen_jit(R"SRC(
+module gen_temporary_construction_sret_dtor;
+
+ctors : int = 0;
+drops : int = 0;
+live : int = 0;
+
+struct P {
+    a : int;
+    P(x : int) : a(x) { ++ctors; ++live; }
+    P(other : const P&) : a(other.a) { ++ctors; ++live; }
+    ~P() { --live; ++drops; }
+    static make() : P { return P(5); }
+}
+
+struct O {
+    e : int;
+    p : P;
+    O(v : int, q : P) : e(v), p(q) {}
+    static build() : O { return O(1, P::make()); }
+}
+
+struct Outer {
+    tag : int;
+    inner : O;
+    Outer(t : int, i : O) : tag(t), inner(i) {}
+}
+
+consume(o : Outer&) : int {
+    return o.tag + o.inner.e + o.inner.p.a;
+}
+
+test() : int {
+    ctors = 0; drops = 0; live = 0;
+    r : int = consume(Outer(2, O::build()));
+    return r == 8 && live == 0 && ctors == drops && ctors > 0 ? 1 : 0;
+}
+)SRC");
+    REQUIRE(jit);
+    auto test_fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test_fn);
+    CHECK(test_fn() == 1);
+}
+
+TEST_CASE("Temporary construction: throwing sret argument or constructor destroys each argument once",
+          "[gen][temporary_ctor][sret][exceptions][lifecycle][regression]") {
+    auto jit = gen_jit(R"SRC(
+module gen_temporary_construction_sret_throw;
+
+ctors : int = 0;
+drops : int = 0;
+live : int = 0;
+
+struct P {
+    a : int;
+    P(x : int) : a(x) { ++ctors; ++live; }
+    P(other : const P&) : a(other.a) { ++ctors; ++live; }
+    ~P() { --live; ++drops; }
+    static make(x : int) : P { return P(x); }
+}
+
+failP() : P { throw Exception(931); }
+
+struct O {
+    e : int;
+    O(v : int, q : P, r : P) : e(v + q.a + r.a) {}
+    O(v : int, q : P) : e(v + q.a) {
+        if (q.a == 9) throw Exception(932);
+    }
+}
+
+consume(o : O&) : int { return o.e; }
+
+test() : int {
+    ctors = 0; drops = 0; live = 0;
+    valid : bool = true;
+
+    // A later argument throws while the first one is already materialised.
+    code : int = 0;
+    try { consume(O(1, P::make(2), failP())); }
+    catch (e : Throwable&) { code = e.getCode(); }
+    valid = valid && code == 931 && live == 0 && ctors == drops && ctors > 0;
+
+    // The constructor body throws after its by-value argument was transferred.
+    ctors = 0; drops = 0; live = 0;
+    code = 0;
+    try { consume(O(1, P::make(9))); }
+    catch (e : Throwable&) { code = e.getCode(); }
+    valid = valid && code == 932 && live == 0 && ctors == drops && ctors > 0;
+
+    // Normal completion.
+    ctors = 0; drops = 0; live = 0;
+    r : int = consume(O(1, P::make(4)));
+    valid = valid && r == 5 && live == 0 && ctors == drops && ctors > 0;
+    return valid ? 1 : 0;
+}
+)SRC");
+    REQUIRE(jit);
+    auto test_fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test_fn);
+    CHECK(test_fn() == 1);
+}
