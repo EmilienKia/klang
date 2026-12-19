@@ -5689,6 +5689,14 @@ void type_reference_resolver::materialize_aliases(const alias_holder& holder, el
     }
 }
 
+void type_reference_resolver::ensure_callee_return_type(function& fn) {
+    if (fn.is_template() || !fn.get_return_type() || type::is_resolved(fn.get_return_type())) return;
+    auto resolved = resolve_type_chain(fn.get_return_type(), &fn);
+    if (resolved && !type::contains_unresolved(resolved)) {
+        fn.set_return_type(_context->collapse_callable_addresser(resolved));
+    }
+}
+
 void type_reference_resolver::check_typedef_arguments(
         function& fn,
         const std::vector<std::shared_ptr<expression>>& args,

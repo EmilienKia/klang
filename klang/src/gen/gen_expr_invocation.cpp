@@ -782,6 +782,7 @@ void type_reference_resolver::visit_function_invocation_expression(function_invo
         check_typedef_arguments(*best.func, expr.arguments(), expr.first_lexeme());
         check_generic_call_arguments(*best.func, this_expr, expr.arguments(), expr.first_lexeme());
 
+            ensure_callee_return_type(*best.func);
             callee->set_target(best.func);
             auto resolved_return_type = resolve_generic_call_return_type(*best.func, this_expr);
             expr.set_type(resolved_return_type ? resolved_return_type : best.func->get_return_type());
@@ -1323,6 +1324,7 @@ void type_reference_resolver::visit_function_invocation_expression(function_invo
         check_typedef_arguments(*best.func, expr.arguments(), expr.first_lexeme());
         check_generic_call_arguments(*best.func, this_expr, expr.arguments(), expr.first_lexeme());
 
+        ensure_callee_return_type(*best.func);
         callee->set_target(best.func);
         auto resolved_return_type = resolve_generic_call_return_type(*best.func, this_expr);
         expr.set_type(resolved_return_type ? resolved_return_type : best.func->get_return_type());
@@ -2214,6 +2216,7 @@ void type_reference_resolver::visit_function_invocation_expression(function_invo
             is_free_to_member_call = true;
         }
 
+        ensure_callee_return_type(*best.func);
         callee->set_target(best.func);
         auto resolved_return_type = resolve_generic_call_return_type(
             *best.func, this_candidate, qualifier_bindings);
