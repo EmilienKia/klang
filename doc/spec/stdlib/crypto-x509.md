@@ -156,8 +156,7 @@ Algorithms: Ed25519, Ed448, ECDSA with SHA-224/256/384/512 and RSASSA-PSS with
 SHA-224/256/384/512 (MGF1 with the same digest, salt length equal to the digest
 size, parameters encoded explicitly) or RSASSA-PKCS1-v1_5 with SHA-224/256/384/512
 (`sha*WithRSAEncryption` OID with explicit NULL parameters). Other digests, including
-SHA-1, throw `CryptoUnsupportedException`; PKCS#1 v1.5 signing is not offered
-for CRLs.
+SHA-1, throw `CryptoUnsupportedException`. The same algorithms apply to CRLs.
 
 Signing overloads can obtain a serial synchronously from an
 [`X509SerialAllocator`](crypto-x509-issuance.md#serial-allocation).
@@ -308,7 +307,7 @@ Not provided: chain building and path validation, trust stores, revocation
 beyond [direct complete CRLs](crypto-x509-crl.md) and
 [offline OCSP checks](crypto-x509-ocsp.md) (delta and indirect CRLs, OCSP
 transport, delegated responders and response issuance), SCEP/EST/ACME
-enrollment, RSA PKCS#1 v1.5 CRL creation and SHA-1/SHA-3 signature algorithms, PKCS#12
+enrollment, SHA-1/SHA-3 signature algorithms, PKCS#12
 certificate bags, PEM bundles (one certificate per input), fingerprints (hash
 `der()` instead), name canonicalization and internationalized-name processing.
 

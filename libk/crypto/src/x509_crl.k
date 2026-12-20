@@ -490,7 +490,7 @@ public:
  * thisUpdate, nextUpdate (> thisUpdate) and a cRLNumber (1 to 20 octets, non-zero) are
  * required. The CRL carries the cRLNumber and an authorityKeyIdentifier (issuer SKI, else
  * SHA-1 of its key bits) as non-critical extensions; entries carry a reasonCode extension only
- * when a reason is given. Signatures: EdDSA, ECDSA (SHA-224/256/384/512) and RSA-PSS, as for
+ * when a reason is given. Signatures: EdDSA, ECDSA (SHA-224/256/384/512), RSA-PSS and RSA PKCS#1 v1.5 (SHA-224/256/384/512), as for
  * X509CertificateBuilder. A serial is listed at most once; at most 1024 entries.
  * It does not validate the issuer certificate period, chain or trust.
  */
@@ -633,5 +633,12 @@ public:
         algorithm: unsigned byte[]! = xbRsaPssSignatureAlgorithm(digest);
         tbs: unsigned byte[]! = _tbs(issuer, keySpki, algorithm);
         return _finish(tbs, algorithm, RsaPss::sign(key, digest, tbs));
+    }
+    signRsaPkcs1(issuer: const X509Certificate&, key: const RsaPrivateKey&, digest: const MessageDigestAlgorithm&)
+            : X509Crl! throws(CryptoException) {
+        keySpki: unsigned byte[]! = AsymmetricKeySerialization::exportPublicOf(key, PublicKeyExportOptions::der());
+        algorithm: unsigned byte[]! = xbRsaPkcs1SignatureAlgorithm(digest);
+        tbs: unsigned byte[]! = _tbs(issuer, keySpki, algorithm);
+        return _finish(tbs, algorithm, RsaPkcs1::sign(key, digest, tbs));
     }
 }

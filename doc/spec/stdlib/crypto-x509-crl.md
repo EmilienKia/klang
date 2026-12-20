@@ -97,7 +97,7 @@ if (status.isRevoked()) { /* reject */ }
 `updates(thisUpdate, nextUpdate)` (`Instant`s, next after this), `crlNumber(magnitude)` (1 to 20 octets,
 non-zero), `revoke(serial, revokedAt[, reason])` (`Instant`) (serial magnitude 1 to 20 octets, non-zero, listed at
 most once, at most 1024 entries), then `signEdDsa(issuer, key)`, `signEcdsa(issuer, key, digest)`
-or `signRsaPss(issuer, key, digest)`.
+or `signRsaPss(issuer, key, digest)` / `signRsaPkcs1(issuer, key, digest)` (SHA-224/256/384/512).
 
 The issuer certificate and private key are explicit. Signing refuses a key not matching the issuer
 certificate (`CryptoKeyMismatchException`) and an issuer that is not a CA, lacks `cRLSign` when it

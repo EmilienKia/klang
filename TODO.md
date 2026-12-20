@@ -2671,7 +2671,8 @@ order. Preserve the shared source API and distinguish simulation from crypto use
     - [x] Certificate self-signing and CA issuance with PKCS#1 v1.5 SHA-2
       (`selfSignRsaPkcs1`/`signRsaPkcs1`, including serial allocator overloads).
     - [x] Certification request signing with PKCS#1 v1.5 SHA-2 (`signRsaPkcs1`).
-    - [ ] Direct-check policy coverage for PKCS#1 v1.5 certificates, and CRL signing.
+    - [x] CRL signing with PKCS#1 v1.5 SHA-2 (`X509CrlBuilder::signRsaPkcs1`).
+    - [ ] Direct-check policy coverage for PKCS#1 v1.5 certificates.
   - [ ] Add a bounded PEM certificate-bundle API preserving certificate order.
     Loading a bundle must not imply a valid or trusted chain.
   - [ ] Implement standards-based distinguished-name comparison for direct checks,
