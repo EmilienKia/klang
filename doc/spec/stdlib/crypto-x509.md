@@ -157,7 +157,7 @@ SHA-224/256/384/512 (MGF1 with the same digest, salt length equal to the digest
 size, parameters encoded explicitly) or RSASSA-PKCS1-v1_5 with SHA-224/256/384/512
 (`sha*WithRSAEncryption` OID with explicit NULL parameters). Other digests, including
 SHA-1, throw `CryptoUnsupportedException`; PKCS#1 v1.5 signing is not offered
-for certificate requests or CRLs.
+for CRLs.
 
 Signing overloads can obtain a serial synchronously from an
 [`X509SerialAllocator`](crypto-x509-issuance.md#serial-allocation).
@@ -241,7 +241,10 @@ An optional synchronous
 [`X509CertificateRequestApproval`](crypto-x509-issuance.md#certification-request-approval)
 can deny a request after these checks and before the builder is changed.
 
-Limitations: no SHA-1 or RSA PKCS#1 v1.5 request creation (a loaded request is verified by
+Requests can also be signed with RSASSA-PKCS1-v1_5 and SHA-224/256/384/512
+(`signRsaPkcs1(key, digest)`, same encoding as certificates).
+
+Limitations: no SHA-1 request creation (a loaded request is verified by
 OpenSSL, which may accept more algorithms than the builder produces); only the
 extensionRequest attribute is interpreted; no trust, chain or subject-name policy beyond
 the table above.
@@ -305,7 +308,7 @@ Not provided: chain building and path validation, trust stores, revocation
 beyond [direct complete CRLs](crypto-x509-crl.md) and
 [offline OCSP checks](crypto-x509-ocsp.md) (delta and indirect CRLs, OCSP
 transport, delegated responders and response issuance), SCEP/EST/ACME
-enrollment, RSA PKCS#1 v1.5 request/CRL creation and SHA-1/SHA-3 signature algorithms, PKCS#12
+enrollment, RSA PKCS#1 v1.5 CRL creation and SHA-1/SHA-3 signature algorithms, PKCS#12
 certificate bags, PEM bundles (one certificate per input), fingerprints (hash
 `der()` instead), name canonicalization and internationalized-name processing.
 

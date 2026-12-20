@@ -480,9 +480,11 @@ add_dependencies(libk-crypto-x509-tests libk_stdlib libk_crypto_stdlib)
 # The RSA PKCS#1 signing cases (tag [rsa-pkcs1]) dominate the runtime: the main CTest entry
 # excludes them and a dedicated entry of the same binary runs them, so every case runs once.
 klang_scale_ctest_timeout(_libk_crypto_x509_timeout 120)
-add_test(NAME libk-crypto-x509-tests COMMAND libk-crypto-x509-tests "~[rsa-pkcs1]")
+# The request RSA cases (tag [rsa-pkcs1-request]) have their own entry to keep each entry within budget.
+add_test(NAME libk-crypto-x509-tests COMMAND libk-crypto-x509-tests "~[rsa-pkcs1]~[rsa-pkcs1-request]")
 add_test(NAME libk-crypto-x509-rsa-tests COMMAND libk-crypto-x509-tests "[rsa-pkcs1]")
-set_tests_properties(libk-crypto-x509-tests libk-crypto-x509-rsa-tests
+add_test(NAME libk-crypto-x509-request-rsa-tests COMMAND libk-crypto-x509-tests "[rsa-pkcs1-request]")
+set_tests_properties(libk-crypto-x509-tests libk-crypto-x509-rsa-tests libk-crypto-x509-request-rsa-tests
     PROPERTIES TIMEOUT "${_libk_crypto_x509_timeout}")
 target_include_directories(libk-crypto-x509-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(libk-crypto-x509-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})

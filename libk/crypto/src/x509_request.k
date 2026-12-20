@@ -388,7 +388,7 @@ public:
 /**
  * Builds and signs a PKCS#10 request. The signing key is the requested subject key, so
  * the signature is a proof of possession; signing algorithms and their encodings are those
- * of X509CertificateBuilder (EdDSA, ECDSA SHA-224..512, RSASSA-PSS SHA-224..512). The
+ * of X509CertificateBuilder (EdDSA, ECDSA SHA-224..512, RSASSA-PSS and RSASSA-PKCS1-v1_5 SHA-224..512). The
  * request is loaded back and its signature verified before it is returned.
  *
  * Extensions are only requests: a CA decides through X509CertificateRequestPolicy what is
@@ -527,5 +527,11 @@ public:
         algorithm: unsigned byte[]! = xbRsaPssSignatureAlgorithm(digest);
         info: unsigned byte[]! = _info(keySpki);
         return _finish(info, algorithm, RsaPss::sign(key, digest, info));
+    }
+    signRsaPkcs1(key: const RsaPrivateKey&, digest: const MessageDigestAlgorithm&) : X509CertificateRequest! throws(CryptoException) {
+        keySpki: unsigned byte[]! = AsymmetricKeySerialization::exportPublicOf(key, PublicKeyExportOptions::der());
+        algorithm: unsigned byte[]! = xbRsaPkcs1SignatureAlgorithm(digest);
+        info: unsigned byte[]! = _info(keySpki);
+        return _finish(info, algorithm, RsaPkcs1::sign(key, digest, info));
     }
 }
