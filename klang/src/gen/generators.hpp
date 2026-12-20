@@ -1193,7 +1193,9 @@ protected:
 public:
     ~jit();
 
-    void initialize_runtime();
+    /// Initializes the JIT runtime. On failure the error describes the problem; if module
+    /// initializers may have partially run, the jit still deinitializes on destruction.
+    [[nodiscard]] llvm::Error initialize_runtime();
     void finalize_runtime();
 
     template<typename T>
