@@ -767,6 +767,10 @@ can be decoded or built without performing policy-chain evaluation.
 [Name-constraints metadata](../spec/stdlib/crypto-x509-name-constraints.md)
 can be decoded or built without evaluating certificate names or chains.
 
+`X509CertificateBundle::load(pemBytes)` reads a bounded PEM file of several certificates in
+order and `pem()` writes one; the bundle is a plain list and implies no valid or trusted
+chain (see the specification).
+
 ### Creating and self-signing a certificate
 
 ```k

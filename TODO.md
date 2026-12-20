@@ -2673,8 +2673,9 @@ order. Preserve the shared source API and distinguish simulation from crypto use
     - [x] Certification request signing with PKCS#1 v1.5 SHA-2 (`signRsaPkcs1`).
     - [x] CRL signing with PKCS#1 v1.5 SHA-2 (`X509CrlBuilder::signRsaPkcs1`).
     - [x] Direct-check policy coverage for PKCS#1 v1.5 certificates.
-  - [ ] Add a bounded PEM certificate-bundle API preserving certificate order.
-    Loading a bundle must not imply a valid or trusted chain.
+  - [x] Add a bounded PEM certificate-bundle API preserving certificate order.
+    Loading a bundle must not imply a valid or trusted chain
+    (`X509CertificateBundle`, see `crypto-x509.md`).
   - [ ] Implement standards-based distinguished-name comparison for direct checks,
     including attribute types and string normalization, while retaining original DER.
     Current issuer/subject comparisons are byte-based.

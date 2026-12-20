@@ -59,6 +59,42 @@ X509Certificate::load(data, encoding: CryptoEncoding, policy: CryptoLoadPolicy)
 - At most 1024 extensions, name items, general names or OIDs are accepted per
   structure.
 
+## PEM certificate bundles
+
+```k
+X509CertificateBundle::load(data: const unsigned byte[]) : X509CertificateBundle!
+X509CertificateBundle::load(data, policy: CryptoLoadPolicy)
+X509CertificateBundle::create() / create(policy)   // empty, for export
+bundle.size() : unsigned int
+bundle.at(index: unsigned int) : X509Certificate!  // new independent owner
+bundle.add(certificate: const X509Certificate&) : X509CertificateBundle&
+bundle.pem() : unsigned byte[]!                    // canonical PEM, in order
+```
+
+A bundle is an ordered list, not a chain and not a trust store. Loading and exporting
+perform no signature, name, validity, ordering, duplicate or trust check; order and
+duplicates are preserved exactly. Validating a chain remains the explicit job of the
+caller (see the direct checks below).
+
+- Input is PEM only (DER and `CryptoEncoding` are not accepted). It must consist of
+  one or more `CERTIFICATE` blocks separated only by whitespace (LF or CRLF); every
+  block is loaded with `X509Certificate::load(block, Pem, policy)`, so each block is
+  as strict as a single certificate. The first failing block rejects the whole bundle;
+  nothing is skipped or partially returned.
+- `CryptoMalformedInputException`: empty or whitespace-only input, text outside a
+  block, an unterminated or nested block, or a malformed certificate.
+  `CryptoUnsupportedException`: a block with another label (private key, CRL,
+  `TRUSTED CERTIFICATE`, ...); mixed bundles are refused, never filtered.
+  `CryptoLimitException`: input above `maxInput` (1 MiB by default) or more than
+  `maxEntries` blocks (64 by default; `CryptoLoadPolicy::withMaxEntries`), also
+  applied by `add`, which then leaves the bundle unchanged. On load, `maxInput` bounds
+  the input text only: the canonical text kept by the bundle may be slightly larger
+  (long base64 lines are re-wrapped) and `at` still works on it. `add` bounds the
+  canonical export text by `maxInput`.
+- `pem()` concatenates the canonical `X509Certificate::pem()` text of each
+  certificate in order; an empty bundle throws `CryptoInvalidInputException`, as does
+  an out-of-range `at`. `X509Certificate::load` keeps rejecting multi-block input.
+
 ## Certificate accessors
 
 | Accessor | Result |

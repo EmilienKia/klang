@@ -55,6 +55,7 @@ set(LIBK_CRYPTO_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_io.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_time.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_bundle.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_builder.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_request.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_verify.k
@@ -481,14 +482,16 @@ add_dependencies(libk-crypto-x509-tests libk_stdlib libk_crypto_stdlib)
 # excludes them and a dedicated entry of the same binary runs them, so every case runs once.
 klang_scale_ctest_timeout(_libk_crypto_x509_timeout 120)
 # The request RSA cases (tag [rsa-pkcs1-request]) have their own entry to keep each entry within budget.
-add_test(NAME libk-crypto-x509-tests COMMAND libk-crypto-x509-tests "~[rsa-pkcs1]~[rsa-pkcs1-request]~[rsa-pkcs1-crl]~[rsa-pkcs1-direct]")
+add_test(NAME libk-crypto-x509-tests COMMAND libk-crypto-x509-tests "~[rsa-pkcs1]~[rsa-pkcs1-request]~[rsa-pkcs1-crl]~[rsa-pkcs1-direct]~[bundle]")
 add_test(NAME libk-crypto-x509-rsa-tests COMMAND libk-crypto-x509-tests "[rsa-pkcs1]")
 add_test(NAME libk-crypto-x509-request-rsa-tests COMMAND libk-crypto-x509-tests "[rsa-pkcs1-request]")
+# The PEM bundle cases (tag [bundle]) have their own entry.
+add_test(NAME libk-crypto-x509-bundle-tests COMMAND libk-crypto-x509-tests "[bundle]")
 # The CRL RSA cases (tag [rsa-pkcs1-crl]) likewise have their own entry.
 add_test(NAME libk-crypto-x509-crl-rsa-tests COMMAND libk-crypto-x509-tests "[rsa-pkcs1-crl]")
 # The direct-check RSA cases (tag [rsa-pkcs1-direct]) likewise have their own entry.
 add_test(NAME libk-crypto-x509-direct-rsa-tests COMMAND libk-crypto-x509-tests "[rsa-pkcs1-direct]")
-set_tests_properties(libk-crypto-x509-tests libk-crypto-x509-rsa-tests libk-crypto-x509-request-rsa-tests libk-crypto-x509-crl-rsa-tests libk-crypto-x509-direct-rsa-tests
+set_tests_properties(libk-crypto-x509-tests libk-crypto-x509-rsa-tests libk-crypto-x509-request-rsa-tests libk-crypto-x509-crl-rsa-tests libk-crypto-x509-direct-rsa-tests libk-crypto-x509-bundle-tests
     PROPERTIES TIMEOUT "${_libk_crypto_x509_timeout}")
 target_include_directories(libk-crypto-x509-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(libk-crypto-x509-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
