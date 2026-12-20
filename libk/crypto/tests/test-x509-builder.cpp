@@ -44,6 +44,12 @@ KeyPtr generateEd25519() {
     return KeyPtr(key);
 }
 
+KeyPtr generateRsa() {
+    EVP_PKEY* key = EVP_RSA_gen(2048);
+    REQUIRE(key != nullptr);
+    return KeyPtr(key);
+}
+
 Bytes privateDer(EVP_PKEY* key) {
     unsigned char* out = nullptr;
     int n = i2d_PrivateKey(key, &out);
@@ -76,12 +82,14 @@ std::string kBytes(const std::string& name, const Bytes& data) {
 struct Fixtures {
     KeyPtr caKey = generateEd25519();
     KeyPtr leafKey = generateEd25519();
+    KeyPtr rsaKey = generateRsa();
 };
 
 std::string testSource(const Fixtures& fixtures) {
     std::string source;
     source += kBytes("caKeyDer", privateDer(fixtures.caKey.get()));
     source += kBytes("leafSpki", publicDer(fixtures.leafKey.get()));
+    source += kBytes("rsaKeyDer", privateDer(fixtures.rsaKey.get()));
 
     static const char* body = R"K(
     instant(seconds: long) : k::time::Instant {
@@ -128,8 +136,40 @@ std::string testSource(const Fixtures& fixtures) {
         return builder;
     }
 
+    class FixedSerial : public X509SerialAllocator {
+    public:
+        calls: int;
+        FixedSerial() : calls(0) {}
+        override allocate(request: const X509SerialRequest&) : unsigned byte[]! throws(CryptoException) {
+            calls = calls + 1;
+            return oneByte(9u);
+        }
+    }
+
+    // Deterministic RSA PKCS#1 v1.5 CA (2) and leaf (3) certificates for the OpenSSL chain verification.
+    rsaInteropCertificate(which: int) : X509Certificate! throws(CryptoException) {
+        none: EncryptionInputs! = new EncryptionInputs();
+        nocb: NoEncryptionInputCallback! = new NoEncryptionInputCallback();
+        rsaKey: RsaPrivateKey! = AsymmetricKeySerialization::loadRsaPrivate(rsaKeyDer(), KeyLoadOptions::detect(), none, nocb);
+        ca: X509CertificateBuilder! = caBuilder(String("RSA PKCS1 Root CA"));
+        ca.serial(oneByte(3u));
+        root: X509Certificate! = ca.selfSignRsaPkcs1(rsaKey, String("SHA-256"));
+        if (which == 2) return root;
+        leafKey: EdPublicKey! = AsymmetricKeySerialization::loadEdPublic(leafSpki(), KeyLoadOptions::detect());
+        leaf: X509CertificateBuilder! = leafBuilder(String("rsa-leaf.example.org"));
+        leaf.serial(oneByte(4u));
+        leaf.subjectPublicKey(leafKey);
+        names: X509GeneralNamesBuilder;
+        names.addDns(String("rsa-leaf.example.org"));
+        sans: X509GeneralNames! = names.build();
+        leaf.subjectAltNames(sans, false);
+        leaf.addExtendedKeyUsage(String("1.3.6.1.5.5.7.3.1"));
+        return leaf.signRsaPkcs1(root, rsaKey, String("SHA-384"));
+    }
+
     // Deterministic CA (0) and leaf (1) certificates for the OpenSSL chain verification.
     interopCertificate(which: int) : X509Certificate! throws(CryptoException) {
+        if (which >= 2) return rsaInteropCertificate(which);
         caKey: EdPrivateKey! = AsymmetricKeySerialization::loadEdPrivate(caKeyDer(), KeyLoadOptions::detect());
         ca: X509CertificateBuilder! = caBuilder(String("Test Root CA"));
         ca.serial(oneByte(1u));
@@ -157,6 +197,83 @@ std::string testSource(const Fixtures& fixtures) {
         } catch (e: CryptoException&) {
             return -1;
         }
+    }
+
+    // 1 self-signed SHA-256 root with the PKCS#1 v1.5 OID and NULL parameters, 2 SHA-384 issued leaf with linkage,
+    // 4 SHA-224 and SHA-512 algorithm OIDs, 8 SHA-1 and unknown digests refused, 16 PSS verification rejects a
+    // PKCS#1 v1.5 signature, 32 allocator overloads, 64 allocator with explicit serial refused, 128 wrong issuer key is a key mismatch
+    pkcs1Test() : int {
+        result: int = 0;
+        try {
+            rsa: RsaKeyPair! = RsaKeyPair::generate(2048u);
+            rsaKey: RsaPrivateKey! = rsa.privateKey();
+            rsaPub: RsaPublicKey! = rsa.publicKey();
+            ca: X509CertificateBuilder! = caBuilder(String("PKCS1 CA"));
+            root: X509Certificate! = ca.selfSignRsaPkcs1(rsaKey, String("SHA-256"));
+            rootSignature: unsigned byte[]! = root.signature();
+            if (root.signatureAlgorithmOid() == String("1.2.840.113549.1.1.11") && root.signatureAlgorithmsMatch() &&
+                rootSignature.size == 256u && root.serialNumber().size == 20u &&
+                RsaPkcs1::verify(rsaPub, String("SHA-256"), root.tbsDer(), root.signature())) result = result | 1;
+
+            leafPair: EdKeyPair! = EdKeyPair::ed25519();
+            leafPub: EdPublicKey! = leafPair.publicKey();
+            leaf: X509CertificateBuilder! = leafBuilder(String("PKCS1 leaf"));
+            leaf.subjectPublicKey(leafPub);
+            issued: X509Certificate! = leaf.signRsaPkcs1(root, rsaKey, String("SHA-384"));
+            aki: X509AuthorityKeyIdentifier! = issued.authorityKeyIdentifier();
+            if (same(issued.issuerDer(), root.subjectDer()) && same(aki.keyIdentifier(), root.subjectKeyIdentifier()) &&
+                issued.signatureAlgorithmOid() == String("1.2.840.113549.1.1.12") && issued.signatureAlgorithmsMatch() &&
+                RsaPkcs1::verify(rsaPub, String("SHA-384"), issued.tbsDer(), issued.signature())) result = result | 2;
+
+            c224: X509CertificateBuilder! = caBuilder(String("CA224"));
+            r224: X509Certificate! = c224.selfSignRsaPkcs1(rsaKey, String("SHA-224"));
+            c512: X509CertificateBuilder! = caBuilder(String("CA512"));
+            r512: X509Certificate! = c512.selfSignRsaPkcs1(rsaKey, String("SHA-512"));
+            if (r224.signatureAlgorithmOid() == String("1.2.840.113549.1.1.14") &&
+                r512.signatureAlgorithmOid() == String("1.2.840.113549.1.1.13") &&
+                RsaPkcs1::verify(rsaPub, String("SHA-224"), r224.tbsDer(), r224.signature()) &&
+                RsaPkcs1::verify(rsaPub, String("SHA-512"), r512.tbsDer(), r512.signature())) result = result | 4;
+
+            refused: int = 0;
+            c1: X509CertificateBuilder! = caBuilder(String("CA1"));
+            try { c1.selfSignRsaPkcs1(rsaKey, String("SHA-1")); } catch (e: CryptoUnsupportedException&) { refused = refused + 1; }
+            try { c1.signRsaPkcs1(root, rsaKey, String("MD5")); } catch (e: CryptoUnsupportedException&) { refused = refused + 1; }
+            if (refused == 2) result = result | 8;
+
+            if (!RsaPss::verify(rsaPub, String("SHA-256"), root.tbsDer(), root.signature())) result = result | 16;
+
+            selfSource: FixedSerial! = new FixedSerial();
+            issuedSource: FixedSerial! = new FixedSerial();
+            ca2: X509CertificateBuilder! = caBuilder(String("PKCS1 CA 2"));
+            root2: X509Certificate! = ca2.selfSignRsaPkcs1(rsaKey, String("SHA-256"), selfSource);
+            leaf2: X509CertificateBuilder! = leafBuilder(String("PKCS1 leaf 2"));
+            leaf2.subjectPublicKey(leafPub);
+            issued2: X509Certificate! = leaf2.signRsaPkcs1(root2, rsaKey, String("SHA-256"), issuedSource);
+            serial1: unsigned byte[]! = root2.serialNumber();
+            serial2: unsigned byte[]! = issued2.serialNumber();
+            if (selfSource.calls == 1 && issuedSource.calls == 1 && serial1[0u] == 9 && serial2[0u] == 9 &&
+                RsaPkcs1::verify(rsaPub, String("SHA-256"), issued2.tbsDer(), issued2.signature())) result = result | 32;
+
+            explicitSerial: X509CertificateBuilder! = caBuilder(String("CA3"));
+            explicitSerial.serial(oneByte(1u));
+            unused: FixedSerial! = new FixedSerial();
+            conflicts: int = 0;
+            try { explicitSerial.selfSignRsaPkcs1(rsaKey, String("SHA-256"), unused); }
+            catch (e: CryptoInvalidInputException&) { conflicts = conflicts + 1; }
+            try { explicitSerial.signRsaPkcs1(root, rsaKey, String("SHA-256"), unused); }
+            catch (e: CryptoInvalidInputException&) { conflicts = conflicts + 1; }
+            if (conflicts == 2 && unused.calls == 0) result = result | 64;
+
+            other: RsaKeyPair! = RsaKeyPair::generate(2048u);
+            otherKey: RsaPrivateKey! = other.privateKey();
+            leaf3: X509CertificateBuilder! = leafBuilder(String("PKCS1 leaf 3"));
+            leaf3.subjectPublicKey(leafPub);
+            try { leaf3.signRsaPkcs1(root, otherKey, String("SHA-256")); }
+            catch (e: CryptoKeyMismatchException&) { result = result | 128; }
+        } catch (x: CryptoException&) {
+            return -1;
+        }
+        return result;
     }
 
     // 1 ECDSA self-signed CA with exact extensions, 2 ECDSA-signed leaf with issuer linkage and verified
@@ -464,6 +581,37 @@ CertPtr interopCertificate(int which) {
 TEST_CASE("X.509 builder signs with ECDSA, RSA-PSS and EdDSA and links issuer and subject",
           "[crypto][x509][builder]") {
     CHECK(run("signingTest") == 63);
+}
+
+TEST_CASE("X.509 builder signs with RSA PKCS#1 v1.5 SHA-2 and serial allocators",
+          "[crypto][x509][builder][rsa-pkcs1]") {
+    CHECK(run("pkcs1Test") == 255);
+}
+
+TEST_CASE("X.509 RSA PKCS#1 v1.5 certificates built by K verify and chain under OpenSSL",
+          "[crypto][x509][builder][interop][rsa-pkcs1]") {
+    CertPtr ca = interopCertificate(2);
+    CertPtr leaf = interopCertificate(3);
+
+    CertPtr again = interopCertificate(3);
+    CHECK(X509_cmp(leaf.get(), again.get()) == 0);
+
+    EVP_PKEY* caPublic = X509_get0_pubkey(ca.get());
+    REQUIRE(caPublic != nullptr);
+    CHECK(EVP_PKEY_is_a(caPublic, "RSA") == 1);
+    CHECK(X509_get_signature_nid(ca.get()) == NID_sha256WithRSAEncryption);
+    CHECK(X509_get_signature_nid(leaf.get()) == NID_sha384WithRSAEncryption);
+    CHECK(X509_verify(ca.get(), caPublic) == 1);
+    CHECK(X509_verify(leaf.get(), caPublic) == 1);
+    CHECK(X509_check_issued(ca.get(), leaf.get()) == X509_V_OK);
+
+    StorePtr store(X509_STORE_new());
+    REQUIRE(X509_STORE_add_cert(store.get(), ca.get()) == 1);
+    StoreCtxPtr ctx(X509_STORE_CTX_new());
+    REQUIRE(X509_STORE_CTX_init(ctx.get(), store.get(), leaf.get(), nullptr) == 1);
+    X509_STORE_CTX_set_purpose(ctx.get(), X509_PURPOSE_SSL_SERVER);
+    X509_VERIFY_PARAM_set_time(X509_STORE_CTX_get0_param(ctx.get()), 1800000000);
+    CHECK(X509_verify_cert(ctx.get()) == 1);
 }
 
 TEST_CASE("X.509 name and general-name builders encode and reject values strictly",

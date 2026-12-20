@@ -145,6 +145,17 @@ private xbEcdsaSignatureAlgorithm(digest: const MessageDigestAlgorithm&) : unsig
     throw CryptoUnsupportedException();
 }
 
+/** RSASSA-PKCS1-v1_5 with SHA-2: the sha*WithRSAEncryption OID and explicit NULL parameters. */
+private xbRsaPkcs1SignatureAlgorithm(digest: const MessageDigestAlgorithm&) : unsigned byte[]! throws(CryptoException) {
+    oid: String = String("");
+    if (digest == String("SHA-224")) oid = String("1.2.840.113549.1.1.14");
+    else if (digest == String("SHA-256")) oid = String("1.2.840.113549.1.1.11");
+    else if (digest == String("SHA-384")) oid = String("1.2.840.113549.1.1.12");
+    else if (digest == String("SHA-512")) oid = String("1.2.840.113549.1.1.13");
+    else throw CryptoUnsupportedException();
+    return xbSeq(xbConcat(xbOidTlv(oid), xbTlv(5, xbEmpty())));
+}
+
 /** RSASSA-PSS parameters with explicit hash, MGF1 hash and salt length (the digest size). */
 private xbRsaPssSignatureAlgorithm(digest: const MessageDigestAlgorithm&) : unsigned byte[]! throws(CryptoException) {
     hash: unsigned byte[]! = xbSeq(xbOidTlv(xbDigestOid(digest)));
@@ -421,8 +432,9 @@ public:
  * Builds and signs v3 X.509 certificates. A certificate is signed either by its own
  * key (selfSign*) or directly by an issuer certificate and its private key (sign*);
  * signatures are EdDSA (Ed25519, Ed448), ECDSA (SHA-224/256/384/512, DER signature)
- * or RSASSA-PSS (SHA-224/256/384/512, MGF1 with the same digest, salt length equal to
- * the digest size, parameters encoded explicitly). The result is loaded back through
+ * RSASSA-PSS (SHA-224/256/384/512, MGF1 with the same digest, salt length equal to
+ * the digest size, parameters encoded explicitly) or RSASSA-PKCS1-v1_5 (SHA-224/256/384/512
+ * only; SHA-1 and other digests throw CryptoUnsupportedException). The result is loaded back through
  * X509Certificate::load before it is returned.
  *
  * Safe defaults and checks:
@@ -897,6 +909,13 @@ public:
         return _finish(tbs, algorithm, RsaPss::sign(key, digest, tbs));
     }
 
+    selfSignRsaPkcs1(key: const RsaPrivateKey&, digest: const MessageDigestAlgorithm&) : X509Certificate! throws(CryptoException) {
+        keySpki: unsigned byte[]! = AsymmetricKeySerialization::exportPublicOf(key, PublicKeyExportOptions::der());
+        algorithm: unsigned byte[]! = xbRsaPkcs1SignatureAlgorithm(digest);
+        tbs: unsigned byte[]! = _selfTbs(keySpki, algorithm);
+        return _finish(tbs, algorithm, RsaPkcs1::sign(key, digest, tbs));
+    }
+
     signEdDsa(issuer: const X509Certificate&, key: const EdPrivateKey&) : X509Certificate! throws(CryptoException) {
         keySpki: unsigned byte[]! = AsymmetricKeySerialization::exportPublicOf(key, PublicKeyExportOptions::der());
         algorithm: unsigned byte[]! = xbEdSignatureAlgorithm(key.keyType());
@@ -916,6 +935,14 @@ public:
         algorithm: unsigned byte[]! = xbRsaPssSignatureAlgorithm(digest);
         tbs: unsigned byte[]! = _issuedTbs(issuer, keySpki, algorithm);
         return _finish(tbs, algorithm, RsaPss::sign(key, digest, tbs));
+    }
+
+    signRsaPkcs1(issuer: const X509Certificate&, key: const RsaPrivateKey&, digest: const MessageDigestAlgorithm&)
+            : X509Certificate! throws(CryptoException) {
+        keySpki: unsigned byte[]! = AsymmetricKeySerialization::exportPublicOf(key, PublicKeyExportOptions::der());
+        algorithm: unsigned byte[]! = xbRsaPkcs1SignatureAlgorithm(digest);
+        tbs: unsigned byte[]! = _issuedTbs(issuer, keySpki, algorithm);
+        return _finish(tbs, algorithm, RsaPkcs1::sign(key, digest, tbs));
     }
 
     // ---- Signing with a caller-supplied serial allocator ----
@@ -943,6 +970,20 @@ public:
         algorithm: unsigned byte[]! = xbRsaPssSignatureAlgorithm(digest);
         tbs: unsigned byte[]! = _allocatedSelfTbs(keySpki, algorithm, allocator);
         return _finish(tbs, algorithm, RsaPss::sign(key, digest, tbs));
+    }
+    selfSignRsaPkcs1(key: const RsaPrivateKey&, digest: const MessageDigestAlgorithm&, allocator: X509SerialAllocator&)
+            : X509Certificate! throws(CryptoException) {
+        keySpki: unsigned byte[]! = AsymmetricKeySerialization::exportPublicOf(key, PublicKeyExportOptions::der());
+        algorithm: unsigned byte[]! = xbRsaPkcs1SignatureAlgorithm(digest);
+        tbs: unsigned byte[]! = _allocatedSelfTbs(keySpki, algorithm, allocator);
+        return _finish(tbs, algorithm, RsaPkcs1::sign(key, digest, tbs));
+    }
+    signRsaPkcs1(issuer: const X509Certificate&, key: const RsaPrivateKey&, digest: const MessageDigestAlgorithm&,
+            allocator: X509SerialAllocator&) : X509Certificate! throws(CryptoException) {
+        keySpki: unsigned byte[]! = AsymmetricKeySerialization::exportPublicOf(key, PublicKeyExportOptions::der());
+        algorithm: unsigned byte[]! = xbRsaPkcs1SignatureAlgorithm(digest);
+        tbs: unsigned byte[]! = _allocatedIssuedTbs(issuer, keySpki, algorithm, allocator);
+        return _finish(tbs, algorithm, RsaPkcs1::sign(key, digest, tbs));
     }
     signEdDsa(issuer: const X509Certificate&, key: const EdPrivateKey&, allocator: X509SerialAllocator&)
             : X509Certificate! throws(CryptoException) {
