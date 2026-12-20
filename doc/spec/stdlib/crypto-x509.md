@@ -109,8 +109,9 @@ Typed decoders each have a `hasX()` test; the getter throws
 `i` is the RFC bit `i`), `extendedKeyUsageCount/Oid`, `subjectKeyIdentifier()`,
 `authorityKeyIdentifier()` (`X509AuthorityKeyIdentifier`), `subjectAltNames()`
 and `issuerAltNames()` (`X509GeneralNames`). Authority and subject information
-access also have [typed decoders and builders](crypto-x509-info-access.md).
-Other extensions (name constraints, policies, CRL distribution points, ...) are
+access also have [typed decoders and builders](crypto-x509-info-access.md), as
+do [CRL distribution points and freshest CRL](crypto-x509-crl-distribution-points.md).
+Other extensions (name constraints, policies, ...) are
 exposed raw only.
 
 `X509GeneralNames` provides `size()`, `type(i)` (`X509GeneralNameType`, ordinal
