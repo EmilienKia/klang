@@ -470,7 +470,7 @@ libk_crypto_add_test(libk-crypto-asymmetric-tests 120
 libk_crypto_add_test(libk-crypto-serialization-tests 120 tests/test-serialization.cpp)
 target_include_directories(libk-crypto-serialization-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(libk-crypto-serialization-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
-libk_crypto_add_test(libk-crypto-x509-tests 120 tests/test-x509.cpp tests/test-x509-builder.cpp tests/test-x509-request.cpp tests/test-x509-verify.cpp tests/test-x509-crl.cpp tests/test-x509-ocsp.cpp)
+libk_crypto_add_test(libk-crypto-x509-tests 120 tests/test-x509.cpp tests/test-x509-builder.cpp tests/test-x509-request.cpp tests/test-x509-verify.cpp tests/test-x509-crl.cpp tests/test-x509-ocsp.cpp tests/test-x509-issuance.cpp)
 target_include_directories(libk-crypto-x509-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(libk-crypto-x509-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
 # Native core tests compile the bridge directly; asymmetric_ffi.c provides __k_asym_public_new.

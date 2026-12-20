@@ -804,6 +804,10 @@ A request signature only proves the requester holds the key. Names, usages, CA s
 extensions are granted solely by the policy; see
 [Certification requests](../spec/stdlib/crypto-x509.md#certification-requests).
 
+Issuers can provide synchronous callbacks for serial allocation and request approval.
+Encrypted signing keys use the existing password input callback during key loading; see
+[X.509 issuance callbacks](../spec/stdlib/crypto-x509-issuance.md).
+
 ### Checking a signature and a direct issuer
 
 Verification is explicit: there is no trust store, no implicit clock and no chain

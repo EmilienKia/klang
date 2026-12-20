@@ -331,6 +331,92 @@ private xbReservedExtension(oid: const String&) : bool {
         oid == String("2.5.29.18");
 }
 
+/** Raised when a certificate request approval callback refuses a request. */
+public class X509IssuanceDeniedException : public CryptoException {
+public:
+    X509IssuanceDeniedException() : CryptoException(612) {}
+}
+
+/**
+ * Public data handed to an X509SerialAllocator for the certificate about to be signed.
+ * Names are DER Name encodings; for a self-signed certificate the issuer equals the subject.
+ * The request is a snapshot that is valid only during the allocation call.
+ */
+public final class X509SerialRequest {
+private:
+    _issuer: unsigned byte[]!;
+    _subject: unsigned byte[]!;
+    _selfSigned: bool;
+    _ca: bool;
+
+    X509SerialRequest(other: const X509SerialRequest&) -> delete;
+    operator =(other: const X509SerialRequest&) -> delete;
+public:
+    X509SerialRequest(issuerDer: const unsigned byte[], subjectDer: const unsigned byte[], selfSigned: bool,
+            certificateAuthority: bool) : _selfSigned(selfSigned), _ca(certificateAuthority) {
+        _issuer = x509Copy(issuerDer);
+        _subject = x509Copy(subjectDer);
+    }
+
+    const issuerDer() : unsigned byte[]! { return x509Copy(_issuer); }
+    const subjectDer() : unsigned byte[]! { return x509Copy(_subject); }
+    const isSelfSigned() : bool { return _selfSigned; }
+    const isCertificateAuthority() : bool { return _ca; }
+}
+
+/**
+ * Synchronous serial number source for one signing operation. It is called on the initiating
+ * thread, once, after every builder and issuer policy check succeeded and immediately before
+ * the certificate is encoded, so a refused certificate never consumes a serial. The returned
+ * value is a big-endian magnitude of 1 to 20 octets, non-zero (leading zero octets are
+ * dropped); anything else, including null, is refused with CryptoInvalidInputException.
+ * An exception it throws propagates unchanged. The allocator is only borrowed for the call
+ * that receives it: it is never stored by the builder or retained by the certificate.
+ */
+public interface X509SerialAllocator {
+    allocate(request: const X509SerialRequest&) : unsigned byte[]! throws(CryptoException);
+}
+
+/**
+ * Synchronous approval of a certification request, consulted by
+ * X509CertificateBuilder::fromRequest only after the request signature, the key and every
+ * policy check passed, and before the builder is modified. Returning false refuses the
+ * request with X509IssuanceDeniedException; a thrown exception propagates unchanged. The
+ * approver is only borrowed for the call and is never stored.
+ */
+public interface X509CertificateRequestApproval {
+    approve(request: const X509CertificateRequest&) : bool throws(CryptoException);
+}
+
+// Behavior-preserving defaults used by the callback-free entry points.
+private final class X509BuilderSerialAllocator : public X509SerialAllocator {
+private:
+    _explicit: bool;
+    _serial: unsigned byte[]!;
+public:
+    X509BuilderSerialAllocator(hasSerial: bool, serial: const unsigned byte[]) : _explicit(hasSerial) {
+        _serial = x509Copy(serial);
+    }
+    override allocate(request: const X509SerialRequest&) : unsigned byte[]! throws(CryptoException) {
+        if (_explicit) return x509Copy(_serial);
+        random: unsigned byte[]! = new unsigned byte[20u];
+        try {
+            generator: SecureRandom;
+            generator.fill(random, 0u, 20u);
+        } catch (e: k::random::RandomException&) {
+            throw CryptoOperationException();
+        }
+        random[0u] = (unsigned byte) (((unsigned int) random[0u] & 63u) | 64u);
+        return random;
+    }
+}
+
+private final class X509AlwaysApproved : public X509CertificateRequestApproval {
+public:
+    X509AlwaysApproved() {}
+    override approve(request: const X509CertificateRequest&) : bool throws(CryptoException) { return true; }
+}
+
 /**
  * Builds and signs v3 X.509 certificates. A certificate is signed either by its own
  * key (selfSign*) or directly by an issuer certificate and its private key (sign*);
@@ -380,24 +466,22 @@ private:
     X509CertificateBuilder(other: const X509CertificateBuilder&) -> delete;
     operator =(other: const X509CertificateBuilder&) -> delete;
 
-    _serialDer() : unsigned byte[]! throws(CryptoException) {
+    _serialDer(allocator: X509SerialAllocator&, issuerName: const unsigned byte[], selfSigned: bool)
+            : unsigned byte[]! throws(CryptoException) {
         num: long = 0L;
-        if (_serial != null) {
-            skip: unsigned int = 0u;
-            while (skip < _serial.size && _serial[skip] == 0) ++skip;
-            size: unsigned int = _serial.size - skip;
-            if (size == 0u || size > 20u || (size == 20u && _serial[skip] >= 128)) throw CryptoInvalidInputException();
-            return xbCall(1, _serial, xbEmpty(), 0L, &num);
-        }
-        random: unsigned byte[]! = new unsigned byte[20u];
+        request: X509SerialRequest! = new X509SerialRequest(issuerName, _subject, selfSigned, _ca);
+        value: unsigned byte[]! = null;
         try {
-            generator: SecureRandom;
-            generator.fill(random, 0u, 20u);
-        } catch (e: k::random::RandomException&) {
-            throw CryptoOperationException();
+            value = allocator.allocate(request);
+        } finally {
+            delete request;
         }
-        random[0u] = (unsigned byte) (((unsigned int) random[0u] & 63u) | 64u);
-        return xbCall(1, random, xbEmpty(), 0L, &num);
+        if (value == null) throw CryptoInvalidInputException();
+        skip: unsigned int = 0u;
+        while (skip < value.size && value[skip] == 0) ++skip;
+        size: unsigned int = value.size - skip;
+        if (size == 0u || size > 20u || (size == 20u && value[skip] >= 128)) throw CryptoInvalidInputException();
+        return xbCall(1, value, xbEmpty(), 0L, &num);
     }
 
     _extensions(authorityKeyId: const unsigned byte[], hasAuthorityKeyId: bool, subjectSpki: const unsigned byte[])
@@ -440,10 +524,11 @@ private:
     }
 
     _tbs(issuerName: const unsigned byte[], subjectSpki: const unsigned byte[], signatureAlgorithm: const unsigned byte[],
-            authorityKeyId: const unsigned byte[], hasAuthorityKeyId: bool) : unsigned byte[]! throws(CryptoException) {
+            authorityKeyId: const unsigned byte[], hasAuthorityKeyId: bool, allocator: X509SerialAllocator&,
+            selfSigned: bool) : unsigned byte[]! throws(CryptoException) {
         _checkPolicy();
         tbs: unsigned byte[]! = xbTlv(0xA0, xbInt(2L));
-        tbs = xbConcat(tbs, _serialDer());
+        tbs = xbConcat(tbs, _serialDer(allocator, issuerName, selfSigned));
         tbs = xbConcat(tbs, signatureAlgorithm);
         tbs = xbConcat(tbs, issuerName);
         tbs = xbConcat(tbs, xbSeq(xbConcat(xbTime(_notBefore), xbTime(_notAfter))));
@@ -461,13 +546,52 @@ private:
         return x509Copy(_spki);
     }
 
-    _selfTbs(keySpki: const unsigned byte[], signatureAlgorithm: const unsigned byte[]) : unsigned byte[]! throws(CryptoException) {
+    _defaultAllocator() : X509SerialAllocator! {
+        if (_serial != null) return new X509BuilderSerialAllocator(true, _serial);
+        return new X509BuilderSerialAllocator(false, xbEmpty());
+    }
+
+    _selfTbsWith(keySpki: const unsigned byte[], signatureAlgorithm: const unsigned byte[],
+            allocator: X509SerialAllocator&) : unsigned byte[]! throws(CryptoException) {
         subjectSpki: unsigned byte[]! = _selfSubjectSpki(keySpki);
-        return _tbs(_subject, subjectSpki, signatureAlgorithm, xbEmpty(), false);
+        return _tbs(_subject, subjectSpki, signatureAlgorithm, xbEmpty(), false, allocator, true);
+    }
+
+    _selfTbs(keySpki: const unsigned byte[], signatureAlgorithm: const unsigned byte[]) : unsigned byte[]! throws(CryptoException) {
+        allocator: X509SerialAllocator! = _defaultAllocator();
+        try {
+            return _selfTbsWith(keySpki, signatureAlgorithm, allocator);
+        } finally {
+            delete allocator;
+        }
+    }
+
+    // A caller-supplied allocator replaces the random default, so an explicit serial would be ambiguous.
+    _allocatedSelfTbs(keySpki: const unsigned byte[], signatureAlgorithm: const unsigned byte[],
+            allocator: X509SerialAllocator&) : unsigned byte[]! throws(CryptoException) {
+        if (_serial != null) throw CryptoInvalidInputException();
+        return _selfTbsWith(keySpki, signatureAlgorithm, allocator);
     }
 
     _issuedTbs(issuer: const X509Certificate&, keySpki: const unsigned byte[], signatureAlgorithm: const unsigned byte[])
             : unsigned byte[]! throws(CryptoException) {
+        allocator: X509SerialAllocator! = _defaultAllocator();
+        try {
+            return _issuedTbsWith(issuer, keySpki, signatureAlgorithm, allocator);
+        } finally {
+            delete allocator;
+        }
+    }
+
+    _allocatedIssuedTbs(issuer: const X509Certificate&, keySpki: const unsigned byte[],
+            signatureAlgorithm: const unsigned byte[], allocator: X509SerialAllocator&)
+            : unsigned byte[]! throws(CryptoException) {
+        if (_serial != null) throw CryptoInvalidInputException();
+        return _issuedTbsWith(issuer, keySpki, signatureAlgorithm, allocator);
+    }
+
+    _issuedTbsWith(issuer: const X509Certificate&, keySpki: const unsigned byte[], signatureAlgorithm: const unsigned byte[],
+            allocator: X509SerialAllocator&) : unsigned byte[]! throws(CryptoException) {
         if (_spki == null) throw CryptoInvalidInputException();
         issuerSpki: unsigned byte[]! = issuer.subjectPublicKeyInfoDer();
         if (!x509Same(issuerSpki, keySpki)) throw CryptoKeyMismatchException();
@@ -491,7 +615,7 @@ private:
         keyId: unsigned byte[]! = null;
         if (issuer.hasSubjectKeyIdentifier()) keyId = issuer.subjectKeyIdentifier();
         else keyId = xbCall(10, issuerSpki, xbEmpty(), 0L, &num);
-        return _tbs(issuer.subjectDer(), _spki, signatureAlgorithm, keyId, true);
+        return _tbs(issuer.subjectDer(), _spki, signatureAlgorithm, keyId, true, allocator, false);
     }
 
     static _finish(tbs: const unsigned byte[], signatureAlgorithm: const unsigned byte[],
@@ -632,6 +756,23 @@ public:
      */
     fromRequest(request: const X509CertificateRequest&, policy: const X509CertificateRequestPolicy&)
             : X509CertificateBuilder& throws(CryptoException) {
+        approval: X509CertificateRequestApproval! = new X509AlwaysApproved();
+        try {
+            return fromRequest(request, policy, approval);
+        } finally {
+            delete approval;
+        }
+    }
+
+    /**
+     * Same as fromRequest(request, policy), with a final synchronous approval step. The approval
+     * is invoked once, on this thread, only after the request signature, key and every policy
+     * check passed, and before this builder is modified. A false answer throws
+     * X509IssuanceDeniedException; an exception thrown by the callback propagates. In both cases,
+     * as for every refusal, this builder is left unchanged. The approval is not retained.
+     */
+    fromRequest(request: const X509CertificateRequest&, policy: const X509CertificateRequestPolicy&,
+            approval: X509CertificateRequestApproval&) : X509CertificateBuilder& throws(CryptoException) {
         if (!request.verifySignature()) throw CryptoAuthenticationException();
         key: PublicKey! = request.publicKey();
         delete key;
@@ -710,6 +851,8 @@ public:
             ++i;
         }
 
+        if (!approval.approve(request)) throw X509IssuanceDeniedException();
+
         _spki = spki;
         if (subjectDer != null) {
             _subject = subjectDer;
@@ -772,6 +915,54 @@ public:
         keySpki: unsigned byte[]! = AsymmetricKeySerialization::exportPublicOf(key, PublicKeyExportOptions::der());
         algorithm: unsigned byte[]! = xbRsaPssSignatureAlgorithm(digest);
         tbs: unsigned byte[]! = _issuedTbs(issuer, keySpki, algorithm);
+        return _finish(tbs, algorithm, RsaPss::sign(key, digest, tbs));
+    }
+
+    // ---- Signing with a caller-supplied serial allocator ----
+    // The allocator replaces the default random serial and is consulted only after all checks pass
+    // (see X509SerialAllocator). Combining it with an explicit serial() is CryptoInvalidInputException.
+    // The builder is never modified by signing, so a refusal or a thrown error leaves it unchanged.
+
+    selfSignEdDsa(key: const EdPrivateKey&, allocator: X509SerialAllocator&)
+            : X509Certificate! throws(CryptoException) {
+        keySpki: unsigned byte[]! = AsymmetricKeySerialization::exportPublicOf(key, PublicKeyExportOptions::der());
+        algorithm: unsigned byte[]! = xbEdSignatureAlgorithm(key.keyType());
+        tbs: unsigned byte[]! = _allocatedSelfTbs(keySpki, algorithm, allocator);
+        return _finish(tbs, algorithm, EdDsa::sign(key, tbs));
+    }
+    selfSignEcdsa(key: const EcPrivateKey&, digest: const MessageDigestAlgorithm&, allocator: X509SerialAllocator&)
+            : X509Certificate! throws(CryptoException) {
+        keySpki: unsigned byte[]! = AsymmetricKeySerialization::exportPublicOf(key, PublicKeyExportOptions::der());
+        algorithm: unsigned byte[]! = xbEcdsaSignatureAlgorithm(digest);
+        tbs: unsigned byte[]! = _allocatedSelfTbs(keySpki, algorithm, allocator);
+        return _finish(tbs, algorithm, Ecdsa::sign(key, digest, tbs));
+    }
+    selfSignRsaPss(key: const RsaPrivateKey&, digest: const MessageDigestAlgorithm&, allocator: X509SerialAllocator&)
+            : X509Certificate! throws(CryptoException) {
+        keySpki: unsigned byte[]! = AsymmetricKeySerialization::exportPublicOf(key, PublicKeyExportOptions::der());
+        algorithm: unsigned byte[]! = xbRsaPssSignatureAlgorithm(digest);
+        tbs: unsigned byte[]! = _allocatedSelfTbs(keySpki, algorithm, allocator);
+        return _finish(tbs, algorithm, RsaPss::sign(key, digest, tbs));
+    }
+    signEdDsa(issuer: const X509Certificate&, key: const EdPrivateKey&, allocator: X509SerialAllocator&)
+            : X509Certificate! throws(CryptoException) {
+        keySpki: unsigned byte[]! = AsymmetricKeySerialization::exportPublicOf(key, PublicKeyExportOptions::der());
+        algorithm: unsigned byte[]! = xbEdSignatureAlgorithm(key.keyType());
+        tbs: unsigned byte[]! = _allocatedIssuedTbs(issuer, keySpki, algorithm, allocator);
+        return _finish(tbs, algorithm, EdDsa::sign(key, tbs));
+    }
+    signEcdsa(issuer: const X509Certificate&, key: const EcPrivateKey&, digest: const MessageDigestAlgorithm&, allocator: X509SerialAllocator&)
+            : X509Certificate! throws(CryptoException) {
+        keySpki: unsigned byte[]! = AsymmetricKeySerialization::exportPublicOf(key, PublicKeyExportOptions::der());
+        algorithm: unsigned byte[]! = xbEcdsaSignatureAlgorithm(digest);
+        tbs: unsigned byte[]! = _allocatedIssuedTbs(issuer, keySpki, algorithm, allocator);
+        return _finish(tbs, algorithm, Ecdsa::sign(key, digest, tbs));
+    }
+    signRsaPss(issuer: const X509Certificate&, key: const RsaPrivateKey&, digest: const MessageDigestAlgorithm&, allocator: X509SerialAllocator&)
+            : X509Certificate! throws(CryptoException) {
+        keySpki: unsigned byte[]! = AsymmetricKeySerialization::exportPublicOf(key, PublicKeyExportOptions::der());
+        algorithm: unsigned byte[]! = xbRsaPssSignatureAlgorithm(digest);
+        tbs: unsigned byte[]! = _allocatedIssuedTbs(issuer, keySpki, algorithm, allocator);
         return _finish(tbs, algorithm, RsaPss::sign(key, digest, tbs));
     }
 }

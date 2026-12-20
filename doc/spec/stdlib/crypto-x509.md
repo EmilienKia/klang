@@ -154,6 +154,9 @@ SHA-224/256/384/512 (MGF1 with the same digest, salt length equal to the digest
 size, parameters encoded explicitly). Other digests throw
 `CryptoUnsupportedException`.
 
+Signing overloads can obtain a serial synchronously from an
+[`X509SerialAllocator`](crypto-x509-issuance.md#serial-allocation).
+
 Defaults and checks:
 
 - The serial is 158 random bits (20 octets, positive, never zero) unless
@@ -228,6 +231,10 @@ must match the issuer (`CryptoKeyMismatchException`), the issuer must be a CA wi
 keyCertSign and a path length allowing the subject, a CA subject needs keyCertSign, and an
 empty subject needs a critical subjectAltName. The subject, validity and serial remain the
 caller's choice (set the subject yourself unless `copySubject` is granted).
+
+An optional synchronous
+[`X509CertificateRequestApproval`](crypto-x509-issuance.md#certification-request-approval)
+can deny a request after these checks and before the builder is changed.
 
 Limitations: no SHA-1 or RSA PKCS#1 v1.5 request creation (a loaded request is verified by
 OpenSSL, which may accept more algorithms than the builder produces); only the
