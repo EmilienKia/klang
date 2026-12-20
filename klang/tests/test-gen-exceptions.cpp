@@ -5652,3 +5652,69 @@ TEST_CASE("Exception contract: unused generated copy exposes the selected const 
     REQUIRE(assignments.size() == 1);
     CHECK(assignments.front()->get_throws_spec().size() == 1);
 }
+
+TEST_CASE("Exception unwinding: unmatched catch with owner cleanup crosses function boundaries",
+          "[gen][exceptions][unwinding][unmatched-cross-function]") {
+    // A direct throw inside a try whose only catch does not match, in a callee holding
+    // an owner and a destructible local, must unwind to a caller's matching catch.
+    // The matched variant is the control. Both run repeatedly to expose intermittent faults.
+    auto res = build_and_exec(R"(
+        module gen_exceptions_unmatched_cross;
+
+        drops : int = 0;
+
+        class ErrA : public Exception { public: ErrA() : Exception(1) {} }
+        class ErrB : public Exception { public: ErrB() : Exception(2) {} }
+
+        class Box {
+        public:
+            Box() {}
+            ~Box() { drops = drops + 1; }
+        }
+
+        struct Marker {
+            Marker() {}
+            ~Marker() { drops = drops + 1; }
+        }
+
+        unmatched(): Box! throws(ErrB) {
+            box: Box! = new Box();
+            marker: Marker;
+            try {
+                throw ErrB();
+            } catch (e: ErrA&) {
+                return null;
+            }
+            return box;
+        }
+
+        matched(): Box! throws(ErrB) {
+            box: Box! = new Box();
+            marker: Marker;
+            try {
+                throw ErrA();
+            } catch (e: ErrA&) {
+                throw ErrB();
+            }
+            return box;
+        }
+
+        main() : int {
+            caughtUnmatched: int = 0;
+            caughtMatched: int = 0;
+            i: int = 0;
+            while (i < 2000) {
+                try { unmatched(); } catch (e: ErrB&) { caughtUnmatched = caughtUnmatched + 1; }
+                try { matched(); } catch (e: ErrB&) { caughtMatched = caughtMatched + 1; }
+                i = i + 1;
+            }
+            if (caughtUnmatched != 2000) return 1;
+            if (caughtMatched != 2000) return 2;
+            if (drops != 8000) return 3;
+            return 42;
+        }
+    )");
+    if (!res.out.empty()) INFO("stdout: " << res.out);
+    if (!res.err.empty()) INFO("stderr: " << res.err);
+    REQUIRE(res.exit_code == 42);
+}

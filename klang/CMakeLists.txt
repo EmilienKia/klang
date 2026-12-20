@@ -314,6 +314,13 @@ klang_gen_test(klang-tests-gen-exceptions 120 SHARD_COUNT 6
 )
 
 # ---------------------------------------------------------------------------
+# Group 3f.1 — JIT lifecycle at process exit (forked children)
+# ---------------------------------------------------------------------------
+klang_gen_test(klang-tests-gen-jit-exit 120
+        tests/test-gen-jit-exit.cpp
+)
+
+# ---------------------------------------------------------------------------
 # Group 3g — Ternary expression matrix
 # ---------------------------------------------------------------------------
 klang_gen_test(klang-tests-gen-ternary 120

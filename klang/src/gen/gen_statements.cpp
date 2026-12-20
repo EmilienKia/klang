@@ -2715,6 +2715,32 @@ void implementation_generator::visit_try_catch_statement(try_catch_statement& st
         return;
     }
 
+    // The outermost try's catch-all landing pad is the handler frame recorded by
+    // the unwinder's search phase. Resuming from it would make the personality
+    // reinstall that same pad forever, so the unmatched exception is rethrown
+    // instead: a new search starts above this frame, and this frame only runs
+    // cleanups.
+    if (!outer_ctx && !clauses.empty()) {
+        auto* rethrow_lpad_bb = llvm::BasicBlock::Create(llvm_ctx, "unmatched_rethrow_lpad", func);
+        auto* rethrow_cont_bb = llvm::BasicBlock::Create(llvm_ctx, "unmatched_rethrow_cont", func);
+        auto cxa_rethrow_fn = mod.getOrInsertFunction("__cxa_rethrow",
+            llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_ctx), {}, false));
+
+        set_debug_location(get_statement_debug_lexeme(stmt));
+        _builder->CreateCall(cxa_begin, {_builder->CreateLoad(ptr_ty, exc_ptr_alloca, "exc_ptr_unmatched")});
+        _builder->CreateInvoke(cxa_rethrow_fn, rethrow_cont_bb, rethrow_lpad_bb);
+
+        _builder->SetInsertPoint(rethrow_cont_bb);
+        _builder->CreateUnreachable();
+
+        _builder->SetInsertPoint(rethrow_lpad_bb);
+        auto* rethrow_lpad = _builder->CreateLandingPad(lpad_type, 0, "unmatched_rethrow_val");
+        rethrow_lpad->setCleanup(true);
+        _builder->CreateStore(_builder->CreateExtractValue(rethrow_lpad, 0), exc_ptr_alloca);
+        _builder->CreateStore(_builder->CreateExtractValue(rethrow_lpad, 1), exc_sel_alloca);
+        _builder->CreateCall(cxa_end);
+    }
+
     const unsigned outer_depth = outer_ctx ? outer_ctx->depth : 0;
     if (!_cleanup_lpad_stack.empty() && _cleanup_lpad_stack.top().depth > outer_depth) {
         const auto& cleanup = _cleanup_lpad_stack.top();

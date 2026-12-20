@@ -740,3 +740,126 @@ For a deployed protocol:
 5. Send the nonce, ciphertext, and tag in the protocol's specified format.
 6. Release AEAD plaintext only after successful verification; handle failures explicitly.
 7. Respect per-key, per-message, storage, and staging limits, and rotate keys.
+
+## 10. Inspecting X.509 certificates
+
+`X509Certificate::load(bytes)` parses one DER or PEM certificate (strict, bounded)
+and exposes its fields without deciding anything about trust:
+
+```k
+cert: X509Certificate! = X509Certificate::load(pemBytes);
+subject: String = cert.subject().toRfc4514();
+if (cert.hasSubjectAltNames()) {
+    names: X509GeneralNames! = cert.subjectAltNames();
+    first: String = names.text(0u);
+}
+key: PublicKey! = cert.publicKey();
+```
+
+Parsing does not verify the signature, the validity period against a clock, any
+chain or any name; see the [X.509 specification](../spec/stdlib/crypto-x509.md).
+Authority and subject information access can also be inspected or constructed as
+[typed extensions](../spec/stdlib/crypto-x509-info-access.md), without fetching their locations.
+[CRL distribution point metadata](../spec/stdlib/crypto-x509-crl-distribution-points.md)
+is likewise available without fetching or validating the referenced CRLs.
+[Certificate policy metadata](../spec/stdlib/crypto-x509-certificate-policies.md)
+can be decoded or built without performing policy-chain evaluation.
+[Name-constraints metadata](../spec/stdlib/crypto-x509-name-constraints.md)
+can be decoded or built without evaluating certificate names or chains.
+
+### Creating and self-signing a certificate
+
+```k
+names: X509NameBuilder;
+names.commonName(String("Example CA"));
+subject: X509Name! = names.build();
+
+builder: X509CertificateBuilder;
+builder.subject(subject);
+// Dates are k::time::Instant values; POSIX seconds go through PosixTimestamp.
+notBefore: k::time::Instant = k::time::Instant::fromPosixTimestamp(k::time::PosixTimestamp::ofSeconds(1700000000L));
+notAfter: k::time::Instant = k::time::Instant::fromPosixTimestamp(k::time::PosixTimestamp::ofSeconds(2000000000L));
+builder.validity(notBefore, notAfter);
+builder.certificateAuthority(0u);
+builder.keyUsage(X509KeyUsage::none().with(X509KeyUsageBit::KeyCertSign));
+root: X509Certificate! = builder.selfSignEdDsa(key);
+```
+
+Use `signEdDsa(issuer, key)` (or the ECDSA / RSA-PSS variants) with
+`subjectPublicKey(...)` to issue a certificate from a CA. The builder enforces
+key matching and CA constraints but does not validate chains; see the
+[X.509 specification](../spec/stdlib/crypto-x509.md#creating-certificates).
+
+### Certification requests and issuing from them
+
+```k
+request: X509CertificateRequestBuilder;
+request.subject(subject);
+request.endEntity();
+csr: X509CertificateRequest! = request.signEdDsa(leafKey);   // proof of possession
+
+if (csr.verifySignature()) {
+    policy: X509CertificateRequestPolicy;       // denies everything by default
+    policy.copySubject(true);
+    issued: X509CertificateBuilder;
+    issued.fromRequest(csr, policy);            // refuses anything the policy does not grant
+    issued.validity(notBefore, notAfter);
+    cert: X509Certificate! = issued.signEdDsa(root, caKey);
+}
+```
+
+A request signature only proves the requester holds the key. Names, usages, CA status and
+extensions are granted solely by the policy; see
+[Certification requests](../spec/stdlib/crypto-x509.md#certification-requests).
+
+Issuers can provide synchronous callbacks for serial allocation and request approval.
+Encrypted signing keys use the existing password input callback during key loading; see
+[X.509 issuance callbacks](../spec/stdlib/crypto-x509-issuance.md).
+
+### Checking a signature and a direct issuer
+
+Verification is explicit: there is no trust store, no implicit clock and no chain
+building. A passing result means only that the local checks passed.
+
+```k
+policy: X509DirectCheckPolicy! = X509DirectCheckPolicy::atTime(now);   // now: a k::time::Instant supplied by the caller
+policy.expectDnsName(String("www.example.org"));
+policy.requirePurpose(X509Purpose::TlsServer);
+
+result: X509DirectCheckResult! = X509DirectCheckResult::evaluate(leaf, candidateIssuer, policy);
+if (result.satisfiesPolicy()) {
+    // leaf is correctly signed by candidateIssuer and matches the policy;
+    // whether candidateIssuer is trusted is still your decision.
+}
+```
+
+Unknown critical extensions, a wrong key, an expired certificate or a non-CA issuer make
+`satisfiesPolicy()` false; inspect `result.status(X509DirectCheck::Signature)` and the
+other checks for details. See
+[Signature and direct issuer checks](../spec/stdlib/crypto-x509.md#signature-and-direct-issuer-checks).
+
+### Checking an OCSP response offline
+
+OCSP support is a local check only: it builds requests, parses responses and verifies a
+response against an explicit issuer certificate and an explicit instant. It does not contact
+a responder, read a clock, use a system trust store or issue responses; moving the request and
+response bytes is up to the caller. A good status only repeats what the issuer signed.
+
+```k
+request: X509OcspRequest! = X509OcspRequest::build(leaf, issuer, X509OcspDigest::Sha256, nonce);
+// ... send request.der() and receive responseDer by your own means ...
+response: X509OcspResponse! = X509OcspResponse::load(responseDer);
+policy: X509OcspVerifyPolicy! = X509OcspVerifyPolicy::atTime(now);   // now: a k::time::Instant
+policy.requireNonce(nonce);
+policy.skew(time::Duration::ofSeconds(60L));
+
+verified: X509OcspVerifiedResponse! = X509OcspVerifiedResponse::verify(response, leaf, issuer, policy);
+if (verified.isRevoked()) {
+    // revoked at verified.revocationTime()
+}
+```
+
+Responses signed by a delegated responder, with critical extensions or with several
+entries are refused as unsupported; stale, future-produced or nonce-mismatching responses
+fail with distinct exceptions. See the
+[OCSP specification](../spec/stdlib/crypto-x509-ocsp.md).

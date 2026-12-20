@@ -53,6 +53,17 @@ set(LIBK_CRYPTO_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_archive.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_legacy.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_io.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_time.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_builder.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_request.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_verify.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_crl.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_ocsp.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_info_access.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_crl_distribution_points.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_certificate_policies.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_name_constraints.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/symmetric.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/secure_random.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/libcrypto_ffi.k
@@ -78,6 +89,12 @@ set(LIBK_CRYPTO_ASYMMETRIC_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/asymmetric_ffi.o)
 set(LIBK_CRYPTO_SERIALIZATION_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_ffi.c)
 set(LIBK_CRYPTO_SERIALIZATION_FFI_H ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_ffi.h)
 set(LIBK_CRYPTO_SERIALIZATION_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/serialization_ffi.o)
+set(LIBK_CRYPTO_X509_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_ffi.c)
+set(LIBK_CRYPTO_X509_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/x509_ffi.o)
+set(LIBK_CRYPTO_X509_CRL_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_crl_ffi.c)
+set(LIBK_CRYPTO_X509_CRL_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/x509_crl_ffi.o)
+set(LIBK_CRYPTO_X509_OCSP_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_ocsp_ffi.c)
+set(LIBK_CRYPTO_X509_OCSP_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/x509_ocsp_ffi.o)
 set(LIBK_CRYPTO_SECURE_RANDOM_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/secure_random_ffi.c)
 set(LIBK_CRYPTO_SECURE_RANDOM_FFI_H ${CMAKE_CURRENT_SOURCE_DIR}/src/secure_random_ffi.h)
 set(LIBK_CRYPTO_SECURE_RANDOM_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/secure_random_ffi.o)
@@ -222,6 +239,36 @@ add_custom_command(
 )
 
 add_custom_command(
+    OUTPUT ${LIBK_CRYPTO_X509_FFI_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
+            -o ${LIBK_CRYPTO_X509_FFI_OBJ} ${LIBK_CRYPTO_X509_FFI_C}
+    DEPENDS ${LIBK_CRYPTO_X509_FFI_C} ${LIBK_CRYPTO_SERIALIZATION_FFI_H}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_error_queue.h
+    COMMENT "Compiling libk-crypto X.509 OpenSSL bridge"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT ${LIBK_CRYPTO_X509_CRL_FFI_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
+            -o ${LIBK_CRYPTO_X509_CRL_FFI_OBJ} ${LIBK_CRYPTO_X509_CRL_FFI_C}
+    DEPENDS ${LIBK_CRYPTO_X509_CRL_FFI_C} ${LIBK_CRYPTO_SERIALIZATION_FFI_H}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_error_queue.h
+    COMMENT "Compiling libk-crypto X.509 CRL bridge"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT ${LIBK_CRYPTO_X509_OCSP_FFI_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
+            -o ${LIBK_CRYPTO_X509_OCSP_FFI_OBJ} ${LIBK_CRYPTO_X509_OCSP_FFI_C}
+    DEPENDS ${LIBK_CRYPTO_X509_OCSP_FFI_C} ${LIBK_CRYPTO_SERIALIZATION_FFI_H}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_error_queue.h
+    COMMENT "Compiling libk-crypto X.509 OCSP bridge"
+    VERBATIM
+)
+
+add_custom_command(
     OUTPUT ${LIBK_CRYPTO_CCM_OBJ}
     COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
             -o ${LIBK_CRYPTO_CCM_OBJ} ${LIBK_CRYPTO_CCM_C}
@@ -266,6 +313,9 @@ add_custom_command(
         ${LIBK_CRYPTO_PASSWORD_KDF_FFI_OBJ}
         ${LIBK_CRYPTO_ASYMMETRIC_FFI_OBJ}
         ${LIBK_CRYPTO_SERIALIZATION_FFI_OBJ}
+        ${LIBK_CRYPTO_X509_FFI_OBJ}
+        ${LIBK_CRYPTO_X509_CRL_FFI_OBJ}
+        ${LIBK_CRYPTO_X509_OCSP_FFI_OBJ}
         ${LIBK_CRYPTO_SERIALIZATION_NATIVE_OBJECTS}
         ${LIBK_CRYPTO_SERIALIZATION_IO_OBJ}
         ${LIBK_CRYPTO_SECURE_RANDOM_FFI_OBJ}
@@ -275,7 +325,8 @@ add_custom_command(
             ${LIBK_CRYPTO_HMAC_FFI_OBJ} ${LIBK_CRYPTO_HKDF_FFI_OBJ}
             ${LIBK_CRYPTO_PASSWORD_KDF_FFI_OBJ} ${LIBK_CRYPTO_ASYMMETRIC_FFI_OBJ}
             ${LIBK_CRYPTO_CCM_OBJ} ${LIBK_CRYPTO_SECURE_RANDOM_FFI_OBJ}
-            ${LIBK_CRYPTO_SERIALIZATION_FFI_OBJ}
+            ${LIBK_CRYPTO_SERIALIZATION_FFI_OBJ} ${LIBK_CRYPTO_X509_FFI_OBJ}
+            ${LIBK_CRYPTO_X509_CRL_FFI_OBJ} ${LIBK_CRYPTO_X509_OCSP_FFI_OBJ}
             ${LIBK_CRYPTO_SERIALIZATION_NATIVE_OBJECTS}
             ${LIBK_CRYPTO_SERIALIZATION_IO_OBJ}
             ${OPENSSL_CRYPTO_LIBRARY}
@@ -423,6 +474,21 @@ libk_crypto_add_test(libk-crypto-asymmetric-tests 120
 libk_crypto_add_test(libk-crypto-serialization-tests 120 tests/test-serialization.cpp)
 target_include_directories(libk-crypto-serialization-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(libk-crypto-serialization-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+libk_crypto_add_test(libk-crypto-x509-tests 120 tests/test-x509.cpp tests/test-x509-builder.cpp tests/test-x509-request.cpp tests/test-x509-verify.cpp tests/test-x509-crl.cpp tests/test-x509-ocsp.cpp tests/test-x509-issuance.cpp)
+target_include_directories(libk-crypto-x509-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-x509-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+libk_crypto_add_test(libk-crypto-x509-info-access-tests 120 tests/test-x509-info-access.cpp)
+target_include_directories(libk-crypto-x509-info-access-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-x509-info-access-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+libk_crypto_add_test(libk-crypto-x509-crl-distribution-points-tests 120 tests/test-x509-crl-distribution-points.cpp)
+target_include_directories(libk-crypto-x509-crl-distribution-points-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-x509-crl-distribution-points-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+libk_crypto_add_test(libk-crypto-x509-certificate-policies-tests 120 tests/test-x509-certificate-policies.cpp)
+target_include_directories(libk-crypto-x509-certificate-policies-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-x509-certificate-policies-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+libk_crypto_add_test(libk-crypto-x509-name-constraints-tests 120 tests/test-x509-name-constraints.cpp)
+target_include_directories(libk-crypto-x509-name-constraints-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-x509-name-constraints-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
 # Native core tests compile the bridge directly; asymmetric_ffi.c provides __k_asym_public_new.
 add_executable(libk-crypto-serialization-native-tests tests/test-serialization-native.cpp
     src/serialization_ffi.c src/asymmetric_ffi.c src/serialization_error_queue.c)

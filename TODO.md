@@ -2641,14 +2641,66 @@ order. Preserve the shared source API and distinguish simulation from crypto use
   - Raw keys, JWK/JWE and OpenSSH formats are also supported where applicable.
 - [x] PKCS#8 private-key import/export, including PBES2-encrypted keys.
 - [x] PKCS#12 import/export for private-key archives, with encryption and MAC.
-- [ ] X.509 certificate creation, extensions, and self-signing.
-- [ ] Certificate signing requests: creation, signing, parsing, and verification.
-- [ ] CA signing and issuance of certificates from signing requests.
-- [ ] Certificate and chain validation, trust stores, and hostname checks.
-- [ ] Certificate revocation checks using CRLs and OCSP.
-- [ ] PKCS#12 certificate-chain import/export; certificate bags are currently
-  rejected rather than discarded.
-- [ ] PKCS#7/CMS signed and encrypted message support.
-- [ ] Extend provider-aware capability discovery to the remaining certificate
-  and CMS operations. Discovery for password KDFs, asymmetric keys and
-  serialization is implemented.
+- [x] X.509 certificate parsing and inspection (`X509Certificate`): strict PEM/DER
+  loading, lossless names and extensions, typed common extensions; no
+  verification, chains or trust (see `doc/spec/stdlib/crypto-x509.md`).
+- [x] X.509 certificate creation, extensions, and self-signing (`X509CertificateBuilder`,
+  name and general-name builders; see `doc/spec/stdlib/crypto-x509.md`).
+- [x] Certificate signing requests: creation, signing, parsing, and verification.
+- [x] CA signing and issuance of certificates from signing requests.
+- [x] Synchronous issuance callbacks for serial allocation and request approval;
+  encrypted signing keys use the existing password input callback.
+- [x] Typed authority and subject information access extensions, with raw
+  unknown methods preserved and no network access.
+- [x] Typed CRL distribution points and freshest-CRL metadata, without
+  fetching or validating indirect, partitioned or delta CRLs.
+- [x] Typed certificate policies, mappings, constraints and inhibit-any-policy
+  metadata; policy-chain evaluation remains outside these APIs.
+- [x] Typed name-constraints metadata, without chain or name-constraint validation.
+- [x] X.509 signature-only verification and direct-issuer checks with explicit time,
+  DNS/IP identity and purpose (`X509DirectCheckResult`); not chain validation.
+- [x] Direct complete X.509 CRLs: build, load, verify against an explicit issuer and look up a
+  certificate at an explicit instant; delta/indirect/IDP fail closed (`crypto-x509-crl.md`).
+- [x] Offline OCSP request creation and response verification with explicit issuer and time
+  (local checks only; see `crypto-x509-ocsp.md`).
+- [ ] X.509 interoperability:
+  - [ ] Support RSA PKCS#1 v1.5 certificate signature verification and issuance with
+    SHA-2, including direct-check policies. SHA-1 signature support is a separate
+    decision; offline OCSP already supports PKCS#1 v1.5 with SHA-2.
+  - [ ] Add a bounded PEM certificate-bundle API preserving certificate order.
+    Loading a bundle must not imply a valid or trusted chain.
+  - [ ] Implement standards-based distinguished-name comparison for direct checks,
+    including attribute types and string normalization, while retaining original DER.
+    Current issuer/subject comparisons are byte-based.
+  - [ ] Define and implement an explicit internationalized DNS name policy, including
+    IDNA conversion and validation before matching; this is separate from
+    distinguished-name comparison.
+  - [ ] Extend provider-aware capability discovery to certificate operations. Report
+    available signing and verification configurations without promising that later
+    operations will succeed if provider availability changes.
+- [ ] X.509 revocation:
+  - [ ] Support offline verification of delegated OCSP responders, including responder
+    identity, authorization, certificate and signature checks under an explicit
+    policy and evaluation time. Do not require network access or imply trust.
+  - [ ] Support local OCSP response issuance with status, freshness and signing by an
+    authorized key; network serving is separate.
+  - [ ] Support delta CRLs by checking compatibility with a base CRL and combining
+    their entries, including `removeFromCRL`.
+  - [ ] Support indirect CRLs, including authorized CRL signers and the certificate
+    issuer associated with each entry.
+  - [ ] Support partitioned CRLs and distribution-point matching, including scope by
+    certificate category and revocation reason. Absence from a partial or unrelated
+    list must not be treated as proof of non-revocation.
+  - [ ] Consider OCSP and CRL network transport, caching and failure policies in a
+    higher-level PKI/TLS component, not the offline crypto primitives.
+  Unsupported CRL forms currently fail closed; offline OCSP accepts issuer-signed
+  responses only.
+- [ ] Certificate chain validation and trust stores: chain building, full path
+  validation, name-constraint and certificate-policy evaluation, and system trust
+  integration. These remain outside the current basic crypto scope; direct checks
+  neither establish trust nor automatically check revocation.
+- [ ] Related formats:
+  - [ ] PKCS#12 certificate-chain import/export; certificate bags are currently
+    rejected rather than discarded.
+  - [ ] PKCS#7/CMS signed and encrypted message support, including provider-aware
+    capability discovery.

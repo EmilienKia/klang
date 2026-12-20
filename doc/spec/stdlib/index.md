@@ -68,8 +68,16 @@ for package paths and explicit archive selection.
 ### Optional library: `k::crypto`
 
 The separately built `libk-crypto` library provides cryptographic APIs,
-including [`MessageDigest`](crypto.md). It is not part of the automatically
-linked base module `k`.
+including [`MessageDigest`](crypto.md) and [X.509 certificates and direct
+checks](crypto-x509.md). X.509 references also cover
+[issuance callbacks](crypto-x509-issuance.md),
+[information access](crypto-x509-info-access.md),
+[CRL distribution points](crypto-x509-crl-distribution-points.md),
+[certificate policies](crypto-x509-certificate-policies.md),
+[name constraints](crypto-x509-name-constraints.md),
+[direct complete CRLs](crypto-x509-crl.md), and
+[offline OCSP checks](crypto-x509-ocsp.md).
+The library is not part of the automatically linked base module `k`.
 
 ---
 
