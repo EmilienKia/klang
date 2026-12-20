@@ -73,6 +73,7 @@ including [`MessageDigest`](crypto.md) and
 [X.509 issuance callbacks](crypto-x509-issuance.md) and
 [X.509 information access extensions](crypto-x509-info-access.md) and
 [X.509 CRL distribution point extensions](crypto-x509-crl-distribution-points.md) and
+[X.509 certificate policy extensions](crypto-x509-certificate-policies.md) and
 [direct complete CRLs](crypto-x509-crl.md) and
 [offline OCSP request and response checks](crypto-x509-ocsp.md). It is not part of the automatically
 linked base module `k`.

@@ -2250,6 +2250,8 @@ order. Preserve the shared source API and distinguish simulation from crypto use
   unknown methods preserved and no network access.
 - [x] Typed CRL distribution points and freshest-CRL metadata, without
   fetching or validating indirect, partitioned or delta CRLs.
+- [x] Typed certificate policies, mappings, constraints and inhibit-any-policy
+  metadata; policy-chain evaluation remains outside these APIs.
 - [x] X.509 signature-only verification and direct-issuer checks with explicit time,
   DNS/IP identity and purpose (`X509DirectCheckResult`); not chain validation.
 - [ ] Certificate chain validation and trust stores.

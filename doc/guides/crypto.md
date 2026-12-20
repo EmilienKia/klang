@@ -762,6 +762,8 @@ Authority and subject information access can also be inspected or constructed as
 [typed extensions](../spec/stdlib/crypto-x509-info-access.md), without fetching their locations.
 [CRL distribution point metadata](../spec/stdlib/crypto-x509-crl-distribution-points.md)
 is likewise available without fetching or validating the referenced CRLs.
+[Certificate policy metadata](../spec/stdlib/crypto-x509-certificate-policies.md)
+can be decoded or built without performing policy-chain evaluation.
 
 ### Creating and self-signing a certificate
 

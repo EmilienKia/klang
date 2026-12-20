@@ -62,6 +62,7 @@ set(LIBK_CRYPTO_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_ocsp.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_info_access.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_crl_distribution_points.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_certificate_policies.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/symmetric.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/secure_random.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/libcrypto_ffi.k
@@ -481,6 +482,9 @@ target_link_libraries(libk-crypto-x509-info-access-tests PRIVATE ${OPENSSL_CRYPT
 libk_crypto_add_test(libk-crypto-x509-crl-distribution-points-tests 120 tests/test-x509-crl-distribution-points.cpp)
 target_include_directories(libk-crypto-x509-crl-distribution-points-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(libk-crypto-x509-crl-distribution-points-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+libk_crypto_add_test(libk-crypto-x509-certificate-policies-tests 120 tests/test-x509-certificate-policies.cpp)
+target_include_directories(libk-crypto-x509-certificate-policies-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-x509-certificate-policies-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
 # Native core tests compile the bridge directly; asymmetric_ffi.c provides __k_asym_public_new.
 add_executable(libk-crypto-serialization-native-tests tests/test-serialization-native.cpp
     src/serialization_ffi.c src/asymmetric_ffi.c src/serialization_error_queue.c)
