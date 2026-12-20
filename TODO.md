@@ -2664,7 +2664,7 @@ order. Preserve the shared source API and distinguish simulation from crypto use
 - [x] Offline OCSP request creation and response verification with explicit issuer and time
   (local checks only; see `crypto-x509-ocsp.md`).
 - [ ] X.509 interoperability:
-  - [ ] Support RSA PKCS#1 v1.5 certificate signature verification and issuance with
+  - [x] Support RSA PKCS#1 v1.5 certificate signature verification and issuance with
     SHA-2, including direct-check policies. SHA-1 signature support is a separate
     decision; offline OCSP already supports PKCS#1 v1.5 with SHA-2.
     - [x] Provider-backed `RsaPkcs1::sign`/`verify` primitive (SHA-224..512 only).
@@ -2672,7 +2672,7 @@ order. Preserve the shared source API and distinguish simulation from crypto use
       (`selfSignRsaPkcs1`/`signRsaPkcs1`, including serial allocator overloads).
     - [x] Certification request signing with PKCS#1 v1.5 SHA-2 (`signRsaPkcs1`).
     - [x] CRL signing with PKCS#1 v1.5 SHA-2 (`X509CrlBuilder::signRsaPkcs1`).
-    - [ ] Direct-check policy coverage for PKCS#1 v1.5 certificates.
+    - [x] Direct-check policy coverage for PKCS#1 v1.5 certificates.
   - [ ] Add a bounded PEM certificate-bundle API preserving certificate order.
     Loading a bundle must not imply a valid or trusted chain.
   - [ ] Implement standards-based distinguished-name comparison for direct checks,

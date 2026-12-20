@@ -327,6 +327,122 @@ std::string testSource(const Fixtures& f) {
         }
     }
 
+    // Fresh builders for a PKCS#1 v1.5 CA and an end-entity whose key is an Ed25519 public key.
+    pkcs1Ca() : X509CertificateBuilder! throws(CryptoException) {
+        caName: X509Name! = name(String("K RSA CA"));
+        ca: X509CertificateBuilder! = new X509CertificateBuilder();
+        ca.subject(caName);
+        ca.validity(instant(1700000000L), instant(4102444800L));
+        ca.certificateAuthority(0u);
+        ca.keyUsage(usage(X509KeyUsageBit::KeyCertSign));
+        return ca;
+    }
+    pkcs1Leaf() : X509CertificateBuilder! throws(CryptoException) {
+        leafPair: EdKeyPair! = EdKeyPair::ed25519();
+        leafPub: EdPublicKey! = leafPair.publicKey();
+        leafName: X509Name! = name(String("rsa.k.example.org"));
+        leaf: X509CertificateBuilder! = new X509CertificateBuilder();
+        leaf.subject(leafName);
+        leaf.validity(instant(1700000000L), instant(2000000000L));
+        leaf.endEntity();
+        leaf.keyUsage(usage(X509KeyUsageBit::DigitalSignature));
+        leaf.subjectPublicKey(leafPub);
+        return leaf;
+    }
+    // True when the K-issued leaf fails only the SignatureAlgorithm check and never reaches Signature.
+    algorithmRefused(subject: const X509Certificate&, issuer: const X509Certificate&, p: const X509DirectCheckPolicy&) : bool throws(CryptoException) {
+        r: X509DirectCheckResult! = X509DirectCheckResult::evaluate(subject, issuer, p);
+        return !r.satisfiesPolicy() && r.hasFailures() &&
+            r.status(X509DirectCheck::SignatureAlgorithm) == X509CheckStatus::Failed &&
+            r.status(X509DirectCheck::Signature) == X509CheckStatus::NotChecked;
+    }
+    // Direct-check algorithm selection on certificates newly issued with RSA PKCS#1 v1.5 SHA-2.
+    // 1 default policy, 2 exact algorithm allowed, 4 other PKCS#1 digests refused,
+    // 8 RSA-PSS and ECDSA allow-lists refuse PKCS#1, 16 empty allow-list refuses,
+    // 32 each digest maps to its own algorithm, 64 several allowed algorithms,
+    // 128 wrong issuer key still fails Signature when the algorithm is allowed
+    pkcs1DirectTest() : int {
+        result: int = 0;
+        try {
+            pair: RsaKeyPair! = RsaKeyPair::generate(2048u);
+            key: RsaPrivateKey! = pair.privateKey();
+            root: X509Certificate! = pkcs1Ca().selfSignRsaPkcs1(key, String("SHA-256"));
+            issued: X509Certificate! = pkcs1Leaf().signRsaPkcs1(root, key, String("SHA-384"));
+
+            plain: X509DirectCheckPolicy! = at(1800000000L);
+            plainResult: X509DirectCheckResult! = X509DirectCheckResult::evaluate(issued, root, plain);
+            if (plainResult.satisfiesPolicy() && !plainResult.hasFailures() &&
+                plainResult.status(X509DirectCheck::SignatureAlgorithm) == X509CheckStatus::Passed &&
+                plainResult.status(X509DirectCheck::Signature) == X509CheckStatus::Passed &&
+                plain.allowsSignatureAlgorithm(X509SignatureAlgorithm::RsaSha224) &&
+                plain.allowsSignatureAlgorithm(X509SignatureAlgorithm::RsaSha512) &&
+                ok(root, root, plain)) result = result | 1;
+
+            exact: X509DirectCheckPolicy! = at(1800000000L);
+            exact.clearSignatureAlgorithms();
+            exact.allowSignatureAlgorithm(X509SignatureAlgorithm::RsaSha384);
+            if (ok(issued, root, exact) && exact.allowsSignatureAlgorithm(X509SignatureAlgorithm::RsaSha384) &&
+                !exact.allowsSignatureAlgorithm(X509SignatureAlgorithm::RsaSha256)) result = result | 2;
+
+            others: int = 0;
+            sha256Only: X509DirectCheckPolicy! = at(1800000000L);
+            sha256Only.clearSignatureAlgorithms();
+            sha256Only.allowSignatureAlgorithm(X509SignatureAlgorithm::RsaSha256);
+            if (algorithmRefused(issued, root, sha256Only) && ok(root, root, sha256Only)) others = others + 1;
+            sha512Only: X509DirectCheckPolicy! = at(1800000000L);
+            sha512Only.clearSignatureAlgorithms();
+            sha512Only.allowSignatureAlgorithm(X509SignatureAlgorithm::RsaSha512);
+            if (algorithmRefused(issued, root, sha512Only) && algorithmRefused(root, root, sha512Only)) others = others + 1;
+            if (others == 2) result = result | 4;
+
+            pss: X509DirectCheckPolicy! = at(1800000000L);
+            pss.clearSignatureAlgorithms();
+            pss.allowSignatureAlgorithm(X509SignatureAlgorithm::RsaPssSha384);
+            pss.allowSignatureAlgorithm(X509SignatureAlgorithm::EcdsaSha384);
+            pss.allowSignatureAlgorithm(X509SignatureAlgorithm::Ed25519);
+            if (algorithmRefused(issued, root, pss)) result = result | 8;
+
+            none: X509DirectCheckPolicy! = at(1800000000L);
+            none.clearSignatureAlgorithms();
+            if (algorithmRefused(issued, root, none)) result = result | 16;
+
+            mapped: int = 0;
+            digest224: X509Certificate! = pkcs1Leaf().signRsaPkcs1(root, key, String("SHA-224"));
+            digest256: X509Certificate! = pkcs1Leaf().signRsaPkcs1(root, key, String("SHA-256"));
+            digest512: X509Certificate! = pkcs1Leaf().signRsaPkcs1(root, key, String("SHA-512"));
+            only224: X509DirectCheckPolicy! = at(1800000000L);
+            only224.clearSignatureAlgorithms();
+            only224.allowSignatureAlgorithm(X509SignatureAlgorithm::RsaSha224);
+            only256: X509DirectCheckPolicy! = at(1800000000L);
+            only256.clearSignatureAlgorithms();
+            only256.allowSignatureAlgorithm(X509SignatureAlgorithm::RsaSha256);
+            if (ok(digest224, root, only224) && algorithmRefused(digest224, root, only256)) mapped = mapped + 1;
+            if (ok(digest256, root, only256) && algorithmRefused(digest256, root, only224)) mapped = mapped + 1;
+            if (ok(digest512, root, sha512Only) && algorithmRefused(digest512, root, only256)) mapped = mapped + 1;
+            if (mapped == 3) result = result | 32;
+
+            several: X509DirectCheckPolicy! = at(1800000000L);
+            several.clearSignatureAlgorithms();
+            several.allowSignatureAlgorithm(X509SignatureAlgorithm::RsaSha224);
+            several.allowSignatureAlgorithm(X509SignatureAlgorithm::RsaSha256);
+            several.allowSignatureAlgorithm(X509SignatureAlgorithm::RsaSha384);
+            if (ok(issued, root, several) && ok(digest224, root, several) && ok(root, root, several) &&
+                algorithmRefused(digest512, root, several)) result = result | 64;
+
+            otherPair: RsaKeyPair! = RsaKeyPair::generate(2048u);
+            otherKey: RsaPrivateKey! = otherPair.privateKey();
+            otherRoot: X509Certificate! = pkcs1Ca().selfSignRsaPkcs1(otherKey, String("SHA-256"));
+            forged: X509Certificate! = pkcs1Leaf().signRsaPkcs1(otherRoot, otherKey, String("SHA-384"));
+            forgedResult: X509DirectCheckResult! = X509DirectCheckResult::evaluate(forged, root, exact);
+            if (!forgedResult.satisfiesPolicy() &&
+                forgedResult.status(X509DirectCheck::SignatureAlgorithm) == X509CheckStatus::Passed &&
+                forgedResult.status(X509DirectCheck::Signature) == X509CheckStatus::Failed) result = result | 128;
+        } catch (x: CryptoException&) {
+            return -1;
+        }
+        return result;
+    }
+
     // 1 full policy on an OpenSSL leaf, 2 no requested names leave Identity and Purpose unchecked,
     // 4 self-issued CA, 8 bare signature checks, 16 wildcard, 32 RSA PKCS#1 under an RSA CA,
     // 64 K-built Ed25519, 128 K-built ECDSA, 256 K-built RSA-PSS, 512 policy accessors
@@ -732,6 +848,11 @@ TEST_CASE("X.509 direct issuer checks accept OpenSSL and K certificates under an
 TEST_CASE("X.509 direct issuer checks fail closed on every locally detectable defect",
           "[crypto][x509][verify][rejection]") {
     CHECK(run("negativeTest") == 65535);
+}
+
+TEST_CASE("X.509 direct checks select algorithms for K-issued RSA PKCS#1 v1.5 SHA-2 certificates",
+          "[crypto][x509][verify][rsa-pkcs1-direct]") {
+    CHECK(run("pkcs1DirectTest") == 255);
 }
 
 TEST_CASE("X.509 direct issuer checks fail closed on semantics they cannot enforce",

@@ -481,12 +481,14 @@ add_dependencies(libk-crypto-x509-tests libk_stdlib libk_crypto_stdlib)
 # excludes them and a dedicated entry of the same binary runs them, so every case runs once.
 klang_scale_ctest_timeout(_libk_crypto_x509_timeout 120)
 # The request RSA cases (tag [rsa-pkcs1-request]) have their own entry to keep each entry within budget.
-add_test(NAME libk-crypto-x509-tests COMMAND libk-crypto-x509-tests "~[rsa-pkcs1]~[rsa-pkcs1-request]~[rsa-pkcs1-crl]")
+add_test(NAME libk-crypto-x509-tests COMMAND libk-crypto-x509-tests "~[rsa-pkcs1]~[rsa-pkcs1-request]~[rsa-pkcs1-crl]~[rsa-pkcs1-direct]")
 add_test(NAME libk-crypto-x509-rsa-tests COMMAND libk-crypto-x509-tests "[rsa-pkcs1]")
 add_test(NAME libk-crypto-x509-request-rsa-tests COMMAND libk-crypto-x509-tests "[rsa-pkcs1-request]")
 # The CRL RSA cases (tag [rsa-pkcs1-crl]) likewise have their own entry.
 add_test(NAME libk-crypto-x509-crl-rsa-tests COMMAND libk-crypto-x509-tests "[rsa-pkcs1-crl]")
-set_tests_properties(libk-crypto-x509-tests libk-crypto-x509-rsa-tests libk-crypto-x509-request-rsa-tests libk-crypto-x509-crl-rsa-tests
+# The direct-check RSA cases (tag [rsa-pkcs1-direct]) likewise have their own entry.
+add_test(NAME libk-crypto-x509-direct-rsa-tests COMMAND libk-crypto-x509-tests "[rsa-pkcs1-direct]")
+set_tests_properties(libk-crypto-x509-tests libk-crypto-x509-rsa-tests libk-crypto-x509-request-rsa-tests libk-crypto-x509-crl-rsa-tests libk-crypto-x509-direct-rsa-tests
     PROPERTIES TIMEOUT "${_libk_crypto_x509_timeout}")
 target_include_directories(libk-crypto-x509-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(libk-crypto-x509-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})

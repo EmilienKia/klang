@@ -268,7 +268,7 @@ A malformed certificate or key throws `CryptoException`.
 `k::time::Instant`, for example from `SystemClock`) is mandatory and never defaulted. Optional requirements:
 `expectDnsName(name)`, `expectIpAddress(text)`, `requirePurpose(X509Purpose)`, and
 `clearSignatureAlgorithms()` / `allowSignatureAlgorithm(X509SignatureAlgorithm)` to
-restrict algorithms (all 14 supported algorithms are allowed by default).
+restrict algorithms (all 14 supported algorithms are allowed by default); RSASSA-PKCS1-v1_5 (`RsaSha224`..`RsaSha512`) and RSASSA-PSS are distinct entries, so allowing one never allows the other.
 
 `X509DirectCheckResult::evaluate(subject, issuer, policy)` evaluates a candidate
 issuer for a subject and records one `X509CheckStatus` (`NotChecked`, `Passed`,
