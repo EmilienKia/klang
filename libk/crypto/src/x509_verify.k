@@ -404,8 +404,30 @@ private xvSignatureValid(subject: const X509Certificate&, issuer: const X509Cert
     return ok;
 }
 
+// Opt-in internationalized path: a matching presented dNSName (without its wildcard label)
+// must itself be a canonical A-label name. Anything else, including a build without ICU,
+// is not a match.
+private xvPresentedAlabelsValid(presented: const unsigned byte[]) : bool {
+    from: unsigned int = 0u;
+    if (presented.size != 0u && (int) presented[0u] == 42) from = 2u;
+    text: unsigned byte[]! = new unsigned byte[presented.size - from];
+    i: unsigned int = 0u;
+    while (i < text.size) {
+        text[i] = presented[from + i];
+        ++i;
+    }
+    ok: bool = false;
+    try {
+        ok = X509DnsName::isValidAscii(String(text));
+    } catch (e: CryptoException&) {
+        ok = false;
+    }
+    delete text;
+    return ok;
+}
+
 private xvIdentityMatches(subject: const X509Certificate&, hasDns: bool, dns: const unsigned byte[],
-        hasIp: bool, ip: const unsigned byte[]) : bool {
+        hasIp: bool, ip: const unsigned byte[], idna: bool) : bool {
     ok: bool = false;
     try {
         if (subject.hasSubjectAltNames()) {
@@ -417,7 +439,7 @@ private xvIdentityMatches(subject: const X509Certificate&, hasDns: bool, dns: co
                 kind: X509GeneralNameType = names.type(i);
                 if (hasDns && kind == X509GeneralNameType::DnsName) {
                     value: unsigned byte[]! = names.value(i);
-                    if (xvDnsMatches(value, dns)) dnsFound = true;
+                    if (xvDnsMatches(value, dns) && (!idna || xvPresentedAlabelsValid(value))) dnsFound = true;
                     delete value;
                 }
                 if (hasIp && kind == X509GeneralNameType::IpAddress) {
@@ -479,13 +501,14 @@ public final class X509DirectCheckPolicy {
 private:
     _time: k::time::Instant;
     _hasDns: bool;
+    _idna: bool;
     _dns: unsigned byte[]!;
     _hasIp: bool;
     _ip: unsigned byte[]!;
     _purpose: int;
     _algorithms: unsigned int;
 
-    X509DirectCheckPolicy(at: const k::time::Instant&) : _time(at), _hasDns(false), _hasIp(false), _purpose(-1), _algorithms(16383u) {
+    X509DirectCheckPolicy(at: const k::time::Instant&) : _time(at), _hasDns(false), _idna(false), _hasIp(false), _purpose(-1), _algorithms(16383u) {
         _dns = xbEmpty();
         _ip = xbEmpty();
     }
@@ -523,6 +546,27 @@ public:
         // the previous array.
         _dns = xvDnsReference(name);
         _hasDns = true;
+        _idna = false;
+        return this;
+    }
+
+    /**
+     * Opt-in variant of expectDnsName accepting a U-label, A-label or mixed host name. The
+     * name is converted with X509DnsName::toAscii (UTS #46 non-transitional) and then
+     * matched exactly like expectDnsName: against presented dNSName values, which must
+     * already be ASCII A-labels, never transcoded; a wildcard stays valid only as the whole
+     * leftmost presented label. Each matching presented name is also required to be a
+     * canonical A-label name. The Common Name is never consulted.
+     * Throws CryptoUnsupportedException without ICU, CryptoMalformedInputException for an
+     * invalid name (a wildcard or root label included), CryptoLimitException for an
+     * overlong input; a refused name leaves the policy unchanged. Underscores are refused
+     * here (STD3 rules), unlike expectDnsName.
+     */
+    expectInternationalizedDnsName(name: const String&) : X509DirectCheckPolicy& throws(CryptoException) {
+        converted: String = X509DnsName::toAscii(name);
+        _dns = xvDnsReference(converted);
+        _hasDns = true;
+        _idna = true;
         return this;
     }
 
@@ -651,7 +695,7 @@ public:
         if (policy._hasDns || policy._hasIp) {
             bit = xvCheckBit(X509DirectCheck::Identity);
             required = required | bit;
-            ok = xvIdentityMatches(subject, policy._hasDns, policy._dns, policy._hasIp, policy._ip);
+            ok = xvIdentityMatches(subject, policy._hasDns, policy._dns, policy._hasIp, policy._ip, policy._idna);
             if (ok) passed = passed | bit; else failed = failed | bit;
         }
 

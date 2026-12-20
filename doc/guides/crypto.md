@@ -829,6 +829,8 @@ building. A passing result means only that the local checks passed.
 policy: X509DirectCheckPolicy! = X509DirectCheckPolicy::atTime(now);   // now: a k::time::Instant supplied by the caller
 policy.expectDnsName(String("www.example.org"));
 policy.requirePurpose(X509Purpose::TlsServer);
+// For an internationalized host (needs ICU; certificates must carry A-labels):
+// policy.expectInternationalizedDnsName(String("b\u00fccher.example.org"));
 
 result: X509DirectCheckResult! = X509DirectCheckResult::evaluate(leaf, candidateIssuer, policy);
 if (result.satisfiesPolicy()) {

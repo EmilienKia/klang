@@ -2691,9 +2691,11 @@ order. Preserve the shared source API and distinguish simulation from crypto use
     - [ ] Verify that the ICU Unicode data version and the `USPREP_RFC4518_LDAP_CI`
       profile are compatible with RFC 4518 (not verified; the tests cover only sample
       code points).
-  - [ ] Define and implement an explicit internationalized DNS name policy, including
+  - [x] Define and implement an explicit internationalized DNS name policy, including
     IDNA conversion and validation before matching; this is separate from
-    distinguished-name comparison.
+    distinguished-name comparison (`X509DnsName`, opt-in
+    `expectInternationalizedDnsName`; ICU UTS #46 non-transitional, unsupported
+    without ICU).
   - [ ] Extend provider-aware capability discovery to certificate operations. Report
     available signing and verification configurations without promising that later
     operations will succeed if provider availability changes.

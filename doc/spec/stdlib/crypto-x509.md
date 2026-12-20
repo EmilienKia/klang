@@ -337,7 +337,7 @@ A malformed certificate or key throws `CryptoException`.
 
 `X509DirectCheckPolicy::atTime(at)` creates a policy; the evaluation time (a
 `k::time::Instant`, for example from `SystemClock`) is mandatory and never defaulted. Optional requirements:
-`expectDnsName(name)`, `expectIpAddress(text)`, `requirePurpose(X509Purpose)`, and
+`expectDnsName(name)`, `expectInternationalizedDnsName(name)`, `expectIpAddress(text)`, `requirePurpose(X509Purpose)`, and
 `clearSignatureAlgorithms()` / `allowSignatureAlgorithm(X509SignatureAlgorithm)` to
 restrict algorithms (all 14 supported algorithms are allowed by default); RSASSA-PKCS1-v1_5 (`RsaSha224`..`RsaSha512`) and RSASSA-PSS are distinct entries, so allowing one never allows the other.
 
@@ -366,6 +366,42 @@ fails the check (fail closed).
 DNS matching is case-insensitive; a wildcard is accepted only as the whole leftmost
 label (`*.example.org`), matching exactly one non-empty label and requiring at least
 two labels after it.
+
+`expectDnsName` is unchanged: ASCII text only (letters, digits, `-`, `_`, `.`), never
+converted, so a U-label host is refused with `CryptoInvalidInputException`.
+`expectInternationalizedDnsName(name)` is the opt-in variant. It accepts a U-label,
+A-label or mixed host name, converts it with `X509DnsName::toAscii`, and then matches
+exactly as above. Presented dNSName values are never transcoded or normalized: a
+certificate must carry A-labels, so raw UTF-8 or a U-label never matches. A matching
+presented name must also be a canonical A-label name (each `xn--` label decodes to a valid
+U-label and re-encodes to the same text). The wildcard rule is unchanged and a wildcard
+host is refused. A refused name (`CryptoMalformedInputException`,
+`CryptoLimitException`, `CryptoUnsupportedException`) leaves the policy unchanged;
+a later `expectDnsName` replaces the internationalized requirement. Underscores are
+refused by the internationalized path (STD3 rules). This adds no trust, policy or network
+decision.
+
+### Internationalized DNS names
+
+`X509DnsName` is a stateless text conversion (no certificate involved):
+`toAscii(name)` returns the lowercase A-label form of a U-label, A-label or mixed name,
+`toUnicode(name)` the NFC lowercase U-label form, `isValidAscii(name)` whether an ASCII
+name is a canonical A-label name, and `isAvailable()` whether conversion is usable.
+
+Profile: Unicode UTS #46 non-transitional processing as implemented by ICU
+(`UIDNA_NONTRANSITIONAL_TO_ASCII`/`_TO_UNICODE`, `UIDNA_USE_STD3_RULES`,
+`UIDNA_CHECK_BIDI`, `UIDNA_CHECK_CONTEXTJ`; unassigned code points refused), so `faß.de`
+becomes `xn--fa-hia.de`, and mapping covers case, NFC and the ideographic full stop.
+Any ICU error refuses the whole name (`CryptoMalformedInputException`): empty name or
+label, root label (trailing dot), wildcard, hyphen violations, forbidden or unassigned code
+points, bidi or ContextJ violations, invalid or non-canonical `xn--` labels, labels over 63
+or names over 253 octets in A-label form, NUL and invalid UTF-8. Input over 1024 UTF-8
+bytes gives `CryptoLimitException`.
+
+Without ICU (`KLANG_HAVE_ICU` off, optional at build time; same ICU build flags as Name
+comparison) every call throws `CryptoUnsupportedException` and `isAvailable()` is false:
+there is no ASCII-only fallback or approximation, and `expectDnsName` keeps working. The
+result depends on the Unicode version of the ICU in use.
 
 Limitations: name constraints, certificate policies and RSA minimum key size are not
 evaluated; Name comparison is used for issuer/subject linkage in the direct checks, direct CRL verification and lookup, local OCSP issuer checks and the builder self-issued path-length decision, but not for DER hashing (OCSP CertID), key identifiers or `sameEncodingAs`; a non-critical issuer
