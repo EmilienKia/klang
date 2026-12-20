@@ -71,7 +71,8 @@ private xoCheckIssuer(issuer: const X509Certificate&) throws(CryptoException) {
     if (issuer.subject().rdnCount() == 0u) throw CryptoInvalidInputException();
 }
 
-// The certificate must name the issuer by byte-identical issuer DN, carry a usable serial and
+// The certificate must name the issuer by an issuer DN matching the issuer subject (X509Name::compare; undecidable is
+// CryptoUnsupportedException), carry a usable serial and
 // bear a signature that verifies under the explicit issuer key. That signature check is the only
 // proof of issuance: no validity period, chain, revocation or trust is evaluated. An invalid
 // signature is CryptoAuthenticationException, an unsupported algorithm or key is
@@ -80,7 +81,9 @@ private xoCheckIdentity(certificate: const X509Certificate&, issuer: const X509C
         throws(CryptoException) {
     xoCheckIssuer(issuer);
     if (certificate.serialNumberIsNegative()) throw CryptoInvalidInputException();
-    if (!x509Same(certificate.issuerDer(), issuer.subjectDer())) throw CryptoInvalidInputException();
+    if (!x509NameDerMatches(certificate.issuerDer(), issuer.subjectDer(), CryptoLoadPolicy::defaults())) {
+        throw CryptoInvalidInputException();
+    }
     status: X509SignatureStatus = certificate.verifySignatureBy(issuer);
     if (status == X509SignatureStatus::Unsupported) throw CryptoUnsupportedException();
     if (status != X509SignatureStatus::Valid) throw CryptoAuthenticationException();
@@ -251,7 +254,7 @@ public:
 
     /**
      * Builds an unsigned request without a nonce, with a SHA-256 CertID. The certificate must
-     * name the issuer by a byte-identical issuer DN and have a non-negative serial number, and
+     * name the issuer by a matching issuer DN (X509Name::compare) and have a non-negative serial number, and
      * the issuer must be a CA with a non-empty subject (CryptoInvalidInputException). The
      * certificate signature must also verify under the issuer key (CryptoAuthenticationException;
      * CryptoUnsupportedException for an unsupported algorithm or key). Nothing else about the
@@ -573,8 +576,8 @@ public:
  *  1. the response is Successful (CryptoStateException otherwise);
  *  2. its semantics are Supported: exactly one SingleResponse and no critical extension
  *     (CryptoUnsupportedException);
- *  3. the issuer is a CA with a non-empty subject, the certificate names it by a byte-identical
- *     issuer DN and has a non-negative serial number (CryptoInvalidInputException), and its
+ *  3. the issuer is a CA with a non-empty subject, the certificate names it by a matching
+ *     issuer DN (X509Name::compare) and has a non-negative serial number (CryptoInvalidInputException), and its
  *     own signature verifies under the issuer key (CryptoAuthenticationException; an
  *     unsupported algorithm or key throws CryptoUnsupportedException). That signature is the
  *     only proof of issuance: no validity period, chain, revocation or trust is evaluated;

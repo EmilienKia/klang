@@ -2683,8 +2683,10 @@ order. Preserve the shared source API and distinguish simulation from crypto use
     - [ ] Matching rules beyond caseIgnoreMatch/caseIgnoreIA5Match (numericString,
       telephoneNumber, caseExact, other attribute types, TeletexString transcoding) report
       Unsupported when the encodings differ.
-    - [ ] Use the comparison in CRL issuer, OCSP issuer and certificate-builder
-      self-issued checks, which are still byte-based.
+    - [x] Use the comparison in the direct CRL issuer and lookup, local OCSP issuer and
+      certificate-builder self-issued checks (undecidable fails closed; DER hashing and
+      byte-identity APIs unchanged). Tests: `[x509-name]` cases of the CRL, OCSP and builder
+      suites passed with and without ICU.
     - [x] Run the `[x509-name]` cases, with and without ICU (passed).
     - [ ] Verify that the ICU Unicode data version and the `USPREP_RFC4518_LDAP_CI`
       profile are compatible with RFC 4518 (not verified; the tests cover only sample

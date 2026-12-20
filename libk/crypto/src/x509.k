@@ -73,6 +73,24 @@ private x509Same(a: const unsigned byte[], b: const unsigned byte[]) : bool {
     return true;
 }
 
+// Semantic Name linkage on DER Names (X509Name::compare). Identical bytes match without parsing;
+// otherwise both Names are parsed, so malformed input throws and undecidable is Unsupported.
+private x509NameDerCompare(a: const unsigned byte[], b: const unsigned byte[], policy: CryptoLoadPolicy)
+        : X509NameMatch throws(CryptoException) {
+    if (x509Same(a, b)) return X509NameMatch::Match;
+    first: X509Name! = X509Name::parse(a, policy);
+    second: X509Name! = X509Name::parse(b, policy);
+    return first.compare(second);
+}
+
+// Like x509NameDerCompare, but Unsupported throws CryptoUnsupportedException (fail closed).
+private x509NameDerMatches(a: const unsigned byte[], b: const unsigned byte[], policy: CryptoLoadPolicy)
+        : bool throws(CryptoException) {
+    outcome: X509NameMatch = x509NameDerCompare(a, b, policy);
+    if (outcome == X509NameMatch::Unsupported) throw CryptoUnsupportedException();
+    return outcome == X509NameMatch::Match;
+}
+
 private x509CertBuffer(native: NativeX509Certificate*, op: int, index: unsigned long,
         num: long*) : NativeSerBuffer* throws(CryptoException) {
     status: int = 0;

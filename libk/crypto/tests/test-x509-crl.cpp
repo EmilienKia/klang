@@ -152,10 +152,25 @@ void addEntry(X509_CRL* crl, long serial, long time, int reason, Variant variant
 }
 
 // CRL built and signed by OpenSSL listing serials 5 (keyCompromise) and 6 (no reason).
-Bytes opensslCrl(X509* ca, EVP_PKEY* key, Variant variant, long next = kNextUpdate) {
+X509_NAME* commonNameOnly(const std::string& commonName) {
+    X509_NAME* name = X509_NAME_new();
+    REQUIRE(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_UTF8,
+                reinterpret_cast<const unsigned char*>(commonName.c_str()), -1, -1, 0) == 1);
+    return name;
+}
+
+// A non-empty issuerCommonName replaces the CRL issuer Name by a differently encoded one.
+Bytes opensslCrl(X509* ca, EVP_PKEY* key, Variant variant, long next = kNextUpdate,
+                 const std::string& issuerCommonName = "") {
     CrlPtr crl(X509_CRL_new());
     REQUIRE(X509_CRL_set_version(crl.get(), 1) == 1);
-    REQUIRE(X509_CRL_set_issuer_name(crl.get(), X509_get_subject_name(ca)) == 1);
+    if (issuerCommonName.empty()) {
+        REQUIRE(X509_CRL_set_issuer_name(crl.get(), X509_get_subject_name(ca)) == 1);
+    } else {
+        X509_NAME* name = commonNameOnly(issuerCommonName);
+        REQUIRE(X509_CRL_set_issuer_name(crl.get(), name) == 1);
+        X509_NAME_free(name);
+    }
     ASN1_TIME* last = ASN1_TIME_set(nullptr, kThisUpdate);
     REQUIRE(X509_CRL_set1_lastUpdate(crl.get(), last) == 1);
     ASN1_TIME_free(last);
@@ -203,6 +218,24 @@ Bytes opensslCrl(X509* ca, EVP_PKEY* key, Variant variant, long next = kNextUpda
     return encode<X509_CRL, i2d_X509_CRL>(crl.get());
 }
 
+// Certificate with serial 5 whose issuer Name is the given Name; only its issuer field is used.
+Bytes opensslLeafWithIssuer(EVP_PKEY* key, const std::string& issuerCommonName) {
+    CertPtr cert(X509_new());
+    REQUIRE(X509_set_version(cert.get(), 2) == 1);
+    ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 5);
+    X509_gmtime_adj(X509_getm_notBefore(cert.get()), 0);
+    X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600L * 24 * 365);
+    X509_NAME* subject = commonNameOnly("leaf");
+    X509_NAME* issuer = commonNameOnly(issuerCommonName);
+    REQUIRE(X509_set_subject_name(cert.get(), subject) == 1);
+    REQUIRE(X509_set_issuer_name(cert.get(), issuer) == 1);
+    X509_NAME_free(subject);
+    X509_NAME_free(issuer);
+    REQUIRE(X509_set_pubkey(cert.get(), key) == 1);
+    REQUIRE(X509_sign(cert.get(), key, nullptr) > 0);
+    return encode<X509, i2d_X509>(cert.get());
+}
+
 struct Fixtures {
     KeyPtr caKey = generateEd25519();
     KeyPtr otherKey = generateEd25519();
@@ -234,6 +267,14 @@ std::string testSource(const Fixtures& f) {
     source += kBytes("osslIndirect", opensslCrl(f.ca.get(), f.caKey.get(), Variant::Indirect));
     source += kBytes("osslRemove", opensslCrl(f.ca.get(), f.caKey.get(), Variant::RemoveFromCrl));
     source += kBytes("osslWrongKey", opensslCrl(f.ca.get(), f.otherKey.get(), Variant::Plain));
+    // Issuer Names differing from "CRL Test CA" by case and spacing, by value, or by an unassigned
+    // code point (U+0378). Only the first is semantically equal.
+    source += kBytes("osslCaseNameCrl", opensslCrl(f.ca.get(), f.caKey.get(), Variant::Plain, kNextUpdate, "  crl   TEST ca "));
+    source += kBytes("osslOtherNameCrl", opensslCrl(f.ca.get(), f.caKey.get(), Variant::Plain, kNextUpdate, "Another CA"));
+    source += kBytes("osslUnassignedNameCrl",
+                     opensslCrl(f.ca.get(), f.caKey.get(), Variant::Plain, kNextUpdate, "CRL Test CA\xCD\xB8"));
+    source += kBytes("caseNameLeafDer", opensslLeafWithIssuer(f.leafKey.get(), "  crl   TEST ca "));
+    source += kBytes("otherNameLeafDer", opensslLeafWithIssuer(f.leafKey.get(), "Another CA"));
     source += kBytes("osslExpired", opensslCrl(f.ca.get(), f.caKey.get(), Variant::Plain, kThisUpdate + 1000));
 
     static const char* body = R"K(
@@ -453,6 +494,56 @@ std::string testSource(const Fixtures& f) {
             otherCa: X509Certificate! = otherRoot.selfSignEdDsa(caKey);
             stranger: X509Certificate! = otherBuilder.signEdDsa(otherCa, caKey);
             try { verified.lookup(stranger, at(1750000000L)); } catch (e: CryptoInvalidInputException&) { result = result | 16; }
+        } catch (x: CryptoException&) {
+            return -1;
+        }
+        return result;
+    }
+
+    // Outcome of verifying a DER CRL: 0 accepted, 1 CryptoInvalidInputException,
+    // 2 CryptoUnsupportedException, 3 anything else.
+    verifyOutcome(der: const unsigned byte[]) : int {
+        try {
+            X509VerifiedCrl::verify(X509Crl::load(der), caCert(), at(1750000000L));
+            return 0;
+        } catch (e: CryptoInvalidInputException&) {
+            return 1;
+        } catch (e: CryptoUnsupportedException&) {
+            return 2;
+        } catch (e: CryptoException&) {
+            return 3;
+        }
+    }
+    lookupOutcome(verified: const X509VerifiedCrl&, der: const unsigned byte[]) : int {
+        try {
+            return verified.lookup(X509Certificate::load(der), at(1750000000L)).isRevoked() ? 0 : 4;
+        } catch (e: CryptoInvalidInputException&) {
+            return 1;
+        } catch (e: CryptoUnsupportedException&) {
+            return 2;
+        } catch (e: CryptoException&) {
+            return 3;
+        }
+    }
+
+    // CRL issuer and certificate issuer linkage use X509Name::compare. Without ICU every
+    // non-identical value is undecided and fails closed with CryptoUnsupportedException.
+    // 1 a case/space-variant CRL issuer verifies (ICU) or is Unsupported, 2 a different CRL issuer is
+    // InvalidInput (ICU) or Unsupported, 4 an unassigned code point is Unsupported,
+    // 8 lookup with a case/space-variant certificate issuer finds the revoked serial (ICU) or is Unsupported,
+    // 16 lookup with a different certificate issuer is InvalidInput (ICU) or Unsupported,
+    // 32 a byte-identical issuer still verifies and looks up
+    nameLinkageTest() : int {
+        result: int = 0;
+        try {
+            icu: bool = X509Name::isStringMatchingAvailable();
+            if (verifyOutcome(osslCaseNameCrl()) == (icu ? 0 : 2)) result = result | 1;
+            if (verifyOutcome(osslOtherNameCrl()) == (icu ? 1 : 2)) result = result | 2;
+            if (verifyOutcome(osslUnassignedNameCrl()) == 2) result = result | 4;
+            verified: X509VerifiedCrl! = X509VerifiedCrl::verify(X509Crl::load(osslCrl()), caCert(), at(1750000000L));
+            if (lookupOutcome(verified, caseNameLeafDer()) == (icu ? 0 : 2)) result = result | 8;
+            if (lookupOutcome(verified, otherNameLeafDer()) == (icu ? 1 : 2)) result = result | 16;
+            if (verifyOutcome(osslCrl()) == 0 && verified.lookup(leaf(5u), at(1750000000L)).isRevoked()) result = result | 32;
         } catch (x: CryptoException&) {
             return -1;
         }
@@ -725,6 +816,11 @@ TEST_CASE("X.509 direct complete CRLs are built, verified and looked up",
 TEST_CASE("X.509 CRL freshness boundaries and issuer key identifiers are enforced",
           "[crypto][x509][crl][boundary]") {
     CHECK(run("boundaryTest") == 31);
+}
+
+TEST_CASE("X.509 CRL issuer linkage compares Names with RFC 4518 matching and fails closed",
+          "[crypto][x509][crl][x509-name]") {
+    CHECK(run("nameLinkageTest") == 63);
 }
 
 TEST_CASE("X.509 CRL instants are exact to the nanosecond and leap-second aware",

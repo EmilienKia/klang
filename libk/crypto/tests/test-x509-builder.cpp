@@ -465,6 +465,45 @@ std::string testSource(const Fixtures& fixtures) {
         return result;
     }
 
+    // Issuing a CA whose subject is self-issued under an issuer with pathLenConstraint 0 does not consume the
+    // path length budget. Self-issued is decided by X509Name::compare; an undecidable comparison (no ICU or an
+    // unassigned code point) counts as not self-issued, so the CA is refused (fail closed).
+    // 1 a case/space-variant subject is self-issued (ICU) or refused, 2 a different subject is refused,
+    // 4 an unassigned code point is refused, 8 a byte-identical subject is self-issued
+    selfIssuedNameTest() : int {
+        result: int = 0;
+        try {
+            icu: bool = X509Name::isStringMatchingAvailable();
+            pair: EdKeyPair! = EdKeyPair::ed25519();
+            key: EdPrivateKey! = pair.privateKey();
+            other: EdKeyPair! = EdKeyPair::ed25519();
+            otherPub: EdPublicKey! = other.publicKey();
+            root: X509Certificate! = caBuilder(String("Example CA")).selfSignEdDsa(key);
+
+            variant: X509CertificateBuilder! = caBuilder(String("  EXAMPLE   ca "));
+            variant.subjectPublicKey(otherPub);
+            variantIssued: bool = false;
+            try { variant.signEdDsa(root, key); variantIssued = true; } catch (e: CryptoInvalidInputException&) { variantIssued = false; }
+            if (variantIssued == icu) result = result | 1;
+
+            different: X509CertificateBuilder! = caBuilder(String("Other CA"));
+            different.subjectPublicKey(otherPub);
+            try { different.signEdDsa(root, key); } catch (e: CryptoInvalidInputException&) { result = result | 2; }
+
+            unassigned: X509CertificateBuilder! = caBuilder(String("Example CA\u0378"));
+            unassigned.subjectPublicKey(otherPub);
+            try { unassigned.signEdDsa(root, key); } catch (e: CryptoInvalidInputException&) { result = result | 4; }
+
+            identical: X509CertificateBuilder! = caBuilder(String("Example CA"));
+            identical.subjectPublicKey(otherPub);
+            identicalIssued: X509Certificate! = identical.signEdDsa(root, key);
+            if (identicalIssued.subject().sameEncodingAs(root.subject())) result = result | 8;
+        } catch (x: CryptoException&) {
+            return -1;
+        }
+        return result;
+    }
+
     // 1 name round trip and string types, 2 multi-valued RDN sorted by encoding, 3-bit rejections,
     // 16 empty name, 32 raw string type, 64 general names with all entry types
     nameTest() : int {
@@ -733,6 +772,11 @@ TEST_CASE("X.509 name and general-name builders encode and reject values strictl
 TEST_CASE("X.509 name comparison applies RFC 4518 rules and fails closed when undecided",
           "[crypto][x509][builder][x509-name]") {
     CHECK(run("nameCompareTest") == 1023);
+}
+
+TEST_CASE("X.509 builder decides self-issued CAs by Name comparison and fails closed when undecided",
+          "[crypto][x509][builder][x509-name]") {
+    CHECK(run("selfIssuedNameTest") == 15);
 }
 
 TEST_CASE("X.509 builder enforces CA, key matching, serial and extension policy",

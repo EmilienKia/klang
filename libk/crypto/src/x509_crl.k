@@ -381,8 +381,8 @@ public:
  * and throws on the first failure:
  *  1. the CRL is a direct complete CRL (CryptoUnsupportedException otherwise: delta,
  *     issuingDistributionPoint, indirect or removeFromCRL entries, unknown critical extension);
- *  2. its issuer name is byte-identical to the issuer certificate subject
- *     (CryptoInvalidInputException);
+ *  2. its issuer name matches the issuer certificate subject per X509Name::compare
+ *     (CryptoInvalidInputException; CryptoUnsupportedException when undecidable);
  *  3. the issuer certificate is a CA with a non-empty subject and, when it has a keyUsage,
  *     cRLSign (CryptoInvalidInputException);
  *  4. the TBS and outer signature algorithms are identical (CryptoMalformedInputException);
@@ -432,7 +432,7 @@ public:
             : X509VerifiedCrl! throws(CryptoException) {
         if (!crl.isDirectComplete()) throw CryptoUnsupportedException();
         issuerName: unsigned byte[]! = crl.issuerDer();
-        if (!x509Same(issuerName, issuer.subjectDer())) throw CryptoInvalidInputException();
+        if (!x509NameDerMatches(issuerName, issuer.subjectDer(), crl.loadPolicy())) throw CryptoInvalidInputException();
         xcCheckIssuerCertificate(issuer);
         if (!crl.signatureAlgorithmsMatch()) throw CryptoMalformedInputException();
         keyId: unsigned byte[]! = xcIssuerKeyId(issuer);
@@ -456,8 +456,8 @@ public:
 
     /**
      * Looks a certificate up. Fails closed before any lookup: the CRL must still be fresh at
-     * the given instant (CryptoStateException), the certificate issuer must be byte-identical
-     * to the CRL issuer (CryptoInvalidInputException), an authorityKeyIdentifier keyIdentifier
+     * the given instant (CryptoStateException), the certificate issuer must match the CRL
+     * issuer per X509Name::compare (CryptoInvalidInputException; CryptoUnsupportedException when undecidable), an authorityKeyIdentifier keyIdentifier
      * of the certificate must equal the verified issuer key identifier
      * (CryptoKeyMismatchException), and a negative, zero or over-20-octet serial throws
      * CryptoInvalidInputException. A listed serial is reported revoked whatever its date.
@@ -465,7 +465,7 @@ public:
     const lookup(certificate: const X509Certificate&, at: const k::time::Instant&) : X509CrlLookup throws(CryptoException) {
         _fresh(_thisUpdate, _nextUpdate, at);
         if (certificate.serialNumberIsNegative()) throw CryptoInvalidInputException();
-        if (!x509Same(certificate.issuerDer(), _issuerDer)) throw CryptoInvalidInputException();
+        if (!x509NameDerMatches(certificate.issuerDer(), _issuerDer, _policy)) throw CryptoInvalidInputException();
         if (certificate.hasAuthorityKeyIdentifier()) {
             aki: X509AuthorityKeyIdentifier! = certificate.authorityKeyIdentifier();
             if (aki.hasKeyIdentifier() && !x509Same(aki.keyIdentifier(), _keyId)) throw CryptoKeyMismatchException();

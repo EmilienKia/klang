@@ -152,6 +152,10 @@ not equal; it never means equal. Following RFC 5280 section 7.1:
   differ, other value types (TeletexString, NumericString, ...), values with prohibited or
   unassigned code points, and builds or hosts without ICU for any non-identical value.
   Malformed values throw `CryptoMalformedInputException`.
+- Linkage callers (direct checks, CRL, OCSP, builder) use this comparison and fail closed:
+  `NoMatch` is a mismatch (`CryptoInvalidInputException` for CRL and OCSP), `Unsupported`
+  throws `CryptoUnsupportedException` (CRL, OCSP) or counts as not self-issued (direct checks,
+  builder path length). No trust or policy decision is added.
 - `X509Name::isStringMatchingAvailable()` reports whether the ICU profile is usable.
 
 ICU is optional at build time (`KLANG_HAVE_ICU`); `libk.crypto` then links `icuuc`,
@@ -364,7 +368,7 @@ label (`*.example.org`), matching exactly one non-empty label and requiring at l
 two labels after it.
 
 Limitations: name constraints, certificate policies and RSA minimum key size are not
-evaluated; only the issuer-name and self-issued checks use Name comparison (the CRL, OCSP and builder checks stay byte-based); a non-critical issuer
+evaluated; Name comparison is used for issuer/subject linkage in the direct checks, direct CRL verification and lookup, local OCSP issuer checks and the builder self-issued path-length decision, but not for DER hashing (OCSP CertID), key identifiers or `sameEncodingAs`; a non-critical issuer
 extendedKeyUsage is enforced only when a purpose is requested; a critical subjectAltName
 is only validated, not enforced, unless a name is requested.
 

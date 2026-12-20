@@ -612,7 +612,7 @@ private:
         if (!constraints.isCa()) throw CryptoInvalidInputException();
         if (_ca && constraints.hasPathLength()) {
             // A self-issued certificate does not consume the issuer's path length budget.
-            selfIssued: bool = x509Same(_subject, issuer.subjectDer());
+            selfIssued: bool = x509NameDerCompare(_subject, issuer.subjectDer(), CryptoLoadPolicy::defaults()) == X509NameMatch::Match;
             allowed: long = (long) constraints.pathLength();
             if (!selfIssued) {
                 if (allowed == 0L) throw CryptoInvalidInputException();
