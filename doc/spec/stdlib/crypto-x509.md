@@ -111,9 +111,9 @@ Typed decoders each have a `hasX()` test; the getter throws
 and `issuerAltNames()` (`X509GeneralNames`). Authority and subject information
 access also have [typed decoders and builders](crypto-x509-info-access.md), as
 do [CRL distribution points and freshest CRL](crypto-x509-crl-distribution-points.md).
-The [certificate policy extensions](crypto-x509-certificate-policies.md) are
-also typed. Other extensions (name constraints, ...) are
-exposed raw only.
+The [certificate policy extensions](crypto-x509-certificate-policies.md) and
+[name constraints](crypto-x509-name-constraints.md) are also typed. Other
+extensions remain available raw.
 
 `X509GeneralNames` provides `size()`, `type(i)` (`X509GeneralNameType`, ordinal
 equal to the tag number), raw `value(i)`, `text(i)` (RFC 822, DNS, URI, IP,
@@ -301,8 +301,8 @@ is only validated, not enforced, unless a name is requested.
 
 Not provided: chain building and path validation, trust
 stores, revocation beyond [direct complete CRLs](crypto-x509-crl.md) and [offline OCSP checks](crypto-x509-ocsp.md) (delta and indirect CRLs, OCSP transport, delegated responders, response issuance), SCEP/EST/ACME enrollment,
-RSA PKCS#1 v1.5 and SHA-1/SHA-3 signature algorithms, name constraints as typed
-builders (use `addExtension`), PKCS#12 certificate bags, PEM bundles (one certificate per
+RSA PKCS#1 v1.5 and SHA-1/SHA-3 signature algorithms, PKCS#12 certificate bags,
+PEM bundles (one certificate per
 input), fingerprints (hash `der()` instead), name canonicalization and
 internationalized-name processing.
 

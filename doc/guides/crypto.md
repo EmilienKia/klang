@@ -764,6 +764,8 @@ Authority and subject information access can also be inspected or constructed as
 is likewise available without fetching or validating the referenced CRLs.
 [Certificate policy metadata](../spec/stdlib/crypto-x509-certificate-policies.md)
 can be decoded or built without performing policy-chain evaluation.
+[Name-constraints metadata](../spec/stdlib/crypto-x509-name-constraints.md)
+can be decoded or built without evaluating certificate names or chains.
 
 ### Creating and self-signing a certificate
 

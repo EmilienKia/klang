@@ -2252,6 +2252,7 @@ order. Preserve the shared source API and distinguish simulation from crypto use
   fetching or validating indirect, partitioned or delta CRLs.
 - [x] Typed certificate policies, mappings, constraints and inhibit-any-policy
   metadata; policy-chain evaluation remains outside these APIs.
+- [x] Typed name-constraints metadata, without chain or name-constraint validation.
 - [x] X.509 signature-only verification and direct-issuer checks with explicit time,
   DNS/IP identity and purpose (`X509DirectCheckResult`); not chain validation.
 - [ ] Certificate chain validation and trust stores.
