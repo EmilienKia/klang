@@ -71,6 +71,7 @@ The separately built `libk-crypto` library provides cryptographic APIs,
 including [`MessageDigest`](crypto.md) and
 [X.509 certificate inspection, creation, certification requests and direct issuer checks](crypto-x509.md) and
 [X.509 issuance callbacks](crypto-x509-issuance.md) and
+[X.509 information access extensions](crypto-x509-info-access.md) and
 [direct complete CRLs](crypto-x509-crl.md) and
 [offline OCSP request and response checks](crypto-x509-ocsp.md). It is not part of the automatically
 linked base module `k`.

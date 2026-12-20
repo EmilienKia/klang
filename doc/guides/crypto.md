@@ -758,6 +758,8 @@ key: PublicKey! = cert.publicKey();
 
 Parsing does not verify the signature, the validity period against a clock, any
 chain or any name; see the [X.509 specification](../spec/stdlib/crypto-x509.md).
+Authority and subject information access can also be inspected or constructed as
+[typed extensions](../spec/stdlib/crypto-x509-info-access.md), without fetching their locations.
 
 ### Creating and self-signing a certificate
 
