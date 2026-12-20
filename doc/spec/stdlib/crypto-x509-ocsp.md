@@ -104,7 +104,7 @@ signatures are not validated.
 
 ## Errors and limits
 
-Input sizes follow `CryptoLoadPolicy`. Malformed or non-strict DER is `CryptoMalformedException`;
+Input sizes follow `CryptoLoadPolicy`. Malformed or non-strict DER is `CryptoMalformedInputException`;
 invalid arguments are `CryptoInvalidInputException`; a key not matching the signature algorithm is
 `CryptoKeyMismatchException`; resource limits are `CryptoLimitException`. Serial numbers are at
 most 20 octets.
