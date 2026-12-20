@@ -541,17 +541,24 @@ fail:
 /*
  * One-shot digest signatures through the EVP provider API.
  * Modes: 1 EdDSA (no digest), 2 ECDSA (explicit digest, DER signature),
- * 3 RSA-PSS (explicit digest, MGF1 with the same digest, salt length = digest length).
+ * 3 RSA-PSS (explicit digest, MGF1 with the same digest, salt length = digest length),
+ * 4 RSA PKCS#1 v1.5 (explicit SHA-224/256/384/512 digest only).
  * Signing expects a private key and verification a public one; the K layer enforces
  * the role through its key types.
  */
-enum { AK_SIG_ED = 1, AK_SIG_EC = 2, AK_SIG_RSA_PSS = 3 };
+enum { AK_SIG_ED = 1, AK_SIG_EC = 2, AK_SIG_RSA_PSS = 3, AK_SIG_RSA_PKCS1 = 4 };
+
+static int ak_sha2_digest(const EVP_MD *md) {
+    return EVP_MD_is_a(md, "SHA2-224") || EVP_MD_is_a(md, "SHA2-256") ||
+           EVP_MD_is_a(md, "SHA2-384") || EVP_MD_is_a(md, "SHA2-512");
+}
 
 static int ak_sig_key_matches(int mode, EVP_PKEY *pkey) {
     switch (mode) {
     case AK_SIG_ED: return EVP_PKEY_is_a(pkey, "ED25519") == 1 || EVP_PKEY_is_a(pkey, "ED448") == 1;
     case AK_SIG_EC: return EVP_PKEY_is_a(pkey, "EC") == 1;
-    case AK_SIG_RSA_PSS: return EVP_PKEY_is_a(pkey, "RSA") == 1;
+    case AK_SIG_RSA_PSS:
+    case AK_SIG_RSA_PKCS1: return EVP_PKEY_is_a(pkey, "RSA") == 1;
     default: return 0;
     }
 }
@@ -586,6 +593,7 @@ static int ak_sig_setup(int sign, int mode, EVP_PKEY *pkey, const unsigned char 
         if (!name) return 0;
         md = EVP_MD_fetch(NULL, name, NULL);
         if (!md || EVP_MD_get_size(md) <= 0) goto bad_digest;
+        if (mode == AK_SIG_RSA_PKCS1 && !ak_sha2_digest(md)) goto bad_digest;
     }
     *status = AKS_FAILURE;
     mctx = EVP_MD_CTX_new();
@@ -598,6 +606,8 @@ static int ak_sig_setup(int sign, int mode, EVP_PKEY *pkey, const unsigned char 
             EVP_PKEY_CTX_set_rsa_mgf1_md_name(pctx, name, NULL) <= 0 ||
             EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, EVP_MD_get_size(md)) <= 0)
             goto fail;
+    } else if (mode == AK_SIG_RSA_PKCS1) {
+        if (EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PADDING) <= 0) goto fail;
     }
     *mctx_out = mctx;
     *md_out = md;

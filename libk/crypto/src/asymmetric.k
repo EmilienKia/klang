@@ -165,6 +165,7 @@ public class OwnedPublicKey : public PublicKey {
     friend EdDsa;
     friend Ecdsa;
     friend RsaPss;
+    friend RsaPkcs1;
     friend KeyAgreement;
 protected:
     _native: NativeAsymmetricKey*;
@@ -203,6 +204,7 @@ public class OwnedPrivateKey : public PrivateKey {
     friend EdDsa;
     friend Ecdsa;
     friend RsaPss;
+    friend RsaPkcs1;
     friend KeyAgreement;
 protected:
     _native: NativeAsymmetricKey*;
@@ -744,7 +746,7 @@ public:
     }
 }
 
-/** Signature modes of the native bridge: 1 EdDSA, 2 ECDSA, 3 RSA-PSS. */
+/** Signature modes of the native bridge: 1 EdDSA, 2 ECDSA, 3 RSA-PSS, 4 RSA PKCS#1 v1.5. */
 private asymmetricSign(mode: int, native: NativeAsymmetricKey*, digest: const MessageDigestAlgorithm&,
         data: const unsigned byte[]) : unsigned byte[]! throws(CryptoException) {
     capacity: unsigned int = __k_asym_sig_size(mode, native);
@@ -861,6 +863,27 @@ public:
     static verify(key: const RsaPublicKey&, digest: const MessageDigestAlgorithm&,
             data: const unsigned byte[], signature: const unsigned byte[]) : bool throws(CryptoException) {
         return asymmetricVerify(3, key._native, digest, data, signature);
+    }
+}
+
+/**
+ * RSASSA-PKCS1-v1_5 (EVP provider API) with an explicit SHA-2 digest (SHA-224,
+ * SHA-256, SHA-384 or SHA-512). The signature is the big-endian RFC 8017 octet
+ * string of exactly the modulus size and is deterministic. Any other digest,
+ * including SHA-1 and unknown names, throws CryptoInvalidInputException. verify
+ * returns false for any invalid signature, including one of the wrong size;
+ * provider failures throw CryptoOperationException.
+ */
+public final class RsaPkcs1 {
+public:
+    static sign(key: const RsaPrivateKey&, digest: const MessageDigestAlgorithm&, data: const unsigned byte[])
+            : unsigned byte[]! throws(CryptoException) {
+        return asymmetricSign(4, key._native, digest, data);
+    }
+
+    static verify(key: const RsaPublicKey&, digest: const MessageDigestAlgorithm&,
+            data: const unsigned byte[], signature: const unsigned byte[]) : bool throws(CryptoException) {
+        return asymmetricVerify(4, key._native, digest, data, signature);
     }
 }
 

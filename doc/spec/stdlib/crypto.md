@@ -612,7 +612,7 @@ separate [serialization API](crypto-serialization.md).
 
 ## Digital signatures
 
-`EdDsa`, `Ecdsa` and `RsaPss` are stateless final classes of static functions
+`EdDsa`, `Ecdsa`, `RsaPss` and `RsaPkcs1` are stateless final classes of static functions
 built on the OpenSSL EVP provider digest-sign API (`EVP_DigestSign` /
 `EVP_DigestVerify`). Signing takes the private key type and verification the
 public key type, so the role is enforced statically. Keys are only read.
@@ -624,9 +624,13 @@ serialization uses the separate [serialization API](crypto-serialization.md).
 | `EdDsa` | `EdPrivateKey` / `EdPublicKey` (Ed25519, Ed448) | none (one-shot pure EdDSA, no context) | raw RFC 8032: 64 bytes (Ed25519), 114 bytes (Ed448); deterministic |
 | `Ecdsa` | `EcPrivateKey` / `EcPublicKey` (any `EcKeyPair` curve) | explicit `MessageDigestAlgorithm`, no default | DER `ECDSA-Sig-Value` (variable size); randomized |
 | `RsaPss` | `RsaPrivateKey` / `RsaPublicKey` | explicit `MessageDigestAlgorithm`, no default | RFC 8017 octet string of the modulus size; randomized |
+| `RsaPkcs1` | `RsaPrivateKey` / `RsaPublicKey` | explicit SHA-224, SHA-256, SHA-384 or SHA-512; no default | RFC 8017 RSASSA-PKCS1-v1_5 octet string of the modulus size; deterministic |
 
 RSA-PSS uses PSS padding with the MGF1 digest equal to the message digest and a
-salt length equal to the digest length.
+salt length equal to the digest length. `RsaPkcs1` uses PKCS#1 v1.5 padding
+through the same provider path; SHA-1 and every other digest (including unknown
+names) are refused with `CryptoInvalidInputException`. PSS and PKCS#1 v1.5
+signatures are not interchangeable.
 
 | Function | Contract |
 |----------|----------|
@@ -634,6 +638,7 @@ salt length equal to the digest length.
 | `EdDsa::verify(key, data, signature) : bool` | |
 | `Ecdsa::sign(key, digest, data)` / `Ecdsa::verify(key, digest, data, signature)` | Same shape with the explicit digest. |
 | `RsaPss::sign(key, digest, data)` / `RsaPss::verify(key, digest, data, signature)` | Same shape with the explicit digest. |
+| `RsaPkcs1::sign(key, digest, data)` / `RsaPkcs1::verify(key, digest, data, signature)` | Same shape; SHA-2 digests only. |
 
 `verify` returns `false` for any invalid signature: tampered data or signature,
 a wrong key or digest, or a malformed or wrong-sized signature. It never throws

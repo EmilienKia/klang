@@ -2667,6 +2667,7 @@ order. Preserve the shared source API and distinguish simulation from crypto use
   - [ ] Support RSA PKCS#1 v1.5 certificate signature verification and issuance with
     SHA-2, including direct-check policies. SHA-1 signature support is a separate
     decision; offline OCSP already supports PKCS#1 v1.5 with SHA-2.
+    - [x] Provider-backed `RsaPkcs1::sign`/`verify` primitive (SHA-224..512 only).
   - [ ] Add a bounded PEM certificate-bundle API preserving certificate order.
     Loading a bundle must not imply a valid or trusted chain.
   - [ ] Implement standards-based distinguished-name comparison for direct checks,
