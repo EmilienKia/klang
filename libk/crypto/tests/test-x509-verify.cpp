@@ -37,6 +37,7 @@ struct Deleter {
 };
 using CertPtr = std::unique_ptr<X509, Deleter<X509, X509_free>>;
 using KeyPtr = std::unique_ptr<EVP_PKEY, Deleter<EVP_PKEY, EVP_PKEY_free>>;
+using NamePtr = std::unique_ptr<X509_NAME, Deleter<X509_NAME, X509_NAME_free>>;
 
 KeyPtr generateKey(const char* algorithm) {
     EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_from_name(nullptr, algorithm, nullptr);
@@ -100,7 +101,7 @@ std::string kBytes(const std::string& name, const Bytes& data) {
 // self-signed). The unknown critical extension, when requested, is 1.3.6.1.4.1.99999.1.
 CertPtr makeCert(EVP_PKEY* subjectKey, const std::string& commonName, X509* issuer, EVP_PKEY* signKey,
                  const EVP_MD* digest, const Extensions& extensions, long serial,
-                 bool unknownCritical = false) {
+                 bool unknownCritical = false, const std::string& issuerCommonName = "") {
     CertPtr x(X509_new());
     REQUIRE(x != nullptr);
     REQUIRE(X509_set_version(x.get(), 2) == 1);
@@ -110,7 +111,16 @@ CertPtr makeCert(EVP_PKEY* subjectKey, const std::string& commonName, X509* issu
     X509_NAME* subject = X509_get_subject_name(x.get());
     REQUIRE(X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_UTF8,
                 reinterpret_cast<const unsigned char*>(commonName.c_str()), -1, -1, 0) == 1);
-    REQUIRE(X509_set_issuer_name(x.get(), issuer ? X509_get_subject_name(issuer) : subject) == 1);
+    if (issuerCommonName.empty()) {
+        REQUIRE(X509_set_issuer_name(x.get(), issuer ? X509_get_subject_name(issuer) : subject) == 1);
+    } else {
+        // An issuer Name that differs in encoding from the issuer certificate's subject Name.
+        NamePtr issuerName(X509_NAME_new());
+        REQUIRE(issuerName != nullptr);
+        REQUIRE(X509_NAME_add_entry_by_txt(issuerName.get(), "CN", MBSTRING_UTF8,
+                    reinterpret_cast<const unsigned char*>(issuerCommonName.c_str()), -1, -1, 0) == 1);
+        REQUIRE(X509_set_issuer_name(x.get(), issuerName.get()) == 1);
+    }
     REQUIRE(X509_set_pubkey(x.get(), subjectKey) == 1);
 
     X509V3_CTX ctx;
@@ -227,6 +237,18 @@ struct Fixtures {
         Extensions akiIssuer = noEku;
         akiIssuer.push_back({NID_authority_key_identifier, "keyid,issuer:always"});
         c["akiIssuerLeaf"] = makeCert(leafKey.get(), "www.example.org", ca, caKey.get(), nullptr, akiIssuer, 22);
+
+        // Issuer Names that differ from the issuer subject "Test CA" only in case and spacing,
+        // by value, or by an unassigned code point (U+0378); and a self-issued key rollover
+        // under "Path0 CA" whose subject differs from its issuer only in case and spacing.
+        c["caseLeaf"] = makeCert(leafKey.get(), "www.example.org", ca, caKey.get(), nullptr,
+                                 leafExtensions("DNS:www.example.org"), 23, false, "  test   ca ");
+        c["otherNameLeaf"] = makeCert(leafKey.get(), "www.example.org", ca, caKey.get(), nullptr,
+                                      leafExtensions("DNS:www.example.org"), 24, false, "Other CA");
+        c["unassignedLeaf"] = makeCert(leafKey.get(), "www.example.org", ca, caKey.get(), nullptr,
+                                       leafExtensions("DNS:www.example.org"), 25, false, "Test CA\xCD\xB8");
+        c["rolloverCa"] = makeCert(subCaKey.get(), "path0  ca", c["path0"].get(), pathKey.get(), nullptr,
+                                   caExtensions("CA:TRUE", "keyCertSign"), 26);
     }
 
     X509* operator[](const std::string& name) const { return certs.at(name).get(); }
@@ -639,6 +661,44 @@ std::string testSource(const Fixtures& f) {
         return (int) der[index];
     }
 
+    // Issuer-name linkage and self-issued detection use RFC 4518 name comparison. Where ICU is
+    // unavailable the undecided cases fail closed. 1 case/space-variant issuer name,
+    // 2 different issuer name, 4 unassigned code point, 8 self-issued rollover under pathLength 0
+    nameMatchingTest() : int {
+        result: int = 0;
+        try {
+            icu: bool = X509Name::isStringMatchingAvailable();
+            ca: X509Certificate! = load(caDer());
+            caseLeaf: X509Certificate! = load(caseLeafDer());
+            caseResult: X509DirectCheckResult! = X509DirectCheckResult::evaluate(caseLeaf, ca, at(1800000000L));
+            caseNameOk: bool = caseResult.status(X509DirectCheck::IssuerName) == X509CheckStatus::Passed;
+            if (caseResult.status(X509DirectCheck::Signature) == X509CheckStatus::Passed &&
+                caseNameOk == icu && caseResult.satisfiesPolicy() == icu) result = result | 1;
+
+            otherLeaf: X509Certificate! = load(otherNameLeafDer());
+            otherResult: X509DirectCheckResult! = X509DirectCheckResult::evaluate(otherLeaf, ca, at(1800000000L));
+            if (otherResult.status(X509DirectCheck::IssuerName) == X509CheckStatus::Failed &&
+                otherResult.status(X509DirectCheck::Signature) == X509CheckStatus::Passed &&
+                !otherResult.satisfiesPolicy()) result = result | 2;
+
+            unassignedLeaf: X509Certificate! = load(unassignedLeafDer());
+            unassignedResult: X509DirectCheckResult! = X509DirectCheckResult::evaluate(unassignedLeaf, ca, at(1800000000L));
+            if (unassignedResult.status(X509DirectCheck::IssuerName) == X509CheckStatus::Failed &&
+                !unassignedResult.satisfiesPolicy()) result = result | 4;
+
+            path0: X509Certificate! = load(path0Der());
+            rollover: X509Certificate! = load(rolloverCaDer());
+            rolloverResult: X509DirectCheckResult! = X509DirectCheckResult::evaluate(rollover, path0, at(1800000000L));
+            pathOk: bool = rolloverResult.status(X509DirectCheck::IssuerPathLength) == X509CheckStatus::Passed;
+            if (rolloverResult.status(X509DirectCheck::IssuerName) == X509CheckStatus::Passed &&
+                rolloverResult.status(X509DirectCheck::Signature) == X509CheckStatus::Passed &&
+                pathOk == icu) result = result | 8;
+        } catch (e: CryptoException&) {
+            return -1;
+        }
+        return result;
+    }
+
     // 1 AKI authorityCertIssuer fails closed, 2 issuer EKU restricts the requested purpose,
     // 4 critical issuer EKU is refused without a purpose and honoured with one,
     // 8 critical subject EKU is refused without a purpose and honoured with one,
@@ -858,6 +918,11 @@ TEST_CASE("X.509 direct checks select algorithms for K-issued RSA PKCS#1 v1.5 SH
 TEST_CASE("X.509 direct issuer checks fail closed on semantics they cannot enforce",
           "[crypto][x509][verify][rejection]") {
     CHECK(run("hardeningTest") == 63);
+}
+
+TEST_CASE("X.509 direct checks compare issuer and self-issued Names with RFC 4518 matching",
+          "[crypto][x509][verify][x509-name]") {
+    CHECK(run("nameMatchingTest") == 15);
 }
 
 TEST_CASE("X.509 dates are exact k::time::Instant values and refuse lossy encoding",

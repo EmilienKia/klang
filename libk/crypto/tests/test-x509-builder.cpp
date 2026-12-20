@@ -354,6 +354,117 @@ std::string testSource(const Fixtures& fixtures) {
         return result;
     }
 
+    bytesOf(text: const String&) : unsigned byte[]! {
+        raw: unsigned byte[]! = text.toUtf8();
+        n: unsigned int = raw.size;
+        if (n != 0u && raw[n - 1u] == 0) n = n - 1u;
+        out: unsigned byte[]! = new unsigned byte[n];
+        i: unsigned int = 0u;
+        while (i < n) { out[i] = raw[i]; i = i + 1u; }
+        return out;
+    }
+    single(oid: const String&, tag: int, text: const String&) : X509Name! throws(CryptoException) {
+        builder: X509NameBuilder;
+        builder.addRaw(oid, tag, bytesOf(text));
+        return builder.build();
+    }
+    // Outcome with ICU, then without ICU, as 0 Match, 1 NoMatch, 2 Unsupported.
+    outcome(a: const X509Name&, b: const X509Name&) : int throws(CryptoException) {
+        r: X509NameMatch = a.compare(b);
+        if (r == X509NameMatch::Match) return 0;
+        if (r == X509NameMatch::NoMatch) return 1;
+        return 2;
+    }
+    expect(a: const X509Name&, b: const X509Name&, withIcu: int, withoutIcu: int) : bool throws(CryptoException) {
+        want: int = withoutIcu;
+        if (X509Name::isStringMatchingAvailable()) want = withIcu;
+        return outcome(a, b) == want && outcome(b, a) == want;
+    }
+
+    // 1 identical DER and sameEncodingAs, 2 case and space folding, 4 Unicode normalization and
+    // ignorable characters, 8 different values, 16 unknown attribute types never match unless identical,
+    // 32 structure, attribute type and position differences, 64 string types and IA5 rule,
+    // 128 multi-valued RDNs and matches() failing explicitly, 256 unassigned code point,
+    // 512 leading, trailing and all-space runs, and a space followed by a combining mark
+    nameCompareTest() : int {
+        result: int = 0;
+        try {
+            a: X509Name! = name(String("Example Org"));
+            b: X509Name! = name(String("Example Org"));
+            if (a.compare(b) == X509NameMatch::Match && a.matches(b) && a.sameEncodingAs(b)) result = result | 1;
+
+            spaced: X509Name! = name(String("  example   ORG "));
+            if (expect(a, spaced, 0, 2) && !a.sameEncodingAs(spaced)) result = result | 2;
+
+            composed: X509Name! = name(String("caf\u00e9"));
+            decomposed: X509Name! = name(String("cafe\u0301"));
+            hyphen: X509Name! = name(String("ca\u00adf\u00e9"));
+            if (expect(composed, decomposed, 0, 2) && expect(composed, hyphen, 0, 2)) result = result | 4;
+
+            other: X509Name! = name(String("Other Org"));
+            if (expect(a, other, 1, 2)) result = result | 8;
+
+            unknown: String = String("1.3.6.1.4.1.99999.7");
+            u1: X509Name! = single(unknown, 12, String("opaque"));
+            u2: X509Name! = single(unknown, 12, String("opaque"));
+            u3: X509Name! = single(unknown, 12, String("OPAQUE"));
+            gotUnsupported: bool = false;
+            try { u1.matches(u3); } catch (e: CryptoUnsupportedException&) { gotUnsupported = true; }
+            if (u1.compare(u2) == X509NameMatch::Match && outcome(u1, u3) == 2 && gotUnsupported) result = result | 16;
+
+            builderOne: X509NameBuilder;
+            builderOne.commonName(String("x"));
+            builderOne.organization(String("x"));
+            twoRdns: X509Name! = builderOne.build();
+            builderTwo: X509NameBuilder;
+            builderTwo.organization(String("x"));
+            builderTwo.commonName(String("x"));
+            swapped: X509Name! = builderTwo.build();
+            oneRdn: X509Name! = single(String("2.5.4.3"), 12, String("x"));
+            organizationOnly: X509Name! = single(String("2.5.4.10"), 12, String("x"));
+            if (expect(twoRdns, oneRdn, 1, 1) && expect(oneRdn, organizationOnly, 1, 1) &&
+                expect(twoRdns, swapped, 1, 1)) result = result | 32;
+
+            printable: X509Name! = single(String("2.5.4.3"), 19, String("ABC"));
+            utf8: X509Name! = single(String("2.5.4.3"), 12, String("abc"));
+            teletex: X509Name! = single(String("2.5.4.3"), 20, String("ABC"));
+            dcIa5: X509Name! = single(String("0.9.2342.19200300.100.1.25"), 22, String("Example"));
+            dcIa5Lower: X509Name! = single(String("0.9.2342.19200300.100.1.25"), 22, String("example"));
+            dcUtf8: X509Name! = single(String("0.9.2342.19200300.100.1.25"), 12, String("example"));
+            if (expect(printable, utf8, 0, 2) && outcome(teletex, utf8) == 2 && expect(dcIa5, dcIa5Lower, 0, 2) &&
+                outcome(dcIa5, dcUtf8) == 2) result = result | 64;
+
+            multiOne: X509NameBuilder;
+            multiOne.add(String("2.5.4.3"), String("Ab"));
+            multiOne.addToCurrentRdn(String("2.5.4.10"), String("x"));
+            multiTwo: X509NameBuilder;
+            multiTwo.add(String("2.5.4.3"), String("aB"));
+            multiTwo.addToCurrentRdn(String("2.5.4.10"), String("X"));
+            multiThree: X509NameBuilder;
+            multiThree.add(String("2.5.4.3"), String("aB"));
+            multiThree.addToCurrentRdn(String("2.5.4.10"), String("y"));
+            m1: X509Name! = multiOne.build();
+            m2: X509Name! = multiTwo.build();
+            m3: X509Name! = multiThree.build();
+            if (expect(m1, m2, 0, 2) && expect(m1, m3, 1, 2) && expect(m1, oneRdn, 1, 1)) result = result | 128;
+
+            unassigned: X509Name! = name(String("a\u0378"));
+            if (outcome(unassigned, other) == 2 && outcome(unassigned, unassigned) == 0) result = result | 256;
+
+            leading: X509Name! = name(String("  Example Org"));
+            trailing: X509Name! = name(String("Example Org  "));
+            blank: X509Name! = name(String("   "));
+            oneSpace: X509Name! = name(String(" "));
+            marked: X509Name! = name(String(" \u0301a"));
+            plain: X509Name! = name(String("a"));
+            if (expect(leading, a, 0, 2) && expect(trailing, a, 0, 2) && expect(blank, oneSpace, 0, 2) &&
+                expect(marked, plain, 1, 2)) result = result | 512;
+        } catch (x: CryptoException&) {
+            return -1;
+        }
+        return result;
+    }
+
     // 1 name round trip and string types, 2 multi-valued RDN sorted by encoding, 3-bit rejections,
     // 16 empty name, 32 raw string type, 64 general names with all entry types
     nameTest() : int {
@@ -617,6 +728,11 @@ TEST_CASE("X.509 RSA PKCS#1 v1.5 certificates built by K verify and chain under 
 TEST_CASE("X.509 name and general-name builders encode and reject values strictly",
           "[crypto][x509][builder]") {
     CHECK(run("nameTest") == 255 - 8);
+}
+
+TEST_CASE("X.509 name comparison applies RFC 4518 rules and fails closed when undecided",
+          "[crypto][x509][builder][x509-name]") {
+    CHECK(run("nameCompareTest") == 1023);
 }
 
 TEST_CASE("X.509 builder enforces CA, key matching, serial and extension policy",

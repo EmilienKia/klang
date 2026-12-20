@@ -295,15 +295,28 @@ private xvCovers(cert: const X509Certificate&, at: const k::time::Instant&) : bo
     return ok;
 }
 
-// An empty Name is a DER SEQUENCE with a zero length (0x30 0x00).
+// Issuer/subject linkage uses X509Name::compare (RFC 5280 section 7.1 matching, exact DER
+// equality first). An empty Name never links, and a comparison that cannot be decided
+// (Unsupported, malformed, ICU absent) fails closed as not linked.
 private xvIssuerNameLinks(subject: const X509Certificate&, issuer: const X509Certificate&) : bool {
     ok: bool = false;
     try {
-        issuerName: unsigned byte[]! = subject.issuerDer();
-        subjectName: unsigned byte[]! = issuer.subjectDer();
-        ok = issuerName.size > 2u && x509Same(issuerName, subjectName);
-        delete issuerName;
-        delete subjectName;
+        issuerName: X509Name! = subject.issuer();
+        subjectName: X509Name! = issuer.subject();
+        ok = issuerName.rdnCount() > 0u && issuerName.compare(subjectName) == X509NameMatch::Match;
+    } catch (e: CryptoException&) {
+        ok = false;
+    }
+    return ok;
+}
+
+// Self-issued: issuer and subject Names match; undecidable counts as not self-issued.
+private xvSelfIssued(certificate: const X509Certificate&) : bool {
+    ok: bool = false;
+    try {
+        issuerName: X509Name! = certificate.issuer();
+        subjectName: X509Name! = certificate.subject();
+        ok = issuerName.compare(subjectName) == X509NameMatch::Match;
     } catch (e: CryptoException&) {
         ok = false;
     }
@@ -360,7 +373,7 @@ private xvIssuerPathLength(subject: const X509Certificate&, issuer: const X509Ce
             limit: X509BasicConstraints = issuer.basicConstraints();
             own: X509BasicConstraints = subject.basicConstraints();
             if (limit.hasPathLength() && limit.pathLength() == 0u && own.isCa() &&
-                !x509Same(subject.issuerDer(), subject.subjectDer())) ok = false;
+                !xvSelfIssued(subject)) ok = false;
         }
     } catch (e: CryptoException&) {
         ok = false;

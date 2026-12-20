@@ -126,8 +126,39 @@ visible: `rdnCount()`, `attributeCount(rdn)`, `attributeOid/Tag/Value/Text`,
 UTF8String, PrintableString, IA5String, VisibleString, NumericString, BMPString
 and UniversalString. Invalid encodings and embedded NUL are malformed input;
 other types, including TeletexString, throw `CryptoUnsupportedException`.
-`X509Name::parse(der)` validates a standalone Name. Equality is byte equality;
-no canonical comparison is performed.
+`X509Name::parse(der)` validates a standalone Name. `sameEncodingAs` is byte
+equality of the retained DER.
+
+### Name comparison
+
+`compare(other)` returns `X509NameMatch` (`Match`, `NoMatch`, `Unsupported`);
+`matches(other)` returns a bool and throws `CryptoUnsupportedException` for
+`Unsupported`. `Unsupported` means equality is undecided and must be treated as
+not equal; it never means equal. Following RFC 5280 section 7.1:
+
+- Byte-identical Names match, with or without ICU.
+- RDNs are compared by position; the attributes of an RDN as an unordered set, paired
+  by attribute type. A different RDN count, attribute type set, or value after
+  preparation is `NoMatch`.
+- Implemented rules, applied after RFC 4518 preparation (the ICU
+  `USPREP_RFC4518_LDAP_CI` profile performs Map, case folding, NFKC and Prohibit; insignificant
+  space handling of section 2.6.1 is implemented by libk): caseIgnoreMatch for
+  commonName, surname, serialNumber, countryName, localityName, stateOrProvinceName,
+  streetAddress, organizationName, organizationalUnitName, title, name, givenName,
+  initials, generationQualifier, dnQualifier and pseudonym (UTF8String, PrintableString,
+  BMPString, UniversalString; string types may differ); caseIgnoreIA5Match for
+  domainComponent and emailAddress (IA5String only).
+- `Unsupported` also covers: attribute types without an implemented rule whose encodings
+  differ, other value types (TeletexString, NumericString, ...), values with prohibited or
+  unassigned code points, and builds or hosts without ICU for any non-identical value.
+  Malformed values throw `CryptoMalformedInputException`.
+- `X509Name::isStringMatchingAvailable()` reports whether the ICU profile is usable.
+
+ICU is optional at build time (`KLANG_HAVE_ICU`); `libk.crypto` then links `icuuc`,
+`icui18n` and `icudata`. Compatibility of the ICU Unicode data version and of the
+`USPREP_RFC4518_LDAP_CI` profile with RFC 4518 is not verified; results for code points
+whose mapping or assignment differs between Unicode versions are not guaranteed. Rules such as numericString, telephoneNumber and caseExact matching, and
+substring or ordering rules, are not implemented.
 
 ## Extensions
 
@@ -319,11 +350,11 @@ fails the check (fail closed).
 | SignatureAlgorithm | The outer and TBS algorithms are identical, canonically encoded, supported and allowed by the policy (SHA-1/MD5 are not representable). |
 | Signature | The issuer key verifies the signature (only evaluated if the algorithm passed). |
 | SubjectValidity / IssuerValidity | The evaluation instant lies within notBefore..notAfter (inclusive, exact comparison) of each certificate. |
-| IssuerName | The issuer Name is non-empty and byte-identical to the subject's issuer field. |
+| IssuerName | The issuer Name is non-empty and `compare`s as `Match` to the subject's issuer field (undecided counts as failure). |
 | IssuerKeyIdentifier | AKI keyIdentifier/serial agree with the issuer's SKI/serial where both sides carry them. |
 | IssuerCa | The issuer is v3 with basicConstraints cA=true. |
 | IssuerKeyUsage | The issuer has no keyUsage, or it includes keyCertSign. |
-| IssuerPathLength | pathLenConstraint 0 does not cover a non-self-issued CA subject. |
+| IssuerPathLength | pathLenConstraint 0 does not cover a non-self-issued CA subject (self-issued uses `compare`; undecided counts as not self-issued). |
 | Extensions | Every critical extension of both certificates is processed (basicConstraints, keyUsage, extendedKeyUsage, subjectAltName, SKI, AKI), decodes, and appears once. Any other critical extension fails. A critical extendedKeyUsage on either certificate also fails unless a purpose is requested, since nothing else would enforce it. |
 | Identity | (requested only) The DNS name matches a subjectAltName dNSName, or the IP equals an iPAddress entry. The Common Name is never used. |
 | Purpose | (requested only) The extendedKeyUsage of both the subject and the issuer (when present) contains the purpose or anyExtendedKeyUsage, and the subject keyUsage (when present) allows it. |
@@ -333,7 +364,7 @@ label (`*.example.org`), matching exactly one non-empty label and requiring at l
 two labels after it.
 
 Limitations: name constraints, certificate policies and RSA minimum key size are not
-evaluated; Name comparison is byte-based (no canonicalization); a non-critical issuer
+evaluated; only the issuer-name and self-issued checks use Name comparison (the CRL, OCSP and builder checks stay byte-based); a non-critical issuer
 extendedKeyUsage is enforced only when a purpose is requested; a critical subjectAltName
 is only validated, not enforced, unless a name is requested.
 
@@ -344,7 +375,7 @@ beyond [direct complete CRLs](crypto-x509-crl.md) and
 [offline OCSP checks](crypto-x509-ocsp.md) (delta and indirect CRLs, OCSP
 transport, delegated responders and response issuance), SCEP/EST/ACME
 enrollment, SHA-1/SHA-3 signature algorithms, PKCS#12
-certificate bags, PEM bundles (one certificate per input), fingerprints (hash
-`der()` instead), name canonicalization and internationalized-name processing.
+certificate bags, fingerprints (hash
+`der()` instead), IDNA/internationalized DNS-name processing and Name matching rules other than those listed under Name comparison.
 
 See also [serialization](crypto-serialization.md) and the [crypto reference](crypto.md).

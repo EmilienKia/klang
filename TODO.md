@@ -2676,9 +2676,19 @@ order. Preserve the shared source API and distinguish simulation from crypto use
   - [x] Add a bounded PEM certificate-bundle API preserving certificate order.
     Loading a bundle must not imply a valid or trusted chain
     (`X509CertificateBundle`, see `crypto-x509.md`).
-  - [ ] Implement standards-based distinguished-name comparison for direct checks,
-    including attribute types and string normalization, while retaining original DER.
-    Current issuer/subject comparisons are byte-based.
+  - [x] Standards-based distinguished-name comparison (`X509Name::compare`/`matches`,
+    RFC 5280 section 7.1 with RFC 4518 via ICU `USPREP_RFC4518_LDAP_CI`) used by the
+    direct issuer-name and self-issued checks; DER and `sameEncodingAs` are retained.
+    Optional ICU: without it only byte-identical Names match and others are Unsupported.
+    - [ ] Matching rules beyond caseIgnoreMatch/caseIgnoreIA5Match (numericString,
+      telephoneNumber, caseExact, other attribute types, TeletexString transcoding) report
+      Unsupported when the encodings differ.
+    - [ ] Use the comparison in CRL issuer, OCSP issuer and certificate-builder
+      self-issued checks, which are still byte-based.
+    - [x] Run the `[x509-name]` cases, with and without ICU (passed).
+    - [ ] Verify that the ICU Unicode data version and the `USPREP_RFC4518_LDAP_CI`
+      profile are compatible with RFC 4518 (not verified; the tests cover only sample
+      code points).
   - [ ] Define and implement an explicit internationalized DNS name policy, including
     IDNA conversion and validation before matching; this is separate from
     distinguished-name comparison.
