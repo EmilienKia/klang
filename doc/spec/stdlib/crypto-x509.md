@@ -299,11 +299,12 @@ is only validated, not enforced, unless a name is requested.
 
 ## Limitations
 
-Not provided: chain building and path validation, trust
-stores, revocation beyond [direct complete CRLs](crypto-x509-crl.md) and [offline OCSP checks](crypto-x509-ocsp.md) (delta and indirect CRLs, OCSP transport, delegated responders, response issuance), SCEP/EST/ACME enrollment,
-RSA PKCS#1 v1.5 and SHA-1/SHA-3 signature algorithms, PKCS#12 certificate bags,
-PEM bundles (one certificate per
-input), fingerprints (hash `der()` instead), name canonicalization and
-internationalized-name processing.
+Not provided: chain building and path validation, trust stores, revocation
+beyond [direct complete CRLs](crypto-x509-crl.md) and
+[offline OCSP checks](crypto-x509-ocsp.md) (delta and indirect CRLs, OCSP
+transport, delegated responders and response issuance), SCEP/EST/ACME
+enrollment, RSA PKCS#1 v1.5 and SHA-1/SHA-3 signature algorithms, PKCS#12
+certificate bags, PEM bundles (one certificate per input), fingerprints (hash
+`der()` instead), name canonicalization and internationalized-name processing.
 
 See also [serialization](crypto-serialization.md) and the [crypto reference](crypto.md).
