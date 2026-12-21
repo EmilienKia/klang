@@ -2634,6 +2634,10 @@ order. Preserve the shared source API and distinguish simulation from crypto use
     keys are generated with 2048 to 16384 bits in multiples of 8. Supported
     curves: P-256, P-384, P-521, secp256k1, brainpoolP256r1 and
     brainpoolP384r1 (as reported by the provider).
+- [ ] Provide key-type-agnostic APIs for all applicable crypto operations, including
+  key generation, import/export, signing and verification, encryption and decryption,
+  key agreement and certificate/CSR/CRL signing. Accept explicit algorithm parameters,
+  expose unsupported combinations, and retain the existing type-specific APIs.
 - [x] Digital signatures and verification: Ed25519, Ed448, ECDSA, and RSA-PSS.
 - [x] Key agreement: X25519, X448 and ECDH, with HKDF integration.
 - [x] RSA-OAEP encryption and decryption.
