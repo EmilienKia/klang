@@ -138,6 +138,14 @@ static int kxp_prepare(const unsigned char *data, size_t len, ks_buf *out) {
         goto done;
     }
 
+    /* RFC 4518 2.4 prohibits U+FFFD, which the ICU profile data does not list. */
+    for (i = 0; i < cpLen; ++i) {
+        if (cps[i] == 0xFFFD) {
+            rc = KS_UNSUPPORTED;
+            goto done;
+        }
+    }
+
     /* RFC 4518 2.6.1 for attribute values and non-substring assertion values. */
     {
         int32_t k = 0, first = 0;

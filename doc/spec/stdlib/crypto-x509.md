@@ -160,8 +160,15 @@ not equal; it never means equal. Following RFC 5280 section 7.1:
 
 ICU is optional at build time (`KLANG_HAVE_ICU`); `libk.crypto` then links `icuuc`,
 `icui18n` and `icudata`. Compatibility of the ICU Unicode data version and of the
-`USPREP_RFC4518_LDAP_CI` profile with RFC 4518 is not verified; results for code points
-whose mapping or assignment differs between Unicode versions are not guaranteed. Rules such as numericString, telephoneNumber and caseExact matching, and
+`USPREP_RFC4518_LDAP_CI` profile with RFC 4518 was reviewed against ICU 74.2 sources
+(`release-74-2` `usprep.cpp` and `data/sprep/rfc4518ci.txt`): NFKC is restricted to Unicode 3.2,
+Table A.1 (unassigned), C.3, C.4, C.5 and C.8 prohibitions and the section 2.2 mappings are
+present, and the profile does not prohibit U+FFFD, which libk therefore rejects itself
+(`Unsupported`). Observed with the installed ICU 74.2: U+200E is mapped to nothing (the
+`[x509-name]` builder case compares `a<U+200E>b` with `AB` as a match); the other code points that
+the source data lists as both mapped and prohibited (U+200F, U+202A-U+202E, U+206A-U+206F), other
+ICU versions, and builds with other ICU data were not tested. Not verified: whether ICU applies the
+Unicode normalization corrections. Rules such as numericString, telephoneNumber and caseExact matching, and
 substring or ordering rules, are not implemented.
 
 ## Extensions

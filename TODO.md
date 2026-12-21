@@ -2689,8 +2689,13 @@ order. Preserve the shared source API and distinguish simulation from crypto use
       suites passed with and without ICU.
     - [x] Run the `[x509-name]` cases, with and without ICU (passed).
     - [ ] Verify that the ICU Unicode data version and the `USPREP_RFC4518_LDAP_CI`
-      profile are compatible with RFC 4518 (not verified; the tests cover only sample
-      code points).
+      profile are compatible with RFC 4518. Reviewed against ICU 74.2 sources: NFKC uses
+      Unicode 3.2 and the Table A.1/C.3/C.4/C.5/C.8 data and section 2.2 mappings are present;
+      U+FFFD is not prohibited by ICU and is now rejected by libk (`nameCompareTest` bit 1024).
+      Observed with ICU 74.2: U+200E is mapped to nothing (`nameCompareTest` bit 2048 passed).
+      Still open (not tested): U+200F, U+202A-U+202E and U+206A-U+206F, which `rfc4518ci.txt`
+      also lists as both MAP and PROHIBITED (RFC 4518 section 2.2 requires deletion); other ICU
+      versions and data builds; ICU's Unicode normalization corrections.
   - [x] Define and implement an explicit internationalized DNS name policy, including
     IDNA conversion and validation before matching; this is separate from
     distinguished-name comparison (`X509DnsName`, opt-in

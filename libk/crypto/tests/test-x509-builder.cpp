@@ -385,7 +385,9 @@ std::string testSource(const Fixtures& fixtures) {
     // ignorable characters, 8 different values, 16 unknown attribute types never match unless identical,
     // 32 structure, attribute type and position differences, 64 string types and IA5 rule,
     // 128 multi-valued RDNs and matches() failing explicitly, 256 unassigned code point,
-    // 512 leading, trailing and all-space runs, and a space followed by a combining mark
+    // 512 leading, trailing and all-space runs, and a space followed by a combining mark,
+    // 1024 U+FFFD is prohibited (RFC 4518 2.4; identical Names still match by byte identity),
+    // 2048 U+200E is mapped to nothing (RFC 4518 2.2)
     nameCompareTest() : int {
         result: int = 0;
         try {
@@ -459,6 +461,15 @@ std::string testSource(const Fixtures& fixtures) {
             plain: X509Name! = name(String("a"));
             if (expect(leading, a, 0, 2) && expect(trailing, a, 0, 2) && expect(blank, oneSpace, 0, 2) &&
                 expect(marked, plain, 1, 2)) result = result | 512;
+
+            replacement: X509Name! = name(String("a\uFFFD b"));
+            replacementVariant: X509Name! = name(String("A\uFFFD  B"));
+            if (expect(replacement, replacementVariant, 2, 2) && outcome(replacement, other) == 2 &&
+                outcome(replacement, replacement) == 0) result = result | 1024;
+
+            lrm: X509Name! = name(String("a\u200Eb"));
+            lrmPlain: X509Name! = name(String("AB"));
+            if (expect(lrm, lrmPlain, 0, 2)) result = result | 2048;
         } catch (x: CryptoException&) {
             return -1;
         }
@@ -771,7 +782,7 @@ TEST_CASE("X.509 name and general-name builders encode and reject values strictl
 
 TEST_CASE("X.509 name comparison applies RFC 4518 rules and fails closed when undecided",
           "[crypto][x509][builder][x509-name]") {
-    CHECK(run("nameCompareTest") == 1023);
+    CHECK(run("nameCompareTest") == 4095);
 }
 
 TEST_CASE("X.509 builder decides self-issued CAs by Name comparison and fails closed when undecided",

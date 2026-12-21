@@ -413,7 +413,7 @@ public:
      * PrintableString, BMPString or UniversalString); caseIgnoreIA5Match for domainComponent
      * and emailAddress (IA5String). Different attribute types, RDN counts or prepared values
      * give NoMatch. Unknown attribute types with different encodings, other value types
-     * (such as TeletexString), unpreparable values (prohibited or unassigned code points) and
+     * (such as TeletexString), unpreparable values (prohibited, including U+FFFD, or unassigned code points) and
      * a build without ICU give Unsupported, never Match. Malformed values throw.
      */
     const compare(other: const X509Name&) : X509NameMatch throws(CryptoException) {
