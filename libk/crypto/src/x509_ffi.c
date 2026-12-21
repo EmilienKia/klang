@@ -38,6 +38,7 @@
 
 #include "serialization_error_queue.h"
 #include "serialization_ffi.h"
+#include "x509_verify_core.h"
 
 #define KX_MAX_EXTENSIONS 1024u
 #define KX_MAX_NAME_ITEMS 1024u
@@ -1621,25 +1622,14 @@ done:
  * is a status error.
  */
 static void kx_run_verify(kx_args *a) {
-    const unsigned char *p = a->data;
-    X509 *x = (a->data && a->len) ? d2i_X509(NULL, &p, (long)a->len) : NULL;
-    EVP_PKEY *key = NULL;
-    int rc;
+    const int result = k_x509_verify_der(a->data, a->len, a->data2, a->len2);
 
-    a->num = -1;
-    if (!x || p != a->data + a->len) {
-        X509_free(x);
+    if (result == K_X509_VERIFY_MALFORMED) {
+        a->num = -1;
         a->status = KS_MALFORMED;
         return;
     }
-    p = a->data2;
-    if (a->data2 && a->len2) key = d2i_PUBKEY(NULL, &p, (long)a->len2);
-    if (key && p == a->data2 + a->len2) {
-        rc = X509_verify(x, key);
-        a->num = rc == 1 ? 1 : (rc == 0 ? 0 : -1);
-    }
-    EVP_PKEY_free(key);
-    X509_free(x);
+    a->num = result;
     a->status = KS_OK;
 }
 

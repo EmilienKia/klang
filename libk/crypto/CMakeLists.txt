@@ -249,7 +249,7 @@ add_custom_command(
     OUTPUT ${LIBK_CRYPTO_ASYMMETRIC_FFI_OBJ}
     COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
             -o ${LIBK_CRYPTO_ASYMMETRIC_FFI_OBJ} ${LIBK_CRYPTO_ASYMMETRIC_FFI_C}
-    DEPENDS ${LIBK_CRYPTO_ASYMMETRIC_FFI_C}
+    DEPENDS ${LIBK_CRYPTO_ASYMMETRIC_FFI_C} ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_verify_core.h
     COMMENT "Compiling libk-crypto asymmetric capability OpenSSL bridge"
     VERBATIM
 )
@@ -269,6 +269,7 @@ add_custom_command(
             -o ${LIBK_CRYPTO_X509_FFI_OBJ} ${LIBK_CRYPTO_X509_FFI_C}
     DEPENDS ${LIBK_CRYPTO_X509_FFI_C} ${LIBK_CRYPTO_SERIALIZATION_FFI_H}
             ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_error_queue.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_verify_core.h
     COMMENT "Compiling libk-crypto X.509 OpenSSL bridge"
     VERBATIM
 )
@@ -518,6 +519,8 @@ target_link_libraries(libk-crypto-password-kdf-tests PRIVATE ${OPENSSL_CRYPTO_LI
 libk_crypto_add_test(libk-crypto-secure-random-tests 120 tests/test-secure-random.cpp)
 libk_crypto_add_test(libk-crypto-asymmetric-tests 120
     tests/test-asymmetric-capabilities.cpp tests/test-asymmetric-keys.cpp)
+target_include_directories(libk-crypto-asymmetric-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-asymmetric-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
 libk_crypto_add_test(libk-crypto-serialization-tests 120 tests/test-serialization.cpp)
 target_include_directories(libk-crypto-serialization-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(libk-crypto-serialization-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})

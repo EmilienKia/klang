@@ -2696,9 +2696,21 @@ order. Preserve the shared source API and distinguish simulation from crypto use
     distinguished-name comparison (`X509DnsName`, opt-in
     `expectInternationalizedDnsName`; ICU UTS #46 non-transitional, unsupported
     without ICU).
-  - [ ] Extend provider-aware capability discovery to certificate operations. Report
+  - [x] Extend provider-aware capability discovery to certificate operations. Report
     available signing and verification configurations without promising that later
     operations will succeed if provider availability changes.
+    Opt-in `X509SignatureCapabilities::snapshot()` (separate from
+    `CryptoCapabilities::snapshot()` because of RSA key generation cost) with independent
+    Supported/Unavailable/NotProbed states. Signing is witnessed by the generic signing
+    bridge; verification by the DER round trip (`d2i_X509`, `d2i_PUBKEY`, `X509_verify`,
+    shared with `__k_x509_verify`) of a native-built (`X509_sign_ctx`) minimal certificate.
+    The `[x509-signature]` cases and affected asymmetric, native serialization and
+    X.509 test entries passed.
+    - [ ] Limits: one key per family (curves, RSA sizes, per-key refusals not probed); the
+      K certificate builder (DER assembly, algorithm identifier/PSS parameter encoding) and the K
+      `verifySignature` wrappers are not run by the probe; no
+      mock signature provider test exercising Supported/Unavailable splits (only the
+      error classifier, queue drain, null-provider and property-selection fork cases).
 - [ ] X.509 revocation:
   - [ ] Support offline verification of delegated OCSP responders, including responder
     identity, authorization, certificate and signature checks under an explicit
