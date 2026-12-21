@@ -439,7 +439,7 @@ public:
         return CryptoLoadPolicy(_maxInput, _maxDecoded, _maxDepth, _maxPassword, _maxSalt,
                                 _maxMemory, _maxCpu, _minRsaBits, _maxRsaBits, allow, _maxEntries);
     }
-    /** Maximum number of entries of an archive or JWK Set; zero selects the default (64). */
+    /** Maximum number of entries of an archive, JWK Set or certificate bundle; zero selects the default (64). */
     const withMaxEntries(v: unsigned long) : CryptoLoadPolicy {
         return CryptoLoadPolicy(_maxInput, _maxDecoded, _maxDepth, _maxPassword, _maxSalt,
                                 _maxMemory, _maxCpu, _minRsaBits, _maxRsaBits, _legacyPrf, v);

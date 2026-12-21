@@ -80,6 +80,25 @@ private struct NativeAsymmetricCapabilities {}
     index: unsigned int, out: unsigned byte*);
 @ffi::Extern("C") private __k_cap_asym_free(catalog: NativeAsymmetricCapabilities*);
 
+private struct NativeX509SignatureCapabilities {}
+
+@ffi::Extern("C") private __k_cap_xsig_new(status: int*) : NativeX509SignatureCapabilities*;
+@ffi::Extern("C") private __k_cap_xsig_count(catalog: const NativeX509SignatureCapabilities*)
+    : unsigned int;
+@ffi::Extern("C") private __k_cap_xsig_key_kind(catalog: const NativeX509SignatureCapabilities*,
+    index: unsigned int) : int;
+@ffi::Extern("C") private __k_cap_xsig_scheme(catalog: const NativeX509SignatureCapabilities*,
+    index: unsigned int) : int;
+@ffi::Extern("C") private __k_cap_xsig_sign_state(catalog: const NativeX509SignatureCapabilities*,
+    index: unsigned int) : unsigned int;
+@ffi::Extern("C") private __k_cap_xsig_verify_state(catalog: const NativeX509SignatureCapabilities*,
+    index: unsigned int) : unsigned int;
+@ffi::Extern("C") private __k_cap_xsig_digest_size(catalog: const NativeX509SignatureCapabilities*,
+    index: unsigned int) : unsigned int;
+@ffi::Extern("C") private __k_cap_xsig_digest_copy(catalog: const NativeX509SignatureCapabilities*,
+    index: unsigned int, out: unsigned byte*);
+@ffi::Extern("C") private __k_cap_xsig_free(catalog: NativeX509SignatureCapabilities*);
+
 private capabilityDigestName(catalog: const NativeDigestCapabilities*, index: unsigned int)
         : String throws(CryptoException) {
     size: unsigned int = __k_cap_digest_size(catalog, index);
@@ -134,6 +153,30 @@ private capabilityAsymmetricParamType(kind: int) : AsymmetricKeyParameterType th
     throw CryptoOperationException();
 }
 
+private capabilityX509Scheme(scheme: int) : X509SignatureScheme throws(CryptoException) {
+    if (scheme == 1) return X509SignatureScheme::EdDsa;
+    if (scheme == 2) return X509SignatureScheme::Ecdsa;
+    if (scheme == 3) return X509SignatureScheme::RsaPss;
+    if (scheme == 4) return X509SignatureScheme::RsaPkcs1;
+    throw CryptoOperationException();
+}
+
+private capabilityX509State(state: unsigned int) : X509SignatureState throws(CryptoException) {
+    if (state == 0u) return X509SignatureState::Unavailable;
+    if (state == 1u) return X509SignatureState::Supported;
+    if (state == 2u) return X509SignatureState::NotProbed;
+    throw CryptoOperationException();
+}
+
+private capabilityX509DigestName(catalog: const NativeX509SignatureCapabilities*, index: unsigned int)
+        : String throws(CryptoException) {
+    size: unsigned int = __k_cap_xsig_digest_size(catalog, index);
+    if (size == 0xFFFFFFFFu) throw CryptoOperationException();
+    bytes: unsigned byte[]! = new unsigned byte[size + 1u];
+    __k_cap_xsig_digest_copy(catalog, index, &bytes[0u]);
+    return String(bytes);
+}
+
 private capabilityHasKeyType(types: const Vector<AsymmetricKeyType>&,
         keyType: AsymmetricKeyType) : bool {
     i: unsigned int = 0u;
@@ -159,6 +202,119 @@ private capabilityAppendUnique(values: Vector<String>&, value: const String&) {
         ++i;
     }
     values.append(value);
+}
+
+/** Signature schemes of the X.509 signing and verification support. */
+public enum X509SignatureScheme {
+    /** Pure EdDSA (Ed25519 or Ed448); no digest. */
+    EdDsa;
+    /** ECDSA with an explicit SHA-2 digest. */
+    Ecdsa;
+    /** RSASSA-PSS with an explicit SHA-2 digest, MGF1 with the same digest. */
+    RsaPss;
+    /** RSASSA-PKCS1-v1_5 with an explicit SHA-2 digest. */
+    RsaPkcs1;
+}
+
+/** Operations of an X.509 signature configuration. */
+public enum X509SignatureOperation {
+    Sign;
+    Verify;
+}
+
+/**
+ * Outcome of one operation witness. Supported: the operation really succeeded.
+ * Unavailable: the operation was exercised and the provider reported that it does not
+ * serve it. NotProbed: it could not be exercised (for example no key could be generated,
+ * no public key could be derived, or a prerequisite of the witness is not served); this
+ * states neither support nor absence.
+ */
+public enum X509SignatureState {
+    Supported;
+    Unavailable;
+    NotProbed;
+}
+
+/**
+ * One X.509 signature configuration of an X509SignatureCapabilities snapshot: the key
+ * family, the scheme and the digest (empty for EdDSA), with an independent state per
+ * operation. See X509SignatureCapabilities for the exact probe and its limits.
+ */
+public final struct X509SignatureConfiguration {
+    friend X509SignatureCapabilities;
+private:
+    _keyType: AsymmetricKeyType;
+    _scheme: X509SignatureScheme;
+    _digest: MessageDigestAlgorithm;
+    _signing: X509SignatureState;
+    _verification: X509SignatureState;
+
+    X509SignatureConfiguration(keyType: AsymmetricKeyType, scheme: X509SignatureScheme,
+            digest: const MessageDigestAlgorithm&, signing: X509SignatureState,
+            verification: X509SignatureState)
+        : _keyType(keyType), _scheme(scheme), _digest(digest), _signing(signing),
+          _verification(verification) {}
+public:
+    X509SignatureConfiguration(other: const X509SignatureConfiguration&)
+        : _keyType(other._keyType), _scheme(other._scheme), _digest(other._digest),
+          _signing(other._signing), _verification(other._verification) {}
+
+    const keyType() : AsymmetricKeyType { return _keyType; }
+    const scheme() : X509SignatureScheme { return _scheme; }
+    /** SHA-224, SHA-256, SHA-384 or SHA-512 alias; empty for EdDSA. */
+    const digestAlgorithm() : MessageDigestAlgorithm { return String(_digest); }
+    const signingState() : X509SignatureState { return _signing; }
+    const verificationState() : X509SignatureState { return _verification; }
+}
+
+private struct X509SignatureCapabilityNode {
+public:
+    value: X509SignatureConfiguration;
+    next: X509SignatureCapabilityNode! = null;
+    X509SignatureCapabilityNode(configuration: const X509SignatureConfiguration&) : value(configuration) {}
+}
+
+private class X509SignatureCapabilityIterator : public ConstIterator<X509SignatureConfiguration> {
+    current: const X509SignatureCapabilityNode*;
+public:
+    X509SignatureCapabilityIterator(first: const X509SignatureCapabilityNode*) : current(first) {}
+    override next() : OptionalConstRef<X509SignatureConfiguration> {
+        result: OptionalConstRef<X509SignatureConfiguration>;
+        if (current != null) {
+            result.set(current->value);
+            current = current->next;
+        }
+        return result;
+    }
+}
+
+private class X509SignatureCapabilitySequence : public Sequence<X509SignatureConfiguration> {
+    head: X509SignatureCapabilityNode! = null;
+    tail: X509SignatureCapabilityNode* = null;
+public:
+    X509SignatureCapabilitySequence() -> default;
+    X509SignatureCapabilitySequence(other: const X509SignatureCapabilitySequence&) -> delete;
+    operator =(other: const X509SignatureCapabilitySequence&) -> delete;
+    ~X509SignatureCapabilitySequence() {
+        while (head != null) {
+            next: X509SignatureCapabilityNode! = head.next;
+            head = next;
+        }
+        tail = null;
+    }
+    append(configuration: const X509SignatureConfiguration&) {
+        node: X509SignatureCapabilityNode! = new X509SignatureCapabilityNode(configuration);
+        if (tail == null) {
+            tail = node;
+            head = node;
+        } else {
+            tail->next = node;
+            tail = tail->next;
+        }
+    }
+    override const constIterator() : ConstIterator<X509SignatureConfiguration>! {
+        return new X509SignatureCapabilityIterator(head);
+    }
 }
 
 /**
@@ -645,6 +801,7 @@ public:
                 capabilityAppendUnique(result._ellipticCurves, name);
                 ++i;
             }
+
             return result;
         } finally {
             if (asymmetric != null) __k_cap_asym_free(asymmetric);
@@ -867,5 +1024,127 @@ public:
             current = it.next();
         }
         return result;
+    }
+}
+
+/**
+ * Opt-in snapshot of X.509 signing and verification configurations, witnessed with real
+ * operations. It is separate from CryptoCapabilities::snapshot() because it generates
+ * temporary keys and so costs and uses entropy: one Ed25519, one Ed448, one EC key (the
+ * first curve of the EC curve list that the provider generates, normally P-256) and one
+ * 2048-bit RSA key, the latter dominating (typically tens to hundreds of milliseconds,
+ * slower in debug builds). The keys never leave the probe and are released before it
+ * returns.
+ *
+ * Every implemented configuration (EdDSA; ECDSA, RSASSA-PSS and RSASSA-PKCS1-v1_5 with
+ * SHA-224/256/384/512; 14 in all) has two independent states with distinct evidence:
+ *
+ * - signingState(): the generic signing bridge, which EdDsa, Ecdsa, RsaPss and RsaPkcs1
+ *   (and so the certificate builder) use, signs a fixed non-secret message with the
+ *   private key. This is a plain signature, not a certificate; the K certificate builder
+ *   itself is not run.
+ * - verificationState(): a minimal self-issued certificate, signed by the probe with the
+ *   native certificate signer (X509_sign_ctx) using the same scheme and digest, is
+ *   serialized to DER together with the public key's SubjectPublicKeyInfo; both are parsed
+ *   again and the signature is checked by the core shared with the native X.509
+ *   signature verification (d2i_X509, d2i_PUBKEY, X509_verify). The algorithm identifier,
+ *   signed bytes and key thus use the same DER round trip as a real verification, but the
+ *   certificate is native-built: the K certificate builder (DER assembly, algorithm
+ *   identifier and PSS parameter encoding, extensions) and the K verifySignature wrappers
+ *   are not run, and one signature per configuration is checked. It is attempted even
+ *   when the generic signing witness failed.
+ *
+ * Supported means the operation succeeded. Unavailable means it was exercised and every
+ * resulting error says "not served" (unsupported or disabled algorithm, failed fetch,
+ * digest not allowed, operation unsupported for the key type). NotProbed means it could
+ * not be exercised: the key family was not generated, no public key could be derived, or
+ * a prerequisite step of the verification witness was not served. A missing digest makes
+ * signing Unavailable and verification NotProbed. Verification is never claimed from setup
+ * alone, and a signature that the same provider rejects is a discovery error. Any failure
+ * that is not "not served", such as allocation or entropy failure, throws
+ * CryptoOperationException (the drained provider errors are not kept).
+ *
+ * configurations() lists the configurations where at least one operation is Supported;
+ * state() answers for every probed configuration and returns NotProbed for anything else
+ * (SHA-1, a digest with EdDSA, ECDSA with an RSA key), which is never probed.
+ *
+ * A non-empty caller OpenSSL error queue is preserved (the probe then runs on a worker
+ * thread with the caller's default library context); otherwise the queue is left empty.
+ * Results are representative of one key per family: another curve, key size or key can
+ * still be refused, and availability can change after the snapshot. This is neither a
+ * recommendation nor a trust, revocation or network check.
+ */
+public final class X509SignatureCapabilities {
+private:
+    _configurations: X509SignatureCapabilitySequence;
+
+    X509SignatureCapabilities() -> default;
+    X509SignatureCapabilities(other: const X509SignatureCapabilities&) -> delete;
+    operator =(other: const X509SignatureCapabilities&) -> delete;
+
+public:
+    static snapshot() : X509SignatureCapabilities! throws(CryptoException) {
+        result: X509SignatureCapabilities! = new X509SignatureCapabilities();
+        native: NativeX509SignatureCapabilities* = null;
+        try {
+            status: int = 0;
+            native = __k_cap_xsig_new(&status);
+            if (status != 0 || native == null) throw CryptoOperationException();
+            count: unsigned int = __k_cap_xsig_count(native);
+            i: unsigned int = 0u;
+            while (i < count) {
+                keyType: AsymmetricKeyType = capabilityAsymmetricKeyType(
+                    __k_cap_xsig_key_kind(native, i));
+                scheme: X509SignatureScheme = capabilityX509Scheme(__k_cap_xsig_scheme(native, i));
+                digest: String = capabilityX509DigestName(native, i);
+                signing: X509SignatureState = capabilityX509State(__k_cap_xsig_sign_state(native, i));
+                verification: X509SignatureState = capabilityX509State(
+                    __k_cap_xsig_verify_state(native, i));
+                configuration: X509SignatureConfiguration = X509SignatureConfiguration(keyType,
+                    scheme, digest, signing, verification);
+                result._configurations.append(configuration);
+                ++i;
+            }
+            return result;
+        } finally {
+            if (native != null) __k_cap_xsig_free(native);
+        }
+    }
+
+    /** Independently owned configurations with at least one Supported operation. */
+    const configurations() : Sequence<X509SignatureConfiguration>! {
+        result: X509SignatureCapabilitySequence! = new X509SignatureCapabilitySequence();
+        it: ConstIterator<X509SignatureConfiguration>! = _configurations.constIterator();
+        current: OptionalConstRef<X509SignatureConfiguration> = it.next();
+        while (current.hasValue()) {
+            configuration: const X509SignatureConfiguration& = current.get();
+            if (configuration.signingState() == X509SignatureState::Supported ||
+                    configuration.verificationState() == X509SignatureState::Supported)
+                result.append(configuration);
+            current = it.next();
+        }
+        return result;
+    }
+
+    /**
+     * State of one operation for the exact configuration (empty digest for EdDSA). A
+     * configuration that was not probed, including SHA-1, a digest with EdDSA or ECDSA
+     * with an RSA key, is NotProbed.
+     */
+    const state(keyType: AsymmetricKeyType, scheme: X509SignatureScheme,
+            digest: const MessageDigestAlgorithm&, operation: X509SignatureOperation)
+            : X509SignatureState {
+        it: ConstIterator<X509SignatureConfiguration>! = _configurations.constIterator();
+        current: OptionalConstRef<X509SignatureConfiguration> = it.next();
+        while (current.hasValue()) {
+            configuration: const X509SignatureConfiguration& = current.get();
+            if (configuration.keyType() == keyType && configuration.scheme() == scheme &&
+                    configuration.digestAlgorithm() == digest) {
+                if (operation == X509SignatureOperation::Sign) return configuration.signingState();
+                return configuration.verificationState();
+            }
+            current = it.next();
+        }
+        return X509SignatureState::NotProbed;
     }
 }

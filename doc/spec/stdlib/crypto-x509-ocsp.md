@@ -24,7 +24,7 @@ refused (see [Unsupported](#unsupported)).
 * `build(certificate, issuer[, digest[, nonce]])` builds an unsigned request. The default digest
   is SHA-256. The nonce is optional; when present it must be 1 to 32 octets (RFC 8954). The
   certificate must be issued by `issuer`, and `issuer` must be a CA. "Issued by" means the issuer
-  DN is byte-identical to the issuer's subject DN, and the certificate signature verifies with the
+  DN matches the issuer's subject DN under `X509Name::compare` (an undecidable comparison throws `CryptoUnsupportedException`), and the certificate signature verifies with the
   issuer public key (else `CryptoAuthenticationException`, or `CryptoUnsupportedException` for an
   unsupported algorithm or key). That signature check is the only proof of issuance: it does not
   evaluate validity periods, chains, revocation or trust.
@@ -54,7 +54,7 @@ with SHA-2.
 
 1. the response status is `Successful` (else `CryptoStateException`);
 2. the semantics are supported (else `CryptoUnsupportedException`);
-3. `certificate` is issued by `issuer`, which is a CA: byte-identical issuer DN, non-negative serial
+3. `certificate` is issued by `issuer`, which is a CA: issuer DN matching the issuer subject (`X509Name::compare`), non-negative serial
    (else `CryptoInvalidInputException`), then the certificate signature verifies with the issuer public
    key (else `CryptoAuthenticationException`, or `CryptoUnsupportedException` for an unsupported
    algorithm or key). No validity period, chain, revocation or trust is evaluated;

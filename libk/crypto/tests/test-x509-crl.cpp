@@ -48,6 +48,12 @@ KeyPtr generateEd25519() {
     return KeyPtr(key);
 }
 
+KeyPtr generateRsa() {
+    EVP_PKEY* key = EVP_RSA_gen(2048);
+    REQUIRE(key != nullptr);
+    return KeyPtr(key);
+}
+
 Bytes privateDer(EVP_PKEY* key) {
     unsigned char* out = nullptr;
     int n = i2d_PrivateKey(key, &out);
@@ -146,10 +152,25 @@ void addEntry(X509_CRL* crl, long serial, long time, int reason, Variant variant
 }
 
 // CRL built and signed by OpenSSL listing serials 5 (keyCompromise) and 6 (no reason).
-Bytes opensslCrl(X509* ca, EVP_PKEY* key, Variant variant, long next = kNextUpdate) {
+X509_NAME* commonNameOnly(const std::string& commonName) {
+    X509_NAME* name = X509_NAME_new();
+    REQUIRE(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_UTF8,
+                reinterpret_cast<const unsigned char*>(commonName.c_str()), -1, -1, 0) == 1);
+    return name;
+}
+
+// A non-empty issuerCommonName replaces the CRL issuer Name by a differently encoded one.
+Bytes opensslCrl(X509* ca, EVP_PKEY* key, Variant variant, long next = kNextUpdate,
+                 const std::string& issuerCommonName = "") {
     CrlPtr crl(X509_CRL_new());
     REQUIRE(X509_CRL_set_version(crl.get(), 1) == 1);
-    REQUIRE(X509_CRL_set_issuer_name(crl.get(), X509_get_subject_name(ca)) == 1);
+    if (issuerCommonName.empty()) {
+        REQUIRE(X509_CRL_set_issuer_name(crl.get(), X509_get_subject_name(ca)) == 1);
+    } else {
+        X509_NAME* name = commonNameOnly(issuerCommonName);
+        REQUIRE(X509_CRL_set_issuer_name(crl.get(), name) == 1);
+        X509_NAME_free(name);
+    }
     ASN1_TIME* last = ASN1_TIME_set(nullptr, kThisUpdate);
     REQUIRE(X509_CRL_set1_lastUpdate(crl.get(), last) == 1);
     ASN1_TIME_free(last);
@@ -197,11 +218,31 @@ Bytes opensslCrl(X509* ca, EVP_PKEY* key, Variant variant, long next = kNextUpda
     return encode<X509_CRL, i2d_X509_CRL>(crl.get());
 }
 
+// Certificate with serial 5 whose issuer Name is the given Name; only its issuer field is used.
+Bytes opensslLeafWithIssuer(EVP_PKEY* key, const std::string& issuerCommonName) {
+    CertPtr cert(X509_new());
+    REQUIRE(X509_set_version(cert.get(), 2) == 1);
+    ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 5);
+    X509_gmtime_adj(X509_getm_notBefore(cert.get()), 0);
+    X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600L * 24 * 365);
+    X509_NAME* subject = commonNameOnly("leaf");
+    X509_NAME* issuer = commonNameOnly(issuerCommonName);
+    REQUIRE(X509_set_subject_name(cert.get(), subject) == 1);
+    REQUIRE(X509_set_issuer_name(cert.get(), issuer) == 1);
+    X509_NAME_free(subject);
+    X509_NAME_free(issuer);
+    REQUIRE(X509_set_pubkey(cert.get(), key) == 1);
+    REQUIRE(X509_sign(cert.get(), key, nullptr) > 0);
+    return encode<X509, i2d_X509>(cert.get());
+}
+
 struct Fixtures {
     KeyPtr caKey = generateEd25519();
     KeyPtr otherKey = generateEd25519();
     KeyPtr leafKey = generateEd25519();
+    KeyPtr rsaKey = generateRsa();
     CertPtr ca = opensslCa(caKey.get(), true);
+    CertPtr rsaCa = opensslCa(rsaKey.get(), true);
     CertPtr noCrlSignCa = opensslCa(caKey.get(), false);
     CertPtr notCa = opensslCa(caKey.get(), true, false);
     CertPtr altSkiCa = opensslCa(caKey.get(), true, true, "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13");
@@ -212,6 +253,8 @@ std::string testSource(const Fixtures& f) {
     source += kBytes("caKeyDer", privateDer(f.caKey.get()));
     source += kBytes("otherKeyDer", privateDer(f.otherKey.get()));
     source += kBytes("leafKeyDer", privateDer(f.leafKey.get()));
+    source += kBytes("rsaKeyDer", privateDer(f.rsaKey.get()));
+    source += kBytes("rsaCaCertDer", encode<X509, i2d_X509>(f.rsaCa.get()));
     source += kBytes("caCertDer", encode<X509, i2d_X509>(f.ca.get()));
     source += kBytes("noCrlSignCertDer", encode<X509, i2d_X509>(f.noCrlSignCa.get()));
     source += kBytes("notCaCertDer", encode<X509, i2d_X509>(f.notCa.get()));
@@ -224,6 +267,14 @@ std::string testSource(const Fixtures& f) {
     source += kBytes("osslIndirect", opensslCrl(f.ca.get(), f.caKey.get(), Variant::Indirect));
     source += kBytes("osslRemove", opensslCrl(f.ca.get(), f.caKey.get(), Variant::RemoveFromCrl));
     source += kBytes("osslWrongKey", opensslCrl(f.ca.get(), f.otherKey.get(), Variant::Plain));
+    // Issuer Names differing from "CRL Test CA" by case and spacing, by value, or by an unassigned
+    // code point (U+0378). Only the first is semantically equal.
+    source += kBytes("osslCaseNameCrl", opensslCrl(f.ca.get(), f.caKey.get(), Variant::Plain, kNextUpdate, "  crl   TEST ca "));
+    source += kBytes("osslOtherNameCrl", opensslCrl(f.ca.get(), f.caKey.get(), Variant::Plain, kNextUpdate, "Another CA"));
+    source += kBytes("osslUnassignedNameCrl",
+                     opensslCrl(f.ca.get(), f.caKey.get(), Variant::Plain, kNextUpdate, "CRL Test CA\xCD\xB8"));
+    source += kBytes("caseNameLeafDer", opensslLeafWithIssuer(f.leafKey.get(), "  crl   TEST ca "));
+    source += kBytes("otherNameLeafDer", opensslLeafWithIssuer(f.leafKey.get(), "Another CA"));
     source += kBytes("osslExpired", opensslCrl(f.ca.get(), f.caKey.get(), Variant::Plain, kThisUpdate + 1000));
 
     static const char* body = R"K(
@@ -278,6 +329,80 @@ std::string testSource(const Fixtures& f) {
         b.revoke(serialOf(6u), at(1700000200L));
         return b.signEdDsa(issuer, caKey);
     }
+    rsaKey() : RsaPrivateKey! throws(CryptoException) {
+        none: EncryptionInputs! = new EncryptionInputs();
+        nocb: NoEncryptionInputCallback! = new NoEncryptionInputCallback();
+        return AsymmetricKeySerialization::loadRsaPrivate(rsaKeyDer(), KeyLoadOptions::detect(), none, nocb);
+    }
+    rsaCrl(key: const RsaPrivateKey&, digest: const String&) : X509Crl! throws(CryptoException) {
+        issuer: X509Certificate! = X509Certificate::load(rsaCaCertDer());
+        b: X509CrlBuilder;
+        b.updates(at(1700000000L), at(1800000000L));
+        b.crlNumber(serialOf(9u));
+        b.revoke(serialOf(5u), at(1700000100L), X509CrlReason::KeyCompromise);
+        b.revoke(serialOf(6u), at(1700000200L));
+        return b.signRsaPkcs1(issuer, key, digest);
+    }
+    rsaInteropByte(index: unsigned int) : int {
+        try {
+            der: unsigned byte[]! = rsaCrl(rsaKey(), String("SHA-384")).der();
+            if (index == 4294967295u) return (int) der.size;
+            if (index >= der.size) return -2;
+            return (int) der[index];
+        } catch (e: CryptoException&) {
+            return -1;
+        }
+    }
+
+    // 1 SHA-224/256/384/512 OIDs, matching TBS/outer algorithms and verified signatures,
+    // 2 a PKCS#1 v1.5 signature is not a PSS signature, 4 SHA-1 and unknown digests refused,
+    // 8 a mismatching key and a non-RSA issuer are refused, 16 verified lookup and deterministic output
+    rsaPkcs1Test() : int {
+        result: int = 0;
+        try {
+            key: RsaPrivateKey! = rsaKey();
+            issuer: X509Certificate! = X509Certificate::load(rsaCaCertDer());
+            pub: RsaPublicKey! = AsymmetricKeySerialization::loadRsaPublic(
+                AsymmetricKeySerialization::exportPublicOf(key, PublicKeyExportOptions::der()), KeyLoadOptions::detect());
+            c224: X509Crl! = rsaCrl(key, String("SHA-224"));
+            c256: X509Crl! = rsaCrl(key, String("SHA-256"));
+            c384: X509Crl! = rsaCrl(key, String("SHA-384"));
+            c512: X509Crl! = rsaCrl(key, String("SHA-512"));
+            if (c224.signatureAlgorithmOid() == String("1.2.840.113549.1.1.14") &&
+                c256.signatureAlgorithmOid() == String("1.2.840.113549.1.1.11") &&
+                c384.signatureAlgorithmOid() == String("1.2.840.113549.1.1.12") &&
+                c512.signatureAlgorithmOid() == String("1.2.840.113549.1.1.13") &&
+                c256.signatureAlgorithmsMatch() && c512.signatureAlgorithmsMatch() &&
+                c224.verifySignature(issuer) && c256.verifySignature(issuer) &&
+                c384.verifySignature(issuer) && c512.verifySignature(issuer) &&
+                c256.signature().size == 256u &&
+                RsaPkcs1::verify(pub, String("SHA-256"), c256.tbsDer(), c256.signature())) result = result | 1;
+            if (!RsaPss::verify(pub, String("SHA-256"), c256.tbsDer(), c256.signature())) result = result | 2;
+
+            refused: int = 0;
+            b: X509CrlBuilder;
+            b.updates(at(1700000000L), at(1800000000L));
+            b.crlNumber(serialOf(1u));
+            try { b.signRsaPkcs1(issuer, key, String("SHA-1")); } catch (e: CryptoUnsupportedException&) { refused = refused + 1; }
+            try { b.signRsaPkcs1(issuer, key, String("MD5")); } catch (e: CryptoUnsupportedException&) { refused = refused + 1; }
+            if (refused == 2) result = result | 4;
+
+            mismatch: int = 0;
+            other: RsaKeyPair! = RsaKeyPair::generate(2048u);
+            try { b.signRsaPkcs1(issuer, other.privateKey(), String("SHA-256")); } catch (e: CryptoKeyMismatchException&) { mismatch = mismatch + 1; }
+            edIssuer: X509Certificate! = caCert();
+            try { b.signRsaPkcs1(edIssuer, key, String("SHA-256")); } catch (e: CryptoKeyMismatchException&) { mismatch = mismatch + 1; }
+            if (mismatch == 2) result = result | 8;
+
+            verified: X509VerifiedCrl! = X509VerifiedCrl::verify(c256, issuer, at(1750000000L));
+            again: X509Crl! = rsaCrl(key, String("SHA-256"));
+            if (verified.crl().entryCount() == 2u && same(again.der(), c256.der())) result = result | 16;
+        } catch (x: CryptoException&) {
+            return -1;
+        }
+        return result;
+    }
+
     interopByte(index: unsigned int) : int {
         try {
             der: unsigned byte[]! = builtCrl().der();
@@ -369,6 +494,56 @@ std::string testSource(const Fixtures& f) {
             otherCa: X509Certificate! = otherRoot.selfSignEdDsa(caKey);
             stranger: X509Certificate! = otherBuilder.signEdDsa(otherCa, caKey);
             try { verified.lookup(stranger, at(1750000000L)); } catch (e: CryptoInvalidInputException&) { result = result | 16; }
+        } catch (x: CryptoException&) {
+            return -1;
+        }
+        return result;
+    }
+
+    // Outcome of verifying a DER CRL: 0 accepted, 1 CryptoInvalidInputException,
+    // 2 CryptoUnsupportedException, 3 anything else.
+    verifyOutcome(der: const unsigned byte[]) : int {
+        try {
+            X509VerifiedCrl::verify(X509Crl::load(der), caCert(), at(1750000000L));
+            return 0;
+        } catch (e: CryptoInvalidInputException&) {
+            return 1;
+        } catch (e: CryptoUnsupportedException&) {
+            return 2;
+        } catch (e: CryptoException&) {
+            return 3;
+        }
+    }
+    lookupOutcome(verified: const X509VerifiedCrl&, der: const unsigned byte[]) : int {
+        try {
+            return verified.lookup(X509Certificate::load(der), at(1750000000L)).isRevoked() ? 0 : 4;
+        } catch (e: CryptoInvalidInputException&) {
+            return 1;
+        } catch (e: CryptoUnsupportedException&) {
+            return 2;
+        } catch (e: CryptoException&) {
+            return 3;
+        }
+    }
+
+    // CRL issuer and certificate issuer linkage use X509Name::compare. Without ICU every
+    // non-identical value is undecided and fails closed with CryptoUnsupportedException.
+    // 1 a case/space-variant CRL issuer verifies (ICU) or is Unsupported, 2 a different CRL issuer is
+    // InvalidInput (ICU) or Unsupported, 4 an unassigned code point is Unsupported,
+    // 8 lookup with a case/space-variant certificate issuer finds the revoked serial (ICU) or is Unsupported,
+    // 16 lookup with a different certificate issuer is InvalidInput (ICU) or Unsupported,
+    // 32 a byte-identical issuer still verifies and looks up
+    nameLinkageTest() : int {
+        result: int = 0;
+        try {
+            icu: bool = X509Name::isStringMatchingAvailable();
+            if (verifyOutcome(osslCaseNameCrl()) == (icu ? 0 : 2)) result = result | 1;
+            if (verifyOutcome(osslOtherNameCrl()) == (icu ? 1 : 2)) result = result | 2;
+            if (verifyOutcome(osslUnassignedNameCrl()) == 2) result = result | 4;
+            verified: X509VerifiedCrl! = X509VerifiedCrl::verify(X509Crl::load(osslCrl()), caCert(), at(1750000000L));
+            if (lookupOutcome(verified, caseNameLeafDer()) == (icu ? 0 : 2)) result = result | 8;
+            if (lookupOutcome(verified, otherNameLeafDer()) == (icu ? 1 : 2)) result = result | 16;
+            if (verifyOutcome(osslCrl()) == 0 && verified.lookup(leaf(5u), at(1750000000L)).isRevoked()) result = result | 32;
         } catch (x: CryptoException&) {
             return -1;
         }
@@ -610,10 +785,10 @@ int run(const char* name) {
     return fn();
 }
 
-CrlPtr interopCrl() {
+CrlPtr interopCrl(const char* symbol = "interopByte") {
     auto& h = harness();
     REQUIRE(h.jit);
-    auto fn = h.jit->lookup_symbol<int(*)(unsigned int)>("interopByte");
+    auto fn = h.jit->lookup_symbol<int(*)(unsigned int)>(symbol);
     REQUIRE(fn);
     int size = fn(0xFFFFFFFFu);
     REQUIRE(size > 0);
@@ -641,6 +816,11 @@ TEST_CASE("X.509 direct complete CRLs are built, verified and looked up",
 TEST_CASE("X.509 CRL freshness boundaries and issuer key identifiers are enforced",
           "[crypto][x509][crl][boundary]") {
     CHECK(run("boundaryTest") == 31);
+}
+
+TEST_CASE("X.509 CRL issuer linkage compares Names with RFC 4518 matching and fails closed",
+          "[crypto][x509][crl][x509-name]") {
+    CHECK(run("nameLinkageTest") == 63);
 }
 
 TEST_CASE("X.509 CRL instants are exact to the nanosecond and leap-second aware",
@@ -714,4 +894,21 @@ TEST_CASE("A CRL built by K verifies under OpenSSL",
         X509_CRL_get_ext_d2i(crl.get(), NID_authority_key_identifier, &critical, nullptr));
     CHECK(aki != nullptr);
     AUTHORITY_KEYID_free(aki);
+}
+
+TEST_CASE("X.509 CRLs are signed with RSA PKCS#1 v1.5 SHA-2",
+          "[crypto][x509][crl][rsa-pkcs1-crl]") {
+    CHECK(run("rsaPkcs1Test") == 31);
+}
+
+TEST_CASE("An RSA PKCS#1 v1.5 CRL built by K verifies under OpenSSL",
+          "[crypto][x509][crl][interop][rsa-pkcs1-crl]") {
+    auto& h = harness();
+    CrlPtr crl = interopCrl("rsaInteropByte");
+    CHECK(X509_CRL_verify(crl.get(), X509_get0_pubkey(h.fixtures.rsaCa.get())) == 1);
+    CHECK(X509_CRL_verify(crl.get(), h.fixtures.rsaKey.get()) == 1);
+    CHECK(X509_CRL_get_signature_nid(crl.get()) == NID_sha384WithRSAEncryption);
+    CHECK(X509_CRL_get_version(crl.get()) == 1);
+    CHECK(X509_NAME_cmp(X509_CRL_get_issuer(crl.get()), X509_get_subject_name(h.fixtures.rsaCa.get())) == 0);
+    CHECK(sk_X509_REVOKED_num(X509_CRL_get_REVOKED(crl.get())) == 2);
 }

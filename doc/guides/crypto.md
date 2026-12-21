@@ -323,6 +323,19 @@ it does not guarantee that a later operation or different inputs will succeed.
 combinations and PBKDF2 validation modes witnessed with low-cost public inputs,
 not a list of recommended or universally usable cost settings.
 
+For X.509 signing and verification use the separate, opt-in
+`X509SignatureCapabilities::snapshot()`. Unlike `CryptoCapabilities::snapshot()` it
+generates temporary keys (including a 2048-bit RSA key, which takes noticeable time)
+and runs real operations for EdDSA, ECDSA, RSASSA-PSS and RSASSA-PKCS1-v1_5
+(SHA-224/256/384/512). Signing is witnessed with the generic signing bridge on a fixed
+message; verification by re-parsing a minimal certificate that the probe signs natively and
+checking it with `X509_verify` (the K certificate builder is not run). Each configuration has independent
+`Supported`, `Unavailable` (exercised and not served) or `NotProbed` (could not be
+exercised) states; anything outside the catalog is `NotProbed`. Results are
+representative of one key per family, recommend nothing, make no trust or network check
+and promise nothing about later availability; real failures throw a crypto exception.
+Details: [crypto specification](../spec/stdlib/crypto.md).
+
 ## 5. Selecting a symmetric cipher
 
 Use the convenience factories, a recognized canonical name, or specify an
@@ -767,6 +780,10 @@ can be decoded or built without performing policy-chain evaluation.
 [Name-constraints metadata](../spec/stdlib/crypto-x509-name-constraints.md)
 can be decoded or built without evaluating certificate names or chains.
 
+`X509CertificateBundle::load(pemBytes)` reads a bounded PEM file of several certificates in
+order and `pem()` writes one; the bundle is a plain list and implies no valid or trusted
+chain (see the specification).
+
 ### Creating and self-signing a certificate
 
 ```k
@@ -825,6 +842,8 @@ building. A passing result means only that the local checks passed.
 policy: X509DirectCheckPolicy! = X509DirectCheckPolicy::atTime(now);   // now: a k::time::Instant supplied by the caller
 policy.expectDnsName(String("www.example.org"));
 policy.requirePurpose(X509Purpose::TlsServer);
+// For an internationalized host (needs ICU; certificates must carry A-labels):
+// policy.expectInternationalizedDnsName(String("b\u00fccher.example.org"));
 
 result: X509DirectCheckResult! = X509DirectCheckResult::evaluate(leaf, candidateIssuer, policy);
 if (result.satisfiesPolicy()) {

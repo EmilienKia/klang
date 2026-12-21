@@ -541,17 +541,24 @@ fail:
 /*
  * One-shot digest signatures through the EVP provider API.
  * Modes: 1 EdDSA (no digest), 2 ECDSA (explicit digest, DER signature),
- * 3 RSA-PSS (explicit digest, MGF1 with the same digest, salt length = digest length).
+ * 3 RSA-PSS (explicit digest, MGF1 with the same digest, salt length = digest length),
+ * 4 RSA PKCS#1 v1.5 (explicit SHA-224/256/384/512 digest only).
  * Signing expects a private key and verification a public one; the K layer enforces
  * the role through its key types.
  */
-enum { AK_SIG_ED = 1, AK_SIG_EC = 2, AK_SIG_RSA_PSS = 3 };
+enum { AK_SIG_ED = 1, AK_SIG_EC = 2, AK_SIG_RSA_PSS = 3, AK_SIG_RSA_PKCS1 = 4 };
+
+static int ak_sha2_digest(const EVP_MD *md) {
+    return EVP_MD_is_a(md, "SHA2-224") || EVP_MD_is_a(md, "SHA2-256") ||
+           EVP_MD_is_a(md, "SHA2-384") || EVP_MD_is_a(md, "SHA2-512");
+}
 
 static int ak_sig_key_matches(int mode, EVP_PKEY *pkey) {
     switch (mode) {
     case AK_SIG_ED: return EVP_PKEY_is_a(pkey, "ED25519") == 1 || EVP_PKEY_is_a(pkey, "ED448") == 1;
     case AK_SIG_EC: return EVP_PKEY_is_a(pkey, "EC") == 1;
-    case AK_SIG_RSA_PSS: return EVP_PKEY_is_a(pkey, "RSA") == 1;
+    case AK_SIG_RSA_PSS:
+    case AK_SIG_RSA_PKCS1: return EVP_PKEY_is_a(pkey, "RSA") == 1;
     default: return 0;
     }
 }
@@ -586,6 +593,7 @@ static int ak_sig_setup(int sign, int mode, EVP_PKEY *pkey, const unsigned char 
         if (!name) return 0;
         md = EVP_MD_fetch(NULL, name, NULL);
         if (!md || EVP_MD_get_size(md) <= 0) goto bad_digest;
+        if (mode == AK_SIG_RSA_PKCS1 && !ak_sha2_digest(md)) goto bad_digest;
     }
     *status = AKS_FAILURE;
     mctx = EVP_MD_CTX_new();
@@ -598,6 +606,8 @@ static int ak_sig_setup(int sign, int mode, EVP_PKEY *pkey, const unsigned char 
             EVP_PKEY_CTX_set_rsa_mgf1_md_name(pctx, name, NULL) <= 0 ||
             EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, EVP_MD_get_size(md)) <= 0)
             goto fail;
+    } else if (mode == AK_SIG_RSA_PKCS1) {
+        if (EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PADDING) <= 0) goto fail;
     }
     *mctx_out = mctx;
     *md_out = md;
@@ -813,3 +823,393 @@ fail:
     ak_end(marked, 1);
     return 0;
 }
+
+/*
+ * X.509 signature configuration discovery with real operations.
+ *
+ * Per key family one representative keypair is generated (Ed25519, Ed448, the first
+ * curve of ak_curves that the provider generates, RSA-2048) and a public key derived
+ * with __k_asym_public_new. Every configuration of the implemented catalog (14 entries)
+ * is recorded with two independent states, each backed by its own evidence:
+ *
+ *  - sign: __k_asym_sign signs a fixed message with the private key. This is the generic
+ *    bridge that the K classes EdDsa, Ecdsa, RsaPss and RsaPkcs1 (hence the K certificate
+ *    builder) use to sign; it is not a certificate. The K builder itself is not run.
+ *  - verify: a minimal self-issued X.509 certificate signed by the probe with X509_sign_ctx
+ *    (the OpenSSL certificate signer, not the K builder), with the same scheme and digest,
+ *    is serialized to DER and the derived public key to SubjectPublicKeyInfo DER; both are
+ *    then parsed again and checked by k_x509_verify_der, the core shared with
+ *    __k_x509_verify, so the algorithm identifier, the signed bytes and the key go through
+ *    the same DER round trip as a real verification. It runs even when the generic sign
+ *    witness failed, so the two flags are independent.
+ *
+ * Error queue: the probe starts on an empty queue and every step that succeeds or reports
+ * "not served" leaves it empty (OpenSSL marks cannot be set on an empty queue, so the
+ * bridge calls do not clean up after themselves there); a failure drains it.
+ *
+ * States: XS_SUPPORTED when the operation really succeeded; XS_UNAVAILABLE when the
+ * operation was exercised and every error says "not served"; XS_NOT_PROBED when it could
+ * not be exercised (key family not generated, no public key, a prerequisite step of the
+ * witness not served). Verification is never claimed from setup alone. Any other failure,
+ * including a rejected own signature, aborts the discovery. The failure classification
+ * drains the error queue, which is empty at that point (see __k_cap_xsig_new).
+ */
+#include <pthread.h>
+
+#include <openssl/asn1err.h>
+#include <openssl/ecerr.h>
+#include <openssl/evperr.h>
+#include <openssl/proverr.h>
+#include <openssl/rsaerr.h>
+#include <openssl/x509.h>
+#include <openssl/x509err.h>
+
+#include "x509_verify_core.h"
+
+enum { XS_UNAVAILABLE = 0, XS_SUPPORTED = 1, XS_NOT_PROBED = 2 };
+#define XS_MAX_ENTRIES 14u
+
+typedef struct {
+    int key_kind;
+    int scheme;
+    const char *digest;
+    unsigned int sign_state;
+    unsigned int verify_state;
+} xs_entry;
+
+typedef struct {
+    size_t count;
+    xs_entry entries[XS_MAX_ENTRIES];
+} xs_caps;
+
+static const int xs_families[] = {AK_ED25519, AK_ED448, AK_EC, AK_RSA};
+
+static const struct {
+    int key_kind;
+    int scheme;
+    int has_digest;
+} xs_schemes[] = {
+    {AK_ED25519, AK_SIG_ED, 0},      {AK_ED448, AK_SIG_ED, 0},
+    {AK_EC, AK_SIG_EC, 1},           {AK_RSA, AK_SIG_RSA_PSS, 1},
+    {AK_RSA, AK_SIG_RSA_PKCS1, 1},
+};
+
+static const char *const xs_digests[] = {"SHA-224", "SHA-256", "SHA-384", "SHA-512"};
+
+static const unsigned char xs_message[] = "klang X.509 signature capability probe";
+
+/* True for errors meaning that the algorithm, operation or properties are not served. */
+int __k_cap_xsig_error_unavailable(unsigned long error) {
+    int lib, reason;
+    if (ERR_SYSTEM_ERROR(error)) return 0;
+    lib = ERR_GET_LIB(error);
+    reason = ERR_GET_REASON(error);
+    if (reason == ERR_R_DISABLED) return 1;
+    switch (lib) {
+    case ERR_LIB_EVP:
+        return reason == ERR_R_UNSUPPORTED || reason == EVP_R_UNSUPPORTED_ALGORITHM ||
+               reason == ERR_R_FETCH_FAILED || reason == EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE;
+    case ERR_LIB_PROV:
+        return reason == PROV_R_DIGEST_NOT_ALLOWED || reason == PROV_R_INVALID_DIGEST ||
+               reason == PROV_R_INVALID_MGF1_MD || reason == PROV_R_NOT_SUPPORTED ||
+               reason == PROV_R_XOF_DIGESTS_NOT_ALLOWED;
+    case ERR_LIB_RSA: return reason == RSA_R_DIGEST_NOT_ALLOWED || reason == RSA_R_UNKNOWN_DIGEST;
+    case ERR_LIB_EC:
+        return reason == EC_R_INVALID_DIGEST || reason == EC_R_CURVE_DOES_NOT_SUPPORT_SIGNING ||
+               reason == EC_R_CURVE_DOES_NOT_SUPPORT_ECDSA;
+    case ERR_LIB_ASN1:
+        return reason == ASN1_R_DIGEST_AND_KEY_TYPE_NOT_SUPPORTED ||
+               reason == ASN1_R_UNKNOWN_MESSAGE_DIGEST_ALGORITHM || reason == ASN1_R_UNKNOWN_SIGNATURE_ALGORITHM;
+    case ERR_LIB_X509: return reason == X509_R_UNSUPPORTED_ALGORITHM || reason == X509_R_UNKNOWN_SIGID_ALGS;
+    case ERR_LIB_OSSL_DECODER: return reason == ERR_R_UNSUPPORTED;
+    default: return 0;
+    }
+}
+
+/*
+ * Drains the queue after a failed provider call. Returns 0 when it holds errors and every
+ * one only says "not served", -1 otherwise (including an empty queue, which a failure
+ * must not leave).
+ */
+int __k_cap_xsig_drain_queue(void) {
+    unsigned long error;
+    int unavailable = 0, other = 0;
+    while ((error = ERR_get_error()) != 0) {
+        if (__k_cap_xsig_error_unavailable(error))
+            unavailable = 1;
+        else
+            other = 1;
+    }
+    return unavailable && !other ? 0 : -1;
+}
+
+/* 1 available, 0 unavailable, -1 failure. */
+static int xs_digest_available(const char *name) {
+    EVP_MD *md = EVP_MD_fetch(NULL, name, NULL);
+    int ok;
+    if (!md) return __k_cap_xsig_drain_queue();
+    ok = EVP_MD_get_size(md) > 0 && ak_sha2_digest(md);
+    EVP_MD_free(md);
+    return ok;
+}
+
+/* 1 key generated, 0 family not served, -1 failure. */
+static int xs_generate(int kind, EVP_PKEY **key) {
+    int status = AKS_INVALID;
+    size_t i;
+    *key = NULL;
+    if (kind == AK_EC) {
+        for (i = 0; i < AK_CURVE_COUNT; ++i) {
+            *key = __k_asym_generate(kind, 0u, (const unsigned char *)ak_curves[i], &status);
+            if (status != AKS_UNAVAILABLE) break;
+            ERR_clear_error();
+        }
+    } else {
+        *key = __k_asym_generate(kind, kind == AK_RSA ? AK_RSA_MIN_BITS : 0u, NULL, &status);
+    }
+    if (status == AKS_OK && *key) return 1;
+    if (status == AKS_UNAVAILABLE) return 0;
+    if (status == AKS_FAILURE) return __k_cap_xsig_drain_queue();
+    return -1;
+}
+
+/* 1 signed, 0 not served, -1 failure. The signature itself is not needed. */
+static int xs_sign(int mode, EVP_PKEY *key, const char *digest) {
+    unsigned int cap = __k_asym_sig_size(mode, key);
+    unsigned char *buf;
+    int status = AKS_INVALID;
+    if (cap == 0) return -1;
+    buf = malloc(cap);
+    if (!buf) return -1;
+    __k_asym_sign(mode, key, (const unsigned char *)(digest[0] ? digest : NULL), xs_message,
+                  sizeof(xs_message) - 1, buf, cap, &status);
+    free(buf);
+    if (status == AKS_OK) return 1;
+    return status == AKS_FAILURE ? __k_cap_xsig_drain_queue() : -1;
+}
+
+/*
+ * Verification witness: a minimal self-issued certificate signed by X509_sign_ctx with the
+ * same key, scheme and digest, serialized to DER together with the public key's
+ * SubjectPublicKeyInfo, then checked by k_x509_verify_der (the core of __k_x509_verify).
+ * Returns 0 or 1 with *state set (XS_SUPPORTED, XS_UNAVAILABLE when the parsing or checking
+ * is only "not served", XS_NOT_PROBED when a step needed to build the certificate is not
+ * served) or -1 on failure. The queue is empty on entry and is left empty unless -1.
+ */
+static int xs_certificate_witness(int mode, EVP_PKEY *key, EVP_PKEY *pub, const char *digest,
+                                  unsigned int *state) {
+    X509 *x = NULL;
+    X509_NAME *name;
+    EVP_MD_CTX *mctx = NULL;
+    EVP_PKEY_CTX *pctx = NULL;
+    EVP_MD *md = NULL;
+    unsigned char *der = NULL, *spki = NULL;
+    int der_len, spki_len, rc, r;
+
+    *state = XS_NOT_PROBED;
+    if (!pub) return 0;
+    x = X509_new();
+    mctx = EVP_MD_CTX_new();
+    if (!x || !mctx) {
+        rc = -1;
+        goto done;
+    }
+    name = X509_get_subject_name(x);
+    if (!X509_set_version(x, 2) || !ASN1_INTEGER_set(X509_get_serialNumber(x), 1) ||
+        !X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)"klang probe", -1, -1, 0) ||
+        !X509_set_issuer_name(x, name) || !X509_gmtime_adj(X509_getm_notBefore(x), 0) ||
+        !X509_gmtime_adj(X509_getm_notAfter(x), 3600) || !X509_set_pubkey(x, pub))
+        goto not_probed;
+    ERR_clear_error();
+    if (mode != AK_SIG_ED) {
+        md = EVP_MD_fetch(NULL, digest, NULL);
+        if (!md) goto not_probed;
+        ERR_clear_error();
+    }
+    if (EVP_DigestSignInit_ex(mctx, &pctx, mode == AK_SIG_ED ? NULL : digest, NULL, NULL, key, NULL) != 1 || !pctx)
+        goto not_probed;
+    ERR_clear_error();
+    if (mode == AK_SIG_RSA_PSS) {
+        if (EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) <= 0 ||
+            EVP_PKEY_CTX_set_rsa_mgf1_md_name(pctx, digest, NULL) <= 0 ||
+            EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, EVP_MD_get_size(md)) <= 0)
+            goto not_probed;
+    } else if (mode == AK_SIG_RSA_PKCS1) {
+        if (EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PADDING) <= 0) goto not_probed;
+    }
+    ERR_clear_error();
+    if (X509_sign_ctx(x, mctx) <= 0) goto not_probed;
+    ERR_clear_error();
+    der_len = i2d_X509(x, &der);
+    if (der_len <= 0) goto not_probed;
+    spki_len = i2d_PUBKEY(pub, &spki);
+    if (spki_len <= 0) goto not_probed;
+    ERR_clear_error();
+    r = k_x509_verify_der(der, (size_t)der_len, spki, (size_t)spki_len);
+    if (r == 1) {
+        *state = XS_SUPPORTED;
+        rc = 1;
+    } else if (r == 0 || r == K_X509_VERIFY_MALFORMED) {
+        /* The probe's own certificate or signature was rejected. */
+        ERR_clear_error();
+        rc = -1;
+    } else {
+        rc = __k_cap_xsig_drain_queue();
+        if (rc == 0) *state = XS_UNAVAILABLE;
+    }
+    goto done;
+not_probed:
+    rc = __k_cap_xsig_drain_queue();
+done:
+    if (rc >= 0) ERR_clear_error();
+    OPENSSL_free(der);
+    OPENSSL_free(spki);
+    EVP_MD_free(md);
+    EVP_MD_CTX_free(mctx);
+    X509_free(x);
+    return rc;
+}
+
+static void xs_record(xs_caps *c, int key_kind, int scheme, const char *digest, unsigned int sign_state,
+                      unsigned int verify_state) {
+    xs_entry *e = &c->entries[c->count++];
+    e->key_kind = key_kind;
+    e->scheme = scheme;
+    e->digest = digest;
+    e->sign_state = sign_state;
+    e->verify_state = verify_state;
+}
+
+static xs_caps *xs_discover(int *status) {
+    xs_caps *c = calloc(1, sizeof(*c));
+    EVP_PKEY *key = NULL, *pub = NULL;
+    size_t f, i, d;
+    int r;
+
+    *status = -1;
+    if (!c) return NULL;
+    if (ERR_peek_error() != 0) {
+        free(c);
+        return NULL;
+    }
+    for (f = 0; f < sizeof(xs_families) / sizeof(xs_families[0]); ++f) {
+        int pub_status = AKS_INVALID;
+        r = xs_generate(xs_families[f], &key);
+        if (r < 0) goto fail;
+        ERR_clear_error();
+        if (r > 0) {
+            pub = __k_asym_public_new(key, &pub_status);
+            if (pub_status == AKS_FAILURE && __k_cap_xsig_drain_queue() < 0) goto fail;
+            if (pub_status != AKS_OK && pub_status != AKS_UNAVAILABLE && pub_status != AKS_FAILURE) goto fail;
+            if (pub_status != AKS_OK) pub = NULL;
+            ERR_clear_error();
+        }
+        for (i = 0; i < sizeof(xs_schemes) / sizeof(xs_schemes[0]); ++i) {
+            if (xs_schemes[i].key_kind != xs_families[f]) continue;
+            for (d = 0; d < (xs_schemes[i].has_digest ? sizeof(xs_digests) / sizeof(xs_digests[0]) : 1u); ++d) {
+                const char *digest = xs_schemes[i].has_digest ? xs_digests[d] : "";
+                unsigned int sign_state = XS_NOT_PROBED, verify_state = XS_NOT_PROBED;
+                if (key) {
+                    r = xs_schemes[i].has_digest ? xs_digest_available(digest) : 1;
+                    if (r < 0) goto fail;
+                    ERR_clear_error();
+                    if (r == 0) {
+                        sign_state = XS_UNAVAILABLE;
+                    } else {
+                        r = xs_sign(xs_schemes[i].scheme, key, digest);
+                        if (r < 0) goto fail;
+                        ERR_clear_error();
+                        sign_state = r ? XS_SUPPORTED : XS_UNAVAILABLE;
+                        if (xs_certificate_witness(xs_schemes[i].scheme, key, pub, digest, &verify_state) < 0)
+                            goto fail;
+                    }
+                }
+                xs_record(c, xs_schemes[i].key_kind, xs_schemes[i].scheme, digest, sign_state, verify_state);
+            }
+        }
+        __k_asym_free(pub);
+        __k_asym_free(key);
+        pub = NULL;
+        key = NULL;
+    }
+    *status = 0;
+    return c;
+fail:
+    __k_asym_free(pub);
+    __k_asym_free(key);
+    free(c);
+    ERR_clear_error();
+    return NULL;
+}
+
+typedef struct {
+    OSSL_LIB_CTX *libctx;
+    xs_caps *caps;
+    int status;
+} xs_job;
+
+/* Probes on an isolated error queue with the caller's default library context. */
+static void *xs_worker(void *arg) {
+    xs_job *job = arg;
+    OSSL_LIB_CTX *previous;
+    if (pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL) != 0) return NULL;
+    previous = OSSL_LIB_CTX_set0_default(job->libctx);
+    if (previous != NULL) {
+        job->caps = xs_discover(&job->status);
+        if (OSSL_LIB_CTX_set0_default(previous) != job->libctx) {
+            free(job->caps);
+            job->caps = NULL;
+            job->status = -1;
+        }
+    }
+    OPENSSL_thread_stop_ex(job->libctx);
+    OPENSSL_thread_stop();
+    return NULL;
+}
+
+/*
+ * The failure classification drains the error queue, which would destroy errors already
+ * queued by the caller; a non-empty queue therefore runs the probe on a worker thread.
+ * An inline run leaves the queue empty. Cancellation is deferred while it runs, up to the
+ * RSA key generation time. Returns NULL with a nonzero status on failure.
+ */
+void *__k_cap_xsig_new(int *status) {
+    xs_job job;
+    pthread_t thread;
+    int cancel_state;
+    xs_caps *caps = NULL;
+    if (!status) return NULL;
+    *status = -1;
+    if (pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state) != 0) return NULL;
+    if (ERR_peek_last_error() == 0) {
+        caps = xs_discover(status);
+    } else {
+        job.libctx = OSSL_LIB_CTX_set0_default(NULL);
+        job.caps = NULL;
+        job.status = -1;
+        if (job.libctx && pthread_create(&thread, NULL, xs_worker, &job) == 0 &&
+            pthread_join(thread, NULL) == 0) {
+            caps = job.caps;
+            *status = job.status;
+        }
+    }
+    pthread_setcancelstate(cancel_state, NULL);
+    return caps;
+}
+
+unsigned int __k_cap_xsig_count(const xs_caps *c) { return (unsigned int)c->count; }
+int __k_cap_xsig_key_kind(const xs_caps *c, unsigned int i) { return c->entries[i].key_kind; }
+int __k_cap_xsig_scheme(const xs_caps *c, unsigned int i) { return c->entries[i].scheme; }
+unsigned int __k_cap_xsig_sign_state(const xs_caps *c, unsigned int i) {
+    return c->entries[i].sign_state;
+}
+unsigned int __k_cap_xsig_verify_state(const xs_caps *c, unsigned int i) {
+    return c->entries[i].verify_state;
+}
+unsigned int __k_cap_xsig_digest_size(const xs_caps *c, unsigned int i) {
+    return (unsigned int)strlen(c->entries[i].digest);
+}
+void __k_cap_xsig_digest_copy(const xs_caps *c, unsigned int i, unsigned char *out) {
+    memcpy(out, c->entries[i].digest, strlen(c->entries[i].digest) + 1);
+}
+void __k_cap_xsig_free(void *handle) { free(handle); }

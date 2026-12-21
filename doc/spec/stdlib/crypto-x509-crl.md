@@ -60,7 +60,7 @@ likewise not direct complete. Verification must accept only `DirectComplete` and
 Checks, in order, each failing closed:
 
 1. direct complete semantics (`CryptoUnsupportedException`);
-2. CRL issuer DER equals the issuer certificate subject DER, the issuer is a CA
+2. the CRL issuer Name matches the issuer certificate subject per `X509Name::compare` (`CryptoUnsupportedException` when undecidable), the issuer is a CA
    (`basicConstraints` cA), asserts `cRLSign` when it has `keyUsage`, and has a non-empty subject
    (`CryptoInvalidInputException`);
 3. TBS and outer signature algorithms match (`CryptoMalformedInputException`);
@@ -77,8 +77,8 @@ the default policy.
 
 ## Lookup: `X509VerifiedCrl::lookup(certificate, at)`
 
-Freshness is re-checked at `at` (`CryptoStateException`). The certificate issuer DER must equal the
-CRL issuer (`CryptoInvalidInputException`); a certificate authorityKeyIdentifier keyIdentifier must
+Freshness is re-checked at `at` (`CryptoStateException`). The certificate issuer Name must match the
+CRL issuer per `X509Name::compare` (`CryptoInvalidInputException`; `CryptoUnsupportedException` when undecidable); a certificate authorityKeyIdentifier keyIdentifier must
 equal the verified issuer key identifier (`CryptoKeyMismatchException`); a negative or
 out-of-range serial is refused. The result `X509CrlLookup` has `isRevoked`, `revocationTime`,
 `hasReason` and `reason`. `revocationTime` throws `CryptoInvalidInputException` unless
@@ -97,7 +97,7 @@ if (status.isRevoked()) { /* reject */ }
 `updates(thisUpdate, nextUpdate)` (`Instant`s, next after this), `crlNumber(magnitude)` (1 to 20 octets,
 non-zero), `revoke(serial, revokedAt[, reason])` (`Instant`) (serial magnitude 1 to 20 octets, non-zero, listed at
 most once, at most 1024 entries), then `signEdDsa(issuer, key)`, `signEcdsa(issuer, key, digest)`
-or `signRsaPss(issuer, key, digest)`.
+or `signRsaPss(issuer, key, digest)` / `signRsaPkcs1(issuer, key, digest)` (SHA-224/256/384/512).
 
 The issuer certificate and private key are explicit. Signing refuses a key not matching the issuer
 certificate (`CryptoKeyMismatchException`) and an issuer that is not a CA, lacks `cRLSign` when it

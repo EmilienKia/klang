@@ -26,7 +26,8 @@ self-signed certificate), `isSelfSigned()` and `isCertificateAuthority()`; they 
 for the call.
 
 Each `selfSign*` / `sign*` method has an overload with a trailing `X509SerialAllocator&`
-(`selfSignEdDsa`, `selfSignEcdsa`, `selfSignRsaPss`, `signEdDsa`, `signEcdsa`, `signRsaPss`).
+(`selfSignEdDsa`, `selfSignEcdsa`, `selfSignRsaPss`, `selfSignRsaPkcs1`, `signEdDsa`, `signEcdsa`,
+`signRsaPss`, `signRsaPkcs1`).
 
 - The allocator is called **once** per signing call, after the builder policy and the
   issuer/key checks succeeded and before the certificate is encoded and signed. A request

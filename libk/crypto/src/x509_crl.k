@@ -381,8 +381,8 @@ public:
  * and throws on the first failure:
  *  1. the CRL is a direct complete CRL (CryptoUnsupportedException otherwise: delta,
  *     issuingDistributionPoint, indirect or removeFromCRL entries, unknown critical extension);
- *  2. its issuer name is byte-identical to the issuer certificate subject
- *     (CryptoInvalidInputException);
+ *  2. its issuer name matches the issuer certificate subject per X509Name::compare
+ *     (CryptoInvalidInputException; CryptoUnsupportedException when undecidable);
  *  3. the issuer certificate is a CA with a non-empty subject and, when it has a keyUsage,
  *     cRLSign (CryptoInvalidInputException);
  *  4. the TBS and outer signature algorithms are identical (CryptoMalformedInputException);
@@ -432,7 +432,7 @@ public:
             : X509VerifiedCrl! throws(CryptoException) {
         if (!crl.isDirectComplete()) throw CryptoUnsupportedException();
         issuerName: unsigned byte[]! = crl.issuerDer();
-        if (!x509Same(issuerName, issuer.subjectDer())) throw CryptoInvalidInputException();
+        if (!x509NameDerMatches(issuerName, issuer.subjectDer(), crl.loadPolicy())) throw CryptoInvalidInputException();
         xcCheckIssuerCertificate(issuer);
         if (!crl.signatureAlgorithmsMatch()) throw CryptoMalformedInputException();
         keyId: unsigned byte[]! = xcIssuerKeyId(issuer);
@@ -456,8 +456,8 @@ public:
 
     /**
      * Looks a certificate up. Fails closed before any lookup: the CRL must still be fresh at
-     * the given instant (CryptoStateException), the certificate issuer must be byte-identical
-     * to the CRL issuer (CryptoInvalidInputException), an authorityKeyIdentifier keyIdentifier
+     * the given instant (CryptoStateException), the certificate issuer must match the CRL
+     * issuer per X509Name::compare (CryptoInvalidInputException; CryptoUnsupportedException when undecidable), an authorityKeyIdentifier keyIdentifier
      * of the certificate must equal the verified issuer key identifier
      * (CryptoKeyMismatchException), and a negative, zero or over-20-octet serial throws
      * CryptoInvalidInputException. A listed serial is reported revoked whatever its date.
@@ -465,7 +465,7 @@ public:
     const lookup(certificate: const X509Certificate&, at: const k::time::Instant&) : X509CrlLookup throws(CryptoException) {
         _fresh(_thisUpdate, _nextUpdate, at);
         if (certificate.serialNumberIsNegative()) throw CryptoInvalidInputException();
-        if (!x509Same(certificate.issuerDer(), _issuerDer)) throw CryptoInvalidInputException();
+        if (!x509NameDerMatches(certificate.issuerDer(), _issuerDer, _policy)) throw CryptoInvalidInputException();
         if (certificate.hasAuthorityKeyIdentifier()) {
             aki: X509AuthorityKeyIdentifier! = certificate.authorityKeyIdentifier();
             if (aki.hasKeyIdentifier() && !x509Same(aki.keyIdentifier(), _keyId)) throw CryptoKeyMismatchException();
@@ -490,7 +490,7 @@ public:
  * thisUpdate, nextUpdate (> thisUpdate) and a cRLNumber (1 to 20 octets, non-zero) are
  * required. The CRL carries the cRLNumber and an authorityKeyIdentifier (issuer SKI, else
  * SHA-1 of its key bits) as non-critical extensions; entries carry a reasonCode extension only
- * when a reason is given. Signatures: EdDSA, ECDSA (SHA-224/256/384/512) and RSA-PSS, as for
+ * when a reason is given. Signatures: EdDSA, ECDSA (SHA-224/256/384/512), RSA-PSS and RSA PKCS#1 v1.5 (SHA-224/256/384/512), as for
  * X509CertificateBuilder. A serial is listed at most once; at most 1024 entries.
  * It does not validate the issuer certificate period, chain or trust.
  */
@@ -633,5 +633,12 @@ public:
         algorithm: unsigned byte[]! = xbRsaPssSignatureAlgorithm(digest);
         tbs: unsigned byte[]! = _tbs(issuer, keySpki, algorithm);
         return _finish(tbs, algorithm, RsaPss::sign(key, digest, tbs));
+    }
+    signRsaPkcs1(issuer: const X509Certificate&, key: const RsaPrivateKey&, digest: const MessageDigestAlgorithm&)
+            : X509Crl! throws(CryptoException) {
+        keySpki: unsigned byte[]! = AsymmetricKeySerialization::exportPublicOf(key, PublicKeyExportOptions::der());
+        algorithm: unsigned byte[]! = xbRsaPkcs1SignatureAlgorithm(digest);
+        tbs: unsigned byte[]! = _tbs(issuer, keySpki, algorithm);
+        return _finish(tbs, algorithm, RsaPkcs1::sign(key, digest, tbs));
     }
 }

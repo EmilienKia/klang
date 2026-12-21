@@ -38,6 +38,7 @@
 
 #include "serialization_error_queue.h"
 #include "serialization_ffi.h"
+#include "x509_verify_core.h"
 
 #define KX_MAX_EXTENSIONS 1024u
 #define KX_MAX_NAME_ITEMS 1024u
@@ -69,7 +70,12 @@ enum {
     KX_B_SKI_SHA1 = 10, KX_B_IP_PARSE = 11, KX_B_EXT_HAS_OID = 12
 };
 
-enum { KX_OP_PARSE = 100, KX_OP_CERT = 101, KX_OP_QUERY = 102, KX_OP_BUILD = 103, KX_OP_CSR = 104, KX_OP_VERIFY = 105 };
+enum { KX_OP_PARSE = 100, KX_OP_CERT = 101, KX_OP_QUERY = 102, KX_OP_BUILD = 103, KX_OP_CSR = 104, KX_OP_VERIFY = 105,
+       KX_OP_BUNDLE = 106 };
+
+/* PEM certificate bundle operations, see x509_bundle.k. */
+enum { KX_BUNDLE_COUNT = 0, KX_BUNDLE_BLOCK = 1 };
+#define KX_BUNDLE_DEFAULT_ENTRIES 64u
 
 /* Certification request operations, see x509_request.k. */
 enum {
@@ -1616,26 +1622,87 @@ done:
  * is a status error.
  */
 static void kx_run_verify(kx_args *a) {
-    const unsigned char *p = a->data;
-    X509 *x = (a->data && a->len) ? d2i_X509(NULL, &p, (long)a->len) : NULL;
-    EVP_PKEY *key = NULL;
-    int rc;
+    const int result = k_x509_verify_der(a->data, a->len, a->data2, a->len2);
 
-    a->num = -1;
-    if (!x || p != a->data + a->len) {
-        X509_free(x);
+    if (result == K_X509_VERIFY_MALFORMED) {
+        a->num = -1;
         a->status = KS_MALFORMED;
         return;
     }
-    p = a->data2;
-    if (a->data2 && a->len2) key = d2i_PUBKEY(NULL, &p, (long)a->len2);
-    if (key && p == a->data2 + a->len2) {
-        rc = X509_verify(x, key);
-        a->num = rc == 1 ? 1 : (rc == 0 ? 0 : -1);
-    }
-    EVP_PKEY_free(key);
-    X509_free(x);
+    a->num = result;
     a->status = KS_OK;
+}
+
+/* ------------------------------------------------------ PEM certificate bundles */
+
+static int kx_bundle_space(unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+/* Next line without its LF or CRLF terminator. */
+static void kx_bundle_line(const unsigned char **p, const unsigned char *end, const unsigned char **line,
+                           size_t *n) {
+    const unsigned char *s = *p, *nl = memchr(s, '\n', (size_t)(end - s));
+    *line = s;
+    *n = nl ? (size_t)(nl - s) : (size_t)(end - s);
+    *p = nl ? nl + 1 : end;
+    if (*n > 0 && s[*n - 1] == '\r') --*n;
+}
+
+/*
+ * Splits a bundle into CERTIFICATE blocks without decoding them. Only whitespace may
+ * separate blocks; any other text, a block with another label (KS_UNSUPPORTED), a nested
+ * or unterminated block, an empty bundle and more than the entry limit are refused. When
+ * want is below the block count, *blk and *blen designate that block (BEGIN to END line).
+ */
+static int kx_bundle_scan(const kx_args *a, size_t want, size_t *count, const unsigned char **blk,
+                          size_t *blen) {
+    static const char begin[] = "-----BEGIN CERTIFICATE-----", endl[] = "-----END CERTIFICATE-----";
+    const unsigned char *p = a->data, *end = a->data + a->len, *line, *start, *last = NULL;
+    uint64_t max = a->lim.v[KS_LIM_MAX_ENTRIES] ? a->lim.v[KS_LIM_MAX_ENTRIES] : KX_BUNDLE_DEFAULT_ENTRIES;
+    size_t n, c = 0;
+
+    *count = 0;
+    if (!a->data || a->len == 0) return KS_MALFORMED;
+    if (a->len > a->lim.v[KS_LIM_MAX_INPUT]) return KS_LIMIT;
+    for (;;) {
+        while (p < end && kx_bundle_space(*p)) ++p;
+        if (p == end) break;
+        start = p;
+        kx_bundle_line(&p, end, &line, &n);
+        if (n < 16 || memcmp(line, "-----BEGIN ", 11) != 0 || memcmp(line + n - 5, "-----", 5) != 0)
+            return KS_MALFORMED;
+        if (n != sizeof(begin) - 1 || memcmp(line, begin, n) != 0) return KS_UNSUPPORTED;
+        last = NULL;
+        while (p < end) {
+            kx_bundle_line(&p, end, &line, &n);
+            if (n >= 5 && memcmp(line, "-----", 5) == 0) {
+                if (n != sizeof(endl) - 1 || memcmp(line, endl, n) != 0) return KS_MALFORMED;
+                last = line + n;
+                break;
+            }
+        }
+        if (!last) return KS_MALFORMED;
+        if (c >= max) return KS_LIMIT;
+        if (c == want) {
+            *blk = start;
+            *blen = (size_t)(last - start);
+        }
+        ++c;
+    }
+    *count = c;
+    return c == 0 ? KS_MALFORMED : KS_OK;
+}
+
+static void kx_run_bundle(kx_args *a) {
+    const unsigned char *blk = NULL;
+    size_t blen = 0, count = 0;
+    int rc = kx_bundle_scan(a, a->op == KX_BUNDLE_BLOCK ? (size_t)a->a : (size_t)-1, &count, &blk, &blen);
+
+    if (rc == KS_OK) {
+        if (a->op == KX_BUNDLE_COUNT) a->num = (long)count;
+        else if (a->op == KX_BUNDLE_BLOCK && a->a < count) rc = kx_emit(a, blk, blen, 0);
+        else rc = KS_INVALID;
+    }
+    a->status = rc;
 }
 
 /* -------------------------------------------------------------- entry points */
@@ -1649,6 +1716,7 @@ static void kx_run(void *p) {
     case KX_OP_BUILD: kx_run_build(a); break;
     case KX_OP_CSR: kx_run_csr(a); break;
     case KX_OP_VERIFY: kx_run_verify(a); break;
+    case KX_OP_BUNDLE: kx_run_bundle(a); break;
     default: kx_run_query(a); break;
     }
     ks_err_end(marked, a->status);
@@ -1704,6 +1772,28 @@ ks_buf *__k_x509_cert_query(kx_cert *c, int op, unsigned long a1, long *num, int
     a.op = op;
     a.cert = c;
     a.a = a1;
+    kx_exec(&a);
+    *num = a.num;
+    *status = a.status;
+    if (a.status != KS_OK) {
+        kx_undo(&a);
+        return NULL;
+    }
+    return a.buf;
+}
+
+/* Counts (op 0, in *num) or extracts the PEM text of one block (op 1) of a certificate bundle. */
+ks_buf *__k_x509_bundle(int op, const unsigned char *data, unsigned long len, const unsigned long *limits,
+                        unsigned long index, long *num, int *status) {
+    kx_args a;
+    memset(&a, 0, sizeof(a));
+    *num = 0;
+    a.family = KX_OP_BUNDLE;
+    a.op = op;
+    a.data = data;
+    a.len = (size_t)len;
+    a.a = index;
+    ks_limits_from_array(&a.lim, limits);
     kx_exec(&a);
     *num = a.num;
     *status = a.status;

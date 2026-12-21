@@ -93,7 +93,7 @@ std::string kBytes(const std::string& name, const Bytes& data) {
 
 // Certificate with an explicit issuer (self-signed when null), serial and CA flag.
 CertPtr opensslCert(EVP_PKEY* subjectKey, const char* commonName, X509* issuer, EVP_PKEY* signKey, long serial,
-                    bool isCa, const char* ekuOcsp = nullptr) {
+                    bool isCa, const char* ekuOcsp = nullptr, const char* issuerCommonName = nullptr) {
     CertPtr cert(X509_new());
     REQUIRE_OSSL(X509_set_version(cert.get(), 2) == 1);
     ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), serial);
@@ -103,7 +103,16 @@ CertPtr opensslCert(EVP_PKEY* subjectKey, const char* commonName, X509* issuer, 
     REQUIRE_OSSL(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_UTF8,
                 reinterpret_cast<const unsigned char*>(commonName), -1, -1, 0) == 1);
     REQUIRE_OSSL(X509_set_subject_name(cert.get(), name) == 1);
-    REQUIRE_OSSL(X509_set_issuer_name(cert.get(), issuer ? X509_get_subject_name(issuer) : name) == 1);
+    if (issuerCommonName != nullptr) {
+        // An issuer Name that differs in encoding from the issuer certificate's subject Name.
+        X509_NAME* issuerName = X509_NAME_new();
+        REQUIRE_OSSL(X509_NAME_add_entry_by_txt(issuerName, "CN", MBSTRING_UTF8,
+                    reinterpret_cast<const unsigned char*>(issuerCommonName), -1, -1, 0) == 1);
+        REQUIRE_OSSL(X509_set_issuer_name(cert.get(), issuerName) == 1);
+        X509_NAME_free(issuerName);
+    } else {
+        REQUIRE_OSSL(X509_set_issuer_name(cert.get(), issuer ? X509_get_subject_name(issuer) : name) == 1);
+    }
     X509_NAME_free(name);
     REQUIRE_OSSL(X509_set_pubkey(cert.get(), subjectKey) == 1);
 
@@ -267,6 +276,11 @@ struct Fixtures {
     CertPtr foreignLeaf = opensslCert(leafKey.get(), "foreign leaf", foreignCa.get(), foreignKey.get(), 9, false);
     // Same subject, issuer DN, serial and key as `leaf`, but signed by a key that is not the CA's.
     CertPtr forgedLeaf = opensslCert(leafKey.get(), "leaf", ca.get(), otherKey.get(), 7, false);
+    // Issued and signed by `ca`, with an issuer Name that differs from "OCSP Test CA" by case and
+    // spacing, by value, or by an unassigned code point (U+0378).
+    CertPtr caseLeaf = opensslCert(leafKey.get(), "leaf", ca.get(), caKey.get(), 7, false, nullptr, "  ocsp   TEST ca ");
+    CertPtr otherNameLeaf = opensslCert(leafKey.get(), "leaf", ca.get(), caKey.get(), 7, false, nullptr, "Another CA");
+    CertPtr unassignedLeaf = opensslCert(leafKey.get(), "leaf", ca.get(), caKey.get(), 7, false, nullptr, "OCSP Test CA\xCD\xB8");
     CertPtr responder = opensslCert(responderKey.get(), "Responder", ca.get(), caKey.get(), 2, false, "OCSPSigning");
 };
 
@@ -317,6 +331,9 @@ std::string testSource(const Fixtures& f) {
     source += kBytes("leaf2CertDer", certDer(f.leaf2.get()));
     source += kBytes("foreignLeafCertDer", certDer(f.foreignLeaf.get()));
     source += kBytes("forgedLeafCertDer", certDer(f.forgedLeaf.get()));
+    source += kBytes("caseLeafCertDer", certDer(f.caseLeaf.get()));
+    source += kBytes("otherNameLeafCertDer", certDer(f.otherNameLeaf.get()));
+    source += kBytes("unassignedLeafCertDer", certDer(f.unassignedLeaf.get()));
     source += kBytes("osslRequest", opensslRequest(leaf, ca, nullptr, ReqVariant::Plain));
     source += kBytes("osslRequestNoNonce", opensslRequest(leaf, ca, nullptr, ReqVariant::NoNonce));
     source += kBytes("osslRequestMultiple", opensslRequest(leaf, ca, f.leaf2.get(), ReqVariant::Multiple));
@@ -393,6 +410,42 @@ std::string testSource(const Fixtures& f) {
         } catch (e: CryptoException&) {
             return -1;
         }
+    }
+
+    // Outcome of building a request for a leaf: 0 built, 1 CryptoInvalidInputException,
+    // 2 CryptoUnsupportedException, 3 anything else.
+    buildOutcome(der: const unsigned byte[]) : int {
+        try {
+            subject: X509Certificate! = X509Certificate::load(der);
+            issuer: X509Certificate! = ca();
+            X509OcspRequest::build(subject, issuer);
+            return 0;
+        } catch (e: CryptoInvalidInputException&) {
+            return 1;
+        } catch (e: CryptoUnsupportedException&) {
+            return 2;
+        } catch (e: CryptoException&) {
+            return 3;
+        }
+    }
+
+    // The certificate issuer Name is linked to the issuer subject by X509Name::compare.
+    // Without ICU every non-identical value is undecided and fails closed as Unsupported.
+    // 1 a case/space-variant issuer Name builds (ICU) or is Unsupported, 2 a different issuer Name is
+    // InvalidInput (ICU) or Unsupported, 4 an unassigned code point is Unsupported,
+    // 8 a byte-identical issuer Name still builds
+    nameLinkageTest() : int {
+        result: int = 0;
+        try {
+            icu: bool = X509Name::isStringMatchingAvailable();
+            if (buildOutcome(caseLeafCertDer()) == (icu ? 0 : 2)) result = result | 1;
+            if (buildOutcome(otherNameLeafCertDer()) == (icu ? 1 : 2)) result = result | 2;
+            if (buildOutcome(unassignedLeafCertDer()) == 2) result = result | 4;
+            if (buildOutcome(leafCertDer()) == 0) result = result | 8;
+        } catch (e: CryptoException&) {
+            return -1;
+        }
+        return result;
     }
 
     // Requests.
@@ -823,6 +876,11 @@ Bytes interopBytes(const char* name) {
 TEST_CASE("X.509 OCSP requests are built, parsed and matched offline",
           "[crypto][x509][ocsp]") {
     CHECK(run("requestTest") == 63);
+}
+
+TEST_CASE("X.509 OCSP issuer linkage compares Names with RFC 4518 matching and fails closed",
+          "[crypto][x509][ocsp][x509-name]") {
+    CHECK(run("nameLinkageTest") == 15);
 }
 
 TEST_CASE("X.509 OCSP responses are parsed and verified against the issuer",

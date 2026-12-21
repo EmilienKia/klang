@@ -2634,6 +2634,10 @@ order. Preserve the shared source API and distinguish simulation from crypto use
     keys are generated with 2048 to 16384 bits in multiples of 8. Supported
     curves: P-256, P-384, P-521, secp256k1, brainpoolP256r1 and
     brainpoolP384r1 (as reported by the provider).
+- [ ] Provide key-type-agnostic APIs for all applicable crypto operations, including
+  key generation, import/export, signing and verification, encryption and decryption,
+  key agreement and certificate/CSR/CRL signing. Accept explicit algorithm parameters,
+  expose unsupported combinations, and retain the existing type-specific APIs.
 - [x] Digital signatures and verification: Ed25519, Ed448, ECDSA, and RSA-PSS.
 - [x] Key agreement: X25519, X448 and ECDH, with HKDF integration.
 - [x] RSA-OAEP encryption and decryption.
@@ -2664,20 +2668,61 @@ order. Preserve the shared source API and distinguish simulation from crypto use
 - [x] Offline OCSP request creation and response verification with explicit issuer and time
   (local checks only; see `crypto-x509-ocsp.md`).
 - [ ] X.509 interoperability:
-  - [ ] Support RSA PKCS#1 v1.5 certificate signature verification and issuance with
+  - [x] Support RSA PKCS#1 v1.5 certificate signature verification and issuance with
     SHA-2, including direct-check policies. SHA-1 signature support is a separate
     decision; offline OCSP already supports PKCS#1 v1.5 with SHA-2.
-  - [ ] Add a bounded PEM certificate-bundle API preserving certificate order.
-    Loading a bundle must not imply a valid or trusted chain.
-  - [ ] Implement standards-based distinguished-name comparison for direct checks,
-    including attribute types and string normalization, while retaining original DER.
-    Current issuer/subject comparisons are byte-based.
-  - [ ] Define and implement an explicit internationalized DNS name policy, including
+    - [x] Provider-backed `RsaPkcs1::sign`/`verify` primitive (SHA-224..512 only).
+    - [x] Certificate self-signing and CA issuance with PKCS#1 v1.5 SHA-2
+      (`selfSignRsaPkcs1`/`signRsaPkcs1`, including serial allocator overloads).
+    - [x] Certification request signing with PKCS#1 v1.5 SHA-2 (`signRsaPkcs1`).
+    - [x] CRL signing with PKCS#1 v1.5 SHA-2 (`X509CrlBuilder::signRsaPkcs1`).
+    - [x] Direct-check policy coverage for PKCS#1 v1.5 certificates.
+  - [x] Add a bounded PEM certificate-bundle API preserving certificate order.
+    Loading a bundle must not imply a valid or trusted chain
+    (`X509CertificateBundle`, see `crypto-x509.md`).
+  - [x] Standards-based distinguished-name comparison (`X509Name::compare`/`matches`,
+    RFC 5280 section 7.1 with RFC 4518 via ICU `USPREP_RFC4518_LDAP_CI`) used by the
+    direct issuer-name and self-issued checks; DER and `sameEncodingAs` are retained.
+    Optional ICU: without it only byte-identical Names match and others are Unsupported.
+    - [ ] Matching rules beyond caseIgnoreMatch/caseIgnoreIA5Match (numericString,
+      telephoneNumber, caseExact, other attribute types, TeletexString transcoding) report
+      Unsupported when the encodings differ.
+    - [x] Use the comparison in the direct CRL issuer and lookup, local OCSP issuer and
+      certificate-builder self-issued checks (undecidable fails closed; DER hashing and
+      byte-identity APIs unchanged). Tests: `[x509-name]` cases of the CRL, OCSP and builder
+      suites passed with and without ICU.
+    - [x] Run the `[x509-name]` cases, with and without ICU (passed).
+    - [ ] Verify that the ICU Unicode data version and the `USPREP_RFC4518_LDAP_CI`
+      profile are compatible with RFC 4518. Reviewed against ICU 74.2 sources: NFKC uses
+      a Unicode 3.2 age filter, and the Table A.1/C.3/C.4/C.5/C.8 data and section 2.2 mappings are present;
+      U+FFFD is not prohibited by ICU and is now rejected by libk (`nameCompareTest` bit 1024).
+      ICU normalizes with current data inside a Unicode 3.2 age filter, which differs from
+      Unicode 3.2 for U+2F868, U+2F874, U+2F91F, U+2F95F and U+2F9BF (Corrigendum 4); libk now
+      applies their Unicode 3.2 decompositions first (bits 4096-65536, control bit 1048576).
+      Observed with ICU 74.2: U+200E is mapped to nothing (bit 2048). The 13 code points that
+      `rfc4518ci.txt` lists as both MAP and PROHIBITED are covered by bits 131072-524288.
+      The new cases passed with ICU 74.2 and without ICU. Still open: other ICU versions and
+      data builds; full proof that the ICU data conforms.
+  - [x] Define and implement an explicit internationalized DNS name policy, including
     IDNA conversion and validation before matching; this is separate from
-    distinguished-name comparison.
-  - [ ] Extend provider-aware capability discovery to certificate operations. Report
+    distinguished-name comparison (`X509DnsName`, opt-in
+    `expectInternationalizedDnsName`; ICU UTS #46 non-transitional, unsupported
+    without ICU).
+  - [x] Extend provider-aware capability discovery to certificate operations. Report
     available signing and verification configurations without promising that later
     operations will succeed if provider availability changes.
+    Opt-in `X509SignatureCapabilities::snapshot()` (separate from
+    `CryptoCapabilities::snapshot()` because of RSA key generation cost) with independent
+    Supported/Unavailable/NotProbed states. Signing is witnessed by the generic signing
+    bridge; verification by the DER round trip (`d2i_X509`, `d2i_PUBKEY`, `X509_verify`,
+    shared with `__k_x509_verify`) of a native-built (`X509_sign_ctx`) minimal certificate.
+    The `[x509-signature]` cases and affected asymmetric, native serialization and
+    X.509 test entries passed.
+    - [ ] Limits: one key per family (curves, RSA sizes, per-key refusals not probed); the
+      K certificate builder (DER assembly, algorithm identifier/PSS parameter encoding) and the K
+      `verifySignature` wrappers are not run by the probe; no
+      mock signature provider test exercising Supported/Unavailable splits (only the
+      error classifier, queue drain, null-provider and property-selection fork cases).
 - [ ] X.509 revocation:
   - [ ] Support offline verification of delegated OCSP responders, including responder
     identity, authorization, certificate and signature checks under an explicit

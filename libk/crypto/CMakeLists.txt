@@ -55,6 +55,7 @@ set(LIBK_CRYPTO_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_io.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_time.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_bundle.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_builder.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_request.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_verify.k
@@ -64,6 +65,7 @@ set(LIBK_CRYPTO_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_crl_distribution_points.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_certificate_policies.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_name_constraints.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_dns_name.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/symmetric.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/secure_random.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/libcrypto_ffi.k
@@ -91,6 +93,10 @@ set(LIBK_CRYPTO_SERIALIZATION_FFI_H ${CMAKE_CURRENT_SOURCE_DIR}/src/serializatio
 set(LIBK_CRYPTO_SERIALIZATION_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/serialization_ffi.o)
 set(LIBK_CRYPTO_X509_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_ffi.c)
 set(LIBK_CRYPTO_X509_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/x509_ffi.o)
+set(LIBK_CRYPTO_X509_NAME_PREP_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_name_prep_ffi.c)
+set(LIBK_CRYPTO_X509_NAME_PREP_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/x509_name_prep_ffi.o)
+set(LIBK_CRYPTO_X509_IDNA_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_idna_ffi.c)
+set(LIBK_CRYPTO_X509_IDNA_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/x509_idna_ffi.o)
 set(LIBK_CRYPTO_X509_CRL_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_crl_ffi.c)
 set(LIBK_CRYPTO_X509_CRL_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/x509_crl_ffi.o)
 set(LIBK_CRYPTO_X509_OCSP_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_ocsp_ffi.c)
@@ -105,6 +111,25 @@ set(LIBK_CRYPTO_C_FLAGS -c -fPIC -fexceptions -fasynchronous-unwind-tables -pthr
     -I${OPENSSL_INCLUDE_DIR})
 if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
     list(APPEND LIBK_CRYPTO_C_FLAGS -DNDEBUG)
+endif()
+
+# Optional ICU: RFC 4518 string preparation for X.509 name comparison (x509_name_prep_ffi.c)
+# and UTS #46 DNS name conversion (x509_idna_ffi.c), both built with these flags.
+set(LIBK_CRYPTO_NAME_PREP_C_FLAGS -DK_X509_HAVE_ICU=0)
+set(LIBK_CRYPTO_ICU_LINK_ARGS)
+set(LIBK_CRYPTO_PC_ICU "")
+if(KLANG_HAVE_ICU)
+    set(LIBK_CRYPTO_NAME_PREP_C_FLAGS -DK_X509_HAVE_ICU=1)
+    set(LIBK_CRYPTO_PC_ICU " -licuuc -licui18n -licudata")
+    foreach(_dir ${ICU_INCLUDE_DIRS})
+        list(APPEND LIBK_CRYPTO_NAME_PREP_C_FLAGS -I${_dir})
+    endforeach()
+    foreach(_dir ${ICU_LIBRARY_DIRS})
+        list(APPEND LIBK_CRYPTO_ICU_LINK_ARGS -L ${_dir})
+    endforeach()
+    foreach(_lib ${ICU_LIBRARIES})
+        list(APPEND LIBK_CRYPTO_ICU_LINK_ARGS -l ${_lib})
+    endforeach()
 endif()
 
 set(LIBK_CRYPTO_SERIALIZATION_NATIVE_OBJECTS)
@@ -224,7 +249,7 @@ add_custom_command(
     OUTPUT ${LIBK_CRYPTO_ASYMMETRIC_FFI_OBJ}
     COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
             -o ${LIBK_CRYPTO_ASYMMETRIC_FFI_OBJ} ${LIBK_CRYPTO_ASYMMETRIC_FFI_C}
-    DEPENDS ${LIBK_CRYPTO_ASYMMETRIC_FFI_C}
+    DEPENDS ${LIBK_CRYPTO_ASYMMETRIC_FFI_C} ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_verify_core.h
     COMMENT "Compiling libk-crypto asymmetric capability OpenSSL bridge"
     VERBATIM
 )
@@ -244,7 +269,26 @@ add_custom_command(
             -o ${LIBK_CRYPTO_X509_FFI_OBJ} ${LIBK_CRYPTO_X509_FFI_C}
     DEPENDS ${LIBK_CRYPTO_X509_FFI_C} ${LIBK_CRYPTO_SERIALIZATION_FFI_H}
             ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_error_queue.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_verify_core.h
     COMMENT "Compiling libk-crypto X.509 OpenSSL bridge"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT ${LIBK_CRYPTO_X509_NAME_PREP_FFI_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS} ${LIBK_CRYPTO_NAME_PREP_C_FLAGS}
+            -o ${LIBK_CRYPTO_X509_NAME_PREP_FFI_OBJ} ${LIBK_CRYPTO_X509_NAME_PREP_FFI_C}
+    DEPENDS ${LIBK_CRYPTO_X509_NAME_PREP_FFI_C} ${LIBK_CRYPTO_SERIALIZATION_FFI_H}
+    COMMENT "Compiling libk-crypto X.509 name string preparation bridge"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT ${LIBK_CRYPTO_X509_IDNA_FFI_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS} ${LIBK_CRYPTO_NAME_PREP_C_FLAGS}
+            -o ${LIBK_CRYPTO_X509_IDNA_FFI_OBJ} ${LIBK_CRYPTO_X509_IDNA_FFI_C}
+    DEPENDS ${LIBK_CRYPTO_X509_IDNA_FFI_C} ${LIBK_CRYPTO_SERIALIZATION_FFI_H}
+    COMMENT "Compiling libk-crypto X.509 internationalized DNS name bridge"
     VERBATIM
 )
 
@@ -305,6 +349,7 @@ add_custom_command(
         --lib ${OPENSSL_CRYPTO_LIBRARY}
         --lib pthread
         --lib stdc++
+        ${LIBK_CRYPTO_ICU_LINK_ARGS}
         ${LIBK_CRYPTO_SOURCES}
         ${LIBK_CRYPTO_OPENSSL_FFI_OBJ}
         ${LIBK_CRYPTO_SYMMETRIC_FFI_OBJ}
@@ -314,6 +359,8 @@ add_custom_command(
         ${LIBK_CRYPTO_ASYMMETRIC_FFI_OBJ}
         ${LIBK_CRYPTO_SERIALIZATION_FFI_OBJ}
         ${LIBK_CRYPTO_X509_FFI_OBJ}
+        ${LIBK_CRYPTO_X509_NAME_PREP_FFI_OBJ}
+        ${LIBK_CRYPTO_X509_IDNA_FFI_OBJ}
         ${LIBK_CRYPTO_X509_CRL_FFI_OBJ}
         ${LIBK_CRYPTO_X509_OCSP_FFI_OBJ}
         ${LIBK_CRYPTO_SERIALIZATION_NATIVE_OBJECTS}
@@ -326,6 +373,7 @@ add_custom_command(
             ${LIBK_CRYPTO_PASSWORD_KDF_FFI_OBJ} ${LIBK_CRYPTO_ASYMMETRIC_FFI_OBJ}
             ${LIBK_CRYPTO_CCM_OBJ} ${LIBK_CRYPTO_SECURE_RANDOM_FFI_OBJ}
             ${LIBK_CRYPTO_SERIALIZATION_FFI_OBJ} ${LIBK_CRYPTO_X509_FFI_OBJ}
+            ${LIBK_CRYPTO_X509_NAME_PREP_FFI_OBJ} ${LIBK_CRYPTO_X509_IDNA_FFI_OBJ}
             ${LIBK_CRYPTO_X509_CRL_FFI_OBJ} ${LIBK_CRYPTO_X509_OCSP_FFI_OBJ}
             ${LIBK_CRYPTO_SERIALIZATION_NATIVE_OBJECTS}
             ${LIBK_CRYPTO_SERIALIZATION_IO_OBJ}
@@ -471,10 +519,29 @@ target_link_libraries(libk-crypto-password-kdf-tests PRIVATE ${OPENSSL_CRYPTO_LI
 libk_crypto_add_test(libk-crypto-secure-random-tests 120 tests/test-secure-random.cpp)
 libk_crypto_add_test(libk-crypto-asymmetric-tests 120
     tests/test-asymmetric-capabilities.cpp tests/test-asymmetric-keys.cpp)
+target_include_directories(libk-crypto-asymmetric-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-asymmetric-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
 libk_crypto_add_test(libk-crypto-serialization-tests 120 tests/test-serialization.cpp)
 target_include_directories(libk-crypto-serialization-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(libk-crypto-serialization-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
-libk_crypto_add_test(libk-crypto-x509-tests 120 tests/test-x509.cpp tests/test-x509-builder.cpp tests/test-x509-request.cpp tests/test-x509-verify.cpp tests/test-x509-crl.cpp tests/test-x509-ocsp.cpp tests/test-x509-issuance.cpp)
+add_executable(libk-crypto-x509-tests tests/test-x509.cpp tests/test-x509-builder.cpp tests/test-x509-request.cpp tests/test-x509-verify.cpp tests/test-x509-crl.cpp tests/test-x509-ocsp.cpp tests/test-x509-issuance.cpp)
+target_link_libraries(libk-crypto-x509-tests PRIVATE libk-crypto-test-helpers Catch2::Catch2WithMain)
+add_dependencies(libk-crypto-x509-tests libk_stdlib libk_crypto_stdlib)
+# The RSA PKCS#1 signing cases (tag [rsa-pkcs1]) dominate the runtime: the main CTest entry
+# excludes them and a dedicated entry of the same binary runs them, so every case runs once.
+klang_scale_ctest_timeout(_libk_crypto_x509_timeout 120)
+# The request RSA cases (tag [rsa-pkcs1-request]) have their own entry to keep each entry within budget.
+add_test(NAME libk-crypto-x509-tests COMMAND libk-crypto-x509-tests "~[rsa-pkcs1]~[rsa-pkcs1-request]~[rsa-pkcs1-crl]~[rsa-pkcs1-direct]~[bundle]")
+add_test(NAME libk-crypto-x509-rsa-tests COMMAND libk-crypto-x509-tests "[rsa-pkcs1]")
+add_test(NAME libk-crypto-x509-request-rsa-tests COMMAND libk-crypto-x509-tests "[rsa-pkcs1-request]")
+# The PEM bundle cases (tag [bundle]) have their own entry.
+add_test(NAME libk-crypto-x509-bundle-tests COMMAND libk-crypto-x509-tests "[bundle]")
+# The CRL RSA cases (tag [rsa-pkcs1-crl]) likewise have their own entry.
+add_test(NAME libk-crypto-x509-crl-rsa-tests COMMAND libk-crypto-x509-tests "[rsa-pkcs1-crl]")
+# The direct-check RSA cases (tag [rsa-pkcs1-direct]) likewise have their own entry.
+add_test(NAME libk-crypto-x509-direct-rsa-tests COMMAND libk-crypto-x509-tests "[rsa-pkcs1-direct]")
+set_tests_properties(libk-crypto-x509-tests libk-crypto-x509-rsa-tests libk-crypto-x509-request-rsa-tests libk-crypto-x509-crl-rsa-tests libk-crypto-x509-direct-rsa-tests libk-crypto-x509-bundle-tests
+    PROPERTIES TIMEOUT "${_libk_crypto_x509_timeout}")
 target_include_directories(libk-crypto-x509-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(libk-crypto-x509-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
 libk_crypto_add_test(libk-crypto-x509-info-access-tests 120 tests/test-x509-info-access.cpp)
@@ -486,6 +553,7 @@ target_link_libraries(libk-crypto-x509-crl-distribution-points-tests PRIVATE ${O
 libk_crypto_add_test(libk-crypto-x509-certificate-policies-tests 120 tests/test-x509-certificate-policies.cpp)
 target_include_directories(libk-crypto-x509-certificate-policies-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(libk-crypto-x509-certificate-policies-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+libk_crypto_add_test(libk-crypto-x509-idna-tests 120 tests/test-x509-idna.cpp)
 libk_crypto_add_test(libk-crypto-x509-name-constraints-tests 120 tests/test-x509-name-constraints.cpp)
 target_include_directories(libk-crypto-x509-name-constraints-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(libk-crypto-x509-name-constraints-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})

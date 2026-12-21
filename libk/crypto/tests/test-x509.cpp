@@ -11,8 +11,11 @@
 
 #include <catch2/catch_all.hpp>
 
+#include <sstream>
+
 #include <openssl/bio.h>
 #include <openssl/core_names.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
@@ -280,6 +283,41 @@ std::string testSource() {
     fixtures += kBytes("edPem", pem(ed.get()));
     fixtures += kBytes("edSpki", spki(ed.get()));
     fixtures += kBytes("v1Der", der(v1.get()));
+    std::string edPem = pem(ed.get());
+    std::string bundle = richPem + edPem + richPem;
+    std::string crlfBundle = "\r\n  ";
+    for (char c : bundle) {
+        if (c == '\n') crlfBundle += '\r';
+        crlfBundle += c;
+    }
+    crlfBundle += "\r\n\r\n";
+    std::string keyBlock = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+    std::string badBase64 = replaceFirst(edPem, edPem.substr(28, 4), "!!!!");
+    fixtures += kBytes("bundlePem", bundle);
+    fixtures += kBytes("bundleCrlfPem", crlfBundle);
+    fixtures += kBytes("bundleMixedPem", richPem + keyBlock + edPem);
+    fixtures += kBytes("bundleGarbagePem", richPem + "garbage\n" + edPem);
+    fixtures += kBytes("bundleUnterminatedPem", richPem + edPem.substr(0, edPem.size() - 30));
+    fixtures += kBytes("bundleNestedPem", "-----BEGIN CERTIFICATE-----\n" + richPem);
+    fixtures += kBytes("bundleBadBase64Pem", richPem + badBase64);
+    // 76-column bodies (the longest line the strict PEM decoder accepts), so the canonical
+    // 64-column text is larger than the input.
+    std::string unwrapped;
+    for (const std::string& block : {richPem, edPem}) {
+        std::string body;
+        std::istringstream lines(block);
+        for (std::string line; std::getline(lines, line);) {
+            if (line.rfind("-----", 0) == 0) {
+                for (size_t at = 0; at < body.size(); at += 76) unwrapped += body.substr(at, 76) + "\n";
+                body.clear();
+                unwrapped += line + "\n";
+            } else {
+                body += line;
+            }
+        }
+    }
+    fixtures += kBytes("bundleLongLinesPem", unwrapped);
+    fixtures += kBytes("bundleSpaces", std::string(" \r\n\t\n"));
 
     static const char* body = R"K(
     instant(seconds: long) : k::time::Instant {
@@ -306,6 +344,18 @@ std::string testSource() {
         out: unsigned byte[]! = new unsigned byte[1u];
         out[0u] = (unsigned byte) v;
         return out;
+    }
+
+    bundleExportByte(index: unsigned int) : int {
+        try {
+            b: X509CertificateBundle! = X509CertificateBundle::load(bundlePem());
+            text: unsigned byte[]! = b.pem();
+            if (index == 4294967295u) return (int) text.size;
+            if (index >= text.size) return -2;
+            return (int) text[index];
+        } catch (e: CryptoException&) {
+            return -1;
+        }
     }
 
     // 1 PEM and DER load the same bytes, 2 exact DER/PEM/TBS/signature, 4 version/serial/algorithm,
@@ -482,14 +532,115 @@ std::string testSource() {
         }
         return result;
     }
+
+    // 1 order and exact DER, 2 canonical PEM equals OpenSSL's, 4 CRLF and surrounding space,
+    // 8 one-certificate bundle while the single-certificate load stays strict, 16 built export,
+    // 32 index and empty-export refusals
+    bundleTest() : int {
+        result: int = 0;
+        try {
+            b: X509CertificateBundle! = X509CertificateBundle::load(bundlePem());
+            if (b.size() == 3u && same(b.at(0u).der(), richDer()) && same(b.at(1u).der(), edDer()) &&
+                same(b.at(2u).der(), richDer())) result = result | 1;
+            if (same(b.pem(), bundlePem())) result = result | 2;
+            c: X509CertificateBundle! = X509CertificateBundle::load(bundleCrlfPem());
+            if (c.size() == 3u && same(c.at(1u).der(), edDer()) && same(c.pem(), bundlePem())) result = result | 4;
+            one: X509CertificateBundle! = X509CertificateBundle::load(richPem());
+            strict: int = 0;
+            try { X509Certificate::load(bundlePem()); } catch (e: CryptoMalformedInputException&) { strict = 1; }
+            if (one.size() == 1u && same(one.at(0u).der(), richDer()) && strict == 1) result = result | 8;
+            built: X509CertificateBundle! = X509CertificateBundle::create();
+            r: X509Certificate! = X509Certificate::load(richDer());
+            e: X509Certificate! = X509Certificate::load(edDer());
+            built.add(r);
+            built.add(e);
+            built.add(r);
+            if (built.size() == 3u && same(built.pem(), bundlePem())) result = result | 16;
+            refused: int = 0;
+            try { missing: X509Certificate! = b.at(3u); } catch (x: CryptoInvalidInputException&) { refused = refused + 1; }
+            empty: X509CertificateBundle! = X509CertificateBundle::create();
+            try { empty.pem(); } catch (x: CryptoInvalidInputException&) { refused = refused + 1; }
+            if (refused == 2) result = result | 32;
+        } catch (x: CryptoException&) {
+            return -1;
+        }
+        return result;
+    }
+
+    // 1 input exactly at maxInput loads although its canonical re-encoding is larger, 2 reads back,
+    // 4 stays bounded: one byte less is still refused, 8 export limit applies to canonical size.
+    // A caught CryptoException returns -(10 + stage) to locate the failing step.
+    bundleLongLineTest() : int {
+        result: int = 0;
+        stage: int = 0;
+        try {
+            data: unsigned byte[]! = bundleLongLinesPem();
+            exact: CryptoLoadPolicy = CryptoLoadPolicy::defaults().withMaxInput((unsigned long) data.size);
+            stage = 1;
+            b: X509CertificateBundle! = X509CertificateBundle::load(data, exact);
+            stage = 2;
+            if (b.size() == 2u && b.pem().size > data.size) result = result | 1;
+            if (same(b.at(0u).der(), richDer()) && same(b.at(1u).der(), edDer())) result = result | 2;
+            stage = 3;
+            try {
+                X509CertificateBundle::load(data, CryptoLoadPolicy::defaults().withMaxInput((unsigned long) data.size - 1uL));
+            } catch (x: CryptoLimitException&) { result = result | 4; }
+            stage = 4;
+            built: X509CertificateBundle! = X509CertificateBundle::create(exact);
+            r: X509Certificate! = X509Certificate::load(richDer());
+            built.add(r);
+            try { built.add(r); } catch (x: CryptoLimitException&) {
+                if (built.size() == 1u) result = result | 8;
+            }
+        } catch (x: CryptoException&) {
+            return -(10 + stage);
+        }
+        return result;
+    }
+
+    // 1 empty, 2 whitespace only, 4 text between blocks, 8 other label, 16 unterminated,
+    // 32 entry limit, 64 input limit, 128 corrupt block rejects the whole bundle, 256 DER input,
+    // 512 nested BEGIN, 1024 export limits leave the bundle unchanged
+    bundleRejectionTest() : int {
+        result: int = 0;
+        try {
+            try { X509CertificateBundle::load(new unsigned byte[0u]); } catch (x: CryptoMalformedInputException&) { result = result | 1; }
+            try { X509CertificateBundle::load(bundleSpaces()); } catch (x: CryptoMalformedInputException&) { result = result | 2; }
+            try { X509CertificateBundle::load(bundleGarbagePem()); } catch (x: CryptoMalformedInputException&) { result = result | 4; }
+            try { X509CertificateBundle::load(bundleMixedPem()); } catch (x: CryptoUnsupportedException&) { result = result | 8; }
+            try { X509CertificateBundle::load(bundleUnterminatedPem()); } catch (x: CryptoMalformedInputException&) { result = result | 16; }
+            try {
+                X509CertificateBundle::load(bundlePem(), CryptoLoadPolicy::defaults().withMaxEntries(2uL));
+            } catch (x: CryptoLimitException&) { result = result | 32; }
+            try {
+                X509CertificateBundle::load(bundlePem(), CryptoLoadPolicy::defaults().withMaxInput(100uL));
+            } catch (x: CryptoLimitException&) { result = result | 64; }
+            try { X509CertificateBundle::load(bundleBadBase64Pem()); } catch (x: CryptoMalformedInputException&) { result = result | 128; }
+            try { X509CertificateBundle::load(richDer()); } catch (x: CryptoMalformedInputException&) { result = result | 256; }
+            try { X509CertificateBundle::load(bundleNestedPem()); } catch (x: CryptoMalformedInputException&) { result = result | 512; }
+            limited: X509CertificateBundle! = X509CertificateBundle::create(CryptoLoadPolicy::defaults().withMaxEntries(1uL));
+            cert: X509Certificate! = X509Certificate::load(richDer());
+            limited.add(cert);
+            try { limited.add(cert); } catch (x: CryptoLimitException&) {
+                if (limited.size() == 1u && same(limited.pem(), richPem())) result = result | 1024;
+            }
+        } catch (x: CryptoException&) {
+            return -1;
+        }
+        return result;
+    }
 )K";
 
     return "    module __x509_test__;\n    import k::crypto;\n" + fixtures + body;
 }
 
-int run(const char* name) {
+const std::string& cachedSource() {
     static const std::string source = testSource();
-    auto jit = gen_jit_with_crypto(source);
+    return source;
+}
+
+int run(const char* name) {
+    auto jit = gen_jit_with_crypto(cachedSource());
     REQUIRE(jit);
     auto fn = jit->lookup_symbol<int(*)()>(name);
     REQUIRE(fn);
@@ -521,4 +672,46 @@ TEST_CASE("X.509 handles Ed25519, GeneralizedTime, absent parts and version 1 ce
 TEST_CASE("X.509 malformed, mislabeled, oversized and mismatched input is rejected",
           "[crypto][x509][rejection]") {
     CHECK(run("rejectionTest") == 511);
+}
+
+TEST_CASE("X.509 PEM bundles preserve order, canonical PEM and the strict single-certificate load",
+          "[crypto][x509][bundle]") {
+    CHECK(run("bundleTest") == 63);
+}
+
+TEST_CASE("X.509 PEM bundle empty, malformed, oversized and mixed-block input is rejected",
+          "[crypto][x509][bundle][rejection]") {
+    CHECK(run("bundleRejectionTest") == 2047);
+}
+
+TEST_CASE("X.509 PEM bundle load honors maxInput on the input, not on the canonical re-encoding",
+          "[crypto][x509][bundle][limit]") {
+    CHECK(run("bundleLongLineTest") == 15);
+}
+
+TEST_CASE("X.509 PEM bundle export is read back in order by OpenSSL",
+          "[crypto][x509][bundle][interop]") {
+    auto jit = gen_jit_with_crypto(cachedSource());
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)(unsigned int)>("bundleExportByte");
+    REQUIRE(fn);
+    int size = fn(0xFFFFFFFFu);
+    REQUIRE(size > 0);
+    std::string text;
+    for (int i = 0; i < size; ++i) {
+        int value = fn(static_cast<unsigned int>(i));
+        REQUIRE(value >= 0);
+        text.push_back(static_cast<char>(value));
+    }
+    BIO* bio = BIO_new_mem_buf(text.data(), static_cast<int>(text.size()));
+    REQUIRE(bio != nullptr);
+    std::vector<CertPtr> certs;
+    while (X509* c = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr)) certs.emplace_back(c);
+    BIO_free(bio);
+    ERR_clear_error();
+    REQUIRE(certs.size() == 3);
+    CHECK(der(certs[0].get()) == der(certs[2].get()));
+    CHECK(der(certs[0].get()) != der(certs[1].get()));
+    CHECK(ASN1_INTEGER_get(X509_get0_serialNumber(certs[0].get())) == 0x80FF);
+    CHECK(ASN1_INTEGER_get(X509_get0_serialNumber(certs[1].get())) == 0x0102030405L);
 }

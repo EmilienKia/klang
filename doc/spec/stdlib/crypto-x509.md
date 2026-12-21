@@ -59,6 +59,42 @@ X509Certificate::load(data, encoding: CryptoEncoding, policy: CryptoLoadPolicy)
 - At most 1024 extensions, name items, general names or OIDs are accepted per
   structure.
 
+## PEM certificate bundles
+
+```k
+X509CertificateBundle::load(data: const unsigned byte[]) : X509CertificateBundle!
+X509CertificateBundle::load(data, policy: CryptoLoadPolicy)
+X509CertificateBundle::create() / create(policy)   // empty, for export
+bundle.size() : unsigned int
+bundle.at(index: unsigned int) : X509Certificate!  // new independent owner
+bundle.add(certificate: const X509Certificate&) : X509CertificateBundle&
+bundle.pem() : unsigned byte[]!                    // canonical PEM, in order
+```
+
+A bundle is an ordered list, not a chain and not a trust store. Loading and exporting
+perform no signature, name, validity, ordering, duplicate or trust check; order and
+duplicates are preserved exactly. Validating a chain remains the explicit job of the
+caller (see the direct checks below).
+
+- Input is PEM only (DER and `CryptoEncoding` are not accepted). It must consist of
+  one or more `CERTIFICATE` blocks separated only by whitespace (LF or CRLF); every
+  block is loaded with `X509Certificate::load(block, Pem, policy)`, so each block is
+  as strict as a single certificate. The first failing block rejects the whole bundle;
+  nothing is skipped or partially returned.
+- `CryptoMalformedInputException`: empty or whitespace-only input, text outside a
+  block, an unterminated or nested block, or a malformed certificate.
+  `CryptoUnsupportedException`: a block with another label (private key, CRL,
+  `TRUSTED CERTIFICATE`, ...); mixed bundles are refused, never filtered.
+  `CryptoLimitException`: input above `maxInput` (1 MiB by default) or more than
+  `maxEntries` blocks (64 by default; `CryptoLoadPolicy::withMaxEntries`), also
+  applied by `add`, which then leaves the bundle unchanged. On load, `maxInput` bounds
+  the input text only: the canonical text kept by the bundle may be slightly larger
+  (long base64 lines are re-wrapped) and `at` still works on it. `add` bounds the
+  canonical export text by `maxInput`.
+- `pem()` concatenates the canonical `X509Certificate::pem()` text of each
+  certificate in order; an empty bundle throws `CryptoInvalidInputException`, as does
+  an out-of-range `at`. `X509Certificate::load` keeps rejecting multi-block input.
+
 ## Certificate accessors
 
 | Accessor | Result |
@@ -90,8 +126,51 @@ visible: `rdnCount()`, `attributeCount(rdn)`, `attributeOid/Tag/Value/Text`,
 UTF8String, PrintableString, IA5String, VisibleString, NumericString, BMPString
 and UniversalString. Invalid encodings and embedded NUL are malformed input;
 other types, including TeletexString, throw `CryptoUnsupportedException`.
-`X509Name::parse(der)` validates a standalone Name. Equality is byte equality;
-no canonical comparison is performed.
+`X509Name::parse(der)` validates a standalone Name. `sameEncodingAs` is byte
+equality of the retained DER.
+
+### Name comparison
+
+`compare(other)` returns `X509NameMatch` (`Match`, `NoMatch`, `Unsupported`);
+`matches(other)` returns a bool and throws `CryptoUnsupportedException` for
+`Unsupported`. `Unsupported` means equality is undecided and must be treated as
+not equal; it never means equal. Following RFC 5280 section 7.1:
+
+- Byte-identical Names match, with or without ICU.
+- RDNs are compared by position; the attributes of an RDN as an unordered set, paired
+  by attribute type. A different RDN count, attribute type set, or value after
+  preparation is `NoMatch`.
+- Implemented rules, applied after RFC 4518 preparation (the ICU
+  `USPREP_RFC4518_LDAP_CI` profile performs Map, case folding, NFKC and Prohibit; insignificant
+  space handling of section 2.6.1 is implemented by libk): caseIgnoreMatch for
+  commonName, surname, serialNumber, countryName, localityName, stateOrProvinceName,
+  streetAddress, organizationName, organizationalUnitName, title, name, givenName,
+  initials, generationQualifier, dnQualifier and pseudonym (UTF8String, PrintableString,
+  BMPString, UniversalString; string types may differ); caseIgnoreIA5Match for
+  domainComponent and emailAddress (IA5String only).
+- `Unsupported` also covers: attribute types without an implemented rule whose encodings
+  differ, other value types (TeletexString, NumericString, ...), values with prohibited or
+  unassigned code points, and builds or hosts without ICU for any non-identical value.
+  Malformed values throw `CryptoMalformedInputException`.
+- Linkage callers (direct checks, CRL, OCSP, builder) use this comparison and fail closed:
+  `NoMatch` is a mismatch (`CryptoInvalidInputException` for CRL and OCSP), `Unsupported`
+  throws `CryptoUnsupportedException` (CRL, OCSP) or counts as not self-issued (direct checks,
+  builder path length). No trust or policy decision is added.
+- `X509Name::isStringMatchingAvailable()` reports whether the ICU profile is usable.
+
+ICU is optional at build time (`KLANG_HAVE_ICU`); `libk.crypto` then links `icuuc`,
+`icui18n` and `icudata`. Compatibility of the ICU Unicode data version and of the
+`USPREP_RFC4518_LDAP_CI` profile with RFC 4518 was reviewed against ICU 74.2 sources
+(`release-74-2` `usprep.cpp` and `data/sprep/rfc4518ci.txt`): ICU restricts NFKC to characters of
+age 3.2 or earlier but normalizes with its current data, the unassigned (Table A.1), C.3, C.4, C.5
+and C.8 data and the section 2.2 mappings are present, and the profile does not prohibit U+FFFD,
+which libk therefore rejects itself (`Unsupported`). Because the current data differs from Unicode
+3.2 for U+2F868, U+2F874, U+2F91F, U+2F95F and U+2F9BF (Corrigendum 4), libk applies their Unicode
+3.2 decompositions (U+2136A, U+5F33, U+43AB, U+7AAE, U+4D57) before ICU. The source data lists
+U+200E, U+200F, U+202A-U+202E and U+206A-U+206F as both mapped to nothing and prohibited; the
+`[x509-name]` builder case checks that all of them are mapped to nothing. Other ICU versions and
+data builds are not tested, and full conformance of the ICU profile data is not proven. Rules such as numericString, telephoneNumber and caseExact matching, and
+substring or ordering rules, are not implemented.
 
 ## Extensions
 
@@ -149,13 +228,14 @@ values; UTCTime for 1950-2049, otherwise GeneralizedTime), `subjectPublicKey`,
 
 | Signing | Methods |
 |---|---|
-| Self-signed | `selfSignEdDsa(key)`, `selfSignEcdsa(key, digest)`, `selfSignRsaPss(key, digest)` |
-| Issued by a CA certificate | `signEdDsa(issuer, key)`, `signEcdsa(issuer, key, digest)`, `signRsaPss(issuer, key, digest)` |
+| Self-signed | `selfSignEdDsa(key)`, `selfSignEcdsa(key, digest)`, `selfSignRsaPss(key, digest)`, `selfSignRsaPkcs1(key, digest)` |
+| Issued by a CA certificate | `signEdDsa(issuer, key)`, `signEcdsa(issuer, key, digest)`, `signRsaPss(issuer, key, digest)`, `signRsaPkcs1(issuer, key, digest)` |
 
 Algorithms: Ed25519, Ed448, ECDSA with SHA-224/256/384/512 and RSASSA-PSS with
 SHA-224/256/384/512 (MGF1 with the same digest, salt length equal to the digest
-size, parameters encoded explicitly). Other digests throw
-`CryptoUnsupportedException`.
+size, parameters encoded explicitly) or RSASSA-PKCS1-v1_5 with SHA-224/256/384/512
+(`sha*WithRSAEncryption` OID with explicit NULL parameters). Other digests, including
+SHA-1, throw `CryptoUnsupportedException`. The same algorithms apply to CRLs.
 
 Signing overloads can obtain a serial synchronously from an
 [`X509SerialAllocator`](crypto-x509-issuance.md#serial-allocation).
@@ -239,7 +319,10 @@ An optional synchronous
 [`X509CertificateRequestApproval`](crypto-x509-issuance.md#certification-request-approval)
 can deny a request after these checks and before the builder is changed.
 
-Limitations: no SHA-1 or RSA PKCS#1 v1.5 request creation (a loaded request is verified by
+Requests can also be signed with RSASSA-PKCS1-v1_5 and SHA-224/256/384/512
+(`signRsaPkcs1(key, digest)`, same encoding as certificates).
+
+Limitations: no SHA-1 request creation (a loaded request is verified by
 OpenSSL, which may accept more algorithms than the builder produces); only the
 extensionRequest attribute is interpreted; no trust, chain or subject-name policy beyond
 the table above.
@@ -262,9 +345,9 @@ A malformed certificate or key throws `CryptoException`.
 
 `X509DirectCheckPolicy::atTime(at)` creates a policy; the evaluation time (a
 `k::time::Instant`, for example from `SystemClock`) is mandatory and never defaulted. Optional requirements:
-`expectDnsName(name)`, `expectIpAddress(text)`, `requirePurpose(X509Purpose)`, and
+`expectDnsName(name)`, `expectInternationalizedDnsName(name)`, `expectIpAddress(text)`, `requirePurpose(X509Purpose)`, and
 `clearSignatureAlgorithms()` / `allowSignatureAlgorithm(X509SignatureAlgorithm)` to
-restrict algorithms (all 14 supported algorithms are allowed by default).
+restrict algorithms (all 14 supported algorithms are allowed by default); RSASSA-PKCS1-v1_5 (`RsaSha224`..`RsaSha512`) and RSASSA-PSS are distinct entries, so allowing one never allows the other.
 
 `X509DirectCheckResult::evaluate(subject, issuer, policy)` evaluates a candidate
 issuer for a subject and records one `X509CheckStatus` (`NotChecked`, `Passed`,
@@ -279,11 +362,11 @@ fails the check (fail closed).
 | SignatureAlgorithm | The outer and TBS algorithms are identical, canonically encoded, supported and allowed by the policy (SHA-1/MD5 are not representable). |
 | Signature | The issuer key verifies the signature (only evaluated if the algorithm passed). |
 | SubjectValidity / IssuerValidity | The evaluation instant lies within notBefore..notAfter (inclusive, exact comparison) of each certificate. |
-| IssuerName | The issuer Name is non-empty and byte-identical to the subject's issuer field. |
+| IssuerName | The issuer Name is non-empty and `compare`s as `Match` to the subject's issuer field (undecided counts as failure). |
 | IssuerKeyIdentifier | AKI keyIdentifier/serial agree with the issuer's SKI/serial where both sides carry them. |
 | IssuerCa | The issuer is v3 with basicConstraints cA=true. |
 | IssuerKeyUsage | The issuer has no keyUsage, or it includes keyCertSign. |
-| IssuerPathLength | pathLenConstraint 0 does not cover a non-self-issued CA subject. |
+| IssuerPathLength | pathLenConstraint 0 does not cover a non-self-issued CA subject (self-issued uses `compare`; undecided counts as not self-issued). |
 | Extensions | Every critical extension of both certificates is processed (basicConstraints, keyUsage, extendedKeyUsage, subjectAltName, SKI, AKI), decodes, and appears once. Any other critical extension fails. A critical extendedKeyUsage on either certificate also fails unless a purpose is requested, since nothing else would enforce it. |
 | Identity | (requested only) The DNS name matches a subjectAltName dNSName, or the IP equals an iPAddress entry. The Common Name is never used. |
 | Purpose | (requested only) The extendedKeyUsage of both the subject and the issuer (when present) contains the purpose or anyExtendedKeyUsage, and the subject keyUsage (when present) allows it. |
@@ -292,8 +375,44 @@ DNS matching is case-insensitive; a wildcard is accepted only as the whole leftm
 label (`*.example.org`), matching exactly one non-empty label and requiring at least
 two labels after it.
 
+`expectDnsName` is unchanged: ASCII text only (letters, digits, `-`, `_`, `.`), never
+converted, so a U-label host is refused with `CryptoInvalidInputException`.
+`expectInternationalizedDnsName(name)` is the opt-in variant. It accepts a U-label,
+A-label or mixed host name, converts it with `X509DnsName::toAscii`, and then matches
+exactly as above. Presented dNSName values are never transcoded or normalized: a
+certificate must carry A-labels, so raw UTF-8 or a U-label never matches. A matching
+presented name must also be a canonical A-label name (each `xn--` label decodes to a valid
+U-label and re-encodes to the same text). The wildcard rule is unchanged and a wildcard
+host is refused. A refused name (`CryptoMalformedInputException`,
+`CryptoLimitException`, `CryptoUnsupportedException`) leaves the policy unchanged;
+a later `expectDnsName` replaces the internationalized requirement. Underscores are
+refused by the internationalized path (STD3 rules). This adds no trust, policy or network
+decision.
+
+### Internationalized DNS names
+
+`X509DnsName` is a stateless text conversion (no certificate involved):
+`toAscii(name)` returns the lowercase A-label form of a U-label, A-label or mixed name,
+`toUnicode(name)` the NFC lowercase U-label form, `isValidAscii(name)` whether an ASCII
+name is a canonical A-label name, and `isAvailable()` whether conversion is usable.
+
+Profile: Unicode UTS #46 non-transitional processing as implemented by ICU
+(`UIDNA_NONTRANSITIONAL_TO_ASCII`/`_TO_UNICODE`, `UIDNA_USE_STD3_RULES`,
+`UIDNA_CHECK_BIDI`, `UIDNA_CHECK_CONTEXTJ`; unassigned code points refused), so `faß.de`
+becomes `xn--fa-hia.de`, and mapping covers case, NFC and the ideographic full stop.
+Any ICU error refuses the whole name (`CryptoMalformedInputException`): empty name or
+label, root label (trailing dot), wildcard, hyphen violations, forbidden or unassigned code
+points, bidi or ContextJ violations, invalid or non-canonical `xn--` labels, labels over 63
+or names over 253 octets in A-label form, NUL and invalid UTF-8. Input over 1024 UTF-8
+bytes gives `CryptoLimitException`.
+
+Without ICU (`KLANG_HAVE_ICU` off, optional at build time; same ICU build flags as Name
+comparison) every call throws `CryptoUnsupportedException` and `isAvailable()` is false:
+there is no ASCII-only fallback or approximation, and `expectDnsName` keeps working. The
+result depends on the Unicode version of the ICU in use.
+
 Limitations: name constraints, certificate policies and RSA minimum key size are not
-evaluated; Name comparison is byte-based (no canonicalization); a non-critical issuer
+evaluated; Name comparison is used for issuer/subject linkage in the direct checks, direct CRL verification and lookup, local OCSP issuer checks and the builder self-issued path-length decision, but not for DER hashing (OCSP CertID), key identifiers or `sameEncodingAs`; a non-critical issuer
 extendedKeyUsage is enforced only when a purpose is requested; a critical subjectAltName
 is only validated, not enforced, unless a name is requested.
 
@@ -303,8 +422,8 @@ Not provided: chain building and path validation, trust stores, revocation
 beyond [direct complete CRLs](crypto-x509-crl.md) and
 [offline OCSP checks](crypto-x509-ocsp.md) (delta and indirect CRLs, OCSP
 transport, delegated responders and response issuance), SCEP/EST/ACME
-enrollment, RSA PKCS#1 v1.5 and SHA-1/SHA-3 signature algorithms, PKCS#12
-certificate bags, PEM bundles (one certificate per input), fingerprints (hash
-`der()` instead), name canonicalization and internationalized-name processing.
+enrollment, SHA-1/SHA-3 signature algorithms, PKCS#12
+certificate bags, fingerprints (hash
+`der()` instead), IDNA/internationalized DNS-name processing and Name matching rules other than those listed under Name comparison.
 
 See also [serialization](crypto-serialization.md) and the [crypto reference](crypto.md).

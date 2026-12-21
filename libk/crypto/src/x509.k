@@ -22,6 +22,9 @@ private struct NativeX509Certificate {}
 @ffi::Extern("C") private __k_x509_query(op: int, data: const unsigned byte*, length: unsigned long,
     limits: const unsigned long*, a: unsigned long, b: unsigned long, num: long*, num2: long*,
     status: int*) : NativeSerBuffer*;
+@ffi::Extern("C") private __k_x509_string_prep(data: const unsigned byte*, length: unsigned long,
+    rule: int, status: int*) : NativeSerBuffer*;
+@ffi::Extern("C") private __k_x509_string_prep_available() : int;
 
 // Certificate operation numbers of x509_ffi.c (KX_C_*).
 // 0 version, 1 DER, 2 TBS, 3 signature algorithm DER, 4 signature algorithm OID,
@@ -68,6 +71,24 @@ private x509Same(a: const unsigned byte[], b: const unsigned byte[]) : bool {
         ++i;
     }
     return true;
+}
+
+// Semantic Name linkage on DER Names (X509Name::compare). Identical bytes match without parsing;
+// otherwise both Names are parsed, so malformed input throws and undecidable is Unsupported.
+private x509NameDerCompare(a: const unsigned byte[], b: const unsigned byte[], policy: CryptoLoadPolicy)
+        : X509NameMatch throws(CryptoException) {
+    if (x509Same(a, b)) return X509NameMatch::Match;
+    first: X509Name! = X509Name::parse(a, policy);
+    second: X509Name! = X509Name::parse(b, policy);
+    return first.compare(second);
+}
+
+// Like x509NameDerCompare, but Unsupported throws CryptoUnsupportedException (fail closed).
+private x509NameDerMatches(a: const unsigned byte[], b: const unsigned byte[], policy: CryptoLoadPolicy)
+        : bool throws(CryptoException) {
+    outcome: X509NameMatch = x509NameDerCompare(a, b, policy);
+    if (outcome == X509NameMatch::Unsupported) throw CryptoUnsupportedException();
+    return outcome == X509NameMatch::Match;
 }
 
 private x509CertBuffer(native: NativeX509Certificate*, op: int, index: unsigned long,
@@ -251,6 +272,46 @@ public:
 }
 
 /**
+ * Result of a standards-based X.509 Name comparison (X509Name::compare).
+ * Match: the Names are equal under the matching rules of their attribute types, or are
+ * byte-identical. NoMatch: they differ decisively (different RDN structure, attribute types
+ * or prepared values). Unsupported: equality could not be decided, because an attribute type
+ * has no implemented matching rule, a value type is not supported by the rule, a value
+ * cannot be prepared, or ICU RFC 4518 preparation is unavailable. Unsupported must be
+ * treated as "not equal"; it never means equal.
+ */
+public enum X509NameMatch {
+    Match;
+    NoMatch;
+    Unsupported;
+}
+
+// Matching rule of an attribute type: 0 none implemented, 1 caseIgnoreMatch on a
+// DirectoryString, 2 caseIgnoreIA5Match (domainComponent and emailAddress).
+private x509NameRule(oid: const String&) : int {
+    if (oid == String("2.5.4.3") || oid == String("2.5.4.4") || oid == String("2.5.4.5") ||
+        oid == String("2.5.4.6") || oid == String("2.5.4.7") || oid == String("2.5.4.8") ||
+        oid == String("2.5.4.9") || oid == String("2.5.4.10") || oid == String("2.5.4.11") ||
+        oid == String("2.5.4.12") || oid == String("2.5.4.41") || oid == String("2.5.4.42") ||
+        oid == String("2.5.4.43") || oid == String("2.5.4.44") || oid == String("2.5.4.46") ||
+        oid == String("2.5.4.65")) return 1;
+    if (oid == String("0.9.2342.19200300.100.1.25") || oid == String("1.2.840.113549.1.9.1")) return 2;
+    return 0;
+}
+
+/** RFC 4518 caseIgnore preparation (ICU) of text; throws CryptoUnsupportedException when unavailable. */
+private x509PrepareCaseIgnore(text: const String&) : unsigned byte[]! throws(CryptoException) {
+    raw: unsigned byte[]! = text.toUtf8();
+    size: unsigned int = raw.size;
+    if (size != 0u && raw[size - 1u] == 0) --size;
+    status: int = 0;
+    buffer: NativeSerBuffer* = __k_x509_string_prep(pwkdfData(raw), (unsigned long) size, 0, &status);
+    delete raw;
+    serCheck(status);
+    return x509Bytes(buffer);
+}
+
+/**
  * An immutable X.509 Name (a DER SEQUENCE of relative distinguished names). The exact
  * DER is retained; attributes are read by RDN and attribute index, in encoding order,
  * so multi-valued RDNs, unknown attribute types and every string type stay visible.
@@ -337,7 +398,129 @@ public:
     /** Byte-for-byte DER equality; no name canonicalization is attempted. */
     const sameEncodingAs(other: const X509Name&) : bool { return x509Same(_der, other._der); }
 
+    /** True when RFC 4518 string preparation (optional ICU) is usable by compare. */
+    static isStringMatchingAvailable() : bool { return __k_x509_string_prep_available() != 0; }
+
+    /**
+     * Compares two Names per RFC 5280 section 7.1: RDNs are matched positionally; the
+     * attributes of one RDN are matched as an unordered set by attribute type. Byte-identical
+     * Names (and attribute values) always match without ICU. Otherwise values of
+     * the attribute types with an implemented rule are compared after RFC 4518 preparation
+     * (Map, NFKC Normalize, Prohibit by the ICU USPREP_RFC4518_LDAP_CI profile, then
+     * insignificant space handling): caseIgnoreMatch for common name, surname, serial number,
+     * country, locality, state, street, organization, organizational unit, title, name,
+     * given name, initials, generation qualifier, DN qualifier and pseudonym (UTF8String,
+     * PrintableString, BMPString or UniversalString); caseIgnoreIA5Match for domainComponent
+     * and emailAddress (IA5String). Different attribute types, RDN counts or prepared values
+     * give NoMatch. Unknown attribute types with different encodings, other value types
+     * (such as TeletexString), unpreparable values (prohibited, including U+FFFD, or unassigned code points) and
+     * a build without ICU give Unsupported, never Match. Malformed values throw.
+     */
+    const compare(other: const X509Name&) : X509NameMatch throws(CryptoException) {
+        if (x509Same(_der, other._der)) return X509NameMatch::Match;
+        if (_rdns != other._rdns) return X509NameMatch::NoMatch;
+        undecided: bool = false;
+        rdn: unsigned int = 0u;
+        while (rdn < _rdns) {
+            outcome: int = _rdnMatch(other, rdn);
+            if (outcome == 1) return X509NameMatch::NoMatch;
+            if (outcome == 2) undecided = true;
+            ++rdn;
+        }
+        if (undecided) return X509NameMatch::Unsupported;
+        return X509NameMatch::Match;
+    }
+
+    /** True for Match, false for NoMatch; throws CryptoUnsupportedException for Unsupported. */
+    const matches(other: const X509Name&) : bool throws(CryptoException) {
+        outcome: X509NameMatch = compare(other);
+        if (outcome == X509NameMatch::Unsupported) throw CryptoUnsupportedException();
+        return outcome == X509NameMatch::Match;
+    }
+
 private:
+    // 0 match, 1 different, 2 undecided, for one RDN position.
+    const _rdnMatch(other: const X509Name&, rdn: unsigned int) : int throws(CryptoException) {
+        count: unsigned int = attributeCount(rdn);
+        if (other.attributeCount(rdn) != count) return 1;
+        used: unsigned byte[]! = new unsigned byte[count];
+        try {
+            i: unsigned int = 0u;
+            while (i < count) {
+                used[i] = 0;
+                ++i;
+            }
+            undecided: bool = false;
+            i = 0u;
+            while (i < count) {
+                oid: String = attributeOid(rdn, i);
+                rule: int = x509NameRule(oid);
+                found: bool = false;
+                fallback: long = -1L;
+                j: unsigned int = 0u;
+                while (j < count && !found) {
+                    if (used[j] == 0 && other.attributeOid(rdn, j) == oid) {
+                        outcome: int = _valueMatch(other, rdn, i, j, rule);
+                        if (outcome == 0) {
+                            used[j] = 1;
+                            found = true;
+                        } else if (outcome == 2 && fallback < 0L) {
+                            fallback = (long) j;
+                        }
+                    }
+                    ++j;
+                }
+                if (!found) {
+                    if (fallback < 0L) return 1;
+                    used[(unsigned int) fallback] = 1;
+                    undecided = true;
+                }
+                ++i;
+            }
+            if (undecided) return 2;
+            return 0;
+        } finally {
+            delete used;
+        }
+    }
+
+    // 0 match, 1 different, 2 undecided, for two attributes of the same type.
+    const _valueMatch(other: const X509Name&, rdn: unsigned int, attribute: unsigned int,
+            otherAttribute: unsigned int, rule: int) : int throws(CryptoException) {
+        tagA: int = attributeTag(rdn, attribute);
+        tagB: int = other.attributeTag(rdn, otherAttribute);
+        valueA: unsigned byte[]! = attributeValue(rdn, attribute);
+        valueB: unsigned byte[]! = other.attributeValue(rdn, otherAttribute);
+        try {
+            if (tagA == tagB && x509Same(valueA, valueB)) return 0;
+        } finally {
+            delete valueA;
+            delete valueB;
+        }
+        if (rule == 0) return 2;
+        if (rule == 1) {
+            if (!_directoryStringTag(tagA) || !_directoryStringTag(tagB)) return 2;
+        } else {
+            if (tagA != 22 || tagB != 22) return 2;
+        }
+        try {
+            preparedA: unsigned byte[]! = x509PrepareCaseIgnore(attributeText(rdn, attribute));
+            preparedB: unsigned byte[]! = x509PrepareCaseIgnore(other.attributeText(rdn, otherAttribute));
+            same: bool = x509Same(preparedA, preparedB);
+            delete preparedA;
+            delete preparedB;
+            if (same) return 0;
+            return 1;
+        } catch (e: CryptoUnsupportedException&) {
+            return 2;
+        }
+    }
+
+    // UTF8String, PrintableString, UniversalString and BMPString.
+    static _directoryStringTag(tag: int) : bool {
+        return tag == 12 || tag == 19 || tag == 28 || tag == 30;
+    }
+
     // rdn * 4096 + attribute of the first attribute of this type, or -1.
     const _find(oid: const String&) : long throws(CryptoException) {
         rdn: unsigned int = 0u;

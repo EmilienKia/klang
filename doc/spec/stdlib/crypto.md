@@ -612,7 +612,7 @@ separate [serialization API](crypto-serialization.md).
 
 ## Digital signatures
 
-`EdDsa`, `Ecdsa` and `RsaPss` are stateless final classes of static functions
+`EdDsa`, `Ecdsa`, `RsaPss` and `RsaPkcs1` are stateless final classes of static functions
 built on the OpenSSL EVP provider digest-sign API (`EVP_DigestSign` /
 `EVP_DigestVerify`). Signing takes the private key type and verification the
 public key type, so the role is enforced statically. Keys are only read.
@@ -624,9 +624,13 @@ serialization uses the separate [serialization API](crypto-serialization.md).
 | `EdDsa` | `EdPrivateKey` / `EdPublicKey` (Ed25519, Ed448) | none (one-shot pure EdDSA, no context) | raw RFC 8032: 64 bytes (Ed25519), 114 bytes (Ed448); deterministic |
 | `Ecdsa` | `EcPrivateKey` / `EcPublicKey` (any `EcKeyPair` curve) | explicit `MessageDigestAlgorithm`, no default | DER `ECDSA-Sig-Value` (variable size); randomized |
 | `RsaPss` | `RsaPrivateKey` / `RsaPublicKey` | explicit `MessageDigestAlgorithm`, no default | RFC 8017 octet string of the modulus size; randomized |
+| `RsaPkcs1` | `RsaPrivateKey` / `RsaPublicKey` | explicit SHA-224, SHA-256, SHA-384 or SHA-512; no default | RFC 8017 RSASSA-PKCS1-v1_5 octet string of the modulus size; deterministic |
 
 RSA-PSS uses PSS padding with the MGF1 digest equal to the message digest and a
-salt length equal to the digest length.
+salt length equal to the digest length. `RsaPkcs1` uses PKCS#1 v1.5 padding
+through the same provider path; SHA-1 and every other digest (including unknown
+names) are refused with `CryptoInvalidInputException`. PSS and PKCS#1 v1.5
+signatures are not interchangeable.
 
 | Function | Contract |
 |----------|----------|
@@ -634,6 +638,7 @@ salt length equal to the digest length.
 | `EdDsa::verify(key, data, signature) : bool` | |
 | `Ecdsa::sign(key, digest, data)` / `Ecdsa::verify(key, digest, data, signature)` | Same shape with the explicit digest. |
 | `RsaPss::sign(key, digest, data)` / `RsaPss::verify(key, digest, data, signature)` | Same shape with the explicit digest. |
+| `RsaPkcs1::sign(key, digest, data)` / `RsaPkcs1::verify(key, digest, data, signature)` | Same shape; SHA-2 digests only. |
 
 `verify` returns `false` for any invalid signature: tampered data or signature,
 a wrong key or digest, or a malformed or wrong-sized signature. It never throws
@@ -723,6 +728,88 @@ those curves for `Ec`, the family name for available Edwards and Montgomery
 families (`X25519`, `X448`, `Ed25519`, `Ed448`), and nothing for `Rsa`.
 Unavailable providers are skipped. Discovery restores the caller OpenSSL error
 queue; it does not perform key or parameter generation.
+
+### X.509 signature configurations (`X509SignatureCapabilities`)
+
+`X509SignatureCapabilities::snapshot()` is an opt-in, separate snapshot: it is not
+part of `CryptoCapabilities::snapshot()` because it generates temporary keys. It
+creates one Ed25519, one Ed448, one EC (the first curve of the EC curve list that the
+provider generates, normally P-256) and one 2048-bit RSA key. RSA generation
+dominates the cost (typically tens to hundreds of milliseconds, slower in debug
+builds) and consumes entropy; cancellation is deferred meanwhile. The keys never
+leave the probe and are released before it returns.
+
+`configurations()` returns independently owned `X509SignatureConfiguration` values:
+`keyType()`, `scheme()` (`X509SignatureScheme`: `EdDsa`, `Ecdsa`, `RsaPss`,
+`RsaPkcs1`), `digestAlgorithm()` (`SHA-224`, `SHA-256`, `SHA-384` or `SHA-512`; empty
+for EdDSA), `signingState()` and `verificationState()`, each an
+`X509SignatureState`: `Supported`, `Unavailable` or `NotProbed`. It lists the
+configurations with at least one `Supported` operation. The catalog is the 14
+implemented configurations, not a Cartesian product or a recommendation, and no
+trust, revocation or network check is made.
+`state(keyType, scheme, digest, operation)` is an exact lookup over every probed
+configuration, including unsupported ones; anything outside the 14 (SHA-1, a digest with
+EdDSA, ECDSA with an RSA key) was never probed and is `NotProbed` for both operations.
+
+State meaning (identical for both operations):
+
+- `Supported`: the operation really succeeded.
+- `Unavailable`: the operation was exercised and every resulting error means "not
+  served".
+- `NotProbed`: it could not be exercised; no statement of support or absence.
+
+Evidence, which differs per operation:
+
+- Signing: a fixed non-secret message is signed with the private key through the generic
+  signing bridge that `EdDsa`, `Ecdsa`, `RsaPss` and `RsaPkcs1` (hence the K certificate
+  builder) use. It is a plain signature, not a certificate. The K certificate builder is
+  not run by the probe.
+- Verification: a minimal self-issued certificate (fixed subject, serial 1, one-hour
+  validity, public key derived from the probe key) is signed by the native certificate
+  signer `X509_sign_ctx` with the same scheme and digest (PSS with MGF1 of the same digest
+  and a digest-sized salt). The certificate is serialized to DER and the public key to
+  SubjectPublicKeyInfo DER, both are parsed again, and the signature is checked by the
+  parse-and-check core that the native `X509` signature verification bridge also runs
+  (`d2i_X509`, `d2i_PUBKEY`, `X509_verify`). The signature algorithm identifier, the signed
+  bytes and the key therefore go through the same DER round trip as a real verification.
+  What it is not: the certificate is native-built, not produced by the K certificate
+  builder (its DER assembly, algorithm identifier encoding, extensions and PSS parameter
+  encoding are not exercised), the K `verifySignature` wrappers are not called, and no
+  validity period, chain or trust is evaluated. It is attempted even when the generic
+  signing witness failed, so the two states are independent (for example
+  `Unavailable`/`Supported`).
+
+Rules. A key family whose key cannot be generated, or whose public key cannot be derived
+(provider forbids export), leaves the dependent operations `NotProbed`. A digest that is
+not served makes signing `Unavailable` and verification `NotProbed` (no certificate can be
+built). A failed certificate setup step that is "not served" leaves verification
+`NotProbed`; the DER round trip (decoding the key or checking the signature) failing with
+only "not served" errors makes it `Unavailable`. A signature, certificate or DER that the
+same provider produced but rejects (including a malformed re-parse of the probe's own
+output) is a discovery error. No fixed vectors are used, and verification is never claimed from setup
+alone.
+
+Errors. "Not served" means every drained error is one of: `ERR_R_DISABLED`; EVP
+`ERR_R_UNSUPPORTED`, `EVP_R_UNSUPPORTED_ALGORITHM`, `ERR_R_FETCH_FAILED`,
+`EVP_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE`; provider `PROV_R_DIGEST_NOT_ALLOWED`,
+`PROV_R_INVALID_DIGEST`, `PROV_R_INVALID_MGF1_MD`, `PROV_R_NOT_SUPPORTED`,
+`PROV_R_XOF_DIGESTS_NOT_ALLOWED`; RSA `RSA_R_DIGEST_NOT_ALLOWED`, `RSA_R_UNKNOWN_DIGEST`;
+EC `EC_R_INVALID_DIGEST`, `EC_R_CURVE_DOES_NOT_SUPPORT_SIGNING/ECDSA`; ASN.1/X.509
+unknown or unsupported signature or digest algorithm; decoder `ERR_R_UNSUPPORTED`. Any other failure, including
+allocation or entropy failure, an unexpected native value or an empty error queue after a
+failure, makes `snapshot()` throw `CryptoOperationException`; the provider errors drained
+for classification are not kept. Classification needs an empty OpenSSL error queue, so
+when the caller's queue is not empty the probe runs on a worker thread with the same
+default library context and the caller's errors stay intact; otherwise the queue is left
+empty. The probe starts on an empty queue and each step that succeeds or reports "not
+served" leaves it empty, because OpenSSL cannot set an error mark on an empty queue and the
+bridge calls do not clean up after themselves there; a failure drains the queue and the
+discovery leaves it empty. All steps use the calling thread's default library context and properties, so sign
+and verify witnesses come from the same provider selection.
+
+Results are representative of one key per family: another curve, key size or key can
+still be refused, key encodings are not checked, and availability can change after the
+snapshot.
 
 When available, the `CHACHA20` / `STREAM` extension is unauthenticated. Its
 16-byte IV consists of a 64-bit little-endian initial block counter followed by

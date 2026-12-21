@@ -42,6 +42,12 @@ KeyPtr generateEd25519() {
     return KeyPtr(key);
 }
 
+KeyPtr generateRsa() {
+    EVP_PKEY* key = EVP_RSA_gen(2048);
+    REQUIRE(key != nullptr);
+    return KeyPtr(key);
+}
+
 Bytes privateDer(EVP_PKEY* key) {
     unsigned char* out = nullptr;
     int n = i2d_PrivateKey(key, &out);
@@ -96,12 +102,14 @@ Bytes opensslRequest(EVP_PKEY* key) {
 struct Fixtures {
     KeyPtr caKey = generateEd25519();
     KeyPtr leafKey = generateEd25519();
+    KeyPtr rsaKey = generateRsa();
 };
 
 std::string testSource(const Fixtures& fixtures) {
     std::string source;
     source += kBytes("caKeyDer", privateDer(fixtures.caKey.get()));
     source += kBytes("leafKeyDer", privateDer(fixtures.leafKey.get()));
+    source += kBytes("rsaKeyDer", privateDer(fixtures.rsaKey.get()));
     source += kBytes("osslRequest", opensslRequest(fixtures.leafKey.get()));
 
     static const char* body = R"K(
@@ -209,6 +217,76 @@ std::string testSource(const Fixtures& fixtures) {
         policy.allowKeyUsage(X509KeyUsageBit::DigitalSignature);
         policy.allowExtendedKeyUsage(String("1.3.6.1.5.5.7.3.1"));
         policy.allowExtension(String("1.3.6.1.4.1.99999.7"));
+    }
+
+    rsaKey() : RsaPrivateKey! throws(CryptoException) {
+        none: EncryptionInputs! = new EncryptionInputs();
+        nocb: NoEncryptionInputCallback! = new NoEncryptionInputCallback();
+        return AsymmetricKeySerialization::loadRsaPrivate(rsaKeyDer(), KeyLoadOptions::detect(), none, nocb);
+    }
+    rsaRequest(key: const RsaPrivateKey&, digest: const String&) : X509CertificateRequest! throws(CryptoException) {
+        b: X509CertificateRequestBuilder;
+        subject: X509Name! = name(String("rsa-leaf.example.org"));
+        b.subject(subject);
+        b.endEntity();
+        b.keyUsage(usage(X509KeyUsageBit::DigitalSignature));
+        sans: X509GeneralNames! = dnsOnly();
+        b.subjectAltNames(sans, false);
+        return b.signRsaPkcs1(key, digest);
+    }
+    rsaInteropByte(index: unsigned int) : int {
+        try {
+            request: X509CertificateRequest! = rsaRequest(rsaKey(), String("SHA-384"));
+            der: unsigned byte[]! = request.der();
+            if (index == 4294967295u) return (int) der.size;
+            if (index >= der.size) return -2;
+            return (int) der[index];
+        } catch (e: CryptoException&) {
+            return -1;
+        }
+    }
+
+    // 1 SHA-224/256/384/512 OIDs with verified signatures over the request info, 2 a PKCS#1 v1.5 signature
+    // is not a PSS signature, 4 SHA-1 and unknown digests refused, 8 PEM round trip and tampering detected,
+    // 16 deterministic for the same key
+    rsaPkcs1Test() : int {
+        result: int = 0;
+        try {
+            key: RsaPrivateKey! = rsaKey();
+            pub: RsaPublicKey! = AsymmetricKeySerialization::loadRsaPublic(
+                AsymmetricKeySerialization::exportPublicOf(key, PublicKeyExportOptions::der()), KeyLoadOptions::detect());
+            r224: X509CertificateRequest! = rsaRequest(key, String("SHA-224"));
+            r256: X509CertificateRequest! = rsaRequest(key, String("SHA-256"));
+            r384: X509CertificateRequest! = rsaRequest(key, String("SHA-384"));
+            r512: X509CertificateRequest! = rsaRequest(key, String("SHA-512"));
+            if (r224.signatureAlgorithmOid() == String("1.2.840.113549.1.1.14") &&
+                r256.signatureAlgorithmOid() == String("1.2.840.113549.1.1.11") &&
+                r384.signatureAlgorithmOid() == String("1.2.840.113549.1.1.12") &&
+                r512.signatureAlgorithmOid() == String("1.2.840.113549.1.1.13") &&
+                r224.verifySignature() && r256.verifySignature() && r384.verifySignature() && r512.verifySignature() &&
+                r256.signature().size == 256u &&
+                RsaPkcs1::verify(pub, String("SHA-256"), r256.infoDer(), r256.signature()) &&
+                RsaPkcs1::verify(pub, String("SHA-512"), r512.infoDer(), r512.signature())) result = result | 1;
+            if (!RsaPss::verify(pub, String("SHA-256"), r256.infoDer(), r256.signature())) result = result | 2;
+
+            refused: int = 0;
+            b: X509CertificateRequestBuilder;
+            subject: X509Name! = name(String("refused"));
+            b.subject(subject);
+            try { b.signRsaPkcs1(key, String("SHA-1")); } catch (e: CryptoUnsupportedException&) { refused = refused + 1; }
+            try { b.signRsaPkcs1(key, String("MD5")); } catch (e: CryptoUnsupportedException&) { refused = refused + 1; }
+            if (refused == 2) result = result | 4;
+
+            reloaded: X509CertificateRequest! = X509CertificateRequest::load(r256.pem());
+            bad: X509CertificateRequest! = tampered(r256);
+            if (reloaded.sameEncodingAs(r256) && reloaded.verifySignature() && !bad.verifySignature()) result = result | 8;
+
+            again: X509CertificateRequest! = rsaRequest(key, String("SHA-256"));
+            if (again.sameEncodingAs(r256)) result = result | 16;
+        } catch (x: CryptoException&) {
+            return -1;
+        }
+        return result;
     }
 
     // Deterministic Ed25519 request (index 0xFFFFFFFF gives the size).
@@ -492,10 +570,10 @@ int run(const char* name) {
     return fn();
 }
 
-ReqPtr interopRequest() {
+ReqPtr interopRequest(const char* function = "interopByte") {
     auto& h = harness();
     REQUIRE(h.jit);
-    auto fn = h.jit->lookup_symbol<int(*)(unsigned int)>("interopByte");
+    auto fn = h.jit->lookup_symbol<int(*)(unsigned int)>(function);
     REQUIRE(fn);
     int size = fn(0xFFFFFFFFu);
     REQUIRE(size > 0);
@@ -541,4 +619,26 @@ TEST_CASE("A certification request built by K verifies under OpenSSL",
     REQUIRE(exts != nullptr);
     CHECK(sk_X509_EXTENSION_num(exts) == 5);
     sk_X509_EXTENSION_pop_free(exts, X509_EXTENSION_free);
+}
+
+TEST_CASE("X.509 certification requests are signed with RSA PKCS#1 v1.5 SHA-2",
+          "[crypto][x509][request][rsa-pkcs1-request]") {
+    CHECK(run("rsaPkcs1Test") == 31);
+}
+
+TEST_CASE("An RSA PKCS#1 v1.5 certification request built by K verifies under OpenSSL",
+          "[crypto][x509][request][interop][rsa-pkcs1-request]") {
+    ReqPtr req = interopRequest("rsaInteropByte");
+    EVP_PKEY* key = X509_REQ_get0_pubkey(req.get());
+    REQUIRE(key != nullptr);
+    CHECK(EVP_PKEY_is_a(key, "RSA") == 1);
+    CHECK(EVP_PKEY_eq(key, harness().fixtures.rsaKey.get()) == 1);
+    CHECK(X509_REQ_verify(req.get(), key) == 1);
+    CHECK(X509_REQ_get_signature_nid(req.get()) == NID_sha384WithRSAEncryption);
+    CHECK(X509_REQ_get_version(req.get()) == X509_REQ_VERSION_1);
+
+    X509_NAME* subject = X509_REQ_get_subject_name(req.get());
+    char cn[64] = {0};
+    CHECK(X509_NAME_get_text_by_NID(subject, NID_commonName, cn, sizeof(cn)) > 0);
+    CHECK(std::string(cn) == "rsa-leaf.example.org");
 }
