@@ -161,14 +161,15 @@ not equal; it never means equal. Following RFC 5280 section 7.1:
 ICU is optional at build time (`KLANG_HAVE_ICU`); `libk.crypto` then links `icuuc`,
 `icui18n` and `icudata`. Compatibility of the ICU Unicode data version and of the
 `USPREP_RFC4518_LDAP_CI` profile with RFC 4518 was reviewed against ICU 74.2 sources
-(`release-74-2` `usprep.cpp` and `data/sprep/rfc4518ci.txt`): NFKC is restricted to Unicode 3.2,
-Table A.1 (unassigned), C.3, C.4, C.5 and C.8 prohibitions and the section 2.2 mappings are
-present, and the profile does not prohibit U+FFFD, which libk therefore rejects itself
-(`Unsupported`). Observed with the installed ICU 74.2: U+200E is mapped to nothing (the
-`[x509-name]` builder case compares `a<U+200E>b` with `AB` as a match); the other code points that
-the source data lists as both mapped and prohibited (U+200F, U+202A-U+202E, U+206A-U+206F), other
-ICU versions, and builds with other ICU data were not tested. Not verified: whether ICU applies the
-Unicode normalization corrections. Rules such as numericString, telephoneNumber and caseExact matching, and
+(`release-74-2` `usprep.cpp` and `data/sprep/rfc4518ci.txt`): ICU restricts NFKC to characters of
+age 3.2 or earlier but normalizes with its current data, the unassigned (Table A.1), C.3, C.4, C.5
+and C.8 data and the section 2.2 mappings are present, and the profile does not prohibit U+FFFD,
+which libk therefore rejects itself (`Unsupported`). Because the current data differs from Unicode
+3.2 for U+2F868, U+2F874, U+2F91F, U+2F95F and U+2F9BF (Corrigendum 4), libk applies their Unicode
+3.2 decompositions (U+2136A, U+5F33, U+43AB, U+7AAE, U+4D57) before ICU. The source data lists
+U+200E, U+200F, U+202A-U+202E and U+206A-U+206F as both mapped to nothing and prohibited; the
+`[x509-name]` builder case checks that all of them are mapped to nothing. Other ICU versions and
+data builds are not tested, and full conformance of the ICU profile data is not proven. Rules such as numericString, telephoneNumber and caseExact matching, and
 substring or ordering rules, are not implemented.
 
 ## Extensions

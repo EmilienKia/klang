@@ -381,13 +381,22 @@ std::string testSource(const Fixtures& fixtures) {
         return outcome(a, b) == want && outcome(b, a) == want;
     }
 
+    expectText(a: const String&, b: const String&, withIcu: int, withoutIcu: int) : bool throws(CryptoException) {
+        first: X509Name! = name(a);
+        second: X509Name! = name(b);
+        return expect(first, second, withIcu, withoutIcu);
+    }
+
     // 1 identical DER and sameEncodingAs, 2 case and space folding, 4 Unicode normalization and
     // ignorable characters, 8 different values, 16 unknown attribute types never match unless identical,
     // 32 structure, attribute type and position differences, 64 string types and IA5 rule,
     // 128 multi-valued RDNs and matches() failing explicitly, 256 unassigned code point,
     // 512 leading, trailing and all-space runs, and a space followed by a combining mark,
     // 1024 U+FFFD is prohibited (RFC 4518 2.4; identical Names still match by byte identity),
-    // 2048 U+200E is mapped to nothing (RFC 4518 2.2)
+    // 2048 U+200E is mapped to nothing (RFC 4518 2.2), 4096..65536 the Unicode 3.2 decompositions of
+    // U+2F868, U+2F874, U+2F91F, U+2F95F and U+2F9BF, 131072, 262144 and 524288 the 13 code points
+    // both mapped and prohibited in the ICU data (U+200E-200F, U+202A-202C; U+202D-202E, U+206A-206B;
+    // U+206C-206F), 1048576 controls (U+F951, post-3.2 U+36FC not equated, U+200C)
     nameCompareTest() : int {
         result: int = 0;
         try {
@@ -470,6 +479,27 @@ std::string testSource(const Fixtures& fixtures) {
             lrm: X509Name! = name(String("a\u200Eb"));
             lrmPlain: X509Name! = name(String("AB"));
             if (expect(lrm, lrmPlain, 0, 2)) result = result | 2048;
+
+            // Unicode 3.2 decompositions of the Corrigendum 4 ideographs (UnicodeData-3.2.0.txt)
+            if (expectText(String("\U0002F868"), String("\U0002136A"), 0, 2)) result = result | 4096;
+            if (expectText(String("\U0002F874"), String("\u5F33"), 0, 2)) result = result | 8192;
+            if (expectText(String("\U0002F91F"), String("\u43AB"), 0, 2)) result = result | 16384;
+            if (expectText(String("\U0002F95F"), String("\u7AAE"), 0, 2)) result = result | 32768;
+            if (expectText(String("\U0002F9BF"), String("\u4D57"), 0, 2)) result = result | 65536;
+
+            // Code points listed both as mapped and prohibited in the ICU 74.2 profile data
+            if (expectText(String("a\u200Eb"), String("ab"), 0, 2) && expectText(String("a\u200Fb"), String("ab"), 0, 2) &&
+                expectText(String("a\u202Ab"), String("ab"), 0, 2) && expectText(String("a\u202Bb"), String("ab"), 0, 2) &&
+                expectText(String("a\u202Cb"), String("ab"), 0, 2)) result = result | 131072;
+            if (expectText(String("a\u202Db"), String("ab"), 0, 2) && expectText(String("a\u202Eb"), String("ab"), 0, 2) &&
+                expectText(String("a\u206Ab"), String("ab"), 0, 2) && expectText(String("a\u206Bb"), String("ab"), 0, 2)) result = result | 262144;
+            if (expectText(String("a\u206Cb"), String("ab"), 0, 2) && expectText(String("a\u206Db"), String("ab"), 0, 2) &&
+                expectText(String("a\u206Eb"), String("ab"), 0, 2) && expectText(String("a\u206Fb"), String("ab"), 0, 2)) result = result | 524288;
+
+            // Controls: unchanged compatibility mapping, post-3.2 decomposition not equated, plain ignorable
+            if (expectText(String("\uF951"), String("\u964B"), 0, 2) &&
+                expectText(String("\U0002F868"), String("\u36FC"), 1, 2) &&
+                expectText(String("a\u200Cb"), String("ab"), 0, 2)) result = result | 1048576;
         } catch (x: CryptoException&) {
             return -1;
         }
@@ -782,7 +812,7 @@ TEST_CASE("X.509 name and general-name builders encode and reject values strictl
 
 TEST_CASE("X.509 name comparison applies RFC 4518 rules and fails closed when undecided",
           "[crypto][x509][builder][x509-name]") {
-    CHECK(run("nameCompareTest") == 4095);
+    CHECK(run("nameCompareTest") == 2097151);
 }
 
 TEST_CASE("X.509 builder decides self-issued CAs by Name comparison and fails closed when undecided",

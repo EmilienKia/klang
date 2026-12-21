@@ -74,6 +74,22 @@ static UChar kxp_map_space(UChar c) {
     return c;
 }
 
+/*
+ * RFC 4518 2.3 requires the Unicode 3.2 form KC (UAX #15 3.2.0), but ICU normalizes with its own
+ * current data. Corrigendum 4 changed the decompositions of these five CJK compatibility
+ * ideographs after Unicode 3.2, so their Unicode 3.2 decomposition is applied before ICU.
+ */
+static UChar32 kxp_unicode32_decomposition(UChar32 c) {
+    switch (c) {
+        case 0x2F868: return 0x2136A;
+        case 0x2F874: return 0x5F33;
+        case 0x2F91F: return 0x43AB;
+        case 0x2F95F: return 0x7AAE;
+        case 0x2F9BF: return 0x4D57;
+        default: return c;
+    }
+}
+
 static int kxp_put_utf8(ks_buf *b, UChar32 c) {
     unsigned char t[4];
     size_t n;
@@ -105,7 +121,17 @@ static int kxp_prepare(const unsigned char *data, size_t len, ks_buf *out) {
         free(src);
         return err == U_INVALID_CHAR_FOUND || err == U_ILLEGAL_CHAR_FOUND ? KS_MALFORMED : KS_FAILURE;
     }
-    for (i = 0; i < srcLen; ++i) src[i] = kxp_map_space(src[i]);
+    {
+        int32_t from = 0, to = 0;
+        while (from < srcLen) {
+            UChar32 c;
+            U16_NEXT(src, from, srcLen, c);
+            c = kxp_unicode32_decomposition(c);
+            if (c <= 0xFFFF) c = kxp_map_space((UChar)c);
+            U16_APPEND_UNSAFE(src, to, c);
+        }
+        srcLen = to;
+    }
 
     profile = usprep_openByType(USPREP_RFC4518_LDAP_CI, &err);
     if (U_FAILURE(err) || !profile) {
