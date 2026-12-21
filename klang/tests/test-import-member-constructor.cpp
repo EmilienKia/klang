@@ -680,7 +680,9 @@ TEST_CASE("imported trivially copyable aggregates copy from const sources throug
     auto host = std::dynamic_pointer_cast<k::model::imported_aggregate>(consumer_type->get_struct());
     REQUIRE(host);
     REQUIRE(host->get_kdi_aggregate());
-    CHECK(host->get_mangled_name() == producer_type->name());
+    CHECK(host->get_mangled_name() == producer_type->llvm_name());
+    CHECK(producer_type->llvm_name() != producer_type->name());
+    CHECK(producer_type->llvm_name() == producer_type->get_struct()->get_mangled_name());
 
     std::shared_ptr<k::model::constructor> producer_copy;
     for (const auto& candidate : producer_struct->constructors()) {

@@ -321,3 +321,323 @@ test() : int {
 }
 )SRC"));
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Struct-returning calls as by-value arguments of a temporary construction
+// ─────────────────────────────────────────────────────────────────────────────
+
+TEST_CASE("Temporary construction: sret call result as by-value argument",
+          "[gen][temporary_ctor][sret][regression]") {
+    auto jit = gen_jit(R"SRC(
+module gen_temporary_construction_sret_arg;
+
+struct P {
+    a : long;
+    b : long;
+    P(x : long, y : long) : a(x), b(y) {}
+    static make() : P { return P(3, 4); }
+}
+
+struct O {
+    e : long;
+    p : P;
+    O(v : long, q : P) : e(v), p(q) {}
+    static build() : O { return O(1, P::make()); }
+}
+
+test() : long {
+    o : O = O::build();
+    return o.e * 100 + o.p.a * 10 + o.p.b;
+}
+)SRC");
+    REQUIRE(jit);
+    auto test_fn = jit->lookup_symbol<long(*)()>("test");
+    REQUIRE(test_fn);
+    CHECK(test_fn() == 134);
+}
+
+TEST_CASE("Temporary construction: nested constructor with destructible sret argument",
+          "[gen][temporary_ctor][sret][lifecycle][regression]") {
+    auto jit = gen_jit(R"SRC(
+module gen_temporary_construction_sret_dtor;
+
+ctors : int = 0;
+drops : int = 0;
+live : int = 0;
+
+struct P {
+    a : int;
+    P(x : int) : a(x) { ++ctors; ++live; }
+    P(other : const P&) : a(other.a) { ++ctors; ++live; }
+    ~P() { --live; ++drops; }
+    static make() : P { return P(5); }
+}
+
+struct O {
+    e : int;
+    p : P;
+    O(v : int, q : P) : e(v), p(q) {}
+    static build() : O { return O(1, P::make()); }
+}
+
+struct Outer {
+    tag : int;
+    inner : O;
+    Outer(t : int, i : O) : tag(t), inner(i) {}
+}
+
+consume(o : Outer&) : int {
+    return o.tag + o.inner.e + o.inner.p.a;
+}
+
+test() : int {
+    ctors = 0; drops = 0; live = 0;
+    r : int = consume(Outer(2, O::build()));
+    return r == 8 && live == 0 && ctors == drops && ctors > 0 ? 1 : 0;
+}
+)SRC");
+    REQUIRE(jit);
+    auto test_fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test_fn);
+    CHECK(test_fn() == 1);
+}
+
+TEST_CASE("Temporary construction: throwing sret argument or constructor destroys each argument once",
+          "[gen][temporary_ctor][sret][exceptions][lifecycle][regression]") {
+    auto jit = gen_jit(R"SRC(
+module gen_temporary_construction_sret_throw;
+
+ctors : int = 0;
+drops : int = 0;
+live : int = 0;
+
+struct P {
+    a : int;
+    P(x : int) : a(x) { ++ctors; ++live; }
+    P(other : const P&) : a(other.a) { ++ctors; ++live; }
+    ~P() { --live; ++drops; }
+    static make(x : int) : P { return P(x); }
+}
+
+failP() : P { throw Exception(931); }
+
+struct O {
+    e : int;
+    O(v : int, q : P, r : P) : e(v + q.a + r.a) {}
+    O(v : int, q : P) : e(v + q.a) {
+        if (q.a == 9) throw Exception(932);
+    }
+}
+
+consume(o : O&) : int { return o.e; }
+
+test() : int {
+    ctors = 0; drops = 0; live = 0;
+    valid : bool = true;
+
+    // A later argument throws while the first one is already materialised.
+    code : int = 0;
+    try { consume(O(1, P::make(2), failP())); }
+    catch (e : Throwable&) { code = e.getCode(); }
+    valid = valid && code == 931 && live == 0 && ctors == drops && ctors > 0;
+
+    // The constructor body throws after its by-value argument was transferred.
+    ctors = 0; drops = 0; live = 0;
+    code = 0;
+    try { consume(O(1, P::make(9))); }
+    catch (e : Throwable&) { code = e.getCode(); }
+    valid = valid && code == 932 && live == 0 && ctors == drops && ctors > 0;
+
+    // Normal completion.
+    ctors = 0; drops = 0; live = 0;
+    r : int = consume(O(1, P::make(4)));
+    valid = valid && r == 5 && live == 0 && ctors == drops && ctors > 0;
+    return valid ? 1 : 0;
+}
+)SRC");
+    REQUIRE(jit);
+    auto test_fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test_fn);
+    CHECK(test_fn() == 1);
+}
+
+TEST_CASE("Temporary construction: borrowed owner argument is destroyed once on normal and throwing paths",
+          "[gen][temporary_ctor][owner][owner-cast][exceptions][lifecycle][regression]") {
+    auto jit = gen_jit(R"SRC(
+module gen_temporary_construction_borrowed_owner;
+
+dtors : int = 0;
+
+class Base { public baseValue : int = 3; }
+class Derived : public Base { ~Derived() { ++dtors; } }
+
+make() : Derived! { return new Derived(); }
+fail() : int { throw Exception(901); }
+
+struct Probe {
+    public v : int = 0;
+    Probe(b : const Base&, n : int) { v = b.baseValue + n; }
+    Probe(b : const Base&) { throw Exception(902); }
+}
+
+consume(p : Probe&) : int { return p.v; }
+
+test() : int {
+    valid : bool = true;
+
+    dtors = 0;
+    r : int = consume(Probe(make(), 4));
+    valid = valid && r == 7 && dtors == 1;
+
+    dtors = 0;
+    code : int = 0;
+    try { consume(Probe(make(), fail())); }
+    catch (e : Throwable&) { code = e.getCode(); }
+    valid = valid && code == 901 && dtors == 1;
+
+    dtors = 0;
+    code = 0;
+    try { consume(Probe(make())); }
+    catch (e : Throwable&) { code = e.getCode(); }
+    valid = valid && code == 902 && dtors == 1;
+    return valid ? 1 : 0;
+}
+)SRC");
+    REQUIRE(jit);
+    auto test_fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test_fn);
+    CHECK(test_fn() == 1);
+}
+
+TEST_CASE("Temporary construction: by-value union argument is owned by the constructor once",
+          "[gen][temporary_ctor][union][owner][exceptions][lifecycle][regression]") {
+    auto jit = gen_jit(R"SRC(
+module gen_temporary_construction_union_argument;
+
+dropped : int = 0;
+
+struct Resource {
+    Resource() {}
+    ~Resource() { ++dropped; }
+}
+union Base { empty : int; owned : Resource!; }
+
+make() : Base {
+    result : Base;
+    result.owned = new Resource();
+    return result;
+}
+failLater() : int { throw Exception(911); }
+
+struct Holder {
+    kind : int = 0;
+    Holder(item : Base, fail : bool) {
+        if (item.index() == Base::Kind::owned) kind = 1;
+        if (fail) throw Exception(912);
+    }
+    Holder(item : Base, later : int) {}
+}
+
+consume(h : Holder&) : int { return h.kind; }
+
+test() : int {
+    valid : bool = true;
+
+    dropped = 0;
+    valid = valid && consume(Holder(make(), false)) == 1 && dropped == 1;
+
+    dropped = 0;
+    code : int = 0;
+    try { consume(Holder(make(), true)); }
+    catch (e : Throwable&) { code = e.getCode(); }
+    valid = valid && code == 912 && dropped == 1;
+
+    dropped = 0;
+    code = 0;
+    try { consume(Holder(make(), failLater())); }
+    catch (e : Throwable&) { code = e.getCode(); }
+    valid = valid && code == 911 && dropped == 1;
+
+    dropped = 0;
+    {
+        source : Base;
+        source.owned = new Resource();
+        valid = valid && consume(Holder(#source, false)) == 1;
+        valid = valid && source.index() != Base::Kind::owned && dropped == 1;
+    }
+    valid = valid && dropped == 1;
+    return valid ? 1 : 0;
+}
+)SRC");
+    REQUIRE(jit);
+    auto test_fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test_fn);
+    CHECK(test_fn() == 1);
+}
+
+TEST_CASE("Temporary construction: borrowed owner and by-value union arguments unwind together once",
+          "[gen][temporary_ctor][union][owner][owner-cast][exceptions][lifecycle][regression]") {
+    auto jit = gen_jit(R"SRC(
+module gen_temporary_construction_mixed_arguments;
+
+owners : int = 0;
+dropped : int = 0;
+
+class Base { public baseValue : int = 3; }
+class Derived : public Base { ~Derived() { ++owners; } }
+struct Resource {
+    Resource() {}
+    ~Resource() { ++dropped; }
+}
+union Slot { empty : int; owned : Resource!; }
+
+makeOwner() : Derived! { return new Derived(); }
+makeSlot() : Slot {
+    result : Slot;
+    result.owned = new Resource();
+    return result;
+}
+fail() : int { throw Exception(921); }
+
+struct Mixed {
+    kind : int = 0;
+    Mixed(b : const Base&, item : Slot, later : int) { kind = b.baseValue; }
+    Mixed(item : Slot, fail : bool) {
+        if (fail) throw Exception(922);
+    }
+}
+
+consume(m : Mixed&) : int { return m.kind; }
+
+test() : int {
+    valid : bool = true;
+
+    owners = 0; dropped = 0;
+    code : int = 0;
+    try { consume(Mixed(makeOwner(), makeSlot(), fail())); }
+    catch (e : Throwable&) { code = e.getCode(); }
+    valid = valid && code == 921 && owners == 1 && dropped == 1;
+
+    owners = 0; dropped = 0;
+    // The borrowed owner temporary lives until the end of its full expression.
+    r : int = consume(Mixed(makeOwner(), makeSlot(), 1));
+    valid = valid && r == 3 && owners == 1 && dropped == 1;
+
+    owners = 0; dropped = 0;
+    code = 0;
+    {
+        source : Slot;
+        source.owned = new Resource();
+        try { consume(Mixed(#source, true)); }
+        catch (e : Throwable&) { code = e.getCode(); }
+        valid = valid && code == 922 && source.index() != Slot::Kind::owned && dropped == 1;
+    }
+    valid = valid && dropped == 1;
+    return valid ? 1 : 0;
+}
+)SRC");
+    REQUIRE(jit);
+    auto test_fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test_fn);
+    CHECK(test_fn() == 1);
+}

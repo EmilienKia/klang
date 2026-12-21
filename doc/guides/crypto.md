@@ -1,9 +1,18 @@
 # Cryptography with libk
 
-This guide covers the current `k::crypto` and `k::io::crypto` APIs: message
-digests, HMAC, HKDF, capability discovery, symmetric keys and ciphers, encryption
-sessions, and stream adapters. See the [crypto reference](../spec/stdlib/crypto.md)
+This guide covers the current `k::crypto`, `k::io::crypto` and
+`k::crypto::io` APIs: message
+digests, HMAC, HKDF, password-based KDFs, capability discovery, symmetric keys
+and ciphers, encryption sessions, object serialization and stream adapters.
+See the [crypto reference](../spec/stdlib/crypto.md)
 for the complete API and parameter rules.
+
+New serialization adapters use the `k::crypto::io` sub-namespace within
+the `k::crypto` module and the same `libk.crypto` library. Existing digest, HMAC and
+cipher decorators retain `k::io::crypto`; the two namespaces must not be
+interchanged. See the
+[serialization reference](../spec/stdlib/crypto-serialization.md) for formats,
+credential resolution and secure persistence.
 
 The examples are module-level functions. Place them in a K module with this
 import; `k` itself is imported automatically:
@@ -14,8 +23,9 @@ import k::io::crypto;
 ```
 
 The I/O crypto module brings in its `k::crypto` dependency, so both namespaces
-are available. A module that does not use crypto stream adapters can instead
-import `k::crypto` directly. Do not import both modules in the same source:
+are available. A module that does not use the existing digest/HMAC/cipher
+stream decorators can instead import `k::crypto` directly, including for the
+new serialization I/O adapters. Do not import both modules in the same source:
 their shared root causes an import collision.
 
 `libk-crypto` is built separately from the base library. Make the crypto KDI
@@ -238,7 +248,8 @@ only when its key-management protocol permits that purpose.
 protect any secret byte arrays independently of the library's internal
 clearing. HKDF output is limited to 255 times the digest size. Providers may
 impose additional limits: the standard OpenSSL HKDF provider limits `info` to
-1024 bytes. Failures are reported rather than silently truncating `info`.
+1024 bytes on OpenSSL 3.0 and 32768 bytes on OpenSSL 3.5. Other providers and
+versions may differ. Failures are reported rather than silently truncating `info`.
 HKDF factory, PRK import, extract, derive, and expand calls must not run inside
 an active OpenSSL `ASYNC_JOB`; valid calls throw `CryptoOperationException`.
 Keep the OpenSSL context alive until the descriptors, PRKs, and their operations
@@ -308,6 +319,22 @@ policies validated with ciphers. HMAC digest names are separately probed with
 a fixed test key; a provider may impose different restrictions on other keys.
 `hkdfConfigurations()` reports which HKDF modes were witnessed for each digest;
 it does not guarantee that a later operation or different inputs will succeed.
+`passwordKdfConfigurations()` similarly reports algorithm/digest/version
+combinations and PBKDF2 validation modes witnessed with low-cost public inputs,
+not a list of recommended or universally usable cost settings.
+
+For X.509 signing and verification use the separate, opt-in
+`X509SignatureCapabilities::snapshot()`. Unlike `CryptoCapabilities::snapshot()` it
+generates temporary keys (including a 2048-bit RSA key, which takes noticeable time)
+and runs real operations for EdDSA, ECDSA, RSASSA-PSS and RSASSA-PKCS1-v1_5
+(SHA-224/256/384/512). Signing is witnessed with the generic signing bridge on a fixed
+message; verification by re-parsing a minimal certificate that the probe signs natively and
+checking it with `X509_verify` (the K certificate builder is not run). Each configuration has independent
+`Supported`, `Unavailable` (exercised and not served) or `NotProbed` (could not be
+exercised) states; anything outside the catalog is `NotProbed`. Results are
+representative of one key per family, recommend nothing, make no trust or network check
+and promise nothing about later availability; real failures throw a crypto exception.
+Details: [crypto specification](../spec/stdlib/crypto.md).
 
 ## 5. Selecting a symmetric cipher
 
@@ -361,7 +388,87 @@ same key, use a separate key from ChaCha20-Poly1305, and supply independent
 authentication when integrity is needed. A session's `maxDataSize()` accounts
 for its initial counter and the API's representable size limit.
 
+## Password-based key derivation
+
+Use `PasswordKdf` for password-encrypted data. Prefer Argon2id for a new
+format; select scrypt or PBKDF2 explicitly when interoperability or provider
+policy requires it. There is no automatic fallback. Argon2id requires an
+OpenSSL 3.2+ backend; an unavailable factory returns null.
+
+```k
+passwordSalt() : unsigned byte[]! throws(k::crypto::CryptoException) {
+    random: k::crypto::SecureRandom;
+    return random.bytesCrypto(16u);
+}
+
+passwordAesKey(password: const unsigned byte[], salt: const unsigned byte[])
+        : k::crypto::SymmetricKey! throws(k::crypto::CryptoException) {
+    options: k::crypto::Argon2idOptions =
+        k::crypto::Argon2idOptions::profileV1();
+    kdf: k::crypto::PasswordKdf! = k::crypto::PasswordKdf::Argon2id(options);
+    cipher: k::crypto::SymmetricCipher! =
+        k::crypto::SymmetricCipher::AES256GCM();
+    if (kdf == null || cipher == null) return null;
+    return kdf.deriveSymmetricKey(password, salt, cipher);
+}
+```
+
+Handle null explicitly; do not silently switch algorithms. Generate a new
+salt when creating an encrypted object, and reuse its stored salt when
+opening it. Store the format version, exact KDF algorithm, Argon2 version or
+PBKDF2 digest, cost values, salt and derived length with the ciphertext.
+Authenticate that metadata as AEAD associated data, but enforce resource
+limits before deriving: authentication happens too late to prevent malicious
+cost parameters exhausting resources. Manage cipher nonces separately.
+
+The version-one profiles are Argon2id with 64 MiB, three passes and one lane;
+scrypt with `N=131072, r=8, p=1`; and PBKDF2 with 600000 iterations, intended
+for SHA-256. Use `ScryptOptions::profileV1()` or
+`Pbkdf2Options::profileV1()` with the corresponding factory. Named profiles
+are stable starting points, not automatic calibration. Measure your
+deployment before choosing higher costs.
+
+PBKDF2's default `Standard` mode enables compliance parameter checks.
+Use `Pbkdf2Validation::Compatibility` only to read explicit legacy formats
+that require weaker parameters or SHA-1. SHA-256 and SHA-512 are supported;
+MD5 is not. PBKDF2 does not itself guarantee FIPS compliance.
+
+Passwords are binary inputs. Choose a text encoding in your application and
+do not change it when recovering an existing key. The library does not
+normalize Unicode, pre-hash, truncate or treat NUL as a terminator. A wrong
+password produces a different key; detect it with authenticated decryption,
+not by expecting the KDF to throw.
+
+`derive(password, salt, length)` returns raw owned bytes.
+`deriveSymmetricKey` clears its temporary import bytes, but ordinary array
+ownership does not erase your password or raw output copies. Protect and
+clear those separately. Keep the original derived length: Argon2id does not
+have HKDF's prefix property.
+
+For multiple keys, derive a 32-byte master secret, then use the existing HKDF
+API with distinct, versioned `info` labels for each purpose. Never reuse
+one set of bytes as both an encryption key and an unrelated authentication
+key. Password-verifier records, verification and pepper management are not
+part of this API.
+
+All factories accept an optional `PasswordKdfLimits` value. Its defaults
+bound input, output, working memory and abstract CPU work; use its
+`withMax*` methods to select explicit application limits. They are not
+timeouts or process-wide memory limits. Limit concurrent derivations too.
+Descriptors can be shared for concurrent calls, but must remain alive until
+all calls finish. Active OpenSSL ASYNC jobs are unsupported, and the creating
+context must outlive the descriptor and its operations.
+`CryptoCapabilities::passwordKdfConfigurations()` provides a low-cost
+provider-aware snapshot, not a guarantee for every parameter combination.
+
 ## 6. Creating and handling symmetric keys
+
+For salts, security tokens, or application-managed nonce bytes, use
+`k::crypto::SecureRandom`. Its ordinary source methods report
+`k::random::RandomException`; `bytesCrypto` and the other `*Crypto` helpers use
+`CryptoException`. `privateBytes` selects the private random-generation purpose.
+Neither ordinary byte-array ownership nor a secure source automatically erases
+all application copies. See [random generation](random.md).
 
 A `SymmetricKey` holds private key material and is generated or imported
 through a cipher descriptor. Generation uses the backend's secure random
@@ -381,7 +488,7 @@ loadKey(cipher: const k::crypto::SymmetricCipher&, bytes: const unsigned byte[])
 
 Use a key-management system or other protected storage for long-lived keys;
 do not hard-code them in a program or treat a password as a cipher key. The
-current API does not provide a password-based key derivation facility. Keep
+`PasswordKdf` API above derives keys without treating passwords as raw keys. Keep
 import buffers and key owners alive only as long as needed, avoid logging
 them, and arrange secure storage and rotation separately. The key object
 clears its internal bytes on destruction; that does not erase every copy an
@@ -646,3 +753,132 @@ For a deployed protocol:
 5. Send the nonce, ciphertext, and tag in the protocol's specified format.
 6. Release AEAD plaintext only after successful verification; handle failures explicitly.
 7. Respect per-key, per-message, storage, and staging limits, and rotate keys.
+
+## 10. Inspecting X.509 certificates
+
+`X509Certificate::load(bytes)` parses one DER or PEM certificate (strict, bounded)
+and exposes its fields without deciding anything about trust:
+
+```k
+cert: X509Certificate! = X509Certificate::load(pemBytes);
+subject: String = cert.subject().toRfc4514();
+if (cert.hasSubjectAltNames()) {
+    names: X509GeneralNames! = cert.subjectAltNames();
+    first: String = names.text(0u);
+}
+key: PublicKey! = cert.publicKey();
+```
+
+Parsing does not verify the signature, the validity period against a clock, any
+chain or any name; see the [X.509 specification](../spec/stdlib/crypto-x509.md).
+Authority and subject information access can also be inspected or constructed as
+[typed extensions](../spec/stdlib/crypto-x509-info-access.md), without fetching their locations.
+[CRL distribution point metadata](../spec/stdlib/crypto-x509-crl-distribution-points.md)
+is likewise available without fetching or validating the referenced CRLs.
+[Certificate policy metadata](../spec/stdlib/crypto-x509-certificate-policies.md)
+can be decoded or built without performing policy-chain evaluation.
+[Name-constraints metadata](../spec/stdlib/crypto-x509-name-constraints.md)
+can be decoded or built without evaluating certificate names or chains.
+
+`X509CertificateBundle::load(pemBytes)` reads a bounded PEM file of several certificates in
+order and `pem()` writes one; the bundle is a plain list and implies no valid or trusted
+chain (see the specification).
+
+### Creating and self-signing a certificate
+
+```k
+names: X509NameBuilder;
+names.commonName(String("Example CA"));
+subject: X509Name! = names.build();
+
+builder: X509CertificateBuilder;
+builder.subject(subject);
+// Dates are k::time::Instant values; POSIX seconds go through PosixTimestamp.
+notBefore: k::time::Instant = k::time::Instant::fromPosixTimestamp(k::time::PosixTimestamp::ofSeconds(1700000000L));
+notAfter: k::time::Instant = k::time::Instant::fromPosixTimestamp(k::time::PosixTimestamp::ofSeconds(2000000000L));
+builder.validity(notBefore, notAfter);
+builder.certificateAuthority(0u);
+builder.keyUsage(X509KeyUsage::none().with(X509KeyUsageBit::KeyCertSign));
+root: X509Certificate! = builder.selfSignEdDsa(key);
+```
+
+Use `signEdDsa(issuer, key)` (or the ECDSA / RSA-PSS variants) with
+`subjectPublicKey(...)` to issue a certificate from a CA. The builder enforces
+key matching and CA constraints but does not validate chains; see the
+[X.509 specification](../spec/stdlib/crypto-x509.md#creating-certificates).
+
+### Certification requests and issuing from them
+
+```k
+request: X509CertificateRequestBuilder;
+request.subject(subject);
+request.endEntity();
+csr: X509CertificateRequest! = request.signEdDsa(leafKey);   // proof of possession
+
+if (csr.verifySignature()) {
+    policy: X509CertificateRequestPolicy;       // denies everything by default
+    policy.copySubject(true);
+    issued: X509CertificateBuilder;
+    issued.fromRequest(csr, policy);            // refuses anything the policy does not grant
+    issued.validity(notBefore, notAfter);
+    cert: X509Certificate! = issued.signEdDsa(root, caKey);
+}
+```
+
+A request signature only proves the requester holds the key. Names, usages, CA status and
+extensions are granted solely by the policy; see
+[Certification requests](../spec/stdlib/crypto-x509.md#certification-requests).
+
+Issuers can provide synchronous callbacks for serial allocation and request approval.
+Encrypted signing keys use the existing password input callback during key loading; see
+[X.509 issuance callbacks](../spec/stdlib/crypto-x509-issuance.md).
+
+### Checking a signature and a direct issuer
+
+Verification is explicit: there is no trust store, no implicit clock and no chain
+building. A passing result means only that the local checks passed.
+
+```k
+policy: X509DirectCheckPolicy! = X509DirectCheckPolicy::atTime(now);   // now: a k::time::Instant supplied by the caller
+policy.expectDnsName(String("www.example.org"));
+policy.requirePurpose(X509Purpose::TlsServer);
+// For an internationalized host (needs ICU; certificates must carry A-labels):
+// policy.expectInternationalizedDnsName(String("b\u00fccher.example.org"));
+
+result: X509DirectCheckResult! = X509DirectCheckResult::evaluate(leaf, candidateIssuer, policy);
+if (result.satisfiesPolicy()) {
+    // leaf is correctly signed by candidateIssuer and matches the policy;
+    // whether candidateIssuer is trusted is still your decision.
+}
+```
+
+Unknown critical extensions, a wrong key, an expired certificate or a non-CA issuer make
+`satisfiesPolicy()` false; inspect `result.status(X509DirectCheck::Signature)` and the
+other checks for details. See
+[Signature and direct issuer checks](../spec/stdlib/crypto-x509.md#signature-and-direct-issuer-checks).
+
+### Checking an OCSP response offline
+
+OCSP support is a local check only: it builds requests, parses responses and verifies a
+response against an explicit issuer certificate and an explicit instant. It does not contact
+a responder, read a clock, use a system trust store or issue responses; moving the request and
+response bytes is up to the caller. A good status only repeats what the issuer signed.
+
+```k
+request: X509OcspRequest! = X509OcspRequest::build(leaf, issuer, X509OcspDigest::Sha256, nonce);
+// ... send request.der() and receive responseDer by your own means ...
+response: X509OcspResponse! = X509OcspResponse::load(responseDer);
+policy: X509OcspVerifyPolicy! = X509OcspVerifyPolicy::atTime(now);   // now: a k::time::Instant
+policy.requireNonce(nonce);
+policy.skew(time::Duration::ofSeconds(60L));
+
+verified: X509OcspVerifiedResponse! = X509OcspVerifiedResponse::verify(response, leaf, issuer, policy);
+if (verified.isRevoked()) {
+    // revoked at verified.revocationTime()
+}
+```
+
+Responses signed by a delegated responder, with critical extensions or with several
+entries are refused as unsupported; stale, future-produced or nonce-mismatching responses
+fail with distinct exceptions. See the
+[OCSP specification](../spec/stdlib/crypto-x509-ocsp.md).

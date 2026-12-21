@@ -156,3 +156,41 @@ TEST_CASE("alias — an unknown alias target is rejected", "[gen][alias]") {
         f(v : what) : int { return 0; }
     )SRC"), k::log::compiler_error);
 }
+
+TEST_CASE("alias — soft alias return type of a member declared in a later namespace", "[gen][alias]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_alias_soft_10;
+        struct Point { x : int; }
+        f() : int { h : decl::Holder; q : Point = h.get(); return q.x; }
+        namespace decl {
+            public alias P : Point;
+            public struct Holder { const get() : P { p : Point; p.x = 5; return p; } }
+        }
+    )SRC");
+    auto f = jit->lookup_symbol<int(*)()>("f");
+    REQUIRE(f != nullptr);
+    CHECK(f() == 5);
+}
+
+TEST_CASE("alias — soft alias return type of free and static callees declared later", "[gen][alias]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_alias_soft_11;
+        struct Point { x : int; }
+        f() : int {
+            a : Point = decl::make();
+            b : Point = decl::Holder::stat();
+            return a.x + b.x * 10;
+        }
+        namespace decl {
+            public alias P : Point;
+            public make() : P { p : Point; p.x = 1; return p; }
+            public struct Holder {
+                static stat() : P { p : Point; p.x = 2; return p; }
+            }
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto f = jit->lookup_symbol<int(*)()>("f");
+    REQUIRE(f != nullptr);
+    CHECK(f() == 21);
+}

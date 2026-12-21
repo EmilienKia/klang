@@ -1590,6 +1590,594 @@ TEST_CASE("new abstract class — error 0x0114", "[gen][owner][error]") {
     )SRC"));
 }
 
+TEST_CASE("inherited members called through a derived owner use the loaded base subobject",
+          "[gen][owner][owner-cast][class][jit]") {
+    auto jit = gen_jit(R"SRC(
+        module owner_inherited_member_call;
+
+        class Padding {
+            public padding : long = 123;
+        }
+        class Base {
+            public baseValue : int = 37;
+            read() : int { return baseValue; }
+        }
+        class Derived : public Padding, public Base {
+            public derivedValue : int = 19;
+        }
+
+        test() : int {
+            d : Derived! = new Derived();
+            return d.read() + d.baseValue - 74 + d.derivedValue - 19;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN27owner_inherited_member_call4testEv");
+    REQUIRE(fn);
+    REQUIRE(fn() == 0);
+}
+
+TEST_CASE("derived owner lvalue and temporary bind to const base reference without ownership transfer",
+          "[gen][owner][owner-cast][class][jit]") {
+    auto jit = gen_jit_throws(R"SRC(
+        module owner_ref_upcast;
+
+        g_dtors : int = 0;
+
+        class Padding {
+            public padding : long = 123;
+        }
+        class Base {
+            public baseValue : int = 37;
+            read() : int { return baseValue; }
+        }
+        class Mid : public Padding, public Base {
+            public midValue : int = 5;
+            ~Mid() { ++g_dtors; }
+        }
+        class Leaf : public Mid {
+            public leafValue : int = 2;
+        }
+
+        peek(b : const Base&) : int { return b.baseValue; }
+        make() : Leaf! { return new Leaf(); }
+
+        test() : int {
+            d : Leaf! = new Leaf();
+            r : int = peek(d) + peek(make());       // lvalue, then temporary (destroyed once)
+            if (d == null) return -1;               // lvalue still owns its object
+            if (g_dtors != 1) return -2;            // only the temporary was destroyed
+            return r;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN16owner_ref_upcast4testEv");
+    REQUIRE(fn);
+    REQUIRE(fn() == 74);
+}
+
+TEST_CASE("const derived owner does not bind to a mutable base reference",
+          "[gen][owner][owner-cast][error]") {
+    REQUIRE_THROWS(gen_jit_throws(R"SRC(
+        module owner_ref_upcast_const;
+        class Base { public v : int = 1; }
+        class Derived : public Base { }
+        take(b : Base&) : int { return b.v; }
+        test() : int {
+            d : const Derived! = new Derived();
+            return take(d);
+        }
+    )SRC"));
+}
+
+TEST_CASE("owner borrowed by reference prefers the exact type over a base reference",
+          "[gen][owner][owner-cast][overload][jit]") {
+    auto jit = gen_jit_throws(R"SRC(
+        module owner_ref_exact;
+
+        g_dtors : int = 0;
+
+        class Base { public v : int = 1; }
+        class Derived : public Base { ~Derived() { ++g_dtors; } }
+
+        pick(b : const Base&) : int { return 2; }
+        pick(d : const Derived&) : int { return 1; }
+        only(b : const Base&) : int { return 7; }
+        make() : Derived! { return new Derived(); }
+
+        by_param(d : Derived!&) : int { return pick(d); }
+
+        test() : int {
+            d : Derived! = new Derived();
+            r : int = pick(d) * 100 + pick(make()) * 10 + by_param(d);   // 1 1 1
+            r = r * 10 + only(d) - 7 + only(make()) - 7;
+            if (d == null) return -1;
+            if (g_dtors != 2) return -2;       // both temporaries, not the lvalue
+            return r;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN15owner_ref_exact4testEv");
+    REQUIRE(fn);
+    REQUIRE(fn() == 1110);
+}
+
+TEST_CASE("derived owner binds to a const base reference through a virtual base",
+          "[gen][owner][owner-cast][class][virtual][jit]") {
+    auto jit = gen_jit_throws(R"SRC(
+        module owner_ref_virtual;
+
+        g_dtors : int = 0;
+
+        class A { public a : int = 11; }
+        class B : public A { public b : int = 2; }
+        class C : public A { public c : int = 3; }
+        class D : public B, public C {
+            public d : int = 4;
+            ~D() { ++g_dtors; }
+        }
+
+        read(a : const A&) : int { return a.a; }
+        make() : D! { return new D(); }
+
+        test() : int {
+            d : D! = new D();
+            r : int = read(d) + read(make());
+            if (d == null) return -1;
+            if (g_dtors != 1) return -2;
+            return r;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN17owner_ref_virtual4testEv");
+    REQUIRE(fn);
+    REQUIRE(fn() == 22);
+}
+
+TEST_CASE("const derived owner binds to a const base reference but ranks below observer upcasts",
+          "[gen][owner][owner-cast][overload][jit]") {
+    auto jit = gen_jit_throws(R"SRC(
+        module owner_ref_const_rank;
+
+        class Base { public v : int = 5; }
+        class Derived : public Base { }
+
+        cref(b : const Base&) : int { return b.v; }
+        rank(b : Base&) : int { return 3; }
+        rank(b : Base*) : int { return 2; }
+        rank(b : Base+) : int { return 1; }
+
+        test() : int {
+            c : const Derived! = new Derived();
+            m : Derived! = new Derived();
+            return cref(c) * 10 + rank(m);
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN20owner_ref_const_rank4testEv");
+    REQUIRE(fn);
+    REQUIRE(fn() == 51);
+}
+
+TEST_CASE("borrowed owner temporary is destroyed when the callee throws",
+          "[gen][owner][owner-cast][exceptions][jit]") {
+    auto jit = gen_jit_throws(R"SRC(
+        module owner_ref_throw_callee;
+
+        g_dtors : int = 0;
+
+        class Err : public Exception {
+            public:
+            Err() : Exception(7) { }
+        }
+        class Base { public baseValue : int = 3; }
+        class Derived : public Base { ~Derived() { ++g_dtors; } }
+
+        make() : Derived! { return new Derived(); }
+        boom(b : const Base&) : int throws(Err) { throw Err(); }
+
+        test() : int {
+            try {
+                boom(make());
+            } catch (e : Err&) {
+                return g_dtors;
+            }
+            return -1;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN22owner_ref_throw_callee4testEv");
+    REQUIRE(fn);
+    REQUIRE(fn() == 1);
+}
+
+TEST_CASE("borrowed owner temporary is destroyed when a later argument throws",
+          "[gen][owner][owner-cast][exceptions][jit]") {
+    auto jit = gen_jit_throws(R"SRC(
+        module owner_ref_throw_arg;
+
+        g_dtors : int = 0;
+
+        class Err : public Exception {
+            public:
+            Err() : Exception(7) { }
+        }
+        class Base { public baseValue : int = 3; }
+        class Derived : public Base { ~Derived() { ++g_dtors; } }
+
+        make() : Derived! { return new Derived(); }
+        fail() : int throws(Err) { throw Err(); }
+        use(a : const Base&, b : const Base&, n : int) : int { return n; }
+
+        test() : int {
+            try {
+                use(make(), make(), fail());
+            } catch (e : Err&) {
+                return g_dtors;
+            }
+            return -1;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN19owner_ref_throw_arg4testEv");
+    REQUIRE(fn);
+    REQUIRE(fn() == 2);
+}
+
+TEST_CASE("struct ternary temporary is destroyed exactly once",
+          "[gen][owner][ternary][jit]") {
+    auto jit = gen_jit_throws(R"SRC(
+        module ternary_struct_temp;
+
+        g_dtors : int = 0;
+
+        struct Wrapper {
+            public v : int = 0;
+            Wrapper(n : int) { v = n; }
+            ~Wrapper() { ++g_dtors; }
+        }
+
+        mk(n : int) : Wrapper { return Wrapper(n); }
+
+        test() : int {
+            c : bool = true;
+            a : int = (c ? mk(1) : mk(2)).v;
+            c = false;
+            b : int = (c ? mk(10) : mk(20)).v;
+            if (g_dtors != 2) return -g_dtors - 100;
+            return a + b;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN19ternary_struct_temp4testEv");
+    REQUIRE(fn);
+    REQUIRE(fn() == 21);
+}
+
+TEST_CASE("borrowed owner temporary survives to the statement end across nested operands that throw",
+          "[gen][owner][owner-cast][exceptions][jit]") {
+    auto jit = gen_jit_throws(R"SRC(
+        module owner_guard_nested;
+
+        g_dtors : int = 0;
+
+        class Err : public Exception {
+            public:
+            Err() : Exception(7) { }
+        }
+        class Base { public baseValue : int = 3; }
+        class Derived : public Base { ~Derived() { ++g_dtors; } }
+
+        make() : Derived! { return new Derived(); }
+        peek(b : const Base&) : int { return b.baseValue; }
+        fail() : int throws(Err) { throw Err(); }
+        use(a : int, b : int) : int { return a + b; }
+
+        test() : int {
+            try {
+                r1 : int = peek(make()) + fail();
+            } catch (e : Err&) {
+                if (g_dtors != 1) return -1;
+            }
+            try {
+                r2 : int = use(peek(make()), fail());
+            } catch (e : Err&) {
+                if (g_dtors != 2) return -2;
+            }
+            r : int = peek(make()) + peek(make());   // normal path: one destruction each
+            if (g_dtors != 4) return -3;
+            return r;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN18owner_guard_nested4testEv");
+    REQUIRE(fn);
+    REQUIRE(fn() == 6);
+}
+
+TEST_CASE("borrowed owner temporary is destroyed when a constructor or new argument list throws",
+          "[gen][owner][owner-cast][exceptions][constructor][jit]") {
+    auto jit = gen_jit_throws(R"SRC(
+        module owner_guard_ctor;
+
+        g_dtors : int = 0;
+
+        class Err : public Exception {
+            public:
+            Err() : Exception(7) { }
+        }
+        class Base { public baseValue : int = 3; }
+        class Derived : public Base { ~Derived() { ++g_dtors; } }
+
+        struct Probe {
+            public v : int = 0;
+            Probe(b : const Base&, n : int) throws(Err) { v = b.baseValue + n; }
+        }
+        struct Thrower {
+            Thrower(b : const Base&) throws(Err) { throw Err(); }
+        }
+
+        make() : Derived! { return new Derived(); }
+        fail() : int throws(Err) { throw Err(); }
+
+        test() : int {
+            try {
+                p : Probe(make(), fail());
+            } catch (e : Err&) {
+                if (g_dtors != 1) return -1;
+            }
+            try {
+                t : Thrower(make());
+            } catch (e : Err&) {
+                if (g_dtors != 2) return -2;
+            }
+            try {
+                ok : Probe(make(), 4);
+                if (g_dtors != 3) return -3;
+                return ok.v;
+            } catch (e : Err&) {
+                return -4;
+            }
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN16owner_guard_ctor4testEv");
+    REQUIRE(fn);
+    REQUIRE(fn() == 7);
+}
+
+TEST_CASE("borrowed owner temporary is destroyed when a later callable argument throws",
+          "[gen][owner][owner-cast][exceptions][callable][jit]") {
+    auto jit = gen_jit_throws(R"SRC(
+        module owner_guard_callable;
+
+        g_dtors : int = 0;
+
+        class Err : public Exception {
+            public:
+            Err() : Exception(7) { }
+        }
+        class Base { public baseValue : int = 3; }
+        class Derived : public Base { ~Derived() { ++g_dtors; } }
+
+        make() : Derived! { return new Derived(); }
+        fail() : int throws(Err) { throw Err(); }
+        take(b : const Base&, n : int) : int { return b.baseValue + n; }
+
+        apply(f : &(const Base&, int):int, throwing : bool) : int throws(Err) {
+            if (throwing) return f(make(), fail());
+            return f(make(), 4);
+        }
+
+        test() : int {
+            try {
+                apply(take, true);
+            } catch (e : Err&) {
+                if (g_dtors != 1) return -1;
+            }
+            try {
+                r : int = apply(take, false);
+                if (g_dtors != 2) return -2;
+                return r;
+            } catch (e : Err&) {
+                return -3;
+            }
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN20owner_guard_callable4testEv");
+    REQUIRE(fn);
+    REQUIRE(fn() == 7);
+}
+
+TEST_CASE("borrowed owner temporary is destroyed on return and short-circuit unwinds",
+          "[gen][owner][owner-cast][exceptions][jit]") {
+    auto jit = gen_jit_throws(R"SRC(
+        module owner_guard_return;
+
+        g_dtors : int = 0;
+
+        class Err : public Exception {
+            public:
+            Err() : Exception(7) { }
+        }
+        class Base { public baseValue : int = 3; }
+        class Derived : public Base { ~Derived() { ++g_dtors; } }
+
+        make() : Derived! { return new Derived(); }
+        peek(b : const Base&) : int { return b.baseValue; }
+        fail() : int throws(Err) { throw Err(); }
+
+        ret() : int throws(Err) { return peek(make()) + fail(); }
+        gate(c : bool) : bool throws(Err) { return c && peek(make()) == 3 && fail() > 0; }
+
+        test() : int {
+            try { ret(); } catch (e : Err&) { if (g_dtors != 1) return -1; }
+            try { gate(false); } catch (e : Err&) { return -2; }
+            if (g_dtors != 1) return -3;                 // short-circuited: nothing created
+            try { gate(true); } catch (e : Err&) { if (g_dtors != 2) return -4; }
+            return g_dtors;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN18owner_guard_return4testEv");
+    REQUIRE(fn);
+    REQUIRE(fn() == 2);
+}
+
+TEST_CASE("derived owner temporary cannot escape through a base reference",
+          "[gen][owner][owner-cast][error]") {
+    // Variable initialisation is rejected by the reference-binding rule, return and conditional
+    // operands by the borrowed-owner escape rule: both would reference an undestroyed temporary.
+    auto rejected_with = [](std::string_view src, unsigned code) {
+        REQUIRE_THROWS_MATCHES(gen_jit_throws(src), k::log::compiler_error,
+            Catch::Matchers::Predicate<k::log::compiler_error>(
+                [code](const k::log::compiler_error& error) {
+                    return error.get_diagnostic().code == code;
+                }, "expected diagnostic code"));
+    };
+    rejected_with(R"SRC(
+        module owner_escape_var;
+        class Base { public v : int = 1; }
+        class Derived : public Base { }
+        make() : Derived! { return new Derived(); }
+        test() : int {
+            r : const Base& = make();
+            return r.v;
+        }
+    )SRC", 0x0D06u);
+    rejected_with(R"SRC(
+        module owner_escape_return;
+        class Base { public v : int = 1; }
+        class Derived : public Base { }
+        make() : Derived! { return new Derived(); }
+        pick() : const Base& {
+            return make();
+        }
+        test() : int {
+            return pick().v;
+        }
+    )SRC", 0x0F08u);
+    rejected_with(R"SRC(
+        module owner_escape_ternary;
+        class Base { public v : int = 1; }
+        class Derived : public Base { }
+        make() : Derived! { return new Derived(); }
+        peek(b : const Base&) : int { return b.v; }
+        test(c : bool) : int {
+            return peek(c ? make() : make());
+        }
+    )SRC", 0x0F08u);
+}
+
+TEST_CASE("owner temporary receivers are destroyed once, same type and inherited method",
+          "[gen][owner][owner-cast][class][jit]") {
+    auto jit = gen_jit_throws(R"SRC(
+        module owner_receiver;
+
+        g_dtors : int = 0;
+
+        class Base {
+            public baseValue : int = 3;
+            baseMethod() : int { return baseValue; }
+        }
+        class Derived : public Base {
+            ~Derived() { ++g_dtors; }
+            own() : int { return 4; }
+        }
+
+        make() : Derived! { return new Derived(); }
+
+        test() : int {
+            a : int = make().own();
+            if (g_dtors != 1) return -1;
+            b : int = make().baseMethod();
+            if (g_dtors != 2) return -2;
+            return a + b;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN14owner_receiver4testEv");
+    REQUIRE(fn);
+    REQUIRE(fn() == 7);
+}
+
+TEST_CASE("borrowed owner temporary in a member initializer is destroyed once",
+          "[gen][owner][owner-cast][class][jit]") {
+    auto jit = gen_jit_throws(R"SRC(
+        module owner_guard_member;
+
+        g_dtors : int = 0;
+
+        class Base { public baseValue : int = 3; }
+        class Derived : public Base { ~Derived() { ++g_dtors; } }
+
+        make() : Derived! { return new Derived(); }
+        peek(b : const Base&) : int { return b.baseValue; }
+
+        class Holder {
+            public n : int;
+            Holder() : n(peek(make())) { }
+        }
+
+        test() : int {
+            h : Holder;
+            if (g_dtors != 1) return -1;
+            return h.n;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN18owner_guard_member4testEv");
+    REQUIRE(fn);
+    REQUIRE(fn() == 3);
+}
+
+TEST_CASE("owner temporary receivers keep references valid and unwind safely",
+          "[gen][owner][owner-cast][class][exceptions][jit]") {
+    auto jit = gen_jit_throws(R"SRC(
+        module owner_receiver_refs;
+
+        g_dtors : int = 0;
+
+        class Err : public Exception {
+            public:
+            Err() : Exception(7) { }
+        }
+        class Base { public baseValue : int = 3; }
+        class Derived : public Base {
+            public v : int = 5;
+            public items : int[2]{7, 8};
+            ~Derived() { ++g_dtors; }
+            ref() : int& { return v; }
+            boom() : int throws(Err) { throw Err(); }
+        }
+
+        make() : Derived! { return new Derived(); }
+
+        test() : int {
+            f : int = make().v;                    // by-value field read
+            r : int& = make().ref();               // reference result: object keeps its lifetime
+            if (r != 5) return -1;
+            s : int& = make().v;                   // reference bound to a field
+            if (s != 5) return -2;
+            total : int = 0;
+            for (x : int = make().items) { total += 1; }
+            if (total != 2) return -3;
+            before : int = g_dtors;
+            try {
+                make().boom();
+            } catch (e : Err&) {
+                if (g_dtors != before + 1) return -4;   // by-value call result: receiver destroyed
+            }
+            return f;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("_KFN19owner_receiver_refs4testEv");
+    REQUIRE(fn);
+    REQUIRE(fn() == 5);
+}
+
 namespace {
 
 // Allocation ledger bound over the JIT module's malloc/free: it records every pointer

@@ -685,6 +685,14 @@ void implementation_generator::visit_member_of_object_expression(member_of_objec
         return;
     }
 
+    // A fresh owner used as a method receiver is a temporary nobody else destroys, unless the
+    // call result may point into it (reference, indirection, array), which keeps its old lifetime.
+    if (auto receiver_type = type::remove_const(type::canonical(type));
+        type::is_owner(receiver_type) && is_fresh_owner_producer(expr.sub_expr())
+        && is_by_value_receiver_call(expr)) {
+        track_owner_temporary(require_value(operand, *expr.sub_expr()).value, receiver_type);
+    }
+
     auto object = type::is_reference(type) || type::is_drain(type)
         ? require_place(operand, *expr.sub_expr())
         : dereference_address(require_value(operand, *expr.sub_expr()));

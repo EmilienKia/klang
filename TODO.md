@@ -91,6 +91,49 @@
 
 #### Current bugs and gaps to fix
 
+- [ ] **Member operator of an aggregate declared in a later namespace is not found.**
+      A binary operator call whose left operand type is declared in a namespace that
+      appears after the use site fails with `00809` "No matching operator overload
+      found for non-primitive type" (raised from `gen_operators_arithmetic.cpp`).
+      Minimal repro (the `P` alias, `Point` and `int` return-type variants all fail
+      the same way, so it is unrelated to soft-alias return types):
+      ```k
+      module ctl_op_before_int;
+      struct Point { x : int; }
+      f() : int { h : decl::Holder; q : Point; q.x = 0; c : int = h + q; return c; }
+      namespace decl {
+          public struct Holder { operator +(o: Point&) : int { return 3; } }
+      }
+      ```
+      Moving `namespace decl` before `f()` compiles. Scratch controls:
+      `cmake-build-debug/scratch-alias/ctl/op_before_{alias,direct,int}.k`
+      (`klangc -I libk/libk -c`). Start with the candidate collection and scoring in
+      `gen_operators_overload.cpp` (`collect_member_operators_from_hierarchy`,
+      `compute_cast_weight`) and check whether the signature pre-pass has completed
+      the member operator before the call is resolved. Plain member and static calls
+      to a later namespace work (see `test-gen-alias-soft.cpp`).
+
+- [ ] **Investigate mixed-width unsigned comparisons narrowing a wide size.**
+      Random-source regression validation rejected a valid range with
+      `size: unsigned long = 0x100000001uL`, `offset: unsigned int = 0xffffffffu`
+      and `length: unsigned int = 2u` when using `offset > size` and
+      `length > size - offset`. Explicitly converting offset and length to
+      `unsigned long` before both expressions made the regression pass.
+      Reproduce with these expressions in a standalone K function and check
+      binary/comparison operand adaptation against the documented wider-type
+      promotion rule. The random facility now uses explicit 64-bit operands;
+      the compiler root cause is not yet confirmed.
+
+- [ ] **Investigate high-bit unsigned constant remainder evaluation.**
+      In the secure-random regression fixture, comparing a mocked
+      `0xa5a5a5a5a5a5a5a5uL` draw reduced modulo 1000 against the expression
+      `0xa5a5a5a5a5a5a5a5uL % 1000uL` failed. The independent reference value
+      `45uL` matched the runtime sampler. Reproduce by returning the constant
+      expression from a K function and comparing it with a runtime unsigned
+      remainder; inspect signedness in constant evaluation. The exact folded
+      value and root cause have not yet been isolated. The random tests use an
+      independent numeric reference rather than this compiler expression.
+
 - [ ] **Generic constraint validator leaks `if` condition variables into the enclosing scope.**
       In `klang/src/gen/resolvers_generic.cpp` (`generic_constraint_validator::validate_statement_tree`,
       the `if_else_statement` branch, ~line 455), condition variables are passed to
@@ -2175,6 +2218,21 @@
 
 #### Current bugs and gaps to fix
 
+- [x] **Namespace homonyms exported conflicting LLVM aggregate names.**
+  `k::random::Gamma` and `visitor_fixture::container::Gamma` both exported
+  `%Gamma`, causing Error00F05 when their KDI files were imported together.
+  Non-template aggregates now use qualified structure mangling; KDI exports
+  retain the actual materialised LLVM name. The permanent import regression and
+  existing RTTI visitor pass, alongside all 82 compiler and 42 libk/crypto entries.
+
+- [ ] **Investigate namespace collisions in template LLVM struct names.**
+  `struct_type::llvm_name()` qualifies only non-template aggregates. Two modules
+  declaring `generic<typename T> class Box` in different namespaces and
+  instantiating `Box<int>` in both can still export the same `%Box...` LLVM name and
+  hit Error00F05 on import. Candidate repro: two `TmpKdi` modules (as in the
+  "same simple-name classes" test in `klang/tests/test-import-core.cpp`) using
+  generic `Box<int>`. This template-specific case has not been executed.
+
 - [ ] **Ordinary struct prvalues without a destructor still incur an extra copy.**
   Outside the union/scalar-wrapper transfer paths, a constructed prvalue can still
   be classified as a copy when it has no registered destructor cleanup.
@@ -2500,9 +2558,47 @@
   - database client
   - message-bus client
 
+#### Random number generation
+
+- [x] Two-layer byte sources and source-bound distributions, including OS entropy,
+  PCG32, the `StandardRandomSource` alias, and OpenSSL-backed `SecureRandom`.
+- [x] Additional distributions: binomial, geometric, log-normal, Weibull, gamma,
+  beta, chi-squared, and Student's t, with numerical-error handling and regressions.
+
+Provisional future additions below are candidates, not an approved implementation
+order. Preserve the shared source API and distinguish simulation from crypto use.
+
+- [ ] More distributions: Cauchy, Laplace, logistic, negative binomial,
+  hypergeometric, and multinomial; evaluate algorithms and numerical domains.
+- [ ] Weighted discrete sampling and piecewise-constant/piecewise-linear
+  distributions, with validated weights and unbiased discrete selection.
+- [ ] Shuffle, sampling without replacement, and permutation helpers using the
+  existing unbiased bounded-integer samplers.
+- [ ] Additional noncryptographic engines where justified by reproducibility,
+  statistical quality, state size, or throughput requirements.
+- [ ] Explicit jump-ahead and independent-stream controls for suitable engines;
+  document guarantees and avoid accidental stream duplication.
+- [ ] Versioned engine-state serialization and restoration, including buffered
+  bytes; never expose serialization or deterministic seeding for `SecureRandom`.
+- [ ] Performance benchmarks and optimization of large-parameter distributions,
+  particularly binomial sampling near `p = 0.5`, without changing the target law.
+- [ ] Broader architecture, operating-system, and OpenSSL-provider coverage;
+  strengthen reproducibility, concurrency, fork, and entropy-failure checks.
+- [ ] Secure-source integration with future crypto key-generation APIs, preserving
+  secure key ownership and keeping OpenSSL implementation details private.
+
 #### Crypto
 
-- [ ] Secure random bytes for salts, tokens, and application-managed nonces.
+- [x] Secure random bytes for salts, tokens, and application-managed nonces.
+  - Two-layer sources and distributions are implemented under `k::random`,
+    including OS entropy, PCG32 and its `StandardRandomSource` alias.
+    `k::crypto::SecureRandom` adds public/private random byte generation and
+    bounded integers; cipher nonces share its backend. UUID entropy uses the
+    shared OS runtime without a weak fallback.
+  - Acceptance passed: all five focused random source, native, distribution,
+    secure-random and UUID targets, followed by the affected libk and crypto
+    replay (42/42 CTest entries). Reference and guide examples are covered by
+    permanent executable tests.
 - [x] HMAC generation and constant-time verification, including stream adapters.
 - [x] Complete HKDF for deriving purpose-specific symmetric keys.
   - Provider-backed extract, expand, combined derivation, key integration,
@@ -2520,17 +2616,136 @@
     guide changes, including the union owner-array regression.
   - [x] Synchronized the language and crypto documentation and removed the PRK
     ownership warning.
-- [ ] Password-based key derivation: Argon2id, scrypt, and PBKDF2 compatibility.
-- [ ] Asymmetric key pairs: generation, public/private keys, and metadata.
-- [ ] Digital signatures and verification: Ed25519, ECDSA, and RSA-PSS.
-- [ ] Key agreement: X25519 and ECDH, with HKDF integration.
-- [ ] Key serialization: PEM/DER, SubjectPublicKeyInfo, PKCS#1, and SEC1.
-- [ ] PKCS#8 private-key import/export, including encrypted keys.
-- [ ] X.509 certificate creation, extensions, and self-signing.
-- [ ] Certificate signing requests: creation, signing, parsing, and verification.
-- [ ] CA signing and issuance of certificates from signing requests.
-- [ ] Certificate and chain validation, trust stores, and hostname checks.
-- [ ] Certificate revocation checks using CRLs and OCSP.
-- [ ] PKCS#12 import/export for keys and certificate chains.
-- [ ] PKCS#7/CMS signed and encrypted message support.
-- [ ] Provider-aware capability discovery for the new crypto operations.
+- [x] Password-based key derivation: Argon2id, scrypt, and PBKDF2 compatibility.
+  - Provider-backed, bounded password derivation, symmetric-key integration,
+    capability discovery and documentation. Argon2id requires an available
+    OpenSSL 3.2+ provider; OpenSSL 3.0 retains scrypt and PBKDF2 support.
+- [ ] Password-based KDF follow-ups:
+  - [ ] Password verification with encoded records, constant-time comparison,
+    and rehashing when parameters change.
+  - [ ] Safer storage for passwords and derived bytes, with optional pepper
+    management.
+  - [ ] Parameter calibration, concurrency controls, and cancellation.
+  - [ ] Test additional providers, including FIPS; retain explicit availability
+    handling for Argon2id.
+- [x] Asymmetric key pairs: generation, public/private keys, and metadata.
+  - Provider-backed key-pair generation, public/private key handling, metadata,
+    and generic provider-aware key-type, parameter and curve discovery. RSA
+    keys are generated with 2048 to 16384 bits in multiples of 8. Supported
+    curves: P-256, P-384, P-521, secp256k1, brainpoolP256r1 and
+    brainpoolP384r1 (as reported by the provider).
+- [ ] Provide key-type-agnostic APIs for all applicable crypto operations, including
+  key generation, import/export, signing and verification, encryption and decryption,
+  key agreement and certificate/CSR/CRL signing. Accept explicit algorithm parameters,
+  expose unsupported combinations, and retain the existing type-specific APIs.
+- [x] Digital signatures and verification: Ed25519, Ed448, ECDSA, and RSA-PSS.
+- [x] Key agreement: X25519, X448 and ECDH, with HKDF integration.
+- [x] RSA-OAEP encryption and decryption.
+- [x] Key serialization: PEM/DER, SubjectPublicKeyInfo, PKCS#1, and SEC1.
+  - Raw keys, JWK/JWE and OpenSSH formats are also supported where applicable.
+- [x] PKCS#8 private-key import/export, including PBES2-encrypted keys.
+- [x] PKCS#12 import/export for private-key archives, with encryption and MAC.
+- [x] X.509 certificate parsing and inspection (`X509Certificate`): strict PEM/DER
+  loading, lossless names and extensions, typed common extensions; no
+  verification, chains or trust (see `doc/spec/stdlib/crypto-x509.md`).
+- [x] X.509 certificate creation, extensions, and self-signing (`X509CertificateBuilder`,
+  name and general-name builders; see `doc/spec/stdlib/crypto-x509.md`).
+- [x] Certificate signing requests: creation, signing, parsing, and verification.
+- [x] CA signing and issuance of certificates from signing requests.
+- [x] Synchronous issuance callbacks for serial allocation and request approval;
+  encrypted signing keys use the existing password input callback.
+- [x] Typed authority and subject information access extensions, with raw
+  unknown methods preserved and no network access.
+- [x] Typed CRL distribution points and freshest-CRL metadata, without
+  fetching or validating indirect, partitioned or delta CRLs.
+- [x] Typed certificate policies, mappings, constraints and inhibit-any-policy
+  metadata; policy-chain evaluation remains outside these APIs.
+- [x] Typed name-constraints metadata, without chain or name-constraint validation.
+- [x] X.509 signature-only verification and direct-issuer checks with explicit time,
+  DNS/IP identity and purpose (`X509DirectCheckResult`); not chain validation.
+- [x] Direct complete X.509 CRLs: build, load, verify against an explicit issuer and look up a
+  certificate at an explicit instant; delta/indirect/IDP fail closed (`crypto-x509-crl.md`).
+- [x] Offline OCSP request creation and response verification with explicit issuer and time
+  (local checks only; see `crypto-x509-ocsp.md`).
+- [ ] X.509 interoperability:
+  - [x] Support RSA PKCS#1 v1.5 certificate signature verification and issuance with
+    SHA-2, including direct-check policies. SHA-1 signature support is a separate
+    decision; offline OCSP already supports PKCS#1 v1.5 with SHA-2.
+    - [x] Provider-backed `RsaPkcs1::sign`/`verify` primitive (SHA-224..512 only).
+    - [x] Certificate self-signing and CA issuance with PKCS#1 v1.5 SHA-2
+      (`selfSignRsaPkcs1`/`signRsaPkcs1`, including serial allocator overloads).
+    - [x] Certification request signing with PKCS#1 v1.5 SHA-2 (`signRsaPkcs1`).
+    - [x] CRL signing with PKCS#1 v1.5 SHA-2 (`X509CrlBuilder::signRsaPkcs1`).
+    - [x] Direct-check policy coverage for PKCS#1 v1.5 certificates.
+  - [x] Add a bounded PEM certificate-bundle API preserving certificate order.
+    Loading a bundle must not imply a valid or trusted chain
+    (`X509CertificateBundle`, see `crypto-x509.md`).
+  - [x] Standards-based distinguished-name comparison (`X509Name::compare`/`matches`,
+    RFC 5280 section 7.1 with RFC 4518 via ICU `USPREP_RFC4518_LDAP_CI`) used by the
+    direct issuer-name and self-issued checks; DER and `sameEncodingAs` are retained.
+    Optional ICU: without it only byte-identical Names match and others are Unsupported.
+    - [ ] Matching rules beyond caseIgnoreMatch/caseIgnoreIA5Match (numericString,
+      telephoneNumber, caseExact, other attribute types, TeletexString transcoding) report
+      Unsupported when the encodings differ.
+    - [x] Use the comparison in the direct CRL issuer and lookup, local OCSP issuer and
+      certificate-builder self-issued checks (undecidable fails closed; DER hashing and
+      byte-identity APIs unchanged). Tests: `[x509-name]` cases of the CRL, OCSP and builder
+      suites passed with and without ICU.
+    - [x] Run the `[x509-name]` cases, with and without ICU (passed).
+    - [ ] Verify that the ICU Unicode data version and the `USPREP_RFC4518_LDAP_CI`
+      profile are compatible with RFC 4518. Reviewed against ICU 74.2 sources: NFKC uses
+      a Unicode 3.2 age filter, and the Table A.1/C.3/C.4/C.5/C.8 data and section 2.2 mappings are present;
+      U+FFFD is not prohibited by ICU and is now rejected by libk (`nameCompareTest` bit 1024).
+      ICU normalizes with current data inside a Unicode 3.2 age filter, which differs from
+      Unicode 3.2 for U+2F868, U+2F874, U+2F91F, U+2F95F and U+2F9BF (Corrigendum 4); libk now
+      applies their Unicode 3.2 decompositions first (bits 4096-65536, control bit 1048576).
+      Observed with ICU 74.2: U+200E is mapped to nothing (bit 2048). The 13 code points that
+      `rfc4518ci.txt` lists as both MAP and PROHIBITED are covered by bits 131072-524288.
+      The new cases passed with ICU 74.2 and without ICU. Still open: other ICU versions and
+      data builds; full proof that the ICU data conforms.
+  - [x] Define and implement an explicit internationalized DNS name policy, including
+    IDNA conversion and validation before matching; this is separate from
+    distinguished-name comparison (`X509DnsName`, opt-in
+    `expectInternationalizedDnsName`; ICU UTS #46 non-transitional, unsupported
+    without ICU).
+  - [x] Extend provider-aware capability discovery to certificate operations. Report
+    available signing and verification configurations without promising that later
+    operations will succeed if provider availability changes.
+    Opt-in `X509SignatureCapabilities::snapshot()` (separate from
+    `CryptoCapabilities::snapshot()` because of RSA key generation cost) with independent
+    Supported/Unavailable/NotProbed states. Signing is witnessed by the generic signing
+    bridge; verification by the DER round trip (`d2i_X509`, `d2i_PUBKEY`, `X509_verify`,
+    shared with `__k_x509_verify`) of a native-built (`X509_sign_ctx`) minimal certificate.
+    The `[x509-signature]` cases and affected asymmetric, native serialization and
+    X.509 test entries passed.
+    - [ ] Limits: one key per family (curves, RSA sizes, per-key refusals not probed); the
+      K certificate builder (DER assembly, algorithm identifier/PSS parameter encoding) and the K
+      `verifySignature` wrappers are not run by the probe; no
+      mock signature provider test exercising Supported/Unavailable splits (only the
+      error classifier, queue drain, null-provider and property-selection fork cases).
+- [ ] X.509 revocation:
+  - [ ] Support offline verification of delegated OCSP responders, including responder
+    identity, authorization, certificate and signature checks under an explicit
+    policy and evaluation time. Do not require network access or imply trust.
+  - [ ] Support local OCSP response issuance with status, freshness and signing by an
+    authorized key; network serving is separate.
+  - [ ] Support delta CRLs by checking compatibility with a base CRL and combining
+    their entries, including `removeFromCRL`.
+  - [ ] Support indirect CRLs, including authorized CRL signers and the certificate
+    issuer associated with each entry.
+  - [ ] Support partitioned CRLs and distribution-point matching, including scope by
+    certificate category and revocation reason. Absence from a partial or unrelated
+    list must not be treated as proof of non-revocation.
+  - [ ] Consider OCSP and CRL network transport, caching and failure policies in a
+    higher-level PKI/TLS component, not the offline crypto primitives.
+  Unsupported CRL forms currently fail closed; offline OCSP accepts issuer-signed
+  responses only.
+- [ ] Certificate chain validation and trust stores: chain building, full path
+  validation, name-constraint and certificate-policy evaluation, and system trust
+  integration. These remain outside the current basic crypto scope; direct checks
+  neither establish trust nor automatically check revocation.
+- [ ] Related formats:
+  - [ ] PKCS#12 certificate-chain import/export; certificate bags are currently
+    rejected rather than discarded.
+  - [ ] PKCS#7/CMS signed and encrypted message support, including provider-aware
+    capability discovery.

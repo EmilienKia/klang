@@ -573,6 +573,58 @@ void type_reference_resolver::visit_cast_expression(cast_expression& expr) {
  *   6. Null → pointer/link/view: emit null constant.
  *   7. Enum ↔ underlying: emit zext/trunc as needed.
  */
+bool implementation_generator::track_borrowed_owner_rvalue(
+    cast_expression& expr, const std::shared_ptr<type>& source_type, llvm::Value* owner_ptr,
+    bool borrowing_upcast) {
+    // Only a call argument bound to a reference parameter is a bounded borrow;
+    // a reference stored in a variable must keep its previous behaviour.
+    auto parent = expr.get_parent_expression();
+    // Only a freshly produced owner is a temporary; an owner read through a variable or a
+    // reference parameter still belongs to its holder and must never be destroyed here.
+    auto source = expr.sub_expr();
+    const bool fresh_owner = is_fresh_owner_producer(source);
+    const bool call_argument = parent
+        && (std::dynamic_pointer_cast<function_invocation_expression>(parent)
+            || std::dynamic_pointer_cast<constructor_invocation_expression>(parent)
+            || std::dynamic_pointer_cast<temporary_construction_expression>(parent)
+            || std::dynamic_pointer_cast<new_expression>(parent)
+            || std::dynamic_pointer_cast<callable_invocation_expression>(parent));
+    // A receiver is destroyed only when the call result cannot alias it; otherwise it keeps
+    // its previous lifetime (neither tracked nor rejected).
+    const auto receiver = std::dynamic_pointer_cast<member_of_object_expression>(parent);
+    const bool tracked_receiver = receiver && is_by_value_receiver_call(*receiver);
+    if (owner_ptr && borrowing_upcast && type::is_owner(source_type)
+        && (std::dynamic_pointer_cast<ternary_expression>(source)
+            || (fresh_owner && !call_argument && !receiver))) {
+        throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_BORROWED_OWNER_TEMPORARY_ESCAPES),
+            expr.first_lexeme(),
+            "A temporary owner converted to a reference to its base can only be passed directly as "
+            "a call argument or used as a method receiver; bind it to an owner variable first");
+    }
+    if (!owner_ptr || !fresh_owner || !type::is_owner(source_type) || !(call_argument || tracked_receiver)) {
+        return false;
+    }
+    track_owner_temporary(owner_ptr, source_type);
+    return true;
+}
+
+void implementation_generator::track_owner_temporary(
+    llvm::Value* owner_ptr, const std::shared_ptr<type>& source_type) {
+    auto* func = _builder->GetInsertBlock()->getParent();
+    llvm::IRBuilder<> entry_builder(&func->getEntryBlock(), func->getEntryBlock().begin());
+    auto* ptr_ty = llvm::PointerType::get(_context->llvm_context(), 0);
+    auto* slot = entry_builder.CreateAlloca(ptr_ty, nullptr, "borrowed_owner_slot");
+    entry_builder.CreateStore(llvm::ConstantPointerNull::get(ptr_ty), slot);
+    _builder->CreateStore(owner_ptr, slot);
+    expression_temporary_cleanup cleanup;
+    cleanup.alloca = slot;
+    cleanup.owned_object_type = source_type->get_subtype();
+    _expression_temporaries.push_back(std::move(cleanup));
+    // Protect the object for the whole statement, including a throwing callee or a later operand.
+    if (_active_argument_cleanup) _active_argument_cleanup->track_borrowed_owner(slot, source_type->get_subtype());
+    else guard_borrowed_owner(slot, source_type->get_subtype());
+}
+
 void implementation_generator::visit_cast_expression(cast_expression& expr) {
     if (expr.is_constant()) {
         auto t = type::remove_const(expr.get_type());
@@ -1048,7 +1100,16 @@ void implementation_generator::visit_cast_expression(cast_expression& expr) {
     // ── Struct reference upcast: ref<Derived> → ref<Base> ────────────────────
     // Both source and target are references to struct types. We need to GEP to the
     // base subobject field within the derived struct.
-    if (type::is_reference(source_type) && type::is_reference(target_type)) {
+    // A ref<owner/drain<Derived>> source is handled by the indirection upcast below,
+    // which loads the held pointer first; this block would treat it as a no-op.
+    const auto ref_holds_owner_or_drain = [](const std::shared_ptr<type>& t) {
+        auto r = std::dynamic_pointer_cast<reference_type>(t);
+        if (!r) return false;
+        auto inner = type::remove_const(r->get_subtype());
+        return type::is_owner(inner) || type::is_drain(inner);
+    };
+    if (type::is_reference(source_type) && type::is_reference(target_type)
+        && !ref_holds_owner_or_drain(source_type)) {
         auto src_ref = std::dynamic_pointer_cast<reference_type>(source_type);
         auto tgt_ref = std::dynamic_pointer_cast<reference_type>(target_type);
         auto src_st_type = std::dynamic_pointer_cast<struct_type>(type::remove_const(src_ref->get_referenced_type()));
@@ -1281,6 +1342,27 @@ void implementation_generator::visit_cast_expression(cast_expression& expr) {
             }
         }
 
+        // ref<owner/drain<Derived>> -> ref<Base> (inherited member access through an
+        // owner or drain variable): load the held pointer, then GEP to the base sub-object.
+        // An owner value (temporary) -> ref<Base> borrows the held pointer the same way,
+        // without loading a slot and without transferring ownership.
+        if (type::is_reference(target_type)
+            && (src_needs_load
+                ? (type::is_owner(effective_source) || type::is_drain(effective_source))
+                : type::is_owner(effective_source))) {
+            auto tgt_ref = std::dynamic_pointer_cast<reference_type>(target_type);
+            indir_src_st_type = get_indir_pointed(effective_source);
+            indir_tgt_st_type = std::dynamic_pointer_cast<struct_type>(
+                type::remove_const(tgt_ref->get_referenced_type()));
+            if (indir_src_st_type && indir_tgt_st_type && indir_src_st_type != indir_tgt_st_type) {
+                auto src_st = indir_src_st_type->get_struct();
+                auto tgt_st = indir_tgt_st_type->get_struct();
+                if (src_st && tgt_st && src_st->is_derived_from(tgt_st)) {
+                    is_indir_upcast = true;
+                }
+            }
+        }
+
         if (src_is_indir && tgt_is_indir) {
             indir_src_st_type = get_indir_pointed(effective_source);
             indir_tgt_st_type = get_indir_pointed(target_type);
@@ -1306,6 +1388,8 @@ void implementation_generator::visit_cast_expression(cast_expression& expr) {
             if (src_needs_load) {
                 _value = _builder->CreateLoad(
                     _context->get_llvm_type(effective_source), _value, "indir_upcast_load");
+            } else if (type::is_reference(target_type)) {
+                track_borrowed_owner_rvalue(expr, effective_source, _value, true);
             }
 
             // A nullable owner borrowed as a non-null link must fail before any
@@ -1615,6 +1699,7 @@ void implementation_generator::visit_cast_expression(cast_expression& expr) {
             if (match) {
                 _value = nullptr;
                 expr.sub_expr()->accept(*this);
+                if (type::is_owner(source_type)) track_borrowed_owner_rvalue(expr, source_type, _value);
                 return;
             }
         }

@@ -916,7 +916,11 @@ std::unique_ptr<k::model::gen::jit> compiler::to_jit(bool init_runtime) {
     jit->add_module(llvm::orc::ThreadSafeModule(std::move(module), std::move(context)));
 
     if (init_runtime) {
-        jit->initialize_runtime();
+        if (auto err = jit->initialize_runtime()) {
+            error(static_cast<unsigned int>(k::diag::compiler_diag::ERR_JIT_INSTANTIATION_FAILED),
+                  "Failed to initialize the JIT runtime: {0}", {llvm::toString(std::move(err))});
+            return nullptr;
+        }
     }
 
     return jit;

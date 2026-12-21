@@ -1547,6 +1547,15 @@ void implementation_generator::visit_temporary_construction_expression(temporary
         args.push_back(temp_alloca); // 'this' pointer
         llvm::Value* saved_sret_destination_for_ctor_args = _sret_destination;
         _sret_destination = nullptr;
+        // By-value arguments with ownership are protected until the constructor takes them
+        // over, exactly as for ordinary calls.
+        bool needs_argument_cleanup = false;
+        for (const auto& arg : expr.arguments()) {
+            auto arg_type = arg->get_type() ? type::canonical(type::remove_const(arg->get_type())) : nullptr;
+            if (value_type_needs_cleanup(arg_type) && !type::is_sized_array(arg_type)) needs_argument_cleanup = true;
+            if (is_borrowed_owner_argument(arg)) needs_argument_cleanup = true;
+        }
+        call_argument_cleanup_scope argument_cleanup(*this, needs_argument_cleanup);
         for (auto& arg : expr.arguments()) {
             _value = nullptr;
             arg->accept(*this);
@@ -1556,7 +1565,15 @@ void implementation_generator::visit_temporary_construction_expression(temporary
                     "Internal error: a constructor argument for temporary '{}' produced no LLVM value",
                     {st_type->to_string()});
             }
-            args.push_back(_value);
+            // A by-value struct prvalue (sret call result) is an alloca: pass it by value.
+            if (arg->get_type() && type::is_struct(arg->get_type())) {
+                if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(_value)) {
+                    _value = _builder->CreateLoad(_context->get_llvm_type(type::remove_const(arg->get_type())),
+                                                  alloca, "struct_arg_load");
+                    cancel_temporary_cleanup(alloca);
+                }
+            }
+            args.push_back(argument_cleanup.track(arg->get_type(), _value));
         }
         _sret_destination = saved_sret_destination_for_ctor_args;
         auto ctor_fn = ctor->shared_as<k::model::function>();
@@ -1572,6 +1589,7 @@ void implementation_generator::visit_temporary_construction_expression(temporary
                 "Internal error: LLVM constructor function object is null for type '{}'",
                 {st_type->to_string()});
         }
+        argument_cleanup.transfer();
         create_constructor_call(*ctor, llvm_ctor, args);
     }
 

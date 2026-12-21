@@ -305,6 +305,14 @@ void implementation_generator::emit_expression_temporary_cleanup(
         }
     } else if (temporary.union_type) {
         emit_union_cleanup(temporary.alloca, *temporary.union_type);
+    } else if (temporary.owned_object_type) {
+        // Clear the unwind flag first so a throwing destructor is never run twice.
+        if (auto* guarded = guarded_owner_live_flag(temporary.alloca)) {
+            _builder->CreateStore(_builder->getFalse(), guarded);
+        }
+        emit_owner_cleanup_if_nonnull(_builder.get(), get_module(), _context->_functions,
+            temporary.alloca, temporary.owned_object_type, "temporary_owner",
+            direct_call ? virtual_call_emitter{} : make_virtual_call_emitter());
     } else if (temporary.destructor) {
         if (direct_call) _builder->CreateCall(temporary.destructor, {temporary.alloca});
         else create_call_or_invoke(temporary.destructor->getFunctionType(),
@@ -317,7 +325,10 @@ void implementation_generator::emit_expression_temporary_cleanup(
 }
 
 void implementation_generator::emit_expression_temporaries_cleanup(const lex::opt_any_lexeme& anchor_lexeme) {
-    if (_expression_temporaries.empty()) return;
+    if (_expression_temporaries.empty()) {
+        finish_statement_guard();
+        return;
+    }
 
     const auto previous_debug_loc = _builder->getCurrentDebugLocation();
     if (anchor_lexeme.has_value()) {
@@ -326,6 +337,7 @@ void implementation_generator::emit_expression_temporaries_cleanup(const lex::op
 
     auto temporaries = std::move(_expression_temporaries);
     _expression_temporaries.clear();
+    finish_statement_guard();
     {
         // A throwing destructor must still destroy the earlier temporaries, once.
         const bool protect = temporaries.size() > 1
@@ -823,6 +835,8 @@ void implementation_generator::visit_block(block& blk) {
 
     // Step 1: Push new cleanup block and variable tracking stacks
     // Step 2: Push cleanup landing pad for exception unwinding
+    // An open statement guard must be closed before a new context can sit above it.
+    if (needs_cleanup) finish_statement_guard();
     if (needs_cleanup) {
         cleanup_block  = llvm::BasicBlock::Create(**_context, "block-cleanup");
         continue_block = llvm::BasicBlock::Create(**_context, "block-continue");
@@ -892,6 +906,8 @@ void implementation_generator::visit_block(block& blk) {
     // Generate statements normally
     for (auto& stmt : blk.get_statements()) {
         stmt->accept(*this);
+        // A statement that left borrowed-owner protection open must not leak it to the next one.
+        finish_statement_guard();
     }
 
     if (needs_cleanup) {
@@ -1175,6 +1191,20 @@ void type_reference_resolver::visit_return_statement(return_statement& stmt)
                         "Return expression type '{}' must be compatible with expected return type '{}' of function '{}'",
                         {render_type(expr->get_type()), render_type(ret_type), func->get_fq_name()});
         } else if(cast != expr ) {
+            // A fresh derived owner converted to a returned base reference would dangle (and leak).
+            if (auto up = std::dynamic_pointer_cast<cast_expression>(cast);
+                up && up->sub_expr() == expr && ret_type && type::is_reference(type::canonical(ret_type))
+                && expr->get_type() && type::is_owner(type::canonical(type::remove_const(expr->get_type())))
+                && (is_fresh_owner_producer(expr) || std::dynamic_pointer_cast<ternary_expression>(expr))
+                && !type::are_equal(
+                    type::remove_const(type::canonical(expr->get_type())->get_subtype()),
+                    type::remove_const(type::canonical(ret_type)->get_subtype()))) {
+                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_BORROWED_OWNER_TEMPORARY_ESCAPES),
+                    stmt.get_ast_return_statement() ? lex::any_lexeme{stmt.get_ast_return_statement()->ret}
+                                                    : lex::opt_any_lexeme{},
+                    "A temporary owner converted to a reference to its base can only be passed directly as "
+                    "a call argument or used as a method receiver; bind it to an owner variable first");
+            }
             // Casted, assign casted expression as return expr.
             stmt.set_expression(cast);
         } else {
@@ -2683,6 +2713,32 @@ void implementation_generator::visit_try_catch_statement(try_catch_statement& st
     if (_builder->GetInsertBlock()->getTerminator()) {
         _builder->SetInsertPoint(end_bb);
         return;
+    }
+
+    // The outermost try's catch-all landing pad is the handler frame recorded by
+    // the unwinder's search phase. Resuming from it would make the personality
+    // reinstall that same pad forever, so the unmatched exception is rethrown
+    // instead: a new search starts above this frame, and this frame only runs
+    // cleanups.
+    if (!outer_ctx && !clauses.empty()) {
+        auto* rethrow_lpad_bb = llvm::BasicBlock::Create(llvm_ctx, "unmatched_rethrow_lpad", func);
+        auto* rethrow_cont_bb = llvm::BasicBlock::Create(llvm_ctx, "unmatched_rethrow_cont", func);
+        auto cxa_rethrow_fn = mod.getOrInsertFunction("__cxa_rethrow",
+            llvm::FunctionType::get(llvm::Type::getVoidTy(llvm_ctx), {}, false));
+
+        set_debug_location(get_statement_debug_lexeme(stmt));
+        _builder->CreateCall(cxa_begin, {_builder->CreateLoad(ptr_ty, exc_ptr_alloca, "exc_ptr_unmatched")});
+        _builder->CreateInvoke(cxa_rethrow_fn, rethrow_cont_bb, rethrow_lpad_bb);
+
+        _builder->SetInsertPoint(rethrow_cont_bb);
+        _builder->CreateUnreachable();
+
+        _builder->SetInsertPoint(rethrow_lpad_bb);
+        auto* rethrow_lpad = _builder->CreateLandingPad(lpad_type, 0, "unmatched_rethrow_val");
+        rethrow_lpad->setCleanup(true);
+        _builder->CreateStore(_builder->CreateExtractValue(rethrow_lpad, 0), exc_ptr_alloca);
+        _builder->CreateStore(_builder->CreateExtractValue(rethrow_lpad, 1), exc_sel_alloca);
+        _builder->CreateCall(cxa_end);
     }
 
     const unsigned outer_depth = outer_ctx ? outer_ctx->depth : 0;

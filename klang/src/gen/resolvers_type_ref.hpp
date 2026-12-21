@@ -502,6 +502,13 @@ protected:
      */
     void materialize_aliases(const alias_holder& holder, element& scope);
 
+    /**
+     * Resolve the declared return type of a callee whose owning aggregate has not
+     * been through the signature pre-pass yet (callee declared in a later unit),
+     * so a soft alias return type is seen as its target at the call site.
+     */
+    void ensure_callee_return_type(function& fn);
+
     void check_typedef_arguments(function& fn,
                                  const std::vector<std::shared_ptr<expression>>& args,
                                  const lex::opt_any_lexeme& lexeme);

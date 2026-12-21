@@ -234,21 +234,46 @@ llvm::Expected<llvm::orc::ExecutorAddr> jit::lookup_main_entry_symbol_address() 
     return _lljit->lookup(_main_dynlib, llvm::StringRef("main"));
 }
 
-void jit::initialize_runtime() {
+llvm::Error jit::initialize_runtime() {
     switch (_state) {
         case DEFAULT:
-            if(_lljit->initialize(_main_dynlib)) {
-                std::cerr << "Error during JIT module initialization." << std::endl;
+            {
+                // LLJIT's generic IR platform defines a hidden '__lljit_run_atexits' helper in
+                // every JITDylib it sets up, and deinitialization always looks it up. It is
+                // compiled lazily, so a first lookup at process exit (static JIT owner) would
+                // run LLVM codegen after its function-local statics were destroyed.
+                // Materialize it now, before any module initializer runs. Unlike
+                // LLJIT::lookup(), the platform lookup also matches hidden symbols.
+                llvm::orc::SymbolLookupSet helpers;
+                helpers.add(_lljit->mangleAndIntern("__lljit_run_atexits"),
+                            llvm::orc::SymbolLookupFlags::RequiredSymbol);
+                llvm::DenseMap<llvm::orc::JITDylib*, llvm::orc::SymbolLookupSet> request;
+                request[&_main_dynlib] = std::move(helpers);
+                if (auto result = llvm::orc::Platform::lookupInitSymbols(_lljit->getExecutionSession(), request); !result) {
+                    // Nothing was initialized, so there is nothing to deinitialize either.
+                    _state = FINALIZED;
+                    return llvm::make_error<llvm::StringError>(
+                        "Cannot materialize JIT deinitialization helpers: " + llvm::toString(result.takeError()),
+                        llvm::inconvertibleErrorCode());
+                }
             }
+            // Initializers may have partially run on failure: keep the INITIALIZED state
+            // so that the destructor still performs the deinitialization.
             _state = INITIALIZED;
+            if (auto err = _lljit->initialize(_main_dynlib)) {
+                return llvm::make_error<llvm::StringError>(
+                    "Error during JIT module initialization: " + llvm::toString(std::move(err)),
+                    llvm::inconvertibleErrorCode());
+            }
             break;
         case INITIALIZED:
             std::clog << "Initialize JIT module again is useless." << std::endl;
             break;
         case FINALIZED:
-            std::cerr << "Cannot initialize JIT module after finalization." << std::endl;
-            break;
+            return llvm::make_error<llvm::StringError>("Cannot initialize JIT module after finalization.",
+                                                       llvm::inconvertibleErrorCode());
     }
+    return llvm::Error::success();
 }
 
 void jit::finalize_runtime() {

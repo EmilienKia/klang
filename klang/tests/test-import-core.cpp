@@ -2374,6 +2374,74 @@ TEST_CASE("KDI duplicate layouts require compatible referenced definitions",
     }
 }
 
+TEST_CASE("KDI imports keep same simple-name classes of different namespaces distinct",
+          "[import][kdi-layout][regression]") {
+    TmpKdi first(R"K(
+        module samenamefirst;
+        namespace left {
+            class Gamma {
+                public value: int;
+                Gamma(value: int) : value(value) {}
+            }
+        }
+    )K");
+    TmpKdi second(R"K(
+        module samenamesecond;
+        namespace right {
+            class Gamma {
+                public value: long;
+                public extra: long;
+                Gamma(value: long) : value(value), extra(value) {}
+            }
+        }
+    )K");
+    auto exported_name = [](const std::string& path, const std::string& fq) {
+        auto file = kdi::kdi_read_cbor_file(path);
+        std::function<std::optional<std::pair<std::string, std::string>>(const kdi::kdi_namespace&)> find;
+        find = [&](const kdi::kdi_namespace& ns) -> std::optional<std::pair<std::string, std::string>> {
+            for (const auto& agg : ns.aggregates) {
+                if (agg.fq_name == fq || agg.fq_name == fq.substr(2)) return std::make_pair(agg.mangled_name, agg.llvm_def);
+            }
+            for (const auto& child : ns.namespaces) {
+                if (auto found = find(child)) return found;
+            }
+            return std::nullopt;
+        };
+        return find(file.unit.root_ns);
+    };
+    auto left = exported_name(first.kdi_path, "::samenamefirst::left::Gamma");
+    auto right = exported_name(second.kdi_path, "::samenamesecond::right::Gamma");
+    REQUIRE(left);
+    REQUIRE(right);
+    CHECK(left->first != right->first);
+    CHECK(left->first.find("Gamma") != std::string::npos);
+    CHECK(left->second.find("%" + left->first + " = type") != std::string::npos);
+    CHECK(right->second.find("%" + right->first + " = type") != std::string::npos);
+
+    auto compiler = k::compiler::create();
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_explicit_path("samenamefirst", first.kdi_path);
+    resolver->add_explicit_path("samenamesecond", second.kdi_path);
+    compiler->set_file_resolver(resolver);
+    REQUIRE_NOTHROW(compiler->parse_source("samenameconsumer.k", R"K(
+        module samenameconsumer;
+        import samenamefirst;
+        import samenamesecond;
+        main(): int {
+            a: samenamefirst::left::Gamma(1);
+            b: samenamesecond::right::Gamma(2);
+            return a.value + (int)b.extra;
+        }
+    )K"));
+    auto& llvm_ctx = compiler->get_context_for_test()->llvm_context();
+    auto* lt = llvm::StructType::getTypeByName(llvm_ctx, left->first);
+    auto* rt = llvm::StructType::getTypeByName(llvm_ctx, right->first);
+    REQUIRE(lt);
+    REQUIRE(rt);
+    CHECK(lt != rt);
+    CHECK_FALSE(lt->isLayoutIdentical(rt));
+}
+
 TEST_CASE("KDI link conversion preserves const pointees and non-null mutable bindings",
           "[import][imported-link][model][regression]") {
     const bool is_const = GENERATE(false, true);

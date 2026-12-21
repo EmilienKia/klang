@@ -905,6 +905,10 @@ public:
     std::string name() const {return _name;}
     void set_name(const std::string& name) { _name = name; }
 
+    /** Name of the LLVM struct: the aggregate mangled name when available, to keep
+     *  same-simple-name aggregates of different namespaces distinct. */
+    std::string llvm_name() const;
+
     bool is_resolved() const override;
 
     std::string to_string() const override;

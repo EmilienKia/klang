@@ -43,8 +43,31 @@ set(LIBK_CRYPTO_SOURCES
     ${LIBK_CRYPTO_DIGEST_CORE_SOURCE}
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hmac.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hkdf.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/password_kdf.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/keys.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/asymmetric.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_capabilities.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_jose.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_secret.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_archive.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_legacy.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_io.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_time.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_bundle.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_builder.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_request.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_verify.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_crl.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_ocsp.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_info_access.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_crl_distribution_points.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_certificate_policies.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_name_constraints.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_dns_name.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/symmetric.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/secure_random.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/libcrypto_ffi.k
 )
 set(LIBK_CRYPTO_IO_SOURCES
@@ -61,6 +84,26 @@ set(LIBK_CRYPTO_HMAC_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/hmac_ffi.c)
 set(LIBK_CRYPTO_HMAC_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/hmac_ffi.o)
 set(LIBK_CRYPTO_HKDF_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/hkdf_ffi.c)
 set(LIBK_CRYPTO_HKDF_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/hkdf_ffi.o)
+set(LIBK_CRYPTO_PASSWORD_KDF_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/password_kdf_ffi.c)
+set(LIBK_CRYPTO_PASSWORD_KDF_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/password_kdf_ffi.o)
+set(LIBK_CRYPTO_ASYMMETRIC_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/asymmetric_ffi.c)
+set(LIBK_CRYPTO_ASYMMETRIC_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/asymmetric_ffi.o)
+set(LIBK_CRYPTO_SERIALIZATION_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_ffi.c)
+set(LIBK_CRYPTO_SERIALIZATION_FFI_H ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_ffi.h)
+set(LIBK_CRYPTO_SERIALIZATION_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/serialization_ffi.o)
+set(LIBK_CRYPTO_X509_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_ffi.c)
+set(LIBK_CRYPTO_X509_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/x509_ffi.o)
+set(LIBK_CRYPTO_X509_NAME_PREP_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_name_prep_ffi.c)
+set(LIBK_CRYPTO_X509_NAME_PREP_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/x509_name_prep_ffi.o)
+set(LIBK_CRYPTO_X509_IDNA_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_idna_ffi.c)
+set(LIBK_CRYPTO_X509_IDNA_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/x509_idna_ffi.o)
+set(LIBK_CRYPTO_X509_CRL_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_crl_ffi.c)
+set(LIBK_CRYPTO_X509_CRL_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/x509_crl_ffi.o)
+set(LIBK_CRYPTO_X509_OCSP_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_ocsp_ffi.c)
+set(LIBK_CRYPTO_X509_OCSP_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/x509_ocsp_ffi.o)
+set(LIBK_CRYPTO_SECURE_RANDOM_FFI_C ${CMAKE_CURRENT_SOURCE_DIR}/src/secure_random_ffi.c)
+set(LIBK_CRYPTO_SECURE_RANDOM_FFI_H ${CMAKE_CURRENT_SOURCE_DIR}/src/secure_random_ffi.h)
+set(LIBK_CRYPTO_SECURE_RANDOM_FFI_OBJ ${CMAKE_CURRENT_BINARY_DIR}/secure_random_ffi.o)
 set(LIBK_CRYPTO_CCM_C ${CMAKE_CURRENT_SOURCE_DIR}/src/ccm_engine.c)
 set(LIBK_CRYPTO_CCM_H ${CMAKE_CURRENT_SOURCE_DIR}/src/ccm_engine.h)
 set(LIBK_CRYPTO_CCM_OBJ ${CMAKE_CURRENT_BINARY_DIR}/ccm_engine.o)
@@ -69,6 +112,83 @@ set(LIBK_CRYPTO_C_FLAGS -c -fPIC -fexceptions -fasynchronous-unwind-tables -pthr
 if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
     list(APPEND LIBK_CRYPTO_C_FLAGS -DNDEBUG)
 endif()
+
+# Optional ICU: RFC 4518 string preparation for X.509 name comparison (x509_name_prep_ffi.c)
+# and UTS #46 DNS name conversion (x509_idna_ffi.c), both built with these flags.
+set(LIBK_CRYPTO_NAME_PREP_C_FLAGS -DK_X509_HAVE_ICU=0)
+set(LIBK_CRYPTO_ICU_LINK_ARGS)
+set(LIBK_CRYPTO_PC_ICU "")
+if(KLANG_HAVE_ICU)
+    set(LIBK_CRYPTO_NAME_PREP_C_FLAGS -DK_X509_HAVE_ICU=1)
+    set(LIBK_CRYPTO_PC_ICU " -licuuc -licui18n -licudata")
+    foreach(_dir ${ICU_INCLUDE_DIRS})
+        list(APPEND LIBK_CRYPTO_NAME_PREP_C_FLAGS -I${_dir})
+    endforeach()
+    foreach(_dir ${ICU_LIBRARY_DIRS})
+        list(APPEND LIBK_CRYPTO_ICU_LINK_ARGS -L ${_dir})
+    endforeach()
+    foreach(_lib ${ICU_LIBRARIES})
+        list(APPEND LIBK_CRYPTO_ICU_LINK_ARGS -l ${_lib})
+    endforeach()
+endif()
+
+set(LIBK_CRYPTO_SERIALIZATION_NATIVE_OBJECTS)
+foreach(_serialization_source
+        serialization_error_queue.c serialization_json.cpp serialization_json_ffi.cpp serialization_ssh.c
+        serialization_pkcs12.c serialization_archive_ffi.c)
+    get_filename_component(_serialization_name "${_serialization_source}" NAME_WE)
+    set(_serialization_object "${CMAKE_CURRENT_BINARY_DIR}/${_serialization_name}.o")
+    set(_serialization_compiler "${CMAKE_C_COMPILER}")
+    set(_serialization_flags ${LIBK_CRYPTO_C_FLAGS})
+    if(_serialization_source MATCHES "\\.cpp$")
+        set(_serialization_compiler "${CMAKE_CXX_COMPILER}")
+        list(APPEND _serialization_flags -std=c++20)
+    endif()
+    add_custom_command(
+        OUTPUT "${_serialization_object}"
+        COMMAND "${_serialization_compiler}" ${_serialization_flags}
+                -I${CMAKE_CURRENT_SOURCE_DIR}/src/compat
+                -o "${_serialization_object}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/${_serialization_source}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/${_serialization_source}"
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_ffi.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_json.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_error_queue.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_ssh.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_pkcs12.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/compat/klang_bcrypt_compat.h
+        COMMENT "Compiling libk-crypto ${_serialization_source}"
+        VERBATIM
+    )
+    list(APPEND LIBK_CRYPTO_SERIALIZATION_NATIVE_OBJECTS "${_serialization_object}")
+endforeach()
+foreach(_bcrypt_source bcrypt_pbkdf.c blowfish.c)
+    get_filename_component(_bcrypt_name "${_bcrypt_source}" NAME_WE)
+    set(_bcrypt_object "${CMAKE_CURRENT_BINARY_DIR}/${_bcrypt_name}.o")
+    add_custom_command(
+        OUTPUT "${_bcrypt_object}"
+        COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
+                -I${CMAKE_CURRENT_SOURCE_DIR}/src/compat
+                -o "${_bcrypt_object}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/compat/${_bcrypt_source}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/compat/${_bcrypt_source}"
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/compat/klang_bcrypt_compat.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/compat/blf.h
+        COMMENT "Compiling libk-crypto ${_bcrypt_source}"
+        VERBATIM
+    )
+    list(APPEND LIBK_CRYPTO_SERIALIZATION_NATIVE_OBJECTS "${_bcrypt_object}")
+endforeach()
+set(LIBK_CRYPTO_SERIALIZATION_IO_OBJ "${CMAKE_CURRENT_BINARY_DIR}/serialization_io_ffi.o")
+add_custom_command(
+    OUTPUT "${LIBK_CRYPTO_SERIALIZATION_IO_OBJ}"
+    COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
+            -o "${LIBK_CRYPTO_SERIALIZATION_IO_OBJ}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_io_ffi.c"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_io_ffi.c"
+    COMMENT "Compiling libk-crypto serialization I/O bridge"
+    VERBATIM
+)
 
 add_custom_command(
     OUTPUT ${LIBK_CRYPTO_OPENSSL_FFI_OBJ}
@@ -84,7 +204,17 @@ add_custom_command(
     COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
             -o ${LIBK_CRYPTO_SYMMETRIC_FFI_OBJ} ${LIBK_CRYPTO_SYMMETRIC_FFI_C}
     DEPENDS ${LIBK_CRYPTO_SYMMETRIC_FFI_C} ${LIBK_CRYPTO_CCM_H}
+            ${LIBK_CRYPTO_SECURE_RANDOM_FFI_H}
     COMMENT "Compiling libk-crypto symmetric OpenSSL bridge"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT ${LIBK_CRYPTO_SECURE_RANDOM_FFI_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
+            -o ${LIBK_CRYPTO_SECURE_RANDOM_FFI_OBJ} ${LIBK_CRYPTO_SECURE_RANDOM_FFI_C}
+    DEPENDS ${LIBK_CRYPTO_SECURE_RANDOM_FFI_C} ${LIBK_CRYPTO_SECURE_RANDOM_FFI_H}
+    COMMENT "Compiling libk-crypto secure random OpenSSL bridge"
     VERBATIM
 )
 
@@ -103,6 +233,82 @@ add_custom_command(
             -o ${LIBK_CRYPTO_HKDF_FFI_OBJ} ${LIBK_CRYPTO_HKDF_FFI_C}
     DEPENDS ${LIBK_CRYPTO_HKDF_FFI_C}
     COMMENT "Compiling libk-crypto HKDF OpenSSL bridge"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT ${LIBK_CRYPTO_PASSWORD_KDF_FFI_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
+            -o ${LIBK_CRYPTO_PASSWORD_KDF_FFI_OBJ} ${LIBK_CRYPTO_PASSWORD_KDF_FFI_C}
+    DEPENDS ${LIBK_CRYPTO_PASSWORD_KDF_FFI_C}
+    COMMENT "Compiling libk-crypto password KDF OpenSSL bridge"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT ${LIBK_CRYPTO_ASYMMETRIC_FFI_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
+            -o ${LIBK_CRYPTO_ASYMMETRIC_FFI_OBJ} ${LIBK_CRYPTO_ASYMMETRIC_FFI_C}
+    DEPENDS ${LIBK_CRYPTO_ASYMMETRIC_FFI_C} ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_verify_core.h
+    COMMENT "Compiling libk-crypto asymmetric capability OpenSSL bridge"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT ${LIBK_CRYPTO_SERIALIZATION_FFI_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
+            -o ${LIBK_CRYPTO_SERIALIZATION_FFI_OBJ} ${LIBK_CRYPTO_SERIALIZATION_FFI_C}
+    DEPENDS ${LIBK_CRYPTO_SERIALIZATION_FFI_C} ${LIBK_CRYPTO_SERIALIZATION_FFI_H}
+    COMMENT "Compiling libk-crypto key serialization OpenSSL bridge"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT ${LIBK_CRYPTO_X509_FFI_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
+            -o ${LIBK_CRYPTO_X509_FFI_OBJ} ${LIBK_CRYPTO_X509_FFI_C}
+    DEPENDS ${LIBK_CRYPTO_X509_FFI_C} ${LIBK_CRYPTO_SERIALIZATION_FFI_H}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_error_queue.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/x509_verify_core.h
+    COMMENT "Compiling libk-crypto X.509 OpenSSL bridge"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT ${LIBK_CRYPTO_X509_NAME_PREP_FFI_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS} ${LIBK_CRYPTO_NAME_PREP_C_FLAGS}
+            -o ${LIBK_CRYPTO_X509_NAME_PREP_FFI_OBJ} ${LIBK_CRYPTO_X509_NAME_PREP_FFI_C}
+    DEPENDS ${LIBK_CRYPTO_X509_NAME_PREP_FFI_C} ${LIBK_CRYPTO_SERIALIZATION_FFI_H}
+    COMMENT "Compiling libk-crypto X.509 name string preparation bridge"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT ${LIBK_CRYPTO_X509_IDNA_FFI_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS} ${LIBK_CRYPTO_NAME_PREP_C_FLAGS}
+            -o ${LIBK_CRYPTO_X509_IDNA_FFI_OBJ} ${LIBK_CRYPTO_X509_IDNA_FFI_C}
+    DEPENDS ${LIBK_CRYPTO_X509_IDNA_FFI_C} ${LIBK_CRYPTO_SERIALIZATION_FFI_H}
+    COMMENT "Compiling libk-crypto X.509 internationalized DNS name bridge"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT ${LIBK_CRYPTO_X509_CRL_FFI_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
+            -o ${LIBK_CRYPTO_X509_CRL_FFI_OBJ} ${LIBK_CRYPTO_X509_CRL_FFI_C}
+    DEPENDS ${LIBK_CRYPTO_X509_CRL_FFI_C} ${LIBK_CRYPTO_SERIALIZATION_FFI_H}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_error_queue.h
+    COMMENT "Compiling libk-crypto X.509 CRL bridge"
+    VERBATIM
+)
+
+add_custom_command(
+    OUTPUT ${LIBK_CRYPTO_X509_OCSP_FFI_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${LIBK_CRYPTO_C_FLAGS}
+            -o ${LIBK_CRYPTO_X509_OCSP_FFI_OBJ} ${LIBK_CRYPTO_X509_OCSP_FFI_C}
+    DEPENDS ${LIBK_CRYPTO_X509_OCSP_FFI_C} ${LIBK_CRYPTO_SERIALIZATION_FFI_H}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/serialization_error_queue.h
+    COMMENT "Compiling libk-crypto X.509 OCSP bridge"
     VERBATIM
 )
 
@@ -142,16 +348,35 @@ add_custom_command(
         --module-name k::crypto
         --lib ${OPENSSL_CRYPTO_LIBRARY}
         --lib pthread
+        --lib stdc++
+        ${LIBK_CRYPTO_ICU_LINK_ARGS}
         ${LIBK_CRYPTO_SOURCES}
         ${LIBK_CRYPTO_OPENSSL_FFI_OBJ}
         ${LIBK_CRYPTO_SYMMETRIC_FFI_OBJ}
         ${LIBK_CRYPTO_HMAC_FFI_OBJ}
         ${LIBK_CRYPTO_HKDF_FFI_OBJ}
+        ${LIBK_CRYPTO_PASSWORD_KDF_FFI_OBJ}
+        ${LIBK_CRYPTO_ASYMMETRIC_FFI_OBJ}
+        ${LIBK_CRYPTO_SERIALIZATION_FFI_OBJ}
+        ${LIBK_CRYPTO_X509_FFI_OBJ}
+        ${LIBK_CRYPTO_X509_NAME_PREP_FFI_OBJ}
+        ${LIBK_CRYPTO_X509_IDNA_FFI_OBJ}
+        ${LIBK_CRYPTO_X509_CRL_FFI_OBJ}
+        ${LIBK_CRYPTO_X509_OCSP_FFI_OBJ}
+        ${LIBK_CRYPTO_SERIALIZATION_NATIVE_OBJECTS}
+        ${LIBK_CRYPTO_SERIALIZATION_IO_OBJ}
+        ${LIBK_CRYPTO_SECURE_RANDOM_FFI_OBJ}
         ${LIBK_CRYPTO_CCM_OBJ}
     DEPENDS klangc libk_stdlib ${LIBK_CRYPTO_SOURCES}
             ${LIBK_CRYPTO_OPENSSL_FFI_OBJ} ${LIBK_CRYPTO_SYMMETRIC_FFI_OBJ}
             ${LIBK_CRYPTO_HMAC_FFI_OBJ} ${LIBK_CRYPTO_HKDF_FFI_OBJ}
-            ${LIBK_CRYPTO_CCM_OBJ}
+            ${LIBK_CRYPTO_PASSWORD_KDF_FFI_OBJ} ${LIBK_CRYPTO_ASYMMETRIC_FFI_OBJ}
+            ${LIBK_CRYPTO_CCM_OBJ} ${LIBK_CRYPTO_SECURE_RANDOM_FFI_OBJ}
+            ${LIBK_CRYPTO_SERIALIZATION_FFI_OBJ} ${LIBK_CRYPTO_X509_FFI_OBJ}
+            ${LIBK_CRYPTO_X509_NAME_PREP_FFI_OBJ} ${LIBK_CRYPTO_X509_IDNA_FFI_OBJ}
+            ${LIBK_CRYPTO_X509_CRL_FFI_OBJ} ${LIBK_CRYPTO_X509_OCSP_FFI_OBJ}
+            ${LIBK_CRYPTO_SERIALIZATION_NATIVE_OBJECTS}
+            ${LIBK_CRYPTO_SERIALIZATION_IO_OBJ}
             ${OPENSSL_CRYPTO_LIBRARY}
     WORKING_DIRECTORY ${LIBK_CRYPTO_OUTPUT_DIR}
     COMMENT "Compiling K crypto standard library (module k::crypto)"
@@ -287,6 +512,89 @@ libk_crypto_add_test(libk-crypto-hkdf-tests 120
     tests/test-hkdf.cpp tests/test-hkdf-capabilities.cpp)
 target_include_directories(libk-crypto-hkdf-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
 target_link_libraries(libk-crypto-hkdf-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+libk_crypto_add_test(libk-crypto-password-kdf-tests 120 tests/test-password-kdf.cpp
+    tests/test-password-kdf-capabilities.cpp)
+target_include_directories(libk-crypto-password-kdf-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-password-kdf-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY} pthread)
+libk_crypto_add_test(libk-crypto-secure-random-tests 120 tests/test-secure-random.cpp)
+libk_crypto_add_test(libk-crypto-asymmetric-tests 120
+    tests/test-asymmetric-capabilities.cpp tests/test-asymmetric-keys.cpp)
+target_include_directories(libk-crypto-asymmetric-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-asymmetric-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+libk_crypto_add_test(libk-crypto-serialization-tests 120 tests/test-serialization.cpp)
+target_include_directories(libk-crypto-serialization-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-serialization-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+add_executable(libk-crypto-x509-tests tests/test-x509.cpp tests/test-x509-builder.cpp tests/test-x509-request.cpp tests/test-x509-verify.cpp tests/test-x509-crl.cpp tests/test-x509-ocsp.cpp tests/test-x509-issuance.cpp)
+target_link_libraries(libk-crypto-x509-tests PRIVATE libk-crypto-test-helpers Catch2::Catch2WithMain)
+add_dependencies(libk-crypto-x509-tests libk_stdlib libk_crypto_stdlib)
+# The RSA PKCS#1 signing cases (tag [rsa-pkcs1]) dominate the runtime: the main CTest entry
+# excludes them and a dedicated entry of the same binary runs them, so every case runs once.
+klang_scale_ctest_timeout(_libk_crypto_x509_timeout 120)
+# The request RSA cases (tag [rsa-pkcs1-request]) have their own entry to keep each entry within budget.
+add_test(NAME libk-crypto-x509-tests COMMAND libk-crypto-x509-tests "~[rsa-pkcs1]~[rsa-pkcs1-request]~[rsa-pkcs1-crl]~[rsa-pkcs1-direct]~[bundle]")
+add_test(NAME libk-crypto-x509-rsa-tests COMMAND libk-crypto-x509-tests "[rsa-pkcs1]")
+add_test(NAME libk-crypto-x509-request-rsa-tests COMMAND libk-crypto-x509-tests "[rsa-pkcs1-request]")
+# The PEM bundle cases (tag [bundle]) have their own entry.
+add_test(NAME libk-crypto-x509-bundle-tests COMMAND libk-crypto-x509-tests "[bundle]")
+# The CRL RSA cases (tag [rsa-pkcs1-crl]) likewise have their own entry.
+add_test(NAME libk-crypto-x509-crl-rsa-tests COMMAND libk-crypto-x509-tests "[rsa-pkcs1-crl]")
+# The direct-check RSA cases (tag [rsa-pkcs1-direct]) likewise have their own entry.
+add_test(NAME libk-crypto-x509-direct-rsa-tests COMMAND libk-crypto-x509-tests "[rsa-pkcs1-direct]")
+set_tests_properties(libk-crypto-x509-tests libk-crypto-x509-rsa-tests libk-crypto-x509-request-rsa-tests libk-crypto-x509-crl-rsa-tests libk-crypto-x509-direct-rsa-tests libk-crypto-x509-bundle-tests
+    PROPERTIES TIMEOUT "${_libk_crypto_x509_timeout}")
+target_include_directories(libk-crypto-x509-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-x509-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+libk_crypto_add_test(libk-crypto-x509-info-access-tests 120 tests/test-x509-info-access.cpp)
+target_include_directories(libk-crypto-x509-info-access-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-x509-info-access-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+libk_crypto_add_test(libk-crypto-x509-crl-distribution-points-tests 120 tests/test-x509-crl-distribution-points.cpp)
+target_include_directories(libk-crypto-x509-crl-distribution-points-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-x509-crl-distribution-points-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+libk_crypto_add_test(libk-crypto-x509-certificate-policies-tests 120 tests/test-x509-certificate-policies.cpp)
+target_include_directories(libk-crypto-x509-certificate-policies-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-x509-certificate-policies-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+libk_crypto_add_test(libk-crypto-x509-idna-tests 120 tests/test-x509-idna.cpp)
+libk_crypto_add_test(libk-crypto-x509-name-constraints-tests 120 tests/test-x509-name-constraints.cpp)
+target_include_directories(libk-crypto-x509-name-constraints-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-x509-name-constraints-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+# Native core tests compile the bridge directly; asymmetric_ffi.c provides __k_asym_public_new.
+add_executable(libk-crypto-serialization-native-tests tests/test-serialization-native.cpp
+    src/serialization_ffi.c src/asymmetric_ffi.c src/serialization_error_queue.c)
+target_include_directories(libk-crypto-serialization-native-tests PRIVATE ${OPENSSL_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(libk-crypto-serialization-native-tests PRIVATE Catch2::Catch2WithMain ${OPENSSL_CRYPTO_LIBRARY} pthread)
+add_test(NAME libk-crypto-serialization-native-tests COMMAND libk-crypto-serialization-native-tests)
+klang_scale_ctest_timeout(_ser_native_timeout 120)
+set_tests_properties(libk-crypto-serialization-native-tests PROPERTIES TIMEOUT "${_ser_native_timeout}")
+libk_crypto_add_test(libk-crypto-serialization-io-tests 120 tests/test-serialization-io.cpp)
+libk_crypto_add_test(libk-crypto-serialization-jose-tests 120 tests/test-serialization-jose.cpp)
+libk_crypto_add_test(libk-crypto-serialization-secret-tests 120 tests/test-serialization-secret.cpp)
+libk_crypto_add_test(libk-crypto-serialization-archive-tests 120 tests/test-serialization-archive.cpp)
+libk_crypto_add_test(libk-crypto-serialization-legacy-api-tests 120 tests/test-serialization-legacy-api.cpp)
+
+macro(libk_crypto_add_native_serialization_test TARGET)
+    add_executable(${TARGET} ${ARGN})
+    target_include_directories(${TARGET} PRIVATE ${OPENSSL_INCLUDE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/compat)
+    target_link_libraries(${TARGET} PRIVATE Catch2::Catch2WithMain ${OPENSSL_CRYPTO_LIBRARY} pthread)
+    add_test(NAME ${TARGET} COMMAND ${TARGET})
+    klang_scale_ctest_timeout(_native_serialization_timeout 120)
+    set_tests_properties(${TARGET} PROPERTIES TIMEOUT "${_native_serialization_timeout}")
+endmacro()
+libk_crypto_add_native_serialization_test(libk-crypto-serialization-json-native-tests
+    tests/test-serialization-json.cpp src/serialization_json.cpp src/serialization_error_queue.c)
+libk_crypto_add_native_serialization_test(libk-crypto-serialization-ssh-native-tests
+    tests/test-serialization-ssh.cpp src/serialization_ssh.c src/serialization_error_queue.c
+    src/compat/bcrypt_pbkdf.c src/compat/blowfish.c)
+libk_crypto_add_native_serialization_test(libk-crypto-serialization-pkcs12-native-tests
+    tests/test-serialization-pkcs12.cpp src/serialization_pkcs12.c src/serialization_error_queue.c)
+libk_crypto_add_native_serialization_test(libk-crypto-bcrypt-pbkdf-tests
+    tests/test-bcrypt-pbkdf.cpp src/compat/bcrypt_pbkdf.c src/compat/blowfish.c)
+libk_crypto_add_native_serialization_test(libk-crypto-serialization-legacy-tests
+    tests/test-serialization-legacy.cpp src/serialization_ffi.c src/asymmetric_ffi.c
+    src/serialization_error_queue.c)
+target_include_directories(libk-crypto-secure-random-tests PRIVATE ${OPENSSL_INCLUDE_DIR})
+target_link_libraries(libk-crypto-secure-random-tests PRIVATE ${OPENSSL_CRYPTO_LIBRARY} pthread)
 libk_crypto_add_test(libk-crypto-symmetric-tests 120
     tests/test-symmetric-descriptors.cpp tests/test-symmetric-cipher-streams.cpp)
 target_sources(libk-crypto-symmetric-tests PRIVATE tests/test-crypto-capabilities.cpp)

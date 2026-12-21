@@ -36,6 +36,7 @@
  * Category RVO-10: Struct without destructor (no crash, correct values)
  * Category RVO-11: Control flow with struct returns
  * Category RVO-12: Struct with struct members (aggregation + return)
+ * Category RVO-19: new T(make()) with sret struct arguments
  */
 
 #include <catch2/catch_all.hpp>
@@ -2141,3 +2142,252 @@ TEST_CASE("RVO-18: Return of another struct inside try/finally — NRVO candidat
     CHECK(finally_count() == 1);
 }
 
+
+TEST_CASE("RVO-19: new T(make()) passes an sret struct prvalue to the constructor by value",
+          "[gen][rvo][rvo19]") {
+    // The single-object new path must load the sret temporary before calling the
+    // constructor, like ordinary calls and temporary constructions do.
+    auto jit = gen_jit(R"SRC(
+        module gen_rvo_19;
+
+        struct Big {
+            a : long;
+            b : long;
+            c : long;
+            d : long;
+            flag : bool;
+            Big(a: long, b: long, c: long, d: long) : a(a), b(b), c(c), d(d), flag(true) {}
+        }
+
+        final class Holder {
+            _big : Big;
+            _tail : int;
+            Holder(big: Big, tail: int) : _big(big), _tail(tail) {}
+            sum() : long { return _big.a + _big.b + _big.c + _big.d + _tail; }
+            ok() : bool { return _big.flag; }
+        }
+
+        make() : Big { return Big(1, 20, 300, 4000); }
+
+        test() : long {
+            h : Holder! = new Holder(make(), 5);
+            return h.sum();
+        }
+
+        test_flag() : int {
+            h : Holder! = new Holder(make(), 0);
+            return h.ok() ? 1 : 0;
+        }
+    )SRC");
+    REQUIRE(jit);
+
+    auto test = jit->lookup_symbol<long(*)()>("test");
+    auto test_flag = jit->lookup_symbol<int(*)()>("test_flag");
+    REQUIRE(test != nullptr);
+    REQUIRE(test_flag != nullptr);
+    CHECK(test() == 4326);
+    CHECK(test_flag() == 1);
+}
+
+TEST_CASE("RVO-19b: new T(make()) with a destructible sret struct argument keeps cleanup balanced",
+          "[gen][rvo][rvo19]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_rvo_19b;
+
+        g_ctors : int = 0;
+        g_dtors : int = 0;
+
+        struct Res {
+            a : long;
+            b : long;
+            c : long;
+            Res(a: long, b: long, c: long) : a(a), b(b), c(c) { ++g_ctors; }
+            ~Res() { ++g_dtors; }
+        }
+
+        final class Holder {
+            _r : Res;
+            Holder(r: Res) : _r(r) {}
+            sum() : long { return _r.a + _r.b + _r.c; }
+        }
+
+        make() : Res { return Res(1, 20, 300); }
+
+        test() : long {
+            h : Holder! = new Holder(make());
+            return h.sum();
+        }
+
+        ctors() : int { return g_ctors; }
+        dtors() : int { return g_dtors; }
+    )SRC");
+    REQUIRE(jit);
+
+    auto test = jit->lookup_symbol<long(*)()>("test");
+    auto ctors = jit->lookup_symbol<int(*)()>("ctors");
+    auto dtors = jit->lookup_symbol<int(*)()>("dtors");
+    REQUIRE(test != nullptr);
+    REQUIRE(ctors != nullptr);
+    REQUIRE(dtors != nullptr);
+    CHECK(test() == 321);
+    CHECK(ctors() == 1);
+    // The sret temporary becomes the constructor parameter (destroyed at constructor exit),
+    // and the copy stored in the holder is destroyed when the holder is released.
+    CHECK(dtors() == 2);
+}
+
+TEST_CASE("RVO-19c: new T(make())[N] passes an sret struct prvalue to every element constructor",
+          "[gen][rvo][rvo19]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_rvo_19c;
+
+        struct Big {
+            a : long;
+            b : long;
+            c : long;
+            d : long;
+            Big(a: long, b: long, c: long, d: long) : a(a), b(b), c(c), d(d) {}
+        }
+
+        struct Cell {
+            total : long;
+            Cell(big: Big) : total(big.a + big.b + big.c + big.d) {}
+        }
+
+        make() : Big { return Big(1, 20, 300, 4000); }
+
+        test_static() : long {
+            cells : Cell[3]! = new Cell(make())[3];
+            return cells[0].total + cells[1].total + cells[2].total;
+        }
+
+        test_dynamic(n: int) : long {
+            cells : Cell[]! = new Cell(make())[n];
+            return cells[0].total + cells[n - 1].total;
+        }
+
+        test_stack() : long {
+            cells : Cell(make())[3];
+            return cells[0].total + cells[1].total + cells[2].total;
+        }
+    )SRC");
+    REQUIRE(jit);
+
+    auto test_static = jit->lookup_symbol<long(*)()>("test_static");
+    auto test_dynamic = jit->lookup_symbol<long(*)(int)>("test_dynamic");
+    REQUIRE(test_static != nullptr);
+    REQUIRE(test_dynamic != nullptr);
+    auto test_stack = jit->lookup_symbol<long(*)()>("test_stack");
+    REQUIRE(test_stack != nullptr);
+    CHECK(test_stack() == 3 * 4321);
+    CHECK(test_static() == 3 * 4321);
+    CHECK(test_dynamic(4) == 2 * 4321);
+}
+
+TEST_CASE("RVO-19d: new T(make(), thrower()) destroys the sret argument when a later argument throws",
+          "[gen][rvo][rvo19][exceptions]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_rvo_19d;
+
+        g_dtors : int = 0;
+
+        class Err : public Exception {
+            public:
+            Err(code: int) : Exception(code) { }
+        }
+
+        struct Res {
+            a : long;
+            b : long;
+            c : long;
+            Res(a: long, b: long, c: long) : a(a), b(b), c(c) {}
+            ~Res() { ++g_dtors; }
+        }
+
+        final class Holder {
+            _r : Res;
+            _n : int;
+            Holder(r: Res, n: int) : _r(r), _n(n) {}
+            n() : int { return _n; }
+        }
+
+        make() : Res { return Res(1, 2, 3); }
+
+        thrower(fail: bool) : int throws(Err) {
+            if (fail) { throw Err(9); }
+            return 5;
+        }
+
+        test(fail: bool) : int {
+            try {
+                h : Holder! = new Holder(make(), thrower(fail));
+                return h.n();
+            } catch (e: Err&) {
+                return -e.getCode();
+            }
+        }
+
+        dtors() : int { return g_dtors; }
+    )SRC");
+    REQUIRE(jit);
+
+    auto test = jit->lookup_symbol<int(*)(bool)>("test");
+    auto dtors = jit->lookup_symbol<int(*)()>("dtors");
+    REQUIRE(test != nullptr);
+    REQUIRE(dtors != nullptr);
+    CHECK(test(true) == -9);
+    // The temporary argument was never handed to the constructor: exactly one destructor.
+    CHECK(dtors() == 1);
+}
+
+TEST_CASE("RVO-19e: new T(make()) with a throwing constructor destroys the by-value argument once",
+          "[gen][rvo][rvo19][exceptions]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_rvo_19e;
+
+        g_dtors : int = 0;
+
+        class Err : public Exception {
+            public:
+            Err(code: int) : Exception(code) { }
+        }
+
+        struct Res {
+            a : long;
+            b : long;
+            c : long;
+            Res(a: long, b: long, c: long) : a(a), b(b), c(c) {}
+            ~Res() { ++g_dtors; }
+        }
+
+        final class Holder {
+            _n : int;
+            Holder(r: Res) throws(Err) {
+                _n = 1;
+                throw Err(7);
+            }
+        }
+
+        make() : Res { return Res(1, 2, 3); }
+
+        test() : int {
+            try {
+                h : Holder! = new Holder(make());
+                return 0;
+            } catch (e: Err&) {
+                return e.getCode();
+            }
+        }
+
+        dtors() : int { return g_dtors; }
+    )SRC");
+    REQUIRE(jit);
+
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    auto dtors = jit->lookup_symbol<int(*)()>("dtors");
+    REQUIRE(test != nullptr);
+    REQUIRE(dtors != nullptr);
+    CHECK(test() == 7);
+    // The callee owns the by-value parameter and destroys it when the constructor throws.
+    CHECK(dtors() == 1);
+}

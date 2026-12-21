@@ -52,6 +52,7 @@ Contents:
 | [`Filesystem Infrastructure`](io-file.md) | Structured filesystem support in `k::io::file`: immutable `Path`, `FileSystem`/`FileSystemProvider`, local UNIX and sandboxed directory providers, and typed entries (`File`, `Directory`, `Symlink`, `AnyFileSystemEntry`). | `src/io/file/` |
 | [`Proactive Network I/O`](io-network.md) | TCP/UDP IPv4 and Unix stream/datagram channels: callback/Future/Sync, packet source/truncation, stream fully operations, draining close, bounded hostname resolution and shared direction gates. | `src/io/socket_channel.k`, `src/io/server_socket.k`, `src/io/datagram_socket.k`, `src/io/network_address.k` |
 | [`k::math::Math`](math.md) | Static utility class for integer and long mathematical operations (`abs`, `min`, `max`, `clamp`, …). | `src/math/math.k` |
+| [`k::random`](random.md) | OS entropy, deterministic PCG sources, `StandardRandomSource`, and source-bound statistical distributions. | `src/random/` |
 
 *(More types and namespaces will be added as the language evolves.)*
 
@@ -67,8 +68,16 @@ for package paths and explicit archive selection.
 ### Optional library: `k::crypto`
 
 The separately built `libk-crypto` library provides cryptographic APIs,
-including [`MessageDigest`](crypto.md). It is not part of the automatically
-linked base module `k`.
+including [`MessageDigest`](crypto.md) and [X.509 certificates and direct
+checks](crypto-x509.md). X.509 references also cover
+[issuance callbacks](crypto-x509-issuance.md),
+[information access](crypto-x509-info-access.md),
+[CRL distribution points](crypto-x509-crl-distribution-points.md),
+[certificate policies](crypto-x509-certificate-policies.md),
+[name constraints](crypto-x509-name-constraints.md),
+[direct complete CRLs](crypto-x509-crl.md), and
+[offline OCSP checks](crypto-x509-ocsp.md).
+The library is not part of the automatically linked base module `k`.
 
 ---
 

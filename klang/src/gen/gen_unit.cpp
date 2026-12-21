@@ -2653,6 +2653,8 @@ llvm::Function* implementation_generator::get_or_create_tls_init_function(global
     auto* previous_exc_sel_slot = std::exchange(_exc_sel_slot, nullptr);
     auto* previous_sret_destination = std::exchange(_sret_destination, nullptr);
     auto previous_temporaries = std::exchange(_expression_temporaries, {});
+    auto previous_guard = std::exchange(_statement_guard, nullptr);
+    auto* previous_active_arguments = std::exchange(_active_argument_cleanup, nullptr);
     auto* previous_null_failure = std::exchange(_null_failure_bb, nullptr);
     auto* previous_union_failure = std::exchange(_union_failure_bb, nullptr);
     auto* previous_debug_scope = std::exchange(_current_debug_scope, nullptr);
@@ -2666,6 +2668,8 @@ llvm::Function* implementation_generator::get_or_create_tls_init_function(global
         _exc_sel_slot = previous_exc_sel_slot;
         _sret_destination = previous_sret_destination;
         _expression_temporaries = std::move(previous_temporaries);
+        _statement_guard = std::move(previous_guard);
+        _active_argument_cleanup = previous_active_arguments;
         _null_failure_bb = previous_null_failure;
         _union_failure_bb = previous_union_failure;
         _current_debug_scope = previous_debug_scope;

@@ -55,6 +55,10 @@ set(LIBK_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/io/print_stream.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/io/stdio.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/math/math.k
+    # ── Random sources ────────────────────────────────────────────────────
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/random/random.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/random/pcg32.k
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/random/distributions.k
     # ── Phase 1: time, threading ──────────────────────────────────────────
     ${CMAKE_CURRENT_SOURCE_DIR}/src/time.k
     ${CMAKE_CURRENT_SOURCE_DIR}/src/time/errors.k
@@ -611,10 +615,36 @@ add_custom_command(
     OUTPUT  ${UUID_FFI_OBJ}
     COMMAND ${CMAKE_C_COMPILER} ${FATAL_C_FLAGS}
             -o ${UUID_FFI_OBJ} ${UUID_FFI_C}
-    DEPENDS ${UUID_FFI_C}
+    DEPENDS ${UUID_FFI_C} ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/random_os.h
     COMMENT "Compiling K UUID FFI helpers (uuid_ffi.c)"
     VERBATIM
 )
+
+# ── Compile OS random runtime ─────────────────────────────────────────────
+set(RANDOM_FFI_C   ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/random_ffi.c)
+set(RANDOM_FFI_OBJ ${LIBK_OUTPUT_DIR}/random_ffi.o)
+
+add_custom_command(
+    OUTPUT  ${RANDOM_FFI_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${FATAL_C_FLAGS}
+            -o ${RANDOM_FFI_OBJ} ${RANDOM_FFI_C}
+    DEPENDS ${RANDOM_FFI_C} ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/random_os.h
+    COMMENT "Compiling K OS random runtime (random_ffi.c)"
+    VERBATIM
+)
+
+# ── Compile random distribution math helpers ─────────────────────────────
+set(MATH_FFI_C   ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/math_ffi.c)
+set(MATH_FFI_OBJ ${LIBK_OUTPUT_DIR}/math_ffi.o)
+add_custom_command(
+    OUTPUT ${MATH_FFI_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${FATAL_C_FLAGS}
+            -o ${MATH_FFI_OBJ} ${MATH_FFI_C}
+    DEPENDS ${MATH_FFI_C}
+    COMMENT "Compiling K random distribution math bridge"
+    VERBATIM
+)
+list(APPEND LIBK_EXTRA_LINK_ARGS -l m)
 
 # ── Compile platform clock runtime (Phase 2) ──────────────────────────────
 set(PLATFORM_CLOCK_POSIX_C   ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/time/platform_clock_posix.c)
@@ -761,6 +791,8 @@ set(C_RUNTIME_OBJS ${FATAL_OBJ} ${RTTI_OBJ} ${SYMBOL_MANGLING_OBJ} ${IO_HELPERS_
                    ${MODULE_FFI_OBJ}
                    ${RUNTIME_FFI_OBJ} ${FFI_FFI_OBJ}
                    ${UUID_FFI_OBJ}
+                   ${RANDOM_FFI_OBJ}
+                   ${MATH_FFI_OBJ}
                    ${PLATFORM_CLOCK_POSIX_OBJ}
                    ${LEAP_SECOND_DATA_OBJ}
                    ${TZIF_READER_OBJ}
@@ -879,6 +911,16 @@ target_link_libraries(libk-tests-big-integer-native PRIVATE
 add_test(NAME libk-tests-big-integer-native COMMAND libk-tests-big-integer-native)
 klang_scale_ctest_timeout(_libk_test_timeout 120)
 set_tests_properties(libk-tests-big-integer-native PROPERTIES TIMEOUT "${_libk_test_timeout}")
+
+set_source_files_properties(${RANDOM_FFI_OBJ}
+    PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+add_executable(libk-tests-random-native
+    tests/test-random-native.cpp tests/uuid-entropy-test-variant.c ${RANDOM_FFI_OBJ})
+target_include_directories(libk-tests-random-native PRIVATE src/runtime)
+target_link_libraries(libk-tests-random-native PRIVATE Catch2::Catch2WithMain)
+add_test(NAME libk-tests-random-native COMMAND libk-tests-random-native)
+klang_scale_ctest_timeout(_libk_test_timeout 120)
+set_tests_properties(libk-tests-random-native PROPERTIES TIMEOUT "${_libk_test_timeout}")
 
 # ── Public K runtime C FFI tests ───────────────────────────────────────────
 add_library(klang-ffi-native-fixture SHARED tests/ffi/native_fixture.c)
@@ -1161,6 +1203,14 @@ libk_add_test(libk-tests-executor 120
 # ── libk UUID & Cryptographic hash tests ─────────────────────────────────────
 libk_add_test(libk-tests-uuid 120
     tests/test-uuid.cpp
+)
+
+# ── libk random source tests ────────────────────────────────────────────────
+libk_add_test(libk-tests-random 120
+    tests/test-random.cpp
+)
+libk_add_test(libk-tests-random-distributions 120
+    tests/test-random-distributions.cpp
 )
 
 # ── libk time API tests (Phase 1, Phase 2, Phase 3 & Phase 4) ─────────────────
