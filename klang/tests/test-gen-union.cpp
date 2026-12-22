@@ -2201,6 +2201,31 @@ TEST_CASE("Inherited union copy redispatches a reentrantly changed source",
     CHECK(fn() == 42);
 }
 
+TEST_CASE("Cross-alternative union assignment stages the source before replacement cleanup",
+          "[gen][union][assignment][cross-alternative][lifecycle][regression]") {
+    auto jit = gen_jit(R"K(
+        module union_cross_alternative_assignment;
+        class Buffer {
+        public:
+            number: int;
+            Buffer() : number(40) {}
+            Buffer(other: const Buffer&) : number(other.number) {}
+            ~Buffer() { number = -99; }
+        }
+        union Storage { first: Buffer; second: Buffer; }
+        test(): int {
+            u: Storage;
+            u.second.number = 41;
+            u.first = u.second;
+            return u.first.number;
+        }
+    )K");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    CHECK(fn() == 41);
+}
+
 TEST_CASE("Throwing destination cleanup leaves union copy inactive",
           "[gen][union][copy][exceptions][reentrant][regression]") {
     auto jit = gen_jit(R"K(

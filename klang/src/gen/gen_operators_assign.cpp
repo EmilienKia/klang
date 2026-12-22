@@ -1874,11 +1874,68 @@ void implementation_generator::visit_simple_assignation_expression(simple_assign
         };
 
         _builder->SetInsertPoint(construct_bb);
-        emit_union_cleanup_on_reassign(union_base, *union_def_for_assign, union_alt_for_assign->index);
-        _builder->CreateStore(_builder->getInt32(-1), disc_ptr);
-        set_union_live_state(union_base, *union_def_for_assign, false);
-        construct_value();
-        _builder->CreateBr(done_bb);
+        if (source->getType()->isPointerTy()) {
+            auto* fn = _builder->GetInsertBlock()->getParent();
+            llvm::IRBuilder<> entry(&fn->getEntryBlock(), fn->getEntryBlock().begin());
+            auto* staging = entry.CreateAlloca(_context->get_llvm_type(alt_type), nullptr,
+                                               "union_assignment_source_staging");
+            uint64_t union_size =
+                _context->module().getDataLayout().getTypeAllocSize(union_llvm_type);
+            auto* base_int = _builder->CreatePtrToInt(union_base, _builder->getInt64Ty(),
+                                                       "union_assignment_base_int");
+            auto* source_int = _builder->CreatePtrToInt(source, _builder->getInt64Ty(),
+                                                         "union_assignment_source_int");
+            auto* offset = _builder->CreateSub(source_int, base_int,
+                                                "union_assignment_source_offset");
+            auto* alias = _builder->CreateAnd(
+                _builder->CreateICmpUGE(offset, _builder->getInt64(0)),
+                _builder->CreateICmpULT(offset, _builder->getInt64(union_size)),
+                "union_assignment_source_alias");
+            auto* staged_bb = llvm::BasicBlock::Create(**_context,
+                                                       "union_assignment_staged", fn);
+            auto* direct_bb = llvm::BasicBlock::Create(**_context,
+                                                       "union_assignment_direct", fn);
+            _builder->CreateCondBr(alias, staged_bb, direct_bb);
+
+            _builder->SetInsertPoint(staged_bb);
+            {
+                call_argument_cleanup_scope staged(*this, value_type_needs_cleanup(alt_type));
+                emit_value_copy_or_move(staging, source, alt_type, false,
+                    expr.first_lexeme(), "union source staging", false, false,
+                    expr.get_copy_constructor(), source_const);
+                staged.track_storage(alt_type, staging);
+                emit_union_cleanup_on_reassign(union_base, *union_def_for_assign,
+                                               union_alt_for_assign->index);
+                _builder->CreateStore(_builder->getInt32(-1), disc_ptr);
+                set_union_live_state(union_base, *union_def_for_assign, false);
+                emit_value_copy_or_move(dest, staging, alt_type, false,
+                    expr.first_lexeme(), "union activation", false, false,
+                    expr.get_copy_constructor(), source_const);
+                _builder->CreateStore(new_disc, disc_ptr);
+                set_union_live_state(union_base, *union_def_for_assign, true);
+                staged.transfer();
+                if (value_type_needs_cleanup(alt_type)) {
+                    emit_value_cleanup(_builder.get(), get_module(), _context->_functions,
+                                       staging, alt_type, make_virtual_call_emitter());
+                }
+            }
+            _builder->CreateBr(done_bb);
+
+            _builder->SetInsertPoint(direct_bb);
+            emit_union_cleanup_on_reassign(union_base, *union_def_for_assign,
+                                           union_alt_for_assign->index);
+            _builder->CreateStore(_builder->getInt32(-1), disc_ptr);
+            set_union_live_state(union_base, *union_def_for_assign, false);
+            construct_value();
+            _builder->CreateBr(done_bb);
+        } else {
+            emit_union_cleanup_on_reassign(union_base, *union_def_for_assign,
+                                           union_alt_for_assign->index);
+            _builder->CreateStore(_builder->getInt32(-1), disc_ptr);
+            set_union_live_state(union_base, *union_def_for_assign, false);
+            construct_value();
+            _builder->CreateBr(done_bb);
+        }
 
         _builder->SetInsertPoint(active_bb);
         if (!generate_binary_operator_overload(expr, dest, source)) {

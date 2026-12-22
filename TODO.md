@@ -255,6 +255,13 @@ Related clusters (navigation only; priorities are set by the sections below):
       Focused regressions pass for recursive first-nested-union dispatch and
       owner extraction through value casts and argument adaptation.
 
+      - [x] Cross-alternative assignment stages same-union sources before
+        destructive replacement, and mutable direct writes activate the selected
+        struct/class alternative without changing read or soft-fail access.
+        Regressions: `klang/tests/test-gen-union.cpp`
+        (`Cross-alternative union assignment stages the source before replacement
+        cleanup`).
+
       Step 1 done (default state of a resource-bearing first alternative):
       - [x] A third live state, "default, escaped" (live flag 2), is set by any
         mutable access to alternative 0 when it is a struct, class or sized array

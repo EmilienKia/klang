@@ -798,20 +798,84 @@ void implementation_generator::visit_member_of_object_expression(member_of_objec
 
                 auto* cur_fn = _builder->GetInsertBlock()->getParent();
                 auto* ok_bb = llvm::BasicBlock::Create(_builder->getContext(), "union_access_ok", cur_fn);
-                if (_union_failure_bb) {
-                    _builder->CreateCondBr(cmp, _union_failure_bb, ok_bb);
-                } else {
-                    auto* fail_bb = llvm::BasicBlock::Create(_builder->getContext(), "union_access_fail", cur_fn);
-                    _builder->CreateCondBr(cmp, fail_bb, ok_bb);
-
-                    // Fail branch: call trap and unreachable
-                    _builder->SetInsertPoint(fail_bb);
-                    _builder->CreateIntrinsic(llvm::Intrinsic::trap, llvm::ArrayRef<llvm::Type*>{}, {});
-                    _builder->CreateUnreachable();
+                auto object_type = expr.sub_expr()->get_type();
+                if (type::is_reference(object_type)) object_type = object_type->get_subtype();
+                auto alt_type = type::canonical(type::remove_const(alt->resolved_type));
+                auto alt_struct = std::dynamic_pointer_cast<struct_type>(alt_type);
+                auto alt_agg = alt_struct ? alt_struct->get_struct() : nullptr;
+                const bool mutable_union_access = !alt->is_const && object_type
+                    && !type::is_const(object_type);
+                bool mutable_member_write = false;
+                if (mutable_union_access) {
+                    auto direct_member = expr.get_parent_expression();
+                    if (auto member =
+                            std::dynamic_pointer_cast<member_of_object_expression>(direct_member)) {
+                        if (member->sub_expr().get() == &expr) {
+                            if (auto assignment =
+                                    std::dynamic_pointer_cast<simple_assignation_expression>(
+                                        member->get_parent_expression())) {
+                                mutable_member_write =
+                                    assignment->left().get() == member.get();
+                            }
+                        }
+                    }
                 }
+                std::shared_ptr<constructor> mutable_default_ctor;
+                if (mutable_member_write && alt_agg) {
+                    for (auto& ctor : alt_agg->constructors()) {
+                        if (!ctor || ctor->is_deleted()) continue;
+                        if (ctor->parameters().empty()) {
+                            mutable_default_ctor = ctor;
+                            break;
+                        }
+                    }
+                }
+                if (mutable_default_ctor) {
+                    auto* activate_bb = llvm::BasicBlock::Create(
+                        _builder->getContext(), "union_mutable_activate", cur_fn);
+                    auto* done_bb = llvm::BasicBlock::Create(
+                        _builder->getContext(), "union_mutable_activated", cur_fn);
+                    _builder->CreateCondBr(cmp, activate_bb, ok_bb);
 
-                // OK branch: continue with member access
-                _builder->SetInsertPoint(ok_bb);
+                    _builder->SetInsertPoint(activate_bb);
+                    emit_union_cleanup(object.address, *union_def);
+                    _builder->CreateStore(_builder->getInt32(-1),
+                                          disc_ptr, "union_mutable_old_disc");
+                    set_union_live_state(object.address, *union_def, false);
+                    auto* storage_ptr = _builder->CreateStructGEP(
+                        union_llvm_type, object.address, 1, "union_activate_storage");
+                    auto ctor_it = _context->_functions.find(mutable_default_ctor->shared_as<function>());
+                    if (ctor_it == _context->_functions.end()) {
+                        throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031),
+                            expr.first_lexeme(),
+                            "LLVM declaration not found for mutable union alternative constructor '{}'",
+                            {mutable_default_ctor->get_fq_name()});
+                    }
+                    create_constructor_call(*mutable_default_ctor, ctor_it->second, {storage_ptr});
+                    _builder->CreateStore(
+                        llvm::ConstantInt::get(llvm::Type::getInt32Ty(_builder->getContext()), alt->index),
+                        disc_ptr, "union_mutable_new_disc");
+                    set_union_live_state(object.address, *union_def, true);
+                    _builder->CreateBr(done_bb);
+
+                    _builder->SetInsertPoint(done_bb);
+                    _builder->CreateBr(ok_bb);
+                    _builder->SetInsertPoint(ok_bb);
+                } else {
+                    if (_union_failure_bb) {
+                        _builder->CreateCondBr(cmp, _union_failure_bb, ok_bb);
+                    } else {
+                        auto* fail_bb = llvm::BasicBlock::Create(_builder->getContext(), "union_access_fail", cur_fn);
+                        _builder->CreateCondBr(cmp, fail_bb, ok_bb);
+
+                        // Fail branch: call trap and unreachable
+                        _builder->SetInsertPoint(fail_bb);
+                        _builder->CreateIntrinsic(llvm::Intrinsic::trap, llvm::ArrayRef<llvm::Type*>{}, {});
+                        _builder->CreateUnreachable();
+                    }
+                    // OK branch: continue with member access
+                    _builder->SetInsertPoint(ok_bb);
+                }
             }
             // GEP to the storage field (index 1)
             auto* storage_ptr = _builder->CreateStructGEP(union_llvm_type, object.address, 1, "union_storage");
