@@ -414,6 +414,8 @@ protected:
     std::shared_ptr<type> _cast_type;
     /** True when the cast is dynamic and a null result is fatal (target is lnk or ref). */
     bool _null_is_fatal = false;
+    /** True when inserted by arithmetic promotion: it keeps the operand's alias identity. */
+    bool _implicit_promotion = false;
     cast_expression() = default;
 public:
     void accept(model_visitor &visitor) override;
@@ -434,6 +436,8 @@ public:
     void set_cast_type(const std::shared_ptr<type>& t) { _cast_type = t; _type = t; }
     /** True if a null result from a dynamic cast is fatal (target is lnk or ref). */
     bool null_is_fatal() const { return _null_is_fatal; }
+    bool is_implicit_promotion() const { return _implicit_promotion; }
+    void set_implicit_promotion() { _implicit_promotion = true; }
     /** Set whether a null result from a dynamic cast should trigger a fatal trap. */
     void set_null_is_fatal(bool v) { _null_is_fatal = v; }
     std::shared_ptr<expression> clone() const override {
@@ -442,6 +446,7 @@ public:
         c->_ast_node = _ast_node;
         c->_cast_type = _cast_type;
         c->_null_is_fatal = _null_is_fatal;
+        c->_implicit_promotion = _implicit_promotion;
         if (_sub_expr) c->assign(_sub_expr->clone());
         return c;
     }

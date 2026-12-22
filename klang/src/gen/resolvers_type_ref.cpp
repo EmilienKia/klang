@@ -6334,7 +6334,9 @@ bool carries_alias(const std::shared_ptr<expression>& e, const alias_definition*
         if (al.get() == alias) return true;
     }
     if (e->get_alias_taint().get() == alias) return true;
-    if (std::dynamic_pointer_cast<cast_expression>(e)) return false;
+    if (auto cast = std::dynamic_pointer_cast<cast_expression>(e)) {
+        if (!cast->is_implicit_promotion()) return false;
+    }
     if (auto bin = std::dynamic_pointer_cast<binary_expression>(e)) {
         return carries_alias(bin->left(), alias, depth + 1)
             || carries_alias(bin->right(), alias, depth + 1);

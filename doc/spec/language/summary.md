@@ -511,6 +511,7 @@ An **unprefixed** literal defaults to `char[]` (UTF-32). When it is passed as a 
 
 - **Arithmetic**: `+`, `-`, `*`, `/`, `%`. Integer division truncates towards zero. Division by zero = UB.
 - **Bitwise**: `&` (AND), `|` (OR), `?` (XOR).
+- **Promotion** (arithmetic and integer bitwise): the wider operand type wins (floating-point over integer, then larger size); at equal size the left type is used. Shifts keep the left type.
 - **Shifts**: `<<`, `>>`. Right shift is arithmetic (signed) or logical (unsigned).
 - **Comparisons**: `==`, `!=`, `<`, `>`, `<=`, `>=` → `bool`.
   - Mixed-width unsigned integer primitive operands are compared in the wider type.

@@ -94,6 +94,170 @@ TEST_CASE("mixed-width unsigned comparisons preserve the wider operand",
     CHECK(jit->lookup_symbol<bool(*)()>("folded_128")());
 }
 
+TEST_CASE("constant comparisons of high-bit unsigned values match runtime",
+          "[gen][comparison][unsigned][enum][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_high_bit_comparison;
+        enum Big : unsigned long { ZERO = 0; ONE = 1; }
+        enum Mid : unsigned int { ONE = 1; }
+        enum Small : unsigned byte { ONE = 1; TWO = 2; }
+        template<bool B> folded() : bool { return B; }
+
+        big_gt(a : unsigned long, b : unsigned long) : bool { return (Big) a > (Big) b; }
+        big_lt(a : unsigned long, b : unsigned long) : bool { return (Big) a < (Big) b; }
+        big_cmp(a : unsigned long, b : unsigned long) : int { return (Big) a <=> (Big) b; }
+        folded_big_gt() : bool { return (Big) 0x8000000000000000ul > Big::ONE; }
+        folded_big_gt_rev() : bool { return Big::ONE > (Big) 0x8000000000000000ul; }
+        folded_big_lt() : bool { return (Big) 0xFFFFFFFFFFFFFFFFul < Big::ZERO; }
+        folded_big_lt_rev() : bool { return Big::ZERO < (Big) 0xFFFFFFFFFFFFFFFFul; }
+        folded_big_cmp() : int { return (Big) 0x8000000000000000ul <=> Big::ONE; }
+
+        mid_gt(a : unsigned int) : bool { return (Mid) a > Mid::ONE; }
+        folded_mid_gt() : bool { return (Mid) 0x80000000u > Mid::ONE; }
+        small_eq(a : int) : bool { return (Small) a == Small::TWO; }
+        folded_small_eq() : bool { return (Small) 258 == Small::TWO; }
+        small_value(a : int) : int { return (int) (Small) a; }
+        folded_small_value() : int { return (int) (Small) (-1); }
+
+        cmp(a : unsigned int, b : unsigned long) : int { return a <=> b; }
+        folded_cmp() : int { return 1u <=> 0x100000001ul; }
+        folded_cmp_rev() : int { return 0x100000001ul <=> 1u; }
+
+        ulong_double(a : unsigned long, b : double) : bool { return a > b; }
+        double_ulong(a : double, b : unsigned long) : bool { return a < b; }
+        uint_double(a : unsigned int, b : double) : bool { return a < b; }
+        double_uint(a : double, b : unsigned int) : bool { return a > b; }
+        ulong_int(a : unsigned long, b : int) : bool { return a == b; }
+        int_ulong(a : int, b : unsigned long) : bool { return a < b; }
+        to_float(a : unsigned long) : float { return (float) a; }
+        folded_to_float() : float { return (float) 9223372586610589697ul; }
+
+        folded_ulong_double() : bool { return 0x8000000000000000ul > 1.5; }
+        folded_double_ulong() : bool { return 1.5 < 0x8000000000000000ul; }
+
+        arg_ulong_double() : bool { return folded<(0x8000000000000000ul > 1.5)>(); }
+        arg_double_ulong() : bool { return folded<(1.5 < 0x8000000000000000ul)>(); }
+        arg_uint_double() : bool { return folded<(2u < 2.5)>(); }
+        arg_double_uint() : bool { return folded<(2.5 > 2u)>(); }
+        arg_ulong_int() : bool { return folded<(0xFFFFFFFFFFFFFFFFul == -1)>(); }
+        arg_int_ulong() : bool { return folded<(-1 < 0x8000000000000000ul)>(); }
+    )SRC");
+    REQUIRE(jit);
+    const uint64_t high = UINT64_C(0x8000000000000000);
+    auto flag = [&](const char* name) { return jit->lookup_symbol<bool(*)()>(name)(); };
+    auto number = [&](const char* name) { return jit->lookup_symbol<int32_t(*)()>(name)(); };
+
+    auto big_gt = jit->lookup_symbol<bool(*)(uint64_t, uint64_t)>("big_gt");
+    auto big_lt = jit->lookup_symbol<bool(*)(uint64_t, uint64_t)>("big_lt");
+    auto big_cmp = jit->lookup_symbol<int32_t(*)(uint64_t, uint64_t)>("big_cmp");
+    CHECK(big_gt(high, 1));
+    CHECK(flag("folded_big_gt") == big_gt(high, 1));
+    CHECK(flag("folded_big_gt_rev") == big_gt(1, high));
+    CHECK(flag("folded_big_lt") == big_lt(UINT64_MAX, 0));
+    CHECK(flag("folded_big_lt_rev") == big_lt(0, UINT64_MAX));
+    CHECK(big_cmp(high, 1) == 1);
+    CHECK(number("folded_big_cmp") == big_cmp(high, 1));
+
+    CHECK(jit->lookup_symbol<bool(*)(uint32_t)>("mid_gt")(UINT32_C(0x80000000)));
+    CHECK(flag("folded_mid_gt"));
+    CHECK(jit->lookup_symbol<bool(*)(int32_t)>("small_eq")(258));
+    CHECK(flag("folded_small_eq"));
+    CHECK(jit->lookup_symbol<int32_t(*)(int32_t)>("small_value")(-1) == 255);
+    CHECK(number("folded_small_value") == 255);
+
+    auto cmp = jit->lookup_symbol<int32_t(*)(uint32_t, uint64_t)>("cmp");
+    CHECK(cmp(1, UINT64_C(0x100000001)) == -1);
+    CHECK(number("folded_cmp") == -1);
+    CHECK(number("folded_cmp_rev") == 1);
+
+    auto ulong_double = jit->lookup_symbol<bool(*)(uint64_t, double)>("ulong_double");
+    auto double_ulong = jit->lookup_symbol<bool(*)(double, uint64_t)>("double_ulong");
+    CHECK(ulong_double(high, 1.5));
+    CHECK(double_ulong(1.5, high));
+    CHECK(flag("folded_ulong_double") == ulong_double(high, 1.5));
+    CHECK(flag("folded_double_ulong") == double_ulong(1.5, high));
+    const uint64_t rounded = UINT64_C(9223372586610589697);
+    CHECK(jit->lookup_symbol<float(*)()>("folded_to_float")()
+          == jit->lookup_symbol<float(*)(uint64_t)>("to_float")(rounded));
+
+    // Template value arguments follow the same operand conversions as runtime code.
+    CHECK(flag("arg_ulong_double") == ulong_double(high, 1.5));
+    CHECK(flag("arg_double_ulong") == double_ulong(1.5, high));
+    CHECK(flag("arg_uint_double") == jit->lookup_symbol<bool(*)(uint32_t, double)>("uint_double")(2, 2.5));
+    CHECK(flag("arg_double_uint") == jit->lookup_symbol<bool(*)(double, uint32_t)>("double_uint")(2.5, 2));
+    CHECK(flag("arg_ulong_int") == jit->lookup_symbol<bool(*)(uint64_t, int32_t)>("ulong_int")(UINT64_MAX, -1));
+    CHECK(flag("arg_int_ulong") == jit->lookup_symbol<bool(*)(int32_t, uint64_t)>("int_ulong")(-1, high));
+}
+
+TEST_CASE("mixed-width arithmetic promotes to the wider operand type",
+          "[gen][arithmetic][promotion][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_mixed_width_arithmetic;
+        enum Small : unsigned byte { ONE = 1; }
+        alias Wide : unsigned long;
+        typedef Meters : int;
+
+        add(a : unsigned int, b : unsigned long) : unsigned long { return a + b; }
+        add_rev(a : unsigned long, b : unsigned int) : unsigned long { return a + b; }
+        sub(a : int, b : long) : long { return a - b; }
+        mul(a : short, b : long) : long { return a * b; }
+        div(a : int, b : long) : long { return a / b; }
+        mod(a : int, b : long) : long { return a % b; }
+        bit_or(a : unsigned int, b : unsigned long) : unsigned long { return a | b; }
+        shift(a : unsigned int, b : unsigned long) : unsigned long { return a << b; }
+        int_double(a : int, b : double) : double { return a + b; }
+        long_float(a : long, b : float) : float { return a + b; }
+        float_double(a : float, b : double) : double { return a + b; }
+        same_size(a : int, b : unsigned int) : long { return a / b; }
+        by_ref(a : const int&, b : const long&) : long { return a + b; }
+        from_enum(b : long) : long { return Small::ONE + b; }
+        from_alias(a : unsigned int, b : Wide) : unsigned long { return a + b; }
+        typedef_kept(m : Meters, l : long) : int {
+            r : Meters = (m + 1) + l;
+            return (int) r;
+        }
+
+        folded_add() : unsigned long { return 1u + 0x100000001ul; }
+        folded_div() : unsigned long { return 5u / 0xFFFFFFFFFFFFFFFFul; }
+        folded_high_div() : unsigned long { return 0xFFFFFFFFFFFFFFFFul / 2u; }
+        runtime_high_mod(a : unsigned long) : unsigned long { return a % 1000ul; }
+        folded_high_mod() : unsigned long { return 0xa5a5a5a5a5a5a5a5ul % 1000ul; }
+        folded_signed() : long { return -1 + 0x100000000L; }
+        folded_double() : double { return 1 + 2.5; }
+        folded_high_double() : double { return 0xFFFFFFFFFFFFFFFFul + 0.0; }
+    )SRC");
+    REQUIRE(jit);
+    const uint64_t wide = UINT64_C(0x100000001);
+    CHECK(jit->lookup_symbol<uint64_t(*)(uint32_t, uint64_t)>("add")(1, wide) == wide + 1);
+    CHECK(jit->lookup_symbol<uint64_t(*)(uint64_t, uint32_t)>("add_rev")(wide, 1) == wide + 1);
+    CHECK(jit->lookup_symbol<int64_t(*)(int32_t, int64_t)>("sub")(-1, INT64_C(0x100000000)) == -INT64_C(0x100000001));
+    CHECK(jit->lookup_symbol<int64_t(*)(int16_t, int64_t)>("mul")(-2, 100000) == -200000);
+    CHECK(jit->lookup_symbol<int64_t(*)(int32_t, int64_t)>("div")(-10, INT64_C(0x100000000)) == 0);
+    CHECK(jit->lookup_symbol<int64_t(*)(int32_t, int64_t)>("mod")(-10, INT64_C(0x100000000)) == -10);
+    CHECK(jit->lookup_symbol<uint64_t(*)(uint32_t, uint64_t)>("bit_or")(2, UINT64_C(0x100000000)) == UINT64_C(0x100000002));
+    CHECK(jit->lookup_symbol<uint64_t(*)(uint32_t, uint64_t)>("shift")(1, 4) == 16);
+    CHECK(jit->lookup_symbol<double(*)(int32_t, double)>("int_double")(1, 2.5) == 3.5);
+    CHECK(jit->lookup_symbol<float(*)(int64_t, float)>("long_float")(1, 2.5f) == 3.5f);
+    CHECK(jit->lookup_symbol<double(*)(float, double)>("float_double")(1.0f, 1e-12) == 1.0 + 1e-12);
+    // Equal sizes keep the left (signed) type.
+    CHECK(jit->lookup_symbol<int64_t(*)(int32_t, uint32_t)>("same_size")(-4, 2) == -2);
+    int32_t a = -3;
+    int64_t b = INT64_C(0x100000000);
+    CHECK(jit->lookup_symbol<int64_t(*)(const int32_t*, const int64_t*)>("by_ref")(&a, &b) == b - 3);
+    CHECK(jit->lookup_symbol<int64_t(*)(int64_t)>("from_enum")(b) == b + 1);
+    CHECK(jit->lookup_symbol<uint64_t(*)(uint32_t, uint64_t)>("from_alias")(1, wide) == wide + 1);
+    CHECK(jit->lookup_symbol<int32_t(*)(int32_t, int64_t)>("typedef_kept")(1, 2) == 4);
+    CHECK(jit->lookup_symbol<uint64_t(*)()>("folded_add")() == wide + 1);
+    CHECK(jit->lookup_symbol<uint64_t(*)()>("folded_div")() == 0);
+    CHECK(jit->lookup_symbol<uint64_t(*)()>("folded_high_div")() == UINT64_MAX / 2);
+    CHECK(jit->lookup_symbol<uint64_t(*)()>("folded_high_mod")() == 45);
+    CHECK(jit->lookup_symbol<uint64_t(*)(uint64_t)>("runtime_high_mod")
+          (UINT64_C(0xa5a5a5a5a5a5a5a5)) == 45);
+    CHECK(jit->lookup_symbol<int64_t(*)()>("folded_signed")() == INT64_C(0xffffffff));
+    CHECK(jit->lookup_symbol<double(*)()>("folded_double")() == 3.5);
+    CHECK(jit->lookup_symbol<double(*)()>("folded_high_double")() == static_cast<double>(UINT64_MAX));
+}
+
 TEST_CASE( "int32 arithmetic", "[gen][int32][arithmetic]" ) {
 
     auto jit = gen_jit(R"SRC(

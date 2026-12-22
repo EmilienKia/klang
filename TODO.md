@@ -127,23 +127,17 @@ Related clusters (navigation only; priorities are set by the sections below):
 
 ##### P1
 
-- [ ] **Investigate mixed-width arithmetic narrowing a wider right operand.**
-      `type_reference_resolver::process_arithmetic` in
-      `klang/src/gen/gen_operators_arithmetic.cpp` adapts the right operand to
-      the left type, contrary to the wider-type promotion rule documented in
-      `doc/spec/language/expressions/binary.md`. For example, investigate
-      `1u + 0x100000001ul`, where adapting the right operand to `unsigned int`
-      loses its upper bits. The reported `size - offset` expression has the
-      wide operand on the left and does not hit this case.
+- [x] **Investigate mixed-width arithmetic narrowing a wider right operand.**
+      Fixed: arithmetic and integer bitwise operators now promote to the wider
+      operand type, so `1u + 0x100000001ul` retains the upper bits.
 
-- [ ] **Investigate constant comparisons involving high-bit unsigned values.**
-      `constant_evaluator::eval_comparison` in
-      `klang/src/model/constant_evaluator.cpp` converts integer operands to
-      `int64_t` on its floating-point path, so comparisons between an unsigned
-      64-bit value with bit 63 set and a float may fold incorrectly. Its
-      same-enum path also compares signed `raw_value` fields, even when an enum
-      has an unsigned 64-bit underlying type. Reproduce each through the
-      compiler and align constant folding with runtime comparison semantics.
+- [x] **Investigate constant comparisons involving high-bit unsigned values.**
+      Fixed: constant folding now reads enum values with the signedness of their
+      underlying type, wraps constant enum casts like the runtime, converts
+      integers to floating point without sign loss or double rounding, and applies
+      runtime operand conversions to comparisons in template value arguments.
+      `<=>` also widens a narrower unsigned left operand like the other
+      comparisons.
 
 - [ ] <a id="bug-memberwise-double-destroy"></a>**Confirmed: failed generated memberwise assignment destroys its target twice.**
       Deferred separately from the RTTI invocation prerequisites. The generated
@@ -391,15 +385,18 @@ Related clusters (navigation only; priorities are set by the sections below):
 
 ##### P2
 
-- [ ] **Investigate high-bit unsigned constant remainder evaluation.**
-      In the secure-random regression fixture, comparing a mocked
-      `0xa5a5a5a5a5a5a5a5uL` draw reduced modulo 1000 against the expression
-      `0xa5a5a5a5a5a5a5a5uL % 1000uL` failed. The independent reference value
-      `45uL` matched the runtime sampler. Reproduce by returning the constant
-      expression from a K function and comparing it with a runtime unsigned
-      remainder; inspect signedness in constant evaluation. The exact folded
-      value and root cause have not yet been isolated. The random tests use an
-      independent numeric reference rather than this compiler expression.
+- [ ] **Ungetting after end of input rewinds a real token.** `lexer::get()`
+      (`klang/src/lex/lexer.cpp`) does not advance at EOF, but the parser's usual
+      `get()` then `unget()` pattern still steps back one token. Truncated sources may be
+      re-read or misdiagnosed. Found by code inspection, not yet reproduced.
+
+- [x] **Template value argument arithmetic is untyped.**
+      Fixed: template value argument arithmetic now applies runtime promotion
+      and preserves the resulting type.
+
+- [x] **Investigate high-bit unsigned constant remainder evaluation.**
+      Fixed: unsigned remainder folding preserves unsigned 64-bit values.
+      Both constant and runtime `0xa5a5a5a5a5a5a5a5ul % 1000ul` yield `45ul`.
 
 - [ ] <a id="bug-statement-walkers"></a>**Template instantiator statement walkers skip some statement kinds.**
       `template_instantiator::clone_statement` has no `foreach_statement` case and

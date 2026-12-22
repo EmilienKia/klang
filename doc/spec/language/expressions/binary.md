@@ -19,7 +19,25 @@ Binary operators combine two operands to produce a value.
 ---
 ## 1. Arithmetic operators
 All arithmetic operators require operands of numeric (integer or floating-point) type.  
-The result type follows the usual promotion rules (wider type wins).
+The result type follows the promotion rules below (wider type wins). The other
+operand must be converted to the result type before the operation.
+
+- A floating-point type is wider than any integer type; `double` is wider than `float`.
+- Between two integer types, or two floating-point types, the larger size is wider.
+- Otherwise (same size, e.g. `int` and `unsigned int`), the left operand type is used.
+- An enum operand takes part with its underlying type. A `boolean` right operand
+  is converted to the left type; a `boolean` left operand is an error.
+
+The same rules apply to the bitwise operators when both operands are integers.
+Shift operators always have the left operand type. Compound assignments keep the
+type of their target.
+
+```k
+f(a : unsigned int, b : unsigned long) : unsigned long { return a + b; } // unsigned long
+g(a : int, b : double) : double { return a * b; }                        // double
+h(a : byte) : int { return a + 1; }                                      // int
+invalid(a : bool) : int { return a + 1; }                                // Error
+```
 | Operator | Operation | Grammar rule |
 |----------|-----------|--------------|
 | `+`      | Addition  | `AdditiveExpr '+' MultiplicativeExpr` |
@@ -74,7 +92,16 @@ Right shift is arithmetic (sign-extending) for signed types and logical (zero-fi
 ## 4. Comparison operators
 Comparison operators compare two values and return a `bool`.
 For two unsigned integer primitive operands of different widths, the narrower
-operand is converted to the wider operand's type before comparison.
+operand must be converted to the wider operand's type before comparison. Otherwise,
+unless exactly one operand is `bool`, the right operand is converted to the left
+operand's type. Enum operands compare as their underlying type, and compile-time
+evaluation must follow the same conversions as runtime evaluation.
+
+```k
+f(a : unsigned long) : bool { return a > 1.5; }        // 1.5 is converted to unsigned long
+g(a : unsigned int) : int { return a <=> 0x100000001ul; } // compared as unsigned long
+invalid(a : int*) : bool { return a == 1; }            // Error
+```
 
 | Operator | Meaning | Grammar rule |
 |----------|---------|--------------|

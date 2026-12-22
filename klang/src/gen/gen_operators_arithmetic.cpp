@@ -130,8 +130,6 @@ void type_reference_resolver::process_arithmetic(binary_expression& expr) {
             "use logical operators ('&&', '||', '!') instead of arithmetic operators for boolean values");
     }
 
-    expr.set_type(target_type);
-
     auto source_type = right->get_type();
     if(type::is_pointer(source_type)) {
         throw_error(static_cast<unsigned int>(k::diag::operator_diag::ERR_ARITH_NO_COMMON_TYPE), expr.first_lexeme(),
@@ -171,7 +169,39 @@ void type_reference_resolver::process_arithmetic(binary_expression& expr) {
         }
     }
 
-    // TODO Promote to largest target_type instead to align to left operand.
+    // ── Wider-type promotion ──
+    // The left operand type is kept unless the right one is wider: a floating-point
+    // type is wider than any integer type, otherwise the larger size wins.
+    // Shifts keep the left type, the right operand being only a bit count.
+    const bool is_shift = dynamic_cast<left_shift_expression*>(&expr)
+        || dynamic_cast<right_shift_expression*>(&expr);
+    const bool is_bitwise = dynamic_cast<bitwise_and_expression*>(&expr)
+        || dynamic_cast<bitwise_or_expression*>(&expr)
+        || dynamic_cast<bitwise_xor_expression*>(&expr);
+    auto right_canon = type::remove_const(type::canonical(source_type));
+    if (auto en = std::dynamic_pointer_cast<enum_type>(right_canon)) {
+        right_canon = en->get_underlying_type();
+    }
+    auto left_prim = std::dynamic_pointer_cast<primitive_type>(type::remove_const(target_type));
+    auto right_prim = std::dynamic_pointer_cast<primitive_type>(right_canon);
+    if (!is_shift && left_prim && right_prim && !right_prim->is_boolean()
+        && (!is_bitwise || (left_prim->is_integer() && right_prim->is_integer()))
+        && (left_prim->is_float() == right_prim->is_float()
+                ? right_prim->type_size() > left_prim->type_size()
+                : right_prim->is_float())) {
+        target_type = right_prim;
+        if (type::is_reference(left->get_type()) || type::is_drain(left->get_type())) {
+            left = adapt_reference_load_value(left);
+        }
+        auto promoted = adapt_type(left, target_type);
+        if (auto promotion = std::dynamic_pointer_cast<cast_expression>(promoted)) {
+            promotion->set_implicit_promotion();
+        }
+        expr.assign_left(promoted);
+    }
+
+    expr.set_type(target_type);
+
     auto cast = adapt_type(right, target_type);
     if(!cast) {
         throw_error(static_cast<unsigned int>(k::diag::operator_diag::ERR_ARITH_MODULO_NOT_INT), expr.first_lexeme(),

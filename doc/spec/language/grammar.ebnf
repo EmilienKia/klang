@@ -340,7 +340,8 @@ IdentifierSegment
 (*   - Inside a TemplateArgList, '>' closes the list.  Nested '<'/'>' for    *)
 (*     nested template arguments are balanced by counting.                   *)
 (*   - '>>' is split into two '>' tokens when inside nested template         *)
-(*     argument lists (e.g., Pair<Pair<int>>).                               *)
+(*     argument lists (e.g., Pair<Pair<int>>). In the outermost list it is   *)
+(*     the right shift operator of a value argument (e.g., f<8 >> 1>()).     *)
 (* ========================================================================= *)
 
 TemplateDeclaration
@@ -1036,6 +1037,8 @@ ShiftingExpr
     = AdditiveExpr , { ( '<<' | '>>' ) , AdditiveExpr }
     ;
 
+(* Arithmetic and integer bitwise operators convert both operands to the wider type; *)
+(* at equal size the left operand type is used. Shifts keep the left operand type.  *)
 AdditiveExpr
     = MultiplicativeExpr , { ( '+' | '-' ) , MultiplicativeExpr }
     ;
