@@ -513,6 +513,7 @@ An **unprefixed** literal defaults to `char[]` (UTF-32). When it is passed as a 
 - **Bitwise**: `&` (AND), `|` (OR), `?` (XOR).
 - **Shifts**: `<<`, `>>`. Right shift is arithmetic (signed) or logical (unsigned).
 - **Comparisons**: `==`, `!=`, `<`, `>`, `<=`, `>=` → `bool`.
+  - Mixed-width unsigned integer primitive operands are compared in the wider type.
   - Address comparison for `T*`, `T+`, `T?`, `T!` (`==`/`!=` only). `T&` compares values.
 - **Three-way comparison**: `<=>` → signed integer or floating-point primitive (negative/zero/positive for less/equal/greater), or an aggregate result. Module `k` supplies `int`-returning lexicographic `<=>` for arrays, sequences, and an array and a sequence of the same element type in either order. These comparisons evaluate each visited element pair once and require results comparable to zero. Sequence iterators are consumed in traversal order; nonproductive sequences may prevent termination. Also used as a comparison-operator fallback source (see [operators.md](functions/operators.md#9-comparison-operator-fallback-synthesis)).
 - **Logical**: built-in `&&`, `||` convert operands to `bool`, including through

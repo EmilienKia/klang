@@ -22,6 +22,78 @@
 #include "helpers.hpp"
 
 
+TEST_CASE("mixed-width unsigned comparisons preserve the wider operand",
+          "[gen][comparison][unsigned][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_mixed_unsigned_comparison;
+        template<bool B> folded() : bool { return B; }
+        eq(a : unsigned int, b : unsigned long) : bool { return a == b; }
+        ne(a : unsigned int, b : unsigned long) : bool { return a != b; }
+        lt(a : unsigned int, b : unsigned long) : bool { return a < b; }
+        le(a : unsigned int, b : unsigned long) : bool { return a <= b; }
+        gt(a : unsigned int, b : unsigned long) : bool { return a > b; }
+        ge(a : unsigned int, b : unsigned long) : bool { return a >= b; }
+        reverse_lt(a : unsigned int, b : unsigned long) : bool { return b < a; }
+        reverse_gt(a : unsigned int, b : unsigned long) : bool { return b > a; }
+        short_lt(a : unsigned short, b : unsigned long) : bool { return a < b; }
+        long_lt(a : unsigned long, b : unsigned long long) : bool { return a < b; }
+        valid(size : unsigned long, offset : unsigned int, length : unsigned int) : bool {
+            return !(offset > size || length > size - offset);
+        }
+        folded_lt() : bool { return folded<(0xffffffffu < 0x100000001ul)>(); }
+        folded_eq() : bool { return folded<(1u == 0x100000001ul)>(); }
+        folded_high() : bool { return folded<(1u < 0x8000000000000000ul)>(); }
+        folded_128() : bool { return folded<(1ul < (1ull << 100))>(); }
+    )SRC");
+    REQUIRE(jit);
+    using compare = bool(*)(uint32_t, uint64_t);
+    const uint32_t max = UINT32_MAX;
+    const uint64_t wide = UINT64_C(0x100000001);
+    auto eq = jit->lookup_symbol<compare>("eq");
+    auto ne = jit->lookup_symbol<compare>("ne");
+    auto lt = jit->lookup_symbol<compare>("lt");
+    auto le = jit->lookup_symbol<compare>("le");
+    auto gt = jit->lookup_symbol<compare>("gt");
+    auto ge = jit->lookup_symbol<compare>("ge");
+    auto reverse_lt = jit->lookup_symbol<compare>("reverse_lt");
+    auto reverse_gt = jit->lookup_symbol<compare>("reverse_gt");
+    REQUIRE(eq);
+    REQUIRE(ne);
+    REQUIRE(lt);
+    REQUIRE(le);
+    REQUIRE(gt);
+    REQUIRE(ge);
+    REQUIRE(reverse_lt);
+    REQUIRE(reverse_gt);
+    CHECK_FALSE(eq(1, wide));
+    CHECK(ne(1, wide));
+    CHECK(lt(max, wide));
+    CHECK(le(max, wide));
+    CHECK_FALSE(gt(max, wide));
+    CHECK_FALSE(ge(max, wide));
+    CHECK_FALSE(reverse_lt(max, wide));
+    CHECK(reverse_gt(max, wide));
+    CHECK(eq(max, max));
+    CHECK(le(max, max));
+    CHECK(ge(max, max));
+    CHECK(lt(max, UINT64_MAX));
+    auto short_lt = jit->lookup_symbol<bool(*)(uint16_t, uint64_t)>("short_lt");
+    auto long_lt = jit->lookup_symbol<bool(*)(uint64_t, unsigned __int128)>("long_lt");
+    REQUIRE(short_lt);
+    REQUIRE(long_lt);
+    CHECK(short_lt(UINT16_MAX, wide));
+    CHECK(long_lt(UINT64_MAX, static_cast<unsigned __int128>(1) << 100));
+    auto valid = jit->lookup_symbol<bool(*)(uint64_t, uint32_t, uint32_t)>("valid");
+    REQUIRE(valid);
+    CHECK(valid(wide, max, 2));
+    CHECK_FALSE(valid(wide, max, 3));
+    CHECK_FALSE(valid(1, max, 0));
+    CHECK(jit->lookup_symbol<bool(*)()>("folded_lt")());
+    CHECK_FALSE(jit->lookup_symbol<bool(*)()>("folded_eq")());
+    CHECK(jit->lookup_symbol<bool(*)()>("folded_high")());
+    CHECK(jit->lookup_symbol<bool(*)()>("folded_128")());
+}
+
 TEST_CASE( "int32 arithmetic", "[gen][int32][arithmetic]" ) {
 
     auto jit = gen_jit(R"SRC(

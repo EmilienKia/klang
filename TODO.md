@@ -127,16 +127,23 @@ Related clusters (navigation only; priorities are set by the sections below):
 
 ##### P1
 
-- [ ] **Investigate mixed-width unsigned comparisons narrowing a wide size.**
-      Random-source regression validation rejected a valid range with
-      `size: unsigned long = 0x100000001uL`, `offset: unsigned int = 0xffffffffu`
-      and `length: unsigned int = 2u` when using `offset > size` and
-      `length > size - offset`. Explicitly converting offset and length to
-      `unsigned long` before both expressions made the regression pass.
-      Reproduce with these expressions in a standalone K function and check
-      binary/comparison operand adaptation against the documented wider-type
-      promotion rule. The random facility now uses explicit 64-bit operands;
-      the compiler root cause is not yet confirmed.
+- [ ] **Investigate mixed-width arithmetic narrowing a wider right operand.**
+      `type_reference_resolver::process_arithmetic` in
+      `klang/src/gen/gen_operators_arithmetic.cpp` adapts the right operand to
+      the left type, contrary to the wider-type promotion rule documented in
+      `doc/spec/language/expressions/binary.md`. For example, investigate
+      `1u + 0x100000001ul`, where adapting the right operand to `unsigned int`
+      loses its upper bits. The reported `size - offset` expression has the
+      wide operand on the left and does not hit this case.
+
+- [ ] **Investigate constant comparisons involving high-bit unsigned values.**
+      `constant_evaluator::eval_comparison` in
+      `klang/src/model/constant_evaluator.cpp` converts integer operands to
+      `int64_t` on its floating-point path, so comparisons between an unsigned
+      64-bit value with bit 63 set and a float may fold incorrectly. Its
+      same-enum path also compares signed `raw_value` fields, even when an enum
+      has an unsigned 64-bit underlying type. Reproduce each through the
+      compiler and align constant folding with runtime comparison semantics.
 
 - [ ] <a id="bug-memberwise-double-destroy"></a>**Confirmed: failed generated memberwise assignment destroys its target twice.**
       Deferred separately from the RTTI invocation prerequisites. The generated

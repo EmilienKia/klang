@@ -1019,6 +1019,7 @@ BinAndExpr
     = EqualityExpr , { '&' , EqualityExpr }
     ;
 
+(* For mixed-width unsigned integer primitive operands, comparison uses the wider type. *)
 EqualityExpr
     = RelationalExpr , { ( '==' | '!=' ) , RelationalExpr }
     ;

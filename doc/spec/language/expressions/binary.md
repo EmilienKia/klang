@@ -73,6 +73,9 @@ Right shift is arithmetic (sign-extending) for signed types and logical (zero-fi
 ---
 ## 4. Comparison operators
 Comparison operators compare two values and return a `bool`.
+For two unsigned integer primitive operands of different widths, the narrower
+operand is converted to the wider operand's type before comparison.
+
 | Operator | Meaning | Grammar rule |
 |----------|---------|--------------|
 | `==`     | Equal | `EqualityExpr '==' RelationalExpr` |
