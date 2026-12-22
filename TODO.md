@@ -200,14 +200,13 @@ Related clusters (navigation only; priorities are set by the sections below):
       `klang/src/parse/parser_declarations.cpp` and the full-parse loop in
       `klang/src/compiler.cpp`; diagnose the first unconsumed token.
 
-- [ ] <a id="bug-default-owner-init"></a>**Preserve default owner member initializers.** A member declaration
+- [x] <a id="bug-default-owner-init"></a>**Preserve default owner member initializers.** A member declaration
       such as `owned: Resource! = new Resource();` in a class with a user
-      constructor currently emits the initializer as a discarded expression;
-      the compiler warns that the owner is immediately destroyed. This was
-      observed while running the const-union ownership regression. Cover
-      default initialization and explicit constructor initializer overrides
-      before repairing the injection in
-      `klang/src/gen/gen_constructor.cpp`.
+      constructor now assigns the cloned initializer to `this.owned` instead of
+      emitting it as a discarded expression. Explicit constructor member
+      initializers continue to override the declaration default.
+      Fixed in `klang/src/gen/gen_constructor.cpp`, with JIT regression coverage
+      in `klang/tests/test-gen-owner.cpp`.
 
 - [ ] <a id="bug-deleted-copy"></a>**Deleted aggregate copy operations lose diagnostics or enforcement.**
       While checking the FFI wrapping how-to, a wrapper declared as

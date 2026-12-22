@@ -28,6 +28,7 @@
 #include "gen_intrinsics.hpp"
 #include "../model/expressions.hpp"
 #include "../model/statements.hpp"
+#include "../model/operators.hpp"
 #include "../model/imported.hpp"
 #include "../model/mangler.hpp"
 #include "../parse/ast.hpp"
@@ -445,8 +446,19 @@ void type_reference_resolver::inject_constructor_fallback_member_inits(
                 auto init_expr = var->get_init_expr();
                 if (init_expr) {
                     // Clone so each constructor gets its own independent copy.
+                    std::shared_ptr<expression> fallback_expr = init_expr->clone();
+                    const bool is_direct_address_member =
+                        type::is_owner(var->get_type());
+                    if (is_direct_address_member
+                        && !std::dynamic_pointer_cast<constructor_invocation_expression>(init_expr)) {
+                        auto this_expr = symbol_expression::from_variable(ctor.get_this_parameter());
+                        auto member_expr = member_of_object_expression::make_shared(
+                            this_expr, symbol_expression::from_variable(var));
+                        fallback_expr = simple_assignation_expression::make_shared(
+                            member_expr, fallback_expr);
+                    }
                     auto stmt = std::make_shared<expression_statement>(blck);
-                    stmt->set_expression(init_expr->clone());
+                    stmt->set_expression(fallback_expr);
                     auto fresh_pos = blck->begin();
                     std::advance(fresh_pos, insert_idx2);
                     blck->insert_statement(fresh_pos, stmt);

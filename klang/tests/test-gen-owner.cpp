@@ -2623,3 +2623,53 @@ TEST_CASE("Explicit owner-to-observer casts are checked downcasts that only borr
         CHECK(run(kind) == 0);
     }
 }
+
+TEST_CASE("Default owner member initializers survive constructor injection",
+          "[gen][owner][constructor][member-init][regression][jit]") {
+    auto jit = gen_jit(R"SRC(
+        module owner_default_member_init;
+        dropped : int = 0;
+
+        class Resource {
+        public:
+            value : int;
+            Resource(v : int) : value(v) {}
+            ~Resource() { ++dropped; }
+        }
+
+        class DefaultHolder {
+        public:
+            owned : Resource! = new Resource(11);
+            DefaultHolder() {}
+            ~DefaultHolder() { delete owned; }
+        }
+
+        class OverrideHolder {
+        public:
+            owned : Resource! = new Resource(11);
+            OverrideHolder(v : int) : owned(new Resource(v)) {}
+            ~OverrideHolder() { delete owned; }
+        }
+
+        test() : int {
+            dropped = 0;
+            {
+                defaulted : DefaultHolder;
+                if (defaulted.owned == null) return -1;
+                if (defaulted.owned->value != 11) return -2;
+            }
+            if (dropped != 1) return -3;
+            {
+                overridden : OverrideHolder(22);
+                if (overridden.owned == null) return -4;
+                if (overridden.owned->value != 22) return -5;
+            }
+            if (dropped != 2) return -6;
+            return 0;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test);
+    CHECK(test() == 0);
+}
