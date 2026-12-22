@@ -163,6 +163,10 @@ void type_reference_resolver::visit_spaceship_expression(spaceship_expression& e
         adapted_right = adapt_type(right, left_prim_type);
     } else if(!left_prim_type->is_boolean() && right_prim_type->is_boolean()) {
         adapted_left = adapt_type(left, right_prim_type);
+    } else if(left_prim_type->is_integer() && right_prim_type->is_integer()
+              && left_prim_type->is_unsigned() && right_prim_type->is_unsigned()
+              && left_prim_type->type_size() < right_prim_type->type_size()) {
+        adapted_left = adapt_type(left, right_prim_type);
     } else {
         // TODO rework to promote to the largest integer/float type of both, like arithmetic.
         adapted_right = adapt_type(right, left_prim_type);

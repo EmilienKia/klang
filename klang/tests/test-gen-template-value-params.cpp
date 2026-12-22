@@ -624,6 +624,55 @@ TEST_CASE("[Y] M11: division by zero in constexpr value arg rejected",
 }
 
 // ════════════════════════════════════════════════════════════════════════════
+//  [Y2] Value arg arithmetic is typed like runtime arithmetic
+// ════════════════════════════════════════════════════════════════════════════
+
+TEST_CASE("[Y2] M11: value arg arithmetic follows runtime promotion rules",
+          "[milestone11][template][value-param][constexpr][jit][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_template_value_params_34;
+        template<long N> get_l() : long { return N; }
+        template<unsigned long N> get_ul() : unsigned long { return N; }
+        template<bool B> get_b() : bool { return B; }
+
+        wrapped_uint() : long { return get_l<4294967295u + 1u>(); }
+        wrapped_int() : long { return get_l<2147483647 + 1>(); }
+        promoted() : unsigned long { return get_ul<4294967295u * 5000000000ul>(); }
+        wrapped_ulong() : unsigned long { return get_ul<0xFFFFFFFFFFFFFFFFul + 1ul>(); }
+        divided() : unsigned long { return get_ul<0xFFFFFFFFFFFFFFFFul / 3ul>(); }
+        shifted() : unsigned long { return get_ul<0x8000000000000000ul >> 63ul>(); }
+        high() : bool { return get_b<((0xFFFFFFFFFFFFFFFFul - 0ul) > 1.5)>(); }
+    )SRC");
+    REQUIRE(jit != nullptr);
+    CHECK(jit->lookup_symbol<int64_t(*)()>("wrapped_uint")() == 0);
+    CHECK(jit->lookup_symbol<int64_t(*)()>("wrapped_int")() == INT32_MIN);
+    CHECK(jit->lookup_symbol<uint64_t(*)()>("promoted")() == UINT64_C(4294967295) * UINT64_C(5000000000));
+    CHECK(jit->lookup_symbol<uint64_t(*)()>("wrapped_ulong")() == 0);
+    CHECK(jit->lookup_symbol<uint64_t(*)()>("divided")() == UINT64_MAX / 3);
+    CHECK(jit->lookup_symbol<uint64_t(*)()>("shifted")() == 1);
+    CHECK(jit->lookup_symbol<bool(*)()>("high")());
+}
+
+TEST_CASE("[Y3] M11: value args without a defined value are rejected",
+          "[milestone11][template][value-param][constexpr][error][regression]") {
+    const std::string expression = GENERATE(
+        "(-9223372036854775807L - 1L) / -1L",
+        "(-2147483647 - 1) % -1",
+        "1 << 32",
+        "1ul >> 64ul",
+        "1 << -1",
+        "(byte)128.0",
+        "(unsigned int)-1.0",
+        "(int)3000000000.0",
+        "(long)(1 == 3000000000.0)",
+        "true + 1");
+    INFO(expression);
+    CHECK_THROWS_AS(gen_jit_throws(
+        "module gen_template_value_params_35; template<long N> get_n() : long { return N; } "
+        "test() : long { return get_n<(" + expression + ")>(); }"), k::model::gen::resolution_error);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
 //  [Z] Non-constant (runtime-only) expression as value arg is rejected
 // ════════════════════════════════════════════════════════════════════════════
 

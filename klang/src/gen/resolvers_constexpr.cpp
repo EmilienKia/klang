@@ -354,6 +354,101 @@ eval_outcome eval_unary(const unary_prefix_expr& ue,
     return eval_outcome::success(*res);
 }
 
+std::optional<primitive_type::PRIMITIVE_TYPE> primitive_kind_of(const constant_value& value) {
+    const auto* scalar = std::get_if<constant_value::scalar_t>(&value.storage());
+    if (!scalar) return std::nullopt;
+    return std::visit([](auto&& x) -> std::optional<primitive_type::PRIMITIVE_TYPE> {
+        using T = std::decay_t<decltype(x)>;
+        if constexpr (std::is_same_v<T, bool>) return primitive_type::BOOL;
+        else if constexpr (std::is_same_v<T, char>) return primitive_type::BYTE;
+        else if constexpr (std::is_same_v<T, unsigned char>) return primitive_type::UNSIGNED_BYTE;
+        else if constexpr (std::is_same_v<T, short>) return primitive_type::SHORT;
+        else if constexpr (std::is_same_v<T, unsigned short>) return primitive_type::UNSIGNED_SHORT;
+        else if constexpr (std::is_same_v<T, int>) return primitive_type::INT;
+        else if constexpr (std::is_same_v<T, unsigned int>) return primitive_type::UNSIGNED_INT;
+        else if constexpr (std::is_same_v<T, long>) return primitive_type::LONG;
+        else if constexpr (std::is_same_v<T, unsigned long>) return primitive_type::UNSIGNED_LONG;
+        else if constexpr (std::is_same_v<T, int128_t>) return primitive_type::LONG_LONG;
+        else if constexpr (std::is_same_v<T, uint128_t>) return primitive_type::UNSIGNED_LONG_LONG;
+        else if constexpr (std::is_same_v<T, float>) return primitive_type::FLOAT;
+        else if constexpr (std::is_same_v<T, double>) return primitive_type::DOUBLE;
+        else return std::nullopt;
+    }, *scalar);
+}
+
+/** Converts an operand in place; false if it has no value in the target type. */
+bool convert_operand(constant_value& value, const std::shared_ptr<primitive_type>& target) {
+    auto converted = constant_evaluator::cast_to_type(value, target);
+    if (!converted) return false;
+    value = *converted;
+    return true;
+}
+
+eval_outcome conversion_error() {
+    return eval_outcome::error(
+        static_cast<unsigned int>(k::diag::template_diag::ERR_TPL_VALUE_ARG_NOT_CONSTANT),
+        "constant operand is out of range for the type it is converted to");
+}
+
+/** Converts comparison operands like type_reference_resolver::visit_comparison_expression:
+ *  to bool if either is one, a narrower unsigned left operand to the right type,
+ *  otherwise the right operand to the left type. */
+bool convert_comparison_operands(constant_value& left, constant_value& right,
+                                  const std::shared_ptr<context>& ctx) {
+    const auto lk = primitive_kind_of(left);
+    const auto rk = primitive_kind_of(right);
+    if (!lk || !rk) return true;
+    const auto lt = ctx->from_type(*lk);
+    const auto rt = ctx->from_type(*rk);
+
+    if (lt->is_boolean() != rt->is_boolean()) {
+        return lt->is_boolean() ? convert_operand(right, lt) : convert_operand(left, rt);
+    }
+    if (lt->is_integer() && rt->is_integer() && lt->is_unsigned() && rt->is_unsigned()
+        && lt->type_size() < rt->type_size()) {
+        return convert_operand(left, rt);
+    }
+    return convert_operand(right, lt);
+}
+
+/** Applies the typing of type_reference_resolver::process_arithmetic: the left type
+ *  unless the right one is wider, shifts always keeping the left type. */
+eval_outcome eval_arithmetic(binary_arith_op op, constant_value left, constant_value right,
+                             const std::shared_ptr<context>& ctx) {
+    const auto lk = primitive_kind_of(left);
+    const auto rk = primitive_kind_of(right);
+    if (!lk || !rk) return eval_outcome::defer();
+    const auto lt = ctx->from_type(*lk);
+    const auto rt = ctx->from_type(*rk);
+
+    if (lt->is_boolean()) {
+        return eval_outcome::error(
+            static_cast<unsigned int>(k::diag::template_diag::ERR_TPL_VALUE_ARG_TYPE_MISMATCH),
+            "arithmetic operator applied to a boolean constant value");
+    }
+
+    const bool is_shift = op == binary_arith_op::SHIFT_LEFT || op == binary_arith_op::SHIFT_RIGHT;
+    const bool is_bitwise = op == binary_arith_op::BITWISE_AND || op == binary_arith_op::BITWISE_OR
+        || op == binary_arith_op::BITWISE_XOR;
+    const bool promote = !is_shift && !rt->is_boolean()
+        && (!is_bitwise || (lt->is_integer() && rt->is_integer()))
+        && (lt->is_float() == rt->is_float() ? rt->type_size() > lt->type_size() : rt->is_float());
+    const auto result_type = promote ? rt : lt;
+
+    if (!convert_operand(left, result_type) || !convert_operand(right, result_type)) {
+        return conversion_error();
+    }
+
+    auto res = constant_evaluator::eval_binary_arithmetic(op, left, right, result_type);
+    if (!res) {
+        return eval_outcome::error(
+            static_cast<unsigned int>(k::diag::template_diag::ERR_TPL_VALUE_ARG_NOT_CONSTANT),
+            "operation has no defined constant value (division overflow or by zero, "
+            "invalid shift count, or unsupported operand type)");
+    }
+    return eval_outcome::success(*res);
+}
+
 eval_outcome eval_binary(const binary_operator_expr& be,
                           const element& context_elem,
                           const std::shared_ptr<context>& ctx,
@@ -414,73 +509,33 @@ eval_outcome eval_binary(const binary_operator_expr& be,
         }
     }
 
+    if (!ctx) return eval_outcome::defer();
+
+    std::optional<comparison_op> cmp;
     switch (op) {
-        case op_t::PLUS:
-            if (auto res = constant_evaluator::eval_binary_arithmetic(binary_arith_op::ADD, l.value, r.value, nullptr))
-                return eval_outcome::success(*res);
-            break;
-        case op_t::MINUS:
-            if (auto res = constant_evaluator::eval_binary_arithmetic(binary_arith_op::SUB, l.value, r.value, nullptr))
-                return eval_outcome::success(*res);
-            break;
-        case op_t::STAR:
-            if (auto res = constant_evaluator::eval_binary_arithmetic(binary_arith_op::MUL, l.value, r.value, nullptr))
-                return eval_outcome::success(*res);
-            break;
-        case op_t::SLASH:
-            if (auto res = constant_evaluator::eval_binary_arithmetic(binary_arith_op::DIV, l.value, r.value, nullptr))
-                return eval_outcome::success(*res);
-            break;
-        case op_t::PERCENT:
-            if (auto res = constant_evaluator::eval_binary_arithmetic(binary_arith_op::MOD, l.value, r.value, nullptr))
-                return eval_outcome::success(*res);
-            break;
-        case op_t::AMPERSAND:
-            if (auto res = constant_evaluator::eval_binary_arithmetic(binary_arith_op::BITWISE_AND, l.value, r.value, nullptr))
-                return eval_outcome::success(*res);
-            break;
-        case op_t::PIPE:
-            if (auto res = constant_evaluator::eval_binary_arithmetic(binary_arith_op::BITWISE_OR, l.value, r.value, nullptr))
-                return eval_outcome::success(*res);
-            break;
-        case op_t::CARET:
-            if (auto res = constant_evaluator::eval_binary_arithmetic(binary_arith_op::BITWISE_XOR, l.value, r.value, nullptr))
-                return eval_outcome::success(*res);
-            break;
-        case op_t::DOUBLE_CHEVRON_OPEN:
-            if (auto res = constant_evaluator::eval_binary_arithmetic(binary_arith_op::SHIFT_LEFT, l.value, r.value, nullptr))
-                return eval_outcome::success(*res);
-            break;
-        case op_t::DOUBLE_CHEVRON_CLOSE:
-            if (auto res = constant_evaluator::eval_binary_arithmetic(binary_arith_op::SHIFT_RIGHT, l.value, r.value, nullptr))
-                return eval_outcome::success(*res);
-            break;
-        case op_t::DOUBLE_EQUAL:
-            if (auto res = constant_evaluator::eval_comparison(comparison_op::EQUAL, l.value, r.value))
-                return eval_outcome::success(*res);
-            break;
-        case op_t::EXCLAMATION_MARK_EQUAL:
-            if (auto res = constant_evaluator::eval_comparison(comparison_op::NOT_EQUAL, l.value, r.value))
-                return eval_outcome::success(*res);
-            break;
-        case op_t::CHEVRON_OPEN:
-            if (auto res = constant_evaluator::eval_comparison(comparison_op::LESS, l.value, r.value))
-                return eval_outcome::success(*res);
-            break;
-        case op_t::CHEVRON_CLOSE:
-            if (auto res = constant_evaluator::eval_comparison(comparison_op::GREATER, l.value, r.value))
-                return eval_outcome::success(*res);
-            break;
-        case op_t::CHEVRON_OPEN_EQUAL:
-            if (auto res = constant_evaluator::eval_comparison(comparison_op::LESS_EQUAL, l.value, r.value))
-                return eval_outcome::success(*res);
-            break;
-        case op_t::CHEVRON_CLOSE_EQUAL:
-            if (auto res = constant_evaluator::eval_comparison(comparison_op::GREATER_EQUAL, l.value, r.value))
-                return eval_outcome::success(*res);
-            break;
+        case op_t::PLUS:                 return eval_arithmetic(binary_arith_op::ADD, l.value, r.value, ctx);
+        case op_t::MINUS:                return eval_arithmetic(binary_arith_op::SUB, l.value, r.value, ctx);
+        case op_t::STAR:                 return eval_arithmetic(binary_arith_op::MUL, l.value, r.value, ctx);
+        case op_t::SLASH:                return eval_arithmetic(binary_arith_op::DIV, l.value, r.value, ctx);
+        case op_t::PERCENT:              return eval_arithmetic(binary_arith_op::MOD, l.value, r.value, ctx);
+        case op_t::AMPERSAND:            return eval_arithmetic(binary_arith_op::BITWISE_AND, l.value, r.value, ctx);
+        case op_t::PIPE:                 return eval_arithmetic(binary_arith_op::BITWISE_OR, l.value, r.value, ctx);
+        case op_t::CARET:                return eval_arithmetic(binary_arith_op::BITWISE_XOR, l.value, r.value, ctx);
+        case op_t::DOUBLE_CHEVRON_OPEN:  return eval_arithmetic(binary_arith_op::SHIFT_LEFT, l.value, r.value, ctx);
+        case op_t::DOUBLE_CHEVRON_CLOSE: return eval_arithmetic(binary_arith_op::SHIFT_RIGHT, l.value, r.value, ctx);
+        case op_t::DOUBLE_EQUAL:           cmp = comparison_op::EQUAL; break;
+        case op_t::EXCLAMATION_MARK_EQUAL: cmp = comparison_op::NOT_EQUAL; break;
+        case op_t::CHEVRON_OPEN:           cmp = comparison_op::LESS; break;
+        case op_t::CHEVRON_CLOSE:          cmp = comparison_op::GREATER; break;
+        case op_t::CHEVRON_OPEN_EQUAL:     cmp = comparison_op::LESS_EQUAL; break;
+        case op_t::CHEVRON_CLOSE_EQUAL:    cmp = comparison_op::GREATER_EQUAL; break;
         default:
             break;
+    }
+    if (cmp) {
+        if (!convert_comparison_operands(l.value, r.value, ctx)) return conversion_error();
+        if (auto res = constant_evaluator::eval_comparison(*cmp, l.value, r.value))
+            return eval_outcome::success(*res);
     }
     return eval_outcome::error(
         static_cast<unsigned int>(k::diag::template_diag::ERR_TPL_VALUE_ARG_NOT_CONSTANT),
@@ -531,7 +586,7 @@ eval_outcome eval_cast(const cast_expr& ce,
     if (!casted.has_value()) {
         return eval_outcome::error(
             static_cast<unsigned int>(k::diag::template_diag::ERR_TPL_VALUE_ARG_TYPE_MISMATCH),
-            "cast applied to a non-numeric constant value");
+            "constant value cannot be cast to the target type (non-numeric or out of range)");
     }
     return eval_outcome::success(*casted);
 }

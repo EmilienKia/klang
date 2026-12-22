@@ -21,6 +21,10 @@
 #include "helpers.hpp"
 #include "../src/model/constant_value.hpp"
 #include "../src/model/constant_evaluator.hpp"
+#include "../src/model/context.hpp"
+
+#include <cmath>
+#include <limits>
 
 namespace {
 
@@ -213,6 +217,103 @@ TEST_CASE("Constant expression — high-bit unsigned 64-bit comparisons",
         CHECK(compare(comparison_op::LESS, negative, high).get_bool());
         CHECK(compare(comparison_op::GREATER, high, negative).get_bool());
         CHECK(compare(comparison_op::SPACESHIP, negative, max).get_int64() == -1);
+    }
+}
+
+TEST_CASE("Constant expression — high-bit unsigned values compared with floats",
+          "[model][const_expr][comparison][unsigned][regression]") {
+    using k::model::comparison_op;
+    using k::model::constant_value;
+
+    auto compare = [](comparison_op op, const constant_value& l, const constant_value& r) {
+        auto res = k::model::constant_evaluator::eval_comparison(op, l, r);
+        REQUIRE(res.has_value());
+        return *res;
+    };
+
+    for (uint64_t value : {uint64_t{1} << 63, UINT64_MAX}) {
+        const constant_value high(value);
+        for (const auto& small : {constant_value(1.5), constant_value(1.5f)}) {
+            CHECK(compare(comparison_op::GREATER, high, small).get_bool());
+            CHECK(compare(comparison_op::LESS, small, high).get_bool());
+            CHECK(compare(comparison_op::SPACESHIP, high, small).get_int64() == 1);
+            CHECK(compare(comparison_op::SPACESHIP, small, high).get_int64() == -1);
+        }
+    }
+    CHECK(compare(comparison_op::EQUAL, constant_value(uint64_t{1} << 63),
+                  constant_value(9223372036854775808.0)).get_bool());
+}
+
+TEST_CASE("Constant expression — float to integer conversion boundaries",
+          "[model][const_expr][cast][regression]") {
+    using k::model::constant_value;
+    using k::model::primitive_type;
+
+    auto ctx = k::model::context::create();
+    auto cast = [&](double value, primitive_type::PRIMITIVE_TYPE target) {
+        return k::model::constant_evaluator::cast_to_type(constant_value(value), ctx->from_type(target));
+    };
+
+    struct target_t { primitive_type::PRIMITIVE_TYPE type; int width; bool is_signed; };
+    for (const auto& t : {target_t{primitive_type::BYTE, 8, true},
+                          target_t{primitive_type::UNSIGNED_BYTE, 8, false},
+                          target_t{primitive_type::SHORT, 16, true},
+                          target_t{primitive_type::UNSIGNED_SHORT, 16, false},
+                          target_t{primitive_type::INT, 32, true},
+                          target_t{primitive_type::UNSIGNED_INT, 32, false},
+                          target_t{primitive_type::CHAR, 32, false},
+                          target_t{primitive_type::LONG, 64, true},
+                          target_t{primitive_type::UNSIGNED_LONG, 64, false},
+                          target_t{primitive_type::LONG_LONG, 128, true},
+                          target_t{primitive_type::UNSIGNED_LONG_LONG, 128, false}}) {
+        INFO("width " << t.width << (t.is_signed ? " signed" : " unsigned"));
+        const double limit = std::ldexp(1.0, t.is_signed ? t.width - 1 : t.width);
+        const double minimum = t.is_signed ? -limit : 0.0;
+        CHECK(cast(minimum, t.type).has_value());
+        CHECK(cast(std::nextafter(limit, 0.0), t.type).has_value());
+        CHECK_FALSE(cast(limit, t.type).has_value());
+        // The next value below the minimum which does not truncate back into range.
+        const double below = t.is_signed ? std::min(minimum - 1.0, std::nextafter(minimum, -HUGE_VAL)) : -1.0;
+        CHECK_FALSE(cast(below, t.type).has_value());
+        CHECK_FALSE(cast(std::numeric_limits<double>::quiet_NaN(), t.type).has_value());
+        CHECK_FALSE(cast(std::numeric_limits<double>::infinity(), t.type).has_value());
+        CHECK_FALSE(cast(-std::numeric_limits<double>::infinity(), t.type).has_value());
+        if (!t.is_signed) CHECK(cast(-0.5, t.type).has_value());
+    }
+}
+
+TEST_CASE("Constant expression — integer operations without undefined behaviour",
+          "[model][const_expr][arithmetic][regression]") {
+    using k::model::binary_arith_op;
+    using k::model::constant_value;
+    using k::model::primitive_type;
+
+    auto ctx = k::model::context::create();
+    auto eval = [&](binary_arith_op op, const constant_value& l, const constant_value& r,
+                    primitive_type::PRIMITIVE_TYPE type) {
+        return k::model::constant_evaluator::eval_binary_arithmetic(op, l, r, ctx->from_type(type));
+    };
+
+    const constant_value max(UINT64_MAX);
+    const constant_value one(uint64_t{1});
+    auto sum = eval(binary_arith_op::ADD, max, one, primitive_type::UNSIGNED_LONG);
+    REQUIRE(sum.has_value());
+    CHECK(sum->get_uint64() == 0);
+    auto product = eval(binary_arith_op::MUL, max, max, primitive_type::UNSIGNED_LONG);
+    REQUIRE(product.has_value());
+    CHECK(product->get_uint64() == 1);
+
+    const constant_value long_min(static_cast<long>(INT64_MIN));
+    for (auto op : {binary_arith_op::DIV, binary_arith_op::MOD}) {
+        CHECK_FALSE(eval(op, long_min, constant_value(-1L), primitive_type::LONG).has_value());
+        CHECK_FALSE(eval(op, constant_value(INT32_MIN), constant_value(-1), primitive_type::INT).has_value());
+    }
+
+    for (auto op : {binary_arith_op::SHIFT_LEFT, binary_arith_op::SHIFT_RIGHT}) {
+        CHECK_FALSE(eval(op, one, constant_value(uint64_t{64}), primitive_type::UNSIGNED_LONG).has_value());
+        CHECK_FALSE(eval(op, constant_value(1), constant_value(-1), primitive_type::INT).has_value());
+        CHECK_FALSE(eval(op, constant_value(1u), constant_value(32u), primitive_type::UNSIGNED_INT).has_value());
+        CHECK(eval(op, constant_value(1u), constant_value(31u), primitive_type::UNSIGNED_INT).has_value());
     }
 }
 

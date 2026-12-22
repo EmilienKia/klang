@@ -33,6 +33,19 @@ namespace k::model {
 // enum_value
 // ════════════════════════════════════════════════════════════════════════════
 
+namespace {
+/** raw_value is a 64-bit pattern: its signedness comes from the underlying type. */
+bool is_unsigned_enum(const enum_value& ev) {
+    const auto underlying = ev.enum_def ? ev.enum_def->get_underlying_type() : nullptr;
+    return underlying && underlying->is_unsigned();
+}
+
+double enum_as_double(const enum_value& ev) {
+    return is_unsigned_enum(ev) ? static_cast<double>(static_cast<uint64_t>(ev.raw_value))
+                                : static_cast<double>(ev.raw_value);
+}
+} // namespace
+
 bool enum_value::operator==(const enum_value& other) const {
     if (enum_def != other.enum_def) return false;
     return raw_value == other.raw_value && entry_index == other.entry_index;
@@ -253,6 +266,9 @@ std::optional<constant_value::integer_bits_t> constant_value::integer_bits() con
         }, *sc);
     }
     if (auto* ev = std::get_if<enum_value>(&_storage)) {
+        if (is_unsigned_enum(*ev)) {
+            return integer_bits_t{static_cast<uint128_t>(static_cast<uint64_t>(ev->raw_value)), false};
+        }
         return integer_bits_t{static_cast<uint128_t>(static_cast<int128_t>(ev->raw_value)), true};
     }
     return std::nullopt;
@@ -387,7 +403,7 @@ double constant_value::get_double() const {
         }, *sc);
     }
     if (auto* ev = std::get_if<enum_value>(&_storage)) {
-        return static_cast<double>(ev->raw_value);
+        return enum_as_double(*ev);
     }
     return 0.0;
 }
@@ -452,7 +468,9 @@ bool constant_value::as_numeric(bool& is_float, int64_t& ival, double& fval) con
             } else if constexpr (std::is_floating_point_v<T>) {
                 is_float = true;
                 fval = static_cast<double>(x);
-                ival = static_cast<int64_t>(x);
+                // ival is 0 when the float is outside the int64 range (or NaN).
+                ival = fval >= -9223372036854775808.0 && fval < 9223372036854775808.0
+                    ? static_cast<int64_t>(fval) : 0;
                 return true;
             } else if constexpr (std::is_same_v<T, bool>) {
                 is_float = false;
@@ -483,7 +501,7 @@ bool constant_value::as_numeric(bool& is_float, int64_t& ival, double& fval) con
     if (auto* ev = std::get_if<enum_value>(&_storage)) {
         is_float = false;
         ival = ev->raw_value;
-        fval = static_cast<double>(ev->raw_value);
+        fval = enum_as_double(*ev);
         return true;
     }
     return false;
