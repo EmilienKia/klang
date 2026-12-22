@@ -1156,6 +1156,7 @@ public:
     }
 }
 
+
 /**
  * HashSetIterator<T> — a mutable iterator over a HashSet<T>.
  *
@@ -1306,5 +1307,4 @@ public:
         advance();
         return result;
     }
-}
 }
