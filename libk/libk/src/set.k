@@ -1156,7 +1156,6 @@ public:
     }
 }
 
-
 /**
  * HashSetIterator<T> — a mutable iterator over a HashSet<T>.
  *
