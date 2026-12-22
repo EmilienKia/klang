@@ -208,7 +208,7 @@ Related clusters (navigation only; priorities are set by the sections below):
       Fixed in `klang/src/gen/gen_constructor.cpp`, with JIT regression coverage
       in `klang/tests/test-gen-owner.cpp`.
 
-- [ ] <a id="bug-deleted-copy"></a>**Deleted aggregate copy operations lose diagnostics or enforcement.**
+- [x] <a id="bug-deleted-copy"></a>**Deleted aggregate copy operations lose diagnostics or enforcement.**
       While checking the FFI wrapping how-to, a wrapper declared as
       `public final class Counter` with a module-level opaque handle and
       `Counter(other : const Counter&) -> delete;`
@@ -233,6 +233,12 @@ Related clusters (navigation only; priorities are set by the sections below):
       this; the existing class copy tests are in
       `klang/tests/test-gen-class-basic.cpp` and struct deleted-assignment
       tests in `klang/tests/test-gen-assign-operator.cpp`.
+      Fixed by commit `66cb9afc Enforce selected deleted copy and assignment operations`,
+      with local and imported class/struct regressions in
+      `klang/tests/test-gen-resolution.cpp`,
+      `klang/tests/test-gen-assign-operator.cpp`,
+      `klang/tests/test-import-core.cpp`, and
+      `klang/tests/test-import-templates.cpp`.
       The FFI how-to's struct wrapper rejects the copy probes, and its normal
       shared/object/archive consumers and cleanup/error cases pass. It notes
       the diagnostic limitation, so these pre-existing compiler issues do
