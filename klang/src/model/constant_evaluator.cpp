@@ -490,7 +490,14 @@ std::optional<constant_value> constant_evaluator::eval_comparison(
         }
     }
 
-    if ((left.is_int128() || right.is_int128()) && !left.is_float() && !right.is_float()) {
+    // High-bit unsigned 64-bit values would turn negative if narrowed to int64.
+    const auto is_high_unsigned = [](const constant_value& v) {
+        return v.is_unsigned_integer() && (v.integer_bits()->bits >> 63) != 0;
+    };
+    // Enums are excluded: their raw_value does not carry the underlying signedness.
+    const bool needs_exact = left.is_int128() || right.is_int128()
+        || (!left.is_enum() && !right.is_enum() && (is_high_unsigned(left) || is_high_unsigned(right)));
+    if (needs_exact && !left.is_float() && !right.is_float()) {
         const auto lb = left.integer_bits();
         const auto rb = right.integer_bits();
         if (!lb || !rb) return std::nullopt;

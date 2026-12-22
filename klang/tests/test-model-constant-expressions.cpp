@@ -20,6 +20,7 @@
 
 #include "helpers.hpp"
 #include "../src/model/constant_value.hpp"
+#include "../src/model/constant_evaluator.hpp"
 
 namespace {
 
@@ -181,6 +182,38 @@ TEST_CASE("Constant expression — comparisons", "[model][const_expr][comparison
     check_int("test_space_lt", -1);
     check_int("test_space_eq", 0);
     check_int("test_space_gt", 1);
+}
+
+TEST_CASE("Constant expression — high-bit unsigned 64-bit comparisons",
+          "[model][const_expr][comparison][unsigned][regression]") {
+    using k::model::comparison_op;
+    using k::model::constant_value;
+
+    auto compare = [](comparison_op op, const constant_value& l, const constant_value& r) {
+        auto res = k::model::constant_evaluator::eval_comparison(op, l, r);
+        REQUIRE(res.has_value());
+        return *res;
+    };
+
+    const constant_value high(uint64_t{1} << 63);
+    const constant_value max(UINT64_MAX);
+    const constant_value one(uint64_t{1});
+
+    CHECK(compare(comparison_op::LESS, one, high).get_bool());
+    CHECK(compare(comparison_op::LESS_EQUAL, high, max).get_bool());
+    CHECK(compare(comparison_op::GREATER, max, one).get_bool());
+    CHECK_FALSE(compare(comparison_op::GREATER_EQUAL, one, high).get_bool());
+    CHECK(compare(comparison_op::SPACESHIP, high, one).get_int64() == 1);
+
+    // Signed negatives are sign-extended and stay below any high-bit unsigned value.
+    for (const auto& negative : {constant_value(static_cast<short>(-1)),
+                                 constant_value(-1), constant_value(-1L)}) {
+        CHECK_FALSE(compare(comparison_op::EQUAL, max, negative).get_bool());
+        CHECK(compare(comparison_op::NOT_EQUAL, negative, max).get_bool());
+        CHECK(compare(comparison_op::LESS, negative, high).get_bool());
+        CHECK(compare(comparison_op::GREATER, high, negative).get_bool());
+        CHECK(compare(comparison_op::SPACESHIP, negative, max).get_int64() == -1);
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════════════
