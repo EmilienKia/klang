@@ -1164,7 +1164,10 @@ ast::expr_ptr parser::parse_primary_expr()
             if (auto lambda = parse_lambda_expression(true)) {
                 return lambda;
             }
+            // Not a lambda: consume '(' again, or parse_expression() would recurse on it forever.
+            _lexer.get();
         }
+        angle_depth_guard depth_guard(*this, 0);
         ast::expr_ptr expr = parse_expression();
         if(!expr) {
             throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_PAREN_EXPECT_SUBEXPR), _lexer.pick_current(), "Parenthesis expression expects a sub-expression after open-parenthesis '('");

@@ -82,6 +82,16 @@ protected:
         ~speculation_guard() { --_parser._speculation_depth; }
     };
 
+    /** Number of open template '<' lists; '>>' can only close two of them when nested. */
+    unsigned _angle_depth = 0;
+
+    struct angle_depth_guard {
+        parser& _parser;
+        unsigned _previous;
+        angle_depth_guard(parser& p, unsigned depth) : _parser(p), _previous(p._angle_depth) { p._angle_depth = depth; }
+        ~angle_depth_guard() { _parser._angle_depth = _previous; }
+    };
+
     [[noreturn]] void throw_error(unsigned int code, const lex::opt_ref_any_lexeme& lexeme, const std::string& message, const std::vector<std::string>& args = {}) {
         k::lex::opt_any_lexeme opt = lexeme ? k::lex::opt_any_lexeme{lexeme->get()} : std::nullopt;
         auto diag = k::log::diagnostic::make_error(code, message, args);

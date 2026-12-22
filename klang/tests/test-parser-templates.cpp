@@ -331,6 +331,32 @@ TEST_CASE("Parse Pair<int> as type specifier", "[parser][template]") {
     CHECK(id_type->template_args[0]->is_type());
 }
 
+TEST_CASE("Parse '>>' in a template value argument as a right shift", "[parser][template][regression]") {
+    test_logger log;
+    k::source src{"get<8ul >> 3ul>()"};
+    k::parse::parser parser(log, src);
+    auto call = std::dynamic_pointer_cast<ast::parenthesis_postifx_expr>(parser.parse_expression());
+    REQUIRE(call);
+    auto callee = std::dynamic_pointer_cast<ast::identifier_expr>(call->lexpr());
+    REQUIRE(callee);
+    REQUIRE(callee->template_args.size() == 1);
+    auto shift = std::dynamic_pointer_cast<ast::binary_operator_expr>(callee->template_args[0]->value_arg);
+    REQUIRE(shift);
+    CHECK(shift->op.type == k::lex::operator_::DOUBLE_CHEVRON_CLOSE);
+}
+
+TEST_CASE("Tentative template arguments do not split a '>>' shift", "[parser][template][regression]") {
+    test_logger log;
+    k::source src{"x < y >> 1"};
+    k::parse::parser parser(log, src);
+    auto less = std::dynamic_pointer_cast<ast::binary_operator_expr>(parser.parse_expression());
+    REQUIRE(less);
+    CHECK(less->op.type == k::lex::operator_::CHEVRON_OPEN);
+    auto shift = std::dynamic_pointer_cast<ast::binary_operator_expr>(less->rexpr());
+    REQUIRE(shift);
+    CHECK(shift->op.type == k::lex::operator_::DOUBLE_CHEVRON_CLOSE);
+}
+
 TEST_CASE("Parse nested template args: Pair<Pair<int>>", "[parser][template]") {
     test_logger log;
     k::source src{"v : Pair<Pair<int>>;"};

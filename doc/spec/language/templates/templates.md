@@ -474,6 +474,9 @@ ambiguity as follows:
   template arguments are balanced by counting.
 - Shift operators `>>` must be split by the parser when occurring inside nested template
   argument lists (e.g., `Pair<Pair<int>>` — the `>>` is two closing `>`).
+- In the outermost list, `>>` is the right shift operator of a value argument
+  (`f<8 >> 1>()`). Inside a nested list, a shifted value argument must be
+  parenthesised (`f<Box<(8 >> 1)>>()`).
 
 ---
 

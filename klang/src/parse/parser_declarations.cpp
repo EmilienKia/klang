@@ -827,6 +827,7 @@ ast::template_param_list parser::parse_template_declaration(const char** out_tem
     if (lopen != lex::operator_::CHEVRON_OPEN) {
         throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_TEMPLATE_EXPECT_OPEN_CHEVRON), _lexer.pick_current(), "Expected '<' after 'template' keyword");
     }
+    angle_depth_guard depth_guard(*this, _angle_depth + 1);
 
     // Parse template parameters
     ast::template_param_list params;
@@ -892,6 +893,7 @@ ast::template_param_list parser::parse_generic_declaration(bool* out_is_generic)
     if (lopen != lex::operator_::CHEVRON_OPEN) {
         throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_GENERIC_EXPECT_OPEN_CHEVRON), _lexer.pick_current(), "Expected '<' after 'generic' keyword");
     }
+    angle_depth_guard depth_guard(*this, _angle_depth + 1);
 
     // Parse type parameters (value parameters are forbidden)
     ast::template_param_list params;
@@ -1269,14 +1271,21 @@ ast::expr_ptr parser::parse_template_shift_expr()
     if (!left_expr) return {};
 
     while (true) {
+        size_t op_pos = _lexer.tell();
         auto op = _lexer.get();
-        if (op != lex::operator_::DOUBLE_CHEVRON_OPEN) {
-            _lexer.unget();
+        // '>>' is a shift unless it can close two nested template lists.
+        const bool right_shift = _angle_depth <= 1 && op == lex::operator_::DOUBLE_CHEVRON_CLOSE;
+        if (op != lex::operator_::DOUBLE_CHEVRON_OPEN && !right_shift) {
+            _lexer.seek(op_pos);
             return left_expr;
         }
 
         ast::expr_ptr right_expr = parse_template_additive_expr();
         if (!right_expr) {
+            if (right_shift) {
+                _lexer.seek(op_pos);
+                return left_expr;
+            }
             throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_SHIFT_EXPECT_SUBEXPR), _lexer.pick_current(),
                 "Shift expression is expecting a sub expression after '<<'");
         }
@@ -1409,7 +1418,8 @@ ast::template_arg_list parser::parse_template_arg_list(bool* was_explicit)
     size_t save_pos = _lexer.tell();
 
     ast::template_arg_list args;
-    int angle_depth = 1;
+    angle_depth_guard depth_guard(*this, _angle_depth + 1);
+    const bool nested = _angle_depth > 1;
 
     try {
         // Handle empty template arg list: <> (for types with all-default params)
@@ -1433,7 +1443,7 @@ ast::template_arg_list parser::parse_template_arg_list(bool* was_explicit)
             _lexer.unget();
             if (peek == lex::punctuator::COMMA ||
                 peek == lex::operator_::CHEVRON_CLOSE ||
-                peek == lex::operator_::DOUBLE_CHEVRON_CLOSE) {
+                (nested && peek == lex::operator_::DOUBLE_CHEVRON_CLOSE)) {
                 is_valid_type_arg = true;
             }
         }
@@ -1466,7 +1476,7 @@ ast::template_arg_list parser::parse_template_arg_list(bool* was_explicit)
                     _lexer.unget();
                     if (peek2 == lex::punctuator::COMMA ||
                         peek2 == lex::operator_::CHEVRON_CLOSE ||
-                        peek2 == lex::operator_::DOUBLE_CHEVRON_CLOSE) {
+                        (nested && peek2 == lex::operator_::DOUBLE_CHEVRON_CLOSE)) {
                         is_valid_type_arg2 = true;
                     }
                 }
@@ -1493,7 +1503,7 @@ ast::template_arg_list parser::parse_template_arg_list(bool* was_explicit)
         // Expect '>'
         // Handle '>>' by splitting
         auto lclose = _lexer.get();
-        if (lclose == lex::operator_::DOUBLE_CHEVRON_CLOSE) {
+        if (nested && lclose == lex::operator_::DOUBLE_CHEVRON_CLOSE) {
             // Split '>>' into '>' + '>'
             auto last_mut = _lexer.pick_last_mutable();
             if (last_mut) {

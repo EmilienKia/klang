@@ -275,6 +275,13 @@ TEST_CASE( "Parse parenthesis primary expression", "[parser][expression][primary
     REQUIRE( i.content == "1");
 }
 
+TEST_CASE( "Parse empty parentheses as an error without recursing", "[parser][expression][primary_expr][regression]") {
+    test_logger log;
+    k::source src{"()"};
+    k::parse::parser parser(log, src);
+    CHECK_THROWS_AS( parser.parse_expression(), k::parse::parsing_error );
+}
+
 TEST_CASE( "Parse identifier primary expression", "[parser][expression][primary_expr]") {
     test_logger log;
     k::source src{"( ident )"};
