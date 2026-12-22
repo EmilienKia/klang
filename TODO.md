@@ -183,7 +183,7 @@ Related clusters (navigation only; priorities are set by the sections below):
       self-referential objects. Test successful and failing assignment, repeated
       cleanup and reinitialization across these storage and inheritance cases.
 
-- [ ] <a id="bug-assign-shallow-copy"></a>**STATIC candidate: generated assignment shallow-copies user-copy types.**
+- [x] <a id="bug-assign-shallow-copy"></a>**Fixed: generated assignment shallow-copies user-copy types.**
       `emit_copy_assignment_operator` in `gen_function.cpp` reconstructs
       generated memberwise-copy types, but its other branch uses `memcpy`,
       including aggregates with a user-written copy constructor. The scalar

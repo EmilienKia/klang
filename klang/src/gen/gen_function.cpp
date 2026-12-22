@@ -2485,8 +2485,10 @@ bool implementation_generator::emit_copy_assignment_operator(function& function,
             auto other_ptr = _builder->CreateLoad(other_ref_type, other_alloca_it->second, "other_ref");
             auto st_llvm_type = _context->get_llvm_type(st->get_struct_type());
             auto copy_ctor = generated_assignment_copy_source(*st, function);
-            if (copy_ctor && copy_ctor->is_memberwise_copy()) {
-                // Resource-owning members: destroy the old value, then copy-construct in place.
+            if (copy_ctor
+                && (!copy_ctor->is_compiler_generated() || copy_ctor->is_memberwise_copy())) {
+                // User-written copies and resource-owning generated copies: destroy the old
+                // value, then copy-construct in place.
                 auto copy_it = _context->_functions.find(copy_ctor->shared_as<model::function>());
                 if (copy_it == _context->_functions.end()) {
                     throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031),

@@ -468,6 +468,65 @@ test() : int {
     CHECK(fn() == 300);
 }
 
+TEST_CASE("Implicit copy assignment invokes a user copy constructor", "[operator][gen][assign][implicit][copy][regression]") {
+    auto jit = gen_jit(R"SRC(
+module gen_assign_operator_user_copy;
+struct Part {
+    id: int;
+    Part() : id(0) {}
+    Part(other: const Part&) : id(other.id + 10) {}
+}
+test() : int {
+    source: Part;
+    source.id = 3;
+    destination: Part;
+    destination = source;
+    return destination.id;
+}
+)SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn != nullptr);
+    CHECK(fn() == 13);
+}
+
+TEST_CASE("Implicit copy assignment deep-copies an owned resource", "[operator][gen][assign][implicit][copy][owner][regression]") {
+    auto jit = gen_jit(R"SRC(
+module gen_assign_operator_user_copy_owner;
+drops: int = 0;
+copies: int = 0;
+struct Resource {
+    Resource() {}
+    ~Resource() { ++drops; }
+}
+struct Payload {
+    owned: Resource!;
+    Payload() { owned = new Resource(); }
+    Payload(other: const Payload&) {
+        owned = new Resource();
+        ++copies;
+    }
+    ~Payload() {}
+}
+test() : int {
+    drops = 0;
+    copies = 0;
+    {
+        source: Payload;
+        destination: Payload;
+        destination = source;
+        if (copies != 1 || destination.owned == null)
+            return -1;
+    }
+    return drops == 3 && copies == 1 ? 42 : -2;
+}
+)SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn != nullptr);
+    CHECK(fn() == 42);
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // 7b. Copy assignment from a value-returning call (prvalue / sret temporary)
 // ═════════════════════════════════════════════════════════════════════════════
