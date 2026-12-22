@@ -162,6 +162,26 @@ Related clusters (navigation only; priorities are set by the sections below):
       A complete repair needs an explicit choice between staged replacement
       and persistent liveness tracking. Preserve the current documented
       destroy-then-copy order until that separate change is approved.
+      The opt-in `Failed generated memberwise assignment destroys every part
+      exactly once` regression in `klang/tests/test-gen-exceptions.cpp`
+      reproduces the failure for locals, fields, array elements and references,
+      with and without optimization. In-object tracking changes aggregate ABI;
+      staging changes destruction order and may invalidate self-references.
+      A possible order-preserving design is persistent per-object lifetime state:
+      distinguish live, destruction-in-progress and dead states; on a failed
+      replacement, later cleanup must not destroy the dead target again. Define
+      and enforce which operations are permitted on a dead object and how it can
+      be reinitialized. Cover exceptions from both old-value destruction and copy
+      construction, including cleanup of any successfully constructed prefix.
+      State and destruction dispatch must work through aliases, fields, arrays,
+      globals, owners, base subobjects and virtual inheritance, including imported
+      types. An in-object state changes layout and ABI: synchronize KDI metadata
+      and rebuild producers and consumers. A side table avoids an embedded field
+      but needs safe handling of address reuse, relocation, nested subobjects and
+      shared-library boundaries. Staging a copy before destroying the old value
+      instead changes observable order and needs a safe relocation mechanism for
+      self-referential objects. Test successful and failing assignment, repeated
+      cleanup and reinitialization across these storage and inheritance cases.
 
 - [ ] <a id="bug-assign-shallow-copy"></a>**STATIC candidate: generated assignment shallow-copies user-copy types.**
       `emit_copy_assignment_operator` in `gen_function.cpp` reconstructs

@@ -5718,3 +5718,164 @@ TEST_CASE("Exception unwinding: unmatched catch with owner cleanup crosses funct
     if (!res.err.empty()) INFO("stderr: " << res.err);
     REQUIRE(res.exit_code == 42);
 }
+
+namespace {
+
+// Part owns no resource, so a repeated destruction only skews the counters.
+// Each scenario leaves the scope of both operands before returning.
+constexpr const char* memberwise_assignment_source = R"K(
+    module memberwise_assignment_lifetime;
+    live : int = 0;
+    drops : int = 0;
+    dropSum : int = 0;
+    attempts : int = 0;
+    failId : int = 0;
+    code : int = 0;
+    liveAfterAssign : int = 0;
+    dropsAtFirstCopy : int = 0;
+    copied : int = 0;
+    order : long = 0;
+    struct Part {
+        id : int;
+        Part() : id(0) { ++live; }
+        Part(other : const Part&) : id(other.id) {
+            if (attempts == 0) dropsAtFirstCopy = drops;
+            ++attempts;
+            if (other.id == failId) throw Exception(931);
+            ++live;
+        }
+        ~Part() {
+            --live;
+            ++drops;
+            dropSum = dropSum + id;
+            order = order * 10 + id;
+        }
+    }
+    struct Stem { root : Part; }
+    struct Holder : Stem { a : Part; b : Part; c : Part; }
+    struct Box { held : Holder; }
+
+    stamp(h : Holder&, first : int) {
+        h.root.id = first;
+        h.a.id = first + 1;
+        h.b.id = first + 2;
+        h.c.id = first + 3;
+    }
+    observe(h : const Holder&) {
+        liveAfterAssign = live;
+        copied = h.root.id * 1000 + h.a.id * 100 + h.b.id * 10 + h.c.id;
+    }
+    reset(fail : int) {
+        live = 0; drops = 0; dropSum = 0; attempts = 0; failId = fail;
+        code = 0; liveAfterAssign = 0; dropsAtFirstCopy = -1; copied = 0; order = 0;
+    }
+
+    localCase() {
+        source : Holder;
+        target : Holder;
+        stamp(source, 1);
+        stamp(target, 5);
+        try { target = source; }
+        catch (e : Throwable&) { code = e.getCode(); }
+        if (code == 0) observe(target);
+    }
+    fieldCase() {
+        source : Holder;
+        target : Box;
+        stamp(source, 1);
+        stamp(target.held, 5);
+        try { target.held = source; }
+        catch (e : Throwable&) { code = e.getCode(); }
+        if (code == 0) observe(target.held);
+    }
+    arrayCase() {
+        source : Holder;
+        target : Holder[1];
+        stamp(source, 1);
+        stamp(target[0], 5);
+        try { target[0] = source; }
+        catch (e : Throwable&) { code = e.getCode(); }
+        if (code == 0) observe(target[0]);
+    }
+    referenceCase() {
+        source : Holder;
+        target : Holder;
+        view : Holder& = target;
+        stamp(source, 1);
+        stamp(target, 5);
+        try { view = source; }
+        catch (e : Throwable&) { code = e.getCode(); }
+        if (code == 0) observe(target);
+    }
+
+    runLocal(fail : int) { reset(fail); localCase(); }
+    runField(fail : int) { reset(fail); fieldCase(); }
+    runArray(fail : int) { reset(fail); arrayCase(); }
+    runReference(fail : int) { reset(fail); referenceCase(); }
+
+    getLive() : int { return live; }
+    getDrops() : int { return drops; }
+    getDropSum() : int { return dropSum; }
+    getAttempts() : int { return attempts; }
+    getCode() : int { return code; }
+    getLiveAfterAssign() : int { return liveAfterAssign; }
+    getDropsAtFirstCopy() : int { return dropsAtFirstCopy; }
+    getCopied() : int { return copied; }
+    getOrder() : long { return order; }
+)K";
+
+} // namespace
+
+TEST_CASE("Generated memberwise assignment destroys the old target before copying",
+          "[gen][exceptions][assign][lifecycle][regression]") {
+    const bool optimize = GENERATE(false, true);
+    auto jit = gen_jit(memberwise_assignment_source, false, optimize);
+    REQUIRE(jit);
+    auto get = [&](const char* name) {
+        auto getter = jit->lookup_symbol<int (*)()>(name);
+        REQUIRE(getter);
+        return getter();
+    };
+    for (const auto* name : {"runLocal", "runField", "runArray", "runReference"}) {
+        INFO("optimize=" << optimize << " scenario=" << name);
+        auto run = jit->lookup_symbol<void (*)(int)>(name);
+        REQUIRE(run);
+        REQUIRE_NOTHROW(run(-1));
+        CHECK(get("getCode") == 0);
+        CHECK(get("getAttempts") == 4);
+        CHECK(get("getDropsAtFirstCopy") == 4);
+        CHECK(get("getLiveAfterAssign") == 8);
+        CHECK(get("getCopied") == 1234);
+        CHECK(get("getDrops") == 12);
+        CHECK(get("getLive") == 0);
+        auto order = jit->lookup_symbol<int64_t (*)()>("getOrder");
+        REQUIRE(order);
+        // Old target, then the replaced target, then the source; members in reverse order.
+        CHECK(order() == int64_t{876543214321});
+    }
+}
+
+TEST_CASE("Failed generated memberwise assignment destroys every part exactly once",
+          "[.known-bug][gen][exceptions][assign][lifecycle][regression]") {
+    const bool optimize = GENERATE(false, true);
+    auto jit = gen_jit(memberwise_assignment_source, false, optimize);
+    REQUIRE(jit);
+    auto get = [&](const char* name) {
+        auto getter = jit->lookup_symbol<int (*)()>(name);
+        REQUIRE(getter);
+        return getter();
+    };
+    for (const auto* name : {"runLocal", "runField", "runArray", "runReference"}) {
+        INFO("optimize=" << optimize << " scenario=" << name);
+        auto run = jit->lookup_symbol<void (*)(int)>(name);
+        REQUIRE(run);
+        REQUIRE_NOTHROW(run(3));
+        CHECK(get("getCode") == 931);
+        CHECK(get("getAttempts") == 3);
+        // Eight default constructions and two completed copies; independent of
+        // whether the repair tracks liveness or stages the replacement.
+        CHECK(get("getDrops") == 10);
+        CHECK(get("getDropSum") == 39);
+        CHECK(get("getLive") == 0);
+    }
+}
