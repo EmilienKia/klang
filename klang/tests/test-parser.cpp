@@ -1666,4 +1666,20 @@ TEST_CASE("Parse nested namespace with trailing :: throws ERR_QNAME_AFTER_INTERM
     }
 }
 
+TEST_CASE("Parse unit rejects unparsed top-level input", "[parser][declaration][error][regression]") {
+    test_logger log;
+    k::source src{R"(
+        123
+        struct Kept {}
+    )"};
+    k::parse::parser parser(log, src);
+    try {
+        (void)parser.parse_unit();
+        FAIL("Expected parsing_error");
+    } catch (const k::parse::parsing_error& err) {
+        REQUIRE(err.get_diagnostic().code
+                == static_cast<unsigned int>(k::diag::parser_diag::ERR_UNPARSED_TOP_LEVEL_INPUT));
+    }
+}
+
 

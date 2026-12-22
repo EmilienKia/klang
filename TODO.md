@@ -192,7 +192,7 @@ Related clusters (navigation only; priorities are set by the sections below):
       containing an owner: check whether assignment aliases its resource and
       later releases it twice. That ownership failure is not runtime-confirmed.
 
-- [ ] **Reject unparsed top-level input.** `parser::parse_declarations()` stops
+- [x] **Fixed: Reject unparsed top-level input.** `parser::parse_declarations()` stops
       when no declaration matches and `parser::parse_unit()` returns without
       requiring end-of-file. For example, an annotated function named with the
       reserved keyword `alias` followed by a valid `struct` can compile while

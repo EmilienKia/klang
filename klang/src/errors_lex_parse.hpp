@@ -278,6 +278,7 @@ enum class parser_diag : unsigned int {
     ERR_CASE_EXPECT_STATEMENT                     = 0x039F,
     ERR_DEFAULT_LABEL_EXPECT_COLON                = 0x03A0,
     ERR_DEFAULT_LABEL_EXPECT_STATEMENT            = 0x03A1,
+    ERR_UNPARSED_TOP_LEVEL_INPUT                  = 0x03A2,
 };
 
 } // namespace k::diag

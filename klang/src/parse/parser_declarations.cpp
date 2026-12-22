@@ -285,6 +285,11 @@ std::shared_ptr<ast::unit> parser::parse_unit()
         unit->declarations.push_back(decl);
     }
 
+    if (auto remaining = _lexer.get()) {
+        throw_error(static_cast<unsigned int>(k::diag::parser_diag::ERR_UNPARSED_TOP_LEVEL_INPUT),
+                    remaining, "Unparsed top-level input");
+    }
+
     return unit;
 }
 
