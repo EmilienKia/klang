@@ -490,6 +490,66 @@ test() : int {
     CHECK(fn() == 13);
 }
 
+TEST_CASE("Implicit assignment follows declared copy availability", "[operator][gen][assign][implicit][copy][regression]") {
+    SECTION("mutable copy remains available when the const copy is deleted") {
+        auto jit = gen_jit(R"SRC(
+module gen_assign_mutable_declared_copy;
+struct Part {
+    id: int;
+    Part() : id(3) {}
+    Part(other: const Part&) -> delete;
+    Part(other: Part&) : id(other.id + 10) {}
+}
+test() : int {
+    source: Part;
+    destination: Part;
+    destination = source;
+    return destination.id;
+}
+)SRC");
+        REQUIRE(jit);
+        auto fn = jit->lookup_symbol<int(*)()>("test");
+        REQUIRE(fn);
+        CHECK(fn() == 13);
+    }
+    SECTION("a deleted copy need not be used") {
+        auto jit = gen_jit(R"SRC(
+module gen_assign_deleted_declared_copy;
+struct Part {
+    id: int;
+    Part() : id(42) {}
+    Part(other: const Part&) -> delete;
+}
+test() : int {
+    value: Part;
+    return value.id;
+}
+)SRC");
+        REQUIRE(jit);
+        auto fn = jit->lookup_symbol<int(*)()>("test");
+        REQUIRE(fn);
+        CHECK(fn() == 42);
+    }
+    SECTION("assignment cannot use a deleted copy") {
+        REQUIRE_THROWS_MATCHES(gen_jit_throws(R"SRC(
+module gen_assign_deleted_declared_copy_use;
+struct Part {
+    Part() {}
+    Part(other: const Part&) -> delete;
+}
+test() {
+    source: Part;
+    destination: Part;
+    destination = source;
+}
+)SRC"), k::log::compiler_error,
+            Catch::Matchers::Predicate<k::log::compiler_error>([](const auto& error) {
+                return error.get_diagnostic().code == static_cast<unsigned int>(
+                    k::diag::operator_diag::ERR_SUBSCRIPT_OVERLOAD_BAD_RETURN);
+            }, "rejects the deleted assignment operator"));
+    }
+}
+
 TEST_CASE("Implicit copy assignment deep-copies an owned resource", "[operator][gen][assign][implicit][copy][owner][regression]") {
     auto jit = gen_jit(R"SRC(
 module gen_assign_operator_user_copy_owner;

@@ -5215,11 +5215,19 @@ void type_reference_resolver::ensure_generated_copies_planned(const aggregate& a
 bool type_reference_resolver::plan_generated_copies(const std::shared_ptr<aggregate>& agg) {
     if (!agg || agg->is_template() || agg->is_imported()) return false;
     bool changed = false;
-    for (const auto& copy : ordinary_copy_constructors(*agg)) {
+    const auto copies = ordinary_copy_constructors(*agg);
+    for (const auto& copy : copies) {
         if (copy->is_memberwise_copy() && !_copy_plans.contains(copy.get())) {
             plan_generated_copy(copy);
             changed = true;
         }
+    }
+    if (!copies.empty() && std::all_of(copies.begin(), copies.end(), [&](const auto& copy) {
+            if (!copy->is_memberwise_copy()) return true;
+            auto state = _copy_plans.find(copy.get());
+            return state != _copy_plans.end() && state->second == copy_plan_state::planned;
+        })) {
+        settle_generated_assignment(agg);
     }
     const auto children = agg->get_children();
     for (const auto& child : children) {
