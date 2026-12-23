@@ -1842,6 +1842,10 @@ std::shared_ptr<type> type_reference_resolver::instantiate_template_aggregate(
         return concrete_agg->get_struct_type();
     }
 
+    _instantiation_layouts_in_progress.insert(concrete_agg.get());
+    auto layout_guard = k::make_scope_exit([&] {
+        _instantiation_layouts_in_progress.erase(concrete_agg.get());
+    });
     std::string origin_ns_fq = (ti && !ti->origin_module_ns_fq.empty())
                                ? ti->origin_module_ns_fq
                                : (parent_ns_ptr ? parent_ns_ptr->get_fq_name() : std::string{});
@@ -2079,6 +2083,7 @@ std::shared_ptr<type> type_reference_resolver::instantiate_template_aggregate(
         }
     }
     _context->resolve_struct_type(st_type, in_progress);
+    _instantiation_layouts_in_progress.erase(concrete_agg.get());
     resolve_instantiated_aggregate(*concrete_agg);
     return st_type;
 }
@@ -2901,6 +2906,8 @@ void type_reference_resolver::finalize_aggregate_destructor(aggregate& agg) {
 }
 
 void type_reference_resolver::resolve_instantiated_aggregate(aggregate& agg) {
+    // Recursive field types may find the instance before its field map is built.
+    if (_instantiation_layouts_in_progress.contains(&agg)) return;
     // Idempotency / recursion guard: each instantiated aggregate is resolved once.
     if (!_resolved_instantiations.insert(&agg).second) return;
 

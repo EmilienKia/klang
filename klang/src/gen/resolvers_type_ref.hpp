@@ -121,6 +121,8 @@ protected:
      */
     std::unordered_set<aggregate*> _resolved_instantiations;
 
+    std::unordered_set<aggregate*> _instantiation_layouts_in_progress;
+
     std::unordered_set<function*> _resolving_functions;
     std::unordered_set<function*> _resolved_functions;
 

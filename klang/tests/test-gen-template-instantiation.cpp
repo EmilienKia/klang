@@ -100,6 +100,36 @@ TEST_CASE("Imported template interface accepts a local noncopyable argument befo
     CHECK(run() == 42);
 }
 
+TEST_CASE("Recursive template fields are laid out before constructor bodies",
+          "[gen][template][instantiation][recursive][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module recursive_template_layout;
+        template<typename T>
+        struct Node {
+            next : Node<T>! = null;
+            value : T;
+            Node() {
+                if (this.next == null) this.value = 42;
+            }
+        }
+        template<typename T>
+        struct Holder {
+            node : Node<T>!;
+            Holder() { node = new Node<T>(); }
+            ~Holder() { delete node; }
+            read() : T { return node.value; }
+        }
+        run() : int {
+            holder : Holder<int>;
+            return holder.read();
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto run = jit->lookup_symbol<int(*)()>("run");
+    REQUIRE(run);
+    CHECK(run() == 42);
+}
+
 TEST_CASE("Inherited default dispatches through a nested nominal template base",
           "[gen][template][instantiation][inherited-default-nominal-base][regression]") {
     auto jit = gen_jit(R"SRC(
