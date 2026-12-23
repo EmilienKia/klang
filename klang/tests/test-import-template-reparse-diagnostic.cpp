@@ -39,6 +39,7 @@
 #include "helpers.hpp"
 #include "../src/errors.hpp"
 
+#include <algorithm>
 #include <filesystem>
 
 TEST_CASE("Broken imported template source is reported instead of silently dropped",
@@ -72,16 +73,27 @@ TEST_CASE("Broken imported template source is reported instead of silently dropp
     auto resolver = std::make_shared<k::path_lookup_file_resolver>();
     resolver->add_explicit_path("tpl_reparse_lib", kdi_path);
 
-    auto diags = run_importer_with_logger("tpl_reparse_consumer", {"tpl_reparse_lib"}, *resolver);
-
-    bool found_error = false;
-    for (const auto& d : diags) {
-        if (d.code == static_cast<unsigned int>(k::diag::compiler_diag::ERR_KDI_TEMPLATE_REPARSE_FAILED)) {
-            found_error = true;
-            CHECK(d.level == k::log::diagnostic::severity::error);
-        }
-    }
-    CHECK(found_error);
+    auto compiler = k::compiler::create();
+    auto unit = compiler->get_unit();
+    unit->set_unit_name(k::name::from("tpl_reparse_consumer"));
+    unit->add_import(k::name::from("tpl_reparse_lib"));
+    test_logger logger;
+    k::model::kdi_importer importer(*unit, *resolver, logger);
+    importer.import_all();
+    REQUIRE_THROWS_MATCHES(
+        importer.materialise_all(compiler->get_context_for_test()),
+        k::log::compiler_error,
+        Catch::Matchers::Predicate<k::log::compiler_error>([](const auto& error) {
+            const auto& diagnostic = error.get_diagnostic();
+            return diagnostic.code == static_cast<unsigned int>(
+                       k::diag::compiler_diag::ERR_KDI_TEMPLATE_REPARSE_FAILED)
+                && diagnostic.level == k::log::diagnostic::severity::error;
+        }, "rejects the broken imported template with the reparse diagnostic"));
+    CHECK(std::any_of(logger.diagnostics.begin(), logger.diagnostics.end(), [](const auto& diagnostic) {
+        return diagnostic.code == static_cast<unsigned int>(
+                   k::diag::compiler_diag::ERR_KDI_TEMPLATE_REPARSE_FAILED)
+            && diagnostic.level == k::log::diagnostic::severity::error;
+    }));
 
     std::filesystem::remove(kdi_path);
     std::filesystem::remove(std::filesystem::path(kdi_path).replace_extension(".so"));
