@@ -34,6 +34,7 @@
 #include "../../gen/resolvers_symbol.hpp"
 #include "../../gen/resolvers_aggregate.hpp"
 #include "../../gen/gen_redirect.hpp"
+#include "../../gen/gen_helpers.hpp"
 
 #include "../../compiler.hpp"
 
@@ -303,6 +304,130 @@ static bool is_synthetic_member_name(const std::string& name) {
     if (name.rfind("__vbptr_", 0) == 0) return true;
     if (name.rfind("__vbase_", 0) == 0) return true;
     return false;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Lifecycle metadata
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** True when @p predicate holds for a declared base or member of @p agg. */
+template <typename Predicate>
+static bool any_subobject(const aggregate& agg, Predicate&& predicate) {
+    for (const auto& base : agg.get_bases()) {
+        if (!base.base || predicate(std::static_pointer_cast<type>(base.base->get_struct_type()))) return true;
+    }
+    for (const auto& [name, var] : agg.variables()) {
+        auto member = std::dynamic_pointer_cast<member_variable_definition>(var);
+        if (member && !is_synthetic_member_name(name) && predicate(member->get_type())) return true;
+    }
+    return false;
+}
+
+/**
+ * True when storage of type @p t owns or aliases an external resource. Unlike the local
+ * copy check, any union alternative needing cleanup counts: a consumer cannot see which
+ * one is active.
+ */
+static bool holds_resource(const std::shared_ptr<type>& t, const std::shared_ptr<ns>& root) {
+    auto bare = type::canonical(type::remove_const(type::canonical(t)));
+    if (!bare) return true;
+    if (type::is_owner(bare) || type::is_pointer(bare) || type::is_link(bare) || type::is_view(bare)) return true;
+    if (auto callable = std::dynamic_pointer_cast<callable_type>(bare)) return callable->is_owner();
+    if (auto array = std::dynamic_pointer_cast<sized_array_type>(bare))
+        return holds_resource(array->get_subtype(), root);
+    if (type::is_primitive(bare) || type::is_reference(bare) || std::dynamic_pointer_cast<enum_type>(bare))
+        return false;
+    auto st = std::dynamic_pointer_cast<struct_type>(bare);
+    if (!st) return true;
+    auto agg = st->get_struct();
+    if (!agg) {
+        auto un = st->get_union();
+        if (!un) un = gen::find_union_by_struct_type(root, st);
+        return !un || un->has_nontrivial_destructor_alternative() || value_type_is_move_only(bare);
+    }
+    if (auto imported = std::dynamic_pointer_cast<imported_aggregate>(agg)) {
+        const auto* desc = imported->get_kdi_aggregate();
+        if (desc && desc->has_resource_ownership) return *desc->has_resource_ownership;
+        if (imported->may_hold_hidden_resources()) return true;
+    }
+    return any_subobject(*agg, [&](const auto& sub) { return holds_resource(sub, root); });
+}
+
+/** True when a value of type @p t has a slot whose content needs to be released. */
+static bool holds_releasable_slot(const std::shared_ptr<type>& t, const std::shared_ptr<ns>& root) {
+    auto bare = type::canonical(type::remove_const(type::canonical(t)));
+    if (!bare) return true;
+    if (type::is_owner(bare)) return true;
+    if (auto callable = std::dynamic_pointer_cast<callable_type>(bare)) return callable->is_owner();
+    if (auto array = std::dynamic_pointer_cast<sized_array_type>(bare))
+        return holds_releasable_slot(array->get_subtype(), root);
+    auto st = std::dynamic_pointer_cast<struct_type>(bare);
+    if (!st) return false;
+    auto agg = st->get_struct();
+    if (!agg) {
+        auto un = st->get_union();
+        if (!un) un = gen::find_union_by_struct_type(root, st);
+        return !un || un->has_nontrivial_destructor_alternative();
+    }
+    if (auto imported = std::dynamic_pointer_cast<imported_aggregate>(agg)) {
+        const auto* desc = imported->get_kdi_aggregate();
+        return !desc || desc->zero_state_kind != kdi::kdi_zero_state_kind::trivial;
+    }
+    return any_subobject(*agg, [&](const auto& sub) { return holds_releasable_slot(sub, root); });
+}
+
+/** True when destroying @p agg runs no user destructor and reads no vptr. */
+static bool has_generated_destructor_chain(const aggregate& agg) {
+    auto dtor = agg.get_destructor();
+    if (agg.has_vtable() || (dtor && !dtor->is_compiler_generated())) return false;
+    return !any_subobject(agg, [](const std::shared_ptr<type>& sub) {
+        auto st = std::dynamic_pointer_cast<struct_type>(type::canonical(type::remove_const(type::canonical(sub))));
+        return st && st->get_struct() && !has_generated_destructor_chain(*st->get_struct());
+    });
+}
+
+static kdi::kdi_copy_policy exported_copy_policy(const aggregate& agg, bool owns,
+                                                 const std::shared_ptr<ns>& root) {
+    const auto copies = gen::ordinary_copy_constructors(agg);
+    const bool recipes = !gen::copy_recipe_candidates(agg).empty();
+    if (!copies.empty() || recipes) {
+        if (!recipes && std::all_of(copies.begin(), copies.end(), [](const auto& c) { return c->is_deleted(); }))
+            return kdi::kdi_copy_policy::none;
+        if (!recipes && !owns && std::all_of(copies.begin(), copies.end(), [](const auto& c) {
+                return c->is_deleted() || c->is_generated_bytewise_copy(); }))
+            return kdi::kdi_copy_policy::bytewise;
+        return kdi::kdi_copy_policy::constructor;
+    }
+    auto st = agg.get_struct_type();
+    if (owns || (agg.is_class() && !gen::is_implicit_root_object(agg))
+        || gen::aggregate_type_has_resource_field(st) || gen::find_class_without_copy(st, root))
+        return kdi::kdi_copy_policy::none;
+    return kdi::kdi_copy_policy::bytewise;
+}
+
+static bool has_array_subobject(const aggregate& agg) {
+    return any_subobject(agg, [](const std::shared_ptr<type>& sub) {
+        auto bare = type::canonical(type::remove_const(type::canonical(sub)));
+        if (type::is_sized_array(bare)) return true;
+        auto st = std::dynamic_pointer_cast<struct_type>(bare);
+        return st && st->get_struct() && has_array_subobject(*st->get_struct());
+    });
+}
+
+static kdi::kdi_zero_state_kind exported_zero_state_kind(const aggregate& agg,
+                                                         const std::shared_ptr<ns>& root) {
+    if (!any_subobject(agg, [&](const auto& sub) { return holds_releasable_slot(sub, root); }))
+        return kdi::kdi_zero_state_kind::trivial;
+    // The profile rejects imported, virtual-base and inner sub-objects. Array sub-objects
+    // stay unsupported: the exported destructor cannot see their unpublished element count.
+    auto st = agg.get_struct_type();
+    auto dtor = agg.get_destructor();
+    if (st && dtor && dtor->is_compiler_generated()
+        && (dtor->get_visibility() == PUBLIC || dtor->get_visibility() == PROTECTED)
+        && !has_array_subobject(agg)
+        && gen::zero_state_of(st, root).valid && has_generated_destructor_chain(agg))
+        return kdi::kdi_zero_state_kind::destructor;
+    return kdi::kdi_zero_state_kind::unsupported;
 }
 
 /**
@@ -1452,6 +1577,12 @@ kdi::kdi_aggregate kdi_builder::begin_aggregate(const aggregate& agg) {
     // ── Layout ───────────────────────────────────────────────────────────
     kagg.layout = build_layout(agg);
 
+    // ── Lifecycle metadata ───────────────────────────────────────────────
+    const bool owns = any_subobject(agg, [&](const auto& sub) { return holds_resource(sub, _root); });
+    kagg.has_resource_ownership = owns;
+    kagg.copy_policy = exported_copy_policy(agg, owns, _root);
+    kagg.zero_state_kind = exported_zero_state_kind(agg, _root);
+
     // ── Vtable ───────────────────────────────────────────────────────────
     kagg.vtable = build_vtable(agg);
 
@@ -1510,8 +1641,10 @@ void kdi_builder::visit_unit(unit& u) {
             _file.header.dependencies.push_back(imp.module_name.to_string());
     }
 
-    if (auto root = u.get_root_namespace())
+    if (auto root = u.get_root_namespace()) {
+        _root = root;
         root->accept(*this);
+    }
 }
 
 void kdi_builder::export_aliases(const alias_holder& holder, std::vector<kdi::kdi_alias>& out,

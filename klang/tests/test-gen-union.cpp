@@ -2226,6 +2226,63 @@ TEST_CASE("Cross-alternative union assignment stages the source before replaceme
     CHECK(fn() == 41);
 }
 
+TEST_CASE("Cross-alternative union array assignment stages the source array",
+          "[gen][union][assignment][cross-alternative][array][lifecycle][regression]") {
+    auto jit = gen_jit(R"K(
+        module union_cross_alternative_array_assignment;
+        union Storage { left: int[2]; right: int[2]; }
+        test(): int {
+            u: Storage;
+            source: int[2]{10, 12};
+            u.left = #source;
+            u.right = u.left;
+            return u.right[0] + u.right[1];
+        }
+    )K");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    CHECK(fn() == 22);
+}
+
+TEST_CASE("Escaped default union cleanup clears staged slots and reactivated alternatives",
+          "[gen][union][default][cleanup][reentrant][exceptions][lifecycle][regression]") {
+    auto jit = gen_jit(R"K(
+        module union_default_cleanup_reactivation;
+        drops: int = 0;
+        class CleanupResource {
+        public:
+            id: int;
+            CleanupResource(i: int) : id(i) {}
+            ~CleanupResource() {
+                ++drops;
+                if (id == 1 && target != null) {
+                    (*target).owned = new CleanupResource(2);
+                }
+            }
+        }
+        struct CleanupPair { first: CleanupResource!; second: CleanupResource!; }
+        union CleanupTarget { pair: CleanupPair; owned: CleanupResource!; }
+        target: CleanupTarget* = null;
+        test(): int {
+            drops = 0;
+            {
+                u: CleanupTarget;
+                target = &u;
+                pair: CleanupPair& = u.pair;
+                pair.first = new CleanupResource(1);
+                pair.second = new CleanupResource(3);
+            }
+            target = null;
+            return drops == 3 ? 42 : -drops;
+        }
+    )K");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    CHECK(fn() == 42);
+}
+
 TEST_CASE("Throwing destination cleanup leaves union copy inactive",
           "[gen][union][copy][exceptions][reentrant][regression]") {
     auto jit = gen_jit(R"K(
@@ -3755,6 +3812,27 @@ TEST_CASE("Copying a union holding an imported struct with hidden owner state is
     REQUIRE(result.exit_code == 42);
 }
 
+TEST_CASE("Union copy fails closed for a modified opaque imported default alternative",
+          "[gen][union][import][owner][copy][default][regression]") {
+    auto result = build_exec_with_lib(k_private_union_holder_lib, R"K(
+        module gen_union_priv_app4;
+        import gen_union_priv_lib;
+        union Slot { holder: gen_union_priv_lib::Holder; number: int; }
+        main(): int {
+            untouched: Slot;
+            copy: Slot = untouched;
+            if (copy.index() != 0) return 1;
+            caught: bool = false;
+            s: Slot;
+            s.holder.setKey();
+            try { c: Slot = s; }
+            catch (e: FatalError&) { caught = e.getCode() == 0x55434f50; }
+            return caught ? 42 : 2;
+        }
+    )K");
+    REQUIRE(result.exit_code == 42);
+}
+
 // ============================================================
 // Nested unions inside aggregates
 // ============================================================
@@ -4347,6 +4425,118 @@ TEST_CASE("Default first owner array alternative element writes are released",
                 u.items[1] = new Resource();
             }
             return drops == 1 ? 42 : -(100 + drops);
+        }
+    )K");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int (*)()>("test");
+    REQUIRE(fn);
+    CHECK(fn() == 42);
+}
+
+TEST_CASE("Nested sized arrays in a default first alternative are tracked and checked on copy",
+          "[gen][union][default][array][nested][owner][copy][lifecycle][regression]") {
+    auto jit = gen_jit(R"K(
+        module union_default_nested_arrays;
+        drops: int = 0;
+        class Resource { public: Resource() {} ~Resource() { ++drops; } }
+        struct Holder { items: Resource![2]; extra: Resource!; tag: int; }
+        union U { holder: Holder; number: int; }
+        union Grid { cells: Resource![2][2]; number: int; }
+        borrow(u: U&): Holder& { return u.holder; }
+        siblingSlot(): int {
+            drops = 0;
+            {
+                u: U;
+                borrow(u).extra = new Resource();
+            }
+            return drops == 1 ? 42 : -(100 + drops);
+        }
+        arraySlot(): int {
+            drops = 0;
+            {
+                source: Resource![2];
+                source[0] = new Resource();
+                source[1] = new Resource();
+                u: U;
+                borrow(u).items = #source;
+            }
+            return drops == 2 ? 42 : -(200 + drops);
+        }
+        emptyCopy(): int {
+            u: U;
+            borrow(u).tag = 42;
+            copy: U = u;
+            return copy.holder.tag;
+        }
+        occupiedCopy(): int {
+            drops = 0;
+            code: int = 0;
+            {
+                source: Resource![2];
+                source[1] = new Resource();
+                u: U;
+                borrow(u).items = #source;
+                try { copy: U = u; }
+                catch (error: FatalError&) { code = error.getCode(); }
+            }
+            return code == 0x55434f50 && drops == 1 ? 42 : -(300 + drops);
+        }
+        arrayOfArrays(): int {
+            drops = 0;
+            {
+                row: Resource![2];
+                row[1] = new Resource();
+                g: Grid;
+                g.cells[1] = #row;
+            }
+            return drops == 1 ? 42 : -(400 + drops);
+        }
+    )K");
+    REQUIRE(jit);
+    CHECK(jit->lookup_symbol<int (*)()>("siblingSlot")() == 42);
+    CHECK(jit->lookup_symbol<int (*)()>("arraySlot")() == 42);
+    CHECK(jit->lookup_symbol<int (*)()>("emptyCopy")() == 42);
+    CHECK(jit->lookup_symbol<int (*)()>("occupiedCopy")() == 42);
+    CHECK(jit->lookup_symbol<int (*)()>("arrayOfArrays")() == 42);
+}
+
+TEST_CASE("Union drain recursively clears the resources of the transferred payload",
+          "[gen][union][owner][move][nested][array][callable][lifecycle][regression]") {
+    auto jit = gen_jit(R"K(
+        module union_drain_recursive_reset;
+        drops: int = 0;
+        class Resource { public: Resource() {} ~Resource() { ++drops; } }
+        union Choice { owned: Resource!; number: int; }
+        struct Pair {
+            direct: Resource!;
+            list: Resource![2];
+            call: !():int;
+            choice: Choice;
+            Pair() {}
+        }
+        union U { pair: Pair; number: int; }
+        test(): int {
+            drops = 0;
+            {
+                source: U;
+                pairAlias: Pair& = source.pair;
+                pairAlias.direct = new Resource();
+                row: Resource![2];
+                row[1] = new Resource();
+                pairAlias.list = #row;
+                captured: Resource! = new Resource();
+                pairAlias.call = [captured]() : int { return 1; };
+                pairAlias.choice.owned = new Resource();
+                destination: U;
+                destination = #source;
+                if (pairAlias.direct != null) return -1;
+                if (pairAlias.list.size != 0) return -2;
+                if (pairAlias.call != null) return -3;
+                if (pairAlias.choice.index() == Choice::Kind::owned) return -4;
+                if (destination.pair.direct == null) return -5;
+                if (drops != 0) return -6;
+            }
+            return drops == 4 ? 42 : -(100 + drops);
         }
     )K");
     REQUIRE(jit);

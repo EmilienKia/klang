@@ -448,6 +448,11 @@ KdiAggregate {
                                     -- has bases_complete == true; otherwise the
                                     -- relation is unknown, not negative.
 
+  -- Lifecycle metadata, optional; see "Lifecycle metadata" below
+  has_resource_ownership : bool?
+  copy_policy            : ("bytewise" | "constructor" | "none")?
+  zero_state_kind        : ("trivial" | "destructor" | "unsupported")?
+
   -- Physical layout (LLVM field order, ALL fields including synthetic)
   layout       : [KdiLayoutField]
 
@@ -493,6 +498,37 @@ they must not be encoded as concrete constructors with unresolved parameter type
 Concrete overloads whose signatures require inaccessible types are likewise not
 API records. Specializations with accessible arguments retain their ordinary
 public/protected API.
+
+### Lifecycle metadata
+
+`has_resource_ownership`, `copy_policy` and `zero_state_kind` are independent
+optional fields describing the complete layout, private and base storage
+included. They add no version change (schema stays `0.1`). Producers should emit
+them for every concrete aggregate; generic template signatures omit them.
+
+* `has_resource_ownership` is true when some storage owns or aliases an external
+  resource: owner, owning callable, pointer, link, view, or a union with an
+  alternative needing cleanup (checked recursively).
+* `copy_policy`: `bytewise` — a bytewise copy is a valid copy; `constructor` —
+  copies must call an exported copy constructor; `none` — no implicit copy exists.
+* `zero_state_kind` describes a zero-filled, never-constructed instance:
+  `trivial` — it has no releasable resource slot; `destructor` — the exported
+  destructor releases it without running user code or reading a vptr;
+  `unsupported` — resources written into it cannot be safely released.
+
+A JSON or CBOR reader must reject a non-boolean `has_resource_ownership` and
+unknown `copy_policy` / `zero_state_kind` values.
+
+A consumer must not copy an imported aggregate bytewise when:
+
+* it has a compiler-generated destructor;
+* `has_resource_ownership` is true;
+* `copy_policy` is `constructor`, or `none` for a struct (classes are never
+  copied implicitly);
+* `has_resource_ownership` is absent (legacy file) and the layout holds an
+  `opaque_block` or a base that cannot be resolved.
+
+It must treat an absent `zero_state_kind` as `unsupported`.
 
 ---
 

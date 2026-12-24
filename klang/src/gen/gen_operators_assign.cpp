@@ -352,10 +352,24 @@ void implementation_generator::emit_union_copy(
                 emit_union_copy_failure();
             }
             _builder->SetInsertPoint(default_copy);
-            _builder->CreateStore(llvm::ConstantAggregateZero::get(dst_type), dest);
             uint64_t size = _context->module().getDataLayout().getTypeAllocSize(_context->get_llvm_type(bare));
-            _builder->CreateMemCpy(dst_payload, llvm::MaybeAlign(1), src_payload, llvm::MaybeAlign(1),
-                                   _builder->getInt64(size));
+            // Opaque imported storage can be written through a reference or a method without
+            // being tracked: it is copyable only while still untouched (zero-filled).
+            const bool opaque = holds_opaque_imported_state(bare);
+            if (opaque) {
+                auto* untouched = llvm::BasicBlock::Create(**_context, "union_copy_opaque_untouched", fn);
+                auto* opaque_failure = llvm::BasicBlock::Create(**_context, "union_copy_opaque_failure", fn);
+                _builder->CreateCondBr(emit_storage_is_zero_filled(_builder.get(), src_payload, size),
+                                       untouched, opaque_failure);
+                _builder->SetInsertPoint(opaque_failure);
+                emit_union_copy_failure();
+                _builder->SetInsertPoint(untouched);
+            }
+            _builder->CreateStore(llvm::ConstantAggregateZero::get(dst_type), dest);
+            if (!opaque) {
+                _builder->CreateMemCpy(dst_payload, llvm::MaybeAlign(1), src_payload, llvm::MaybeAlign(1),
+                                       _builder->getInt64(size));
+            }
             _builder->CreateBr(done);
             _builder->SetInsertPoint(live_copy);
         }
@@ -1739,8 +1753,65 @@ void implementation_generator::visit_simple_assignation_expression(simple_assign
             auto* fn = _builder->GetInsertBlock()->getParent();
             auto* assign = llvm::BasicBlock::Create(**_context, "union_array_assign", fn);
             array_done = llvm::BasicBlock::Create(**_context, "union_array_assigned", fn);
-            _builder->CreateCondBr(_builder->CreateICmpEQ(destination, source), array_done, assign);
-            _builder->SetInsertPoint(assign);
+            if (source->getType()->isPointerTy()) {
+                auto* staged = llvm::BasicBlock::Create(**_context, "union_array_staged", fn);
+                auto* direct = llvm::BasicBlock::Create(**_context, "union_array_direct", fn);
+                uint64_t union_size =
+                    _context->module().getDataLayout().getTypeAllocSize(layout);
+                auto* base_int = _builder->CreatePtrToInt(union_base, _builder->getInt64Ty(),
+                                                           "union_array_base_int");
+                auto* source_int = _builder->CreatePtrToInt(source, _builder->getInt64Ty(),
+                                                             "union_array_source_int");
+                auto* offset = _builder->CreateSub(source_int, base_int,
+                                                    "union_array_source_offset");
+                auto* alias = _builder->CreateAnd(
+                    _builder->CreateICmpUGE(offset, _builder->getInt64(0)),
+                    _builder->CreateICmpULT(offset, _builder->getInt64(union_size)),
+                    "union_array_source_alias");
+                _builder->CreateCondBr(alias, staged, direct);
+
+                _builder->SetInsertPoint(staged);
+                llvm::IRBuilder<> entry(&fn->getEntryBlock(), fn->getEntryBlock().begin());
+                auto* staging = entry.CreateAlloca(_context->get_llvm_type(alternative_type), nullptr,
+                                                   "union_array_assignment_staging");
+                call_argument_cleanup_scope staged_cleanup(*this, value_type_needs_cleanup(alternative_type));
+                if (drain || is_expression_temporary(source)) {
+                    auto* llvm_type = _context->get_llvm_type(alternative_type);
+                    _builder->CreateStore(_builder->CreateLoad(llvm_type, source), staging);
+                    emit_transferred_value_reset(_builder.get(), source, alternative_type);
+                    staged_cleanup.track_storage(alternative_type, staging);
+                } else {
+                    emit_value_copy_or_move(staging, source, alternative_type, false,
+                        expr.first_lexeme(), "union array source staging", false, false);
+                    staged_cleanup.track_storage(alternative_type, staging);
+                }
+                emit_union_cleanup(union_base, *union_def_for_assign);
+                _builder->CreateStore(_builder->getInt32(-1), discriminant);
+                set_union_live_state(union_base, *union_def_for_assign, false);
+                if (drain || is_expression_temporary(source)) {
+                    auto* llvm_type = _context->get_llvm_type(alternative_type);
+                    _builder->CreateStore(_builder->CreateLoad(llvm_type, staging), destination);
+                    emit_transferred_value_reset(_builder.get(), staging, alternative_type);
+                } else {
+                    emit_value_copy_or_move(destination, staging, alternative_type, false,
+                        expr.first_lexeme(), "union array activation", false, false);
+                }
+                _builder->CreateStore(_builder->getInt32(union_alt_for_assign->index), discriminant);
+                set_union_live_state(union_base, *union_def_for_assign, true);
+                staged_cleanup.transfer();
+                if (value_type_needs_cleanup(alternative_type)) {
+                    emit_value_cleanup(_builder.get(), get_module(), _context->_functions,
+                                       staging, alternative_type, make_virtual_call_emitter());
+                }
+                _builder->CreateBr(array_done);
+
+                _builder->SetInsertPoint(direct);
+                _builder->CreateCondBr(_builder->CreateICmpEQ(destination, source), array_done, assign);
+                _builder->SetInsertPoint(assign);
+            } else {
+                _builder->CreateCondBr(_builder->CreateICmpEQ(destination, source), array_done, assign);
+                _builder->SetInsertPoint(assign);
+            }
         }
         emit_union_cleanup(union_base, *union_def_for_assign);
         if (type::is_sized_array(alternative_type)) {

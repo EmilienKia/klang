@@ -833,6 +833,34 @@ static kdi_aggregate_kind agg_kind_from_str(const std::string& s) {
     return kdi_aggregate_kind::struct_;
 }
 
+static std::string copy_policy_to_str(kdi_copy_policy p) {
+    switch (p) {
+        case kdi_copy_policy::bytewise:    return "bytewise";
+        case kdi_copy_policy::constructor: return "constructor";
+        default:                           return "none";
+    }
+}
+static kdi_copy_policy copy_policy_from_str(const std::string& s) {
+    if (s == "bytewise")    return kdi_copy_policy::bytewise;
+    if (s == "constructor") return kdi_copy_policy::constructor;
+    if (s == "none")        return kdi_copy_policy::none;
+    throw kdi_json_error("unknown copy_policy: " + s);
+}
+
+static std::string zero_state_kind_to_str(kdi_zero_state_kind k) {
+    switch (k) {
+        case kdi_zero_state_kind::trivial:    return "trivial";
+        case kdi_zero_state_kind::destructor: return "destructor";
+        default:                              return "unsupported";
+    }
+}
+static kdi_zero_state_kind zero_state_kind_from_str(const std::string& s) {
+    if (s == "trivial")     return kdi_zero_state_kind::trivial;
+    if (s == "destructor")  return kdi_zero_state_kind::destructor;
+    if (s == "unsupported") return kdi_zero_state_kind::unsupported;
+    throw kdi_json_error("unknown zero_state_kind: " + s);
+}
+
 static json to_json(const kdi_union& u) {
     json uobj = {{"name", u.name}, {"fq_name", u.fq_name}, {"mangled_name", u.mangled_name},
                  {"visibility", vis_to_str(u.visibility)}};
@@ -928,6 +956,12 @@ static json to_json(const kdi_aggregate& a) {
     };
     if (!annotations.empty())
         obj["annotations"] = std::move(annotations);
+    if (a.has_resource_ownership)
+        obj["has_resource_ownership"] = *a.has_resource_ownership;
+    if (a.copy_policy)
+        obj["copy_policy"] = copy_policy_to_str(*a.copy_policy);
+    if (a.zero_state_kind)
+        obj["zero_state_kind"] = zero_state_kind_to_str(*a.zero_state_kind);
     if (!a.default_constructor_mangled_name.empty())
         obj["default_constructor_mangled_name"] = a.default_constructor_mangled_name;
     if (!a.enclosing_fq_name.empty())
@@ -969,6 +1003,12 @@ static kdi_aggregate from_json_aggregate(const json& j) {
         a.bases.push_back(kb);
     }
     a.bases_complete = j.value("bases_complete", false);
+    if (j.contains("has_resource_ownership"))
+        a.has_resource_ownership = j.at("has_resource_ownership").get<bool>();
+    if (j.contains("copy_policy"))
+        a.copy_policy = copy_policy_from_str(j.at("copy_policy").get<std::string>());
+    if (j.contains("zero_state_kind"))
+        a.zero_state_kind = zero_state_kind_from_str(j.at("zero_state_kind").get<std::string>());
     for (auto& lf : j.value("layout", json::array()))
         a.layout.push_back(from_json_layout_field(lf));
     for (auto& c : j.value("constructors", json::array()))

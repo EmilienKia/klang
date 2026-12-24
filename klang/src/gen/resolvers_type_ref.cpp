@@ -5360,6 +5360,17 @@ void type_reference_resolver::synthesize_instantiated_memberwise_copy(aggregate&
                     {agg.get_short_name(), cls->get_short_name(), cls->get_short_name(), cls->get_short_name()});
             }
         }
+        if (generated_copy_duplicates_imported_state(agg, existing)) {
+            if (existing->is_defaulted()) {
+                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                    agg.get_first_lexeme(),
+                    "Type '{}' cannot have a generated copy constructor: an imported sub-object holds "
+                    "private state that cannot be copied bytewise; declare a copy constructor",
+                    {agg.get_short_name()});
+            }
+            forbid_generated_copy(agg, *existing);
+            continue;
+        }
         if (!aggregate_needs_memberwise_copy(agg, existing)) continue;
 
         if (existing) {
@@ -6237,6 +6248,21 @@ std::shared_ptr<expression> type_reference_resolver::adapt_reference_load_value(
                 expr->first_lexeme(),
                 "Type '{}' is not copyable: a copy requires a copy constructor{}",
                 {value_type->to_string(), class_copy_opt_in_advice(value_type, _unit.get_root_namespace())});
+        }
+        // Without a copy constructor this load is bytewise: it must not duplicate imported state.
+        auto element_type = value_type;
+        while (auto array = std::dynamic_pointer_cast<sized_array_type>(element_type))
+            element_type = type::canonical(type::remove_const(array->get_subtype()));
+        auto element_st = std::dynamic_pointer_cast<struct_type>(element_type);
+        auto element_agg = element_st ? element_st->get_struct() : nullptr;
+        if (element_agg && !element_agg->get_copy_constructor()
+            && !std::dynamic_pointer_cast<temporary_construction_expression>(expr)
+            && !is_returned_local_value(expr)
+            && holds_opaque_imported_state(element_type)) {
+            throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                expr->first_lexeme(),
+                "Type '{}' is not copyable: private state of an imported aggregate cannot be copied bytewise",
+                {value_type->to_string()});
         }
         if (agg && (!first_copy || first_copy->is_compiler_generated())
             && !std::dynamic_pointer_cast<temporary_construction_expression>(expr)

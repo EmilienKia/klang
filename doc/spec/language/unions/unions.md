@@ -211,10 +211,15 @@ f() {
 ```
 
 Known limits: aggregates that are imported, have virtual bases or inner
-aggregates, or that nest sized arrays are not tracked in the default state;
-an owner-element array in the escaped default state is rejected when the union
-is copied, and unwinding during its cleanup does not destroy the remaining
-elements.
+aggregates are not tracked in the default state. An imported first alternative
+with private state (also inside a tracked aggregate or array) can be copied only
+while its storage is still untouched; otherwise the copy raises `UCOP`. An
+owner-element array that is itself the escaped default first alternative is
+rejected when the union is copied, and unwinding during its cleanup does not
+destroy the remaining elements.
+
+Arrays nested in a tracked aggregate or array are walked over their declared
+extent: their owned slots are released, and must be empty for a by-value copy.
 
 Assigning an owner or owning callable must release the previous active resource,
 including when the same alternative is assigned repeatedly. Assigning `null`

@@ -723,6 +723,39 @@ TEST_CASE("JSON: bases_complete round-trips and defaults to false when absent",
     CHECK_FALSE(kdi_read_json(input).unit.root_ns.aggregates.at(0).bases_complete);
 }
 
+TEST_CASE("JSON: aggregate lifecycle metadata is optional and validated", "[json][aggregate][lifecycle]") {
+    kdi_file f = make_minimal_file();
+    kdi_aggregate agg;
+    agg.name = "Old"; agg.fq_name = "::ns::Old"; agg.mangled_name = "_KN2ns3OldE";
+    f.unit.root_ns.aggregates.push_back(agg);
+    agg.name                   = "Owning";
+    agg.has_resource_ownership = false;
+    agg.copy_policy            = kdi_copy_policy::none;
+    agg.zero_state_kind        = kdi_zero_state_kind::unsupported;
+    f.unit.root_ns.aggregates.push_back(agg);
+
+    const auto restored = json_round_trip(f);
+    const auto& legacy = restored.unit.root_ns.aggregates.at(0);
+    CHECK_FALSE(legacy.has_resource_ownership.has_value());
+    CHECK_FALSE(legacy.copy_policy.has_value());
+    CHECK_FALSE(legacy.zero_state_kind.has_value());
+    const auto& current = restored.unit.root_ns.aggregates.at(1);
+    CHECK(current.has_resource_ownership == false);
+    CHECK(current.copy_policy == kdi_copy_policy::none);
+    CHECK(current.zero_state_kind == kdi_zero_state_kind::unsupported);
+
+    std::ostringstream out;
+    kdi_write_json(f, out);
+    for (const auto& [key, value] : std::vector<std::pair<std::string, nlohmann::json>>{
+             {"has_resource_ownership", "yes"}, {"copy_policy", "deep"}, {"zero_state_kind", 1}}) {
+        auto payload = nlohmann::json::parse(out.str());
+        payload.at("unit").at("root_ns").at("aggregates").at(1)[key] = value;
+        std::istringstream input(payload.dump());
+        INFO(key);
+        CHECK_THROWS_AS(kdi_read_json(input), kdi_json_error);
+    }
+}
+
 TEST_CASE("JSON: all layout field variants round-trip", "[json][layout]") {
     kdi_file f = make_minimal_file();
     kdi_aggregate agg;

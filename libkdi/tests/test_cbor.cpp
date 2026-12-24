@@ -599,6 +599,44 @@ TEST_CASE("CBOR: bases_complete round-trips and is absent when false", "[cbor][b
     }
 }
 
+TEST_CASE("CBOR: aggregate lifecycle metadata round-trips and rejects unknown values",
+          "[cbor][lifecycle]") {
+    kdi_file f;
+    f.header.module_name = "life::mod";
+    f.unit.name          = "life::mod";
+    kdi_aggregate agg;
+    agg.name         = "Plain";
+    agg.fq_name      = "life::Plain";
+    agg.mangled_name = "_KN4life5PlainE";
+    f.unit.root_ns.aggregates.push_back(agg);
+    agg.name                   = "Owning";
+    agg.has_resource_ownership = true;
+    agg.copy_policy            = kdi_copy_policy::constructor;
+    agg.zero_state_kind        = kdi_zero_state_kind::destructor;
+    f.unit.root_ns.aggregates.push_back(agg);
+
+    std::ostringstream oss(std::ios::binary);
+    REQUIRE_NOTHROW(kdi_write_cbor(f, oss));
+    std::istringstream iss(oss.str(), std::ios::binary);
+    auto restored = kdi_read_cbor(iss);
+    const auto& legacy = restored.unit.root_ns.aggregates.at(0);
+    CHECK_FALSE(legacy.has_resource_ownership.has_value());
+    CHECK_FALSE(legacy.copy_policy.has_value());
+    CHECK_FALSE(legacy.zero_state_kind.has_value());
+    const auto& owning = restored.unit.root_ns.aggregates.at(1);
+    CHECK(owning.has_resource_ownership == true);
+    CHECK(owning.copy_policy == kdi_copy_policy::constructor);
+    CHECK(owning.zero_state_kind == kdi_zero_state_kind::destructor);
+
+    // Same length replacement keeps the CBOR string headers valid.
+    auto payload = oss.str();
+    const auto at = payload.find("destructor", payload.find("zero_state_kind"));
+    REQUIRE(at != std::string::npos);
+    payload.replace(at, 10, "destructed");
+    std::istringstream unknown(payload, std::ios::binary);
+    CHECK_THROWS(kdi_read_cbor(unknown));
+}
+
 TEST_CASE("CBOR: vtable round-trips", "[cbor]") {
     kdi_file f;
     f.header.module_name = "virt::mod";

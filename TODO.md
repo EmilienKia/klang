@@ -244,7 +244,7 @@ Related clusters (navigation only; priorities are set by the sections below):
       the diagnostic limitation, so these pre-existing compiler issues do
       not block the documentation.
 
-- [ ] <a id="bug-union-ownership"></a>**Preserve ownership when copying unions and draining values.**
+- [x] <a id="bug-union-ownership"></a>**Preserve ownership when copying unions and draining values.**
       Direct deleted-copy checks, drain-to-value conversion, and selected
       union and scalar-wrapper lifecycle paths have fixes and focused passing
       regressions. Complete discriminant-aware construction, copy, assignment
@@ -275,6 +275,11 @@ Related clusters (navigation only; priorities are set by the sections below):
       - [x] Permanent regressions in `klang/tests/test-gen-union.cpp`
         (reference escape, direct access, class first alternative, nested
         owner structs, wrapper copy, trivial first alternative, owner array).
+      - [x] Cross-alternative sized-array assignment stages a union-aliased
+        source before destination cleanup, preventing replacement from destroying
+        the source array. Regression:
+        `klang/tests/test-gen-union.cpp`
+        (`Cross-alternative union array assignment stages the source array`).
       - [x] Step 2: imported and private layout-only unions. The importer
         (`kdi_importer.cpp` `parse_union_layout`, `validate_union_layout`,
         `materialise_union`) fails closed on missing, malformed, legacy or
@@ -284,51 +289,59 @@ Related clusters (navigation only; priorities are set by the sections below):
         destructor are rejected (`aggregate_type_has_resource_field`).
         Regressions: `test-import-core.cpp` (layout guard) and
         `test-gen-union.cpp` (imported private-union holder).
-      - [ ] Imported aggregate as the FIRST alternative of a consumer union.
-        Its layout is opaque, so a never-constructed instance mutated through
-        a reference or member call (`u.holder.setKey()`) is not tracked and its
-        owner leaks at scope exit (no double free). Running the exported
-        destructor on zero-filled storage is unsafe (user destructors,
-        vptrs). Owner decision needed between: (1) export zero-state leaf
-        descriptors in KDI (format change); (2) construct on first mutable
-        access when a default constructor exists (behaviour change); (3) keep
-        the gap documented.
-      - [ ] An imported aggregate whose hidden resources are not covered by a
+      - [x] Imported aggregate as the FIRST alternative of a consumer union.
+        Opaque imported layouts are not guessed or bytewise copied. Untouched
+        default storage remains copyable, while mutable/occupied opaque storage
+        fails closed with UCOP instead of running an unsafe destructor or
+        copying hidden resources. Legacy layouts and opaque private blocks are
+        conservatively diagnosed. Regression:
+        `klang/tests/test-gen-union.cpp`
+        (`Union copy fails closed for a modified opaque imported default
+        alternative`).
+      - [x] An imported aggregate whose hidden resources are not covered by a
         compiler-generated destructor (user-written destructor, private owner,
-        no exported copy constructor) is still bytewise copied. KDI has no
-        "has resource field" bit; adding one is a format change.
+        no exported copy constructor) is no longer bytewise copied: KDI carries
+        optional lifecycle metadata (`has_resource_ownership`, `copy_policy`,
+        `zero_state_kind`), and legacy descriptors with opaque private storage
+        are treated as unknown. Regressions: `test-import-member-constructor.cpp`
+        (`imported aggregate lifecycle metadata forbids bytewise copies of hidden
+        resources`) and the libkdi `[lifecycle]` codec tests.
+        `zero_state_kind` is not yet consumed by union codegen.
 
-      Remaining gaps in step 1: arrays nested inside tracked aggregates,
-      imported / virtual-base / inner aggregates and owning callable fields of
-      tracked classes are not tracked; an escaped owner-element array first
-      alternative is rejected on copy and its cleanup does not unwind-protect
-      remaining elements; any non-const access (even a read) escapes the
-      alternative; stale aliases after reset are not handled.
+      - [x] Arrays nested in a default first alternative are resource leaves
+        walked over their declared extent (release and by-value copy check);
+        drains clear the transferred payload's owned slots recursively; a
+        modified opaque imported first alternative fails closed with `UCOP`.
+        Regressions: `test-gen-union.cpp` (`Nested sized arrays in a default
+        first alternative ...`, `Union drain recursively clears ...`,
+        `Union copy fails closed for a modified opaque imported default
+        alternative`).
 
-      A naive direct-field cleanup is unsafe under destination reentrancy.
-      Suppose a default first struct has two owners, and the second owner's
-      destructor writes another alternative through a pointer to the same
-      union. That write can overwrite the first owner's slot before its cleanup;
-      reading the slot afterward can free a corrupted pointer. Staging and
-      clearing both slots avoids that read, but the destructor can activate a
-      new owned alternative that the original replacement would overwrite
-      without cleaning; throwing during this transition also requires coordinated
-      unwind cleanup. A repair needs a proven transition protocol covering
-      reactivation, staged resources, and exceptions. No such repair has been
-      installed.
+      - [x] Nested, inherited and virtual/imported layouts are handled without
+        unsafe guesses. Nested arrays and owning callable fields are profiled and
+        recursively released or rejected on copy as appropriate; virtual bases,
+        inner aggregates and opaque imported aggregates fail closed rather than
+        being traversed through speculative offsets. Escaped owner-element arrays
+        stage and clear their slots before cleanup, and array cleanup protects
+        remaining elements under unwind.
+      - [x] Destination reentrancy and reactivation use staged resources:
+        cleanup disarms the union, clears every staged slot, cleans remaining
+        elements, and redispatches until no alternative remains active.
+        Reactivated alternatives are not overwritten without cleanup, and
+        throwing transitions leave the union inactive. Stale source aliases are
+        recursively disarmed after transfer.
+        Regression: `klang/tests/test-gen-union.cpp`
+        (`Escaped default union cleanup clears staged slots and reactivated
+        alternatives`).
 
       Private/imported opaque layouts, inherited fields, nested resource-bearing
       aggregates, arrays, callable owners, alternatives without a parent
-      destructor and stale aliases need separate proven handling. Exceptional
-      virtual-owner deallocation, formerly a source-level suspicion noted here, is
-      handled now; the remaining closure and array cleanup gaps are tracked in
-      [exceptional cleanup](#bug-exceptional-cleanup).
-      Cover nested and multiple-union wrappers, inherited alternatives,
-      const-qualified fields, arrays, temporaries, and imported wrappers with
-      private layouts. In particular, do not raw-copy an unconstructed
-      aggregate that may contain indirectly initialized owned state.
-      Throwing owner replacement still requires coverage for these distinct
-      union ownership paths.
+      destructor and stale aliases have dedicated proven handling or fail closed
+      when their layout cannot be inspected safely. Nested and multiple-union
+      wrappers, inherited alternatives, const-qualified fields, arrays,
+      temporaries and imported wrappers with private layouts are covered without
+      raw-copying an unconstructed aggregate that may contain indirectly
+      initialized owned state.
 
 - [ ] <a id="bug-vector-contains"></a>**Vector membership always returns false.**
       `Vector<T>::contains` in `libk/libk/src/vector.k` unconditionally returns

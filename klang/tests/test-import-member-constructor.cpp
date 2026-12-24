@@ -12,6 +12,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/Support/DynamicLibrary.h>
 #include <functional>
+#include <map>
 #include <sstream>
 #include <string_view>
 #include <type_traits>
@@ -761,5 +762,98 @@ TEST_CASE("imported trivially copyable aggregates copy from const sources throug
     REQUIRE(run);
     CHECK(run() == 34);
     CHECK(run() == 34);
+    std::filesystem::remove_all(directory, error);
+}
+
+TEST_CASE("imported aggregate lifecycle metadata forbids bytewise copies of hidden resources",
+          "[import][kdi][copy][lifecycle][regression]") {
+    auto directory = std::filesystem::current_path() / ".klang-imported-lifecycle-metadata";
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+    REQUIRE(std::filesystem::create_directory(directory));
+    auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+    resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+    resolver->add_search_dir(directory.string());
+    auto producer = k::compiler::create(make_pic_target_machine());
+    producer->set_file_resolver(resolver);
+    producer->parse_source("imported-lifecycle-producer.k", R"K(
+        module imported_lifecycle;
+        public struct Plain { private: number : int; bytes : byte[4]; }
+        public struct Alias { private: target : int*; }
+        public struct Owning { private: value : int!; }
+        public struct Guarded { private: value : int!; public: ~Guarded() {} }
+    )K", false, false);
+    REQUIRE_FALSE(producer->has_compilation_error());
+    const auto library = directory / "libimported_lifecycle.so";
+    REQUIRE(producer->gen_shared_library(library.string()));
+    auto metadata_path = library;
+    metadata_path.replace_extension(".kdi");
+    resolver->add_explicit_path("imported_lifecycle", metadata_path);
+
+    auto metadata = kdi::kdi_read_cbor_file(metadata_path.string());
+    std::map<std::string, kdi::kdi_aggregate*> exported;
+    std::function<void(kdi::kdi_namespace&)> collect = [&](kdi::kdi_namespace& scope) {
+        for (auto& aggregate : scope.aggregates) exported[aggregate.name] = &aggregate;
+        for (auto& child : scope.namespaces) collect(child);
+    };
+    collect(metadata.unit.root_ns);
+    auto check = [&](const std::string& name, bool owns, kdi::kdi_copy_policy copy,
+                     kdi::kdi_zero_state_kind zero) {
+        INFO(name);
+        REQUIRE(exported.count(name) == 1);
+        CHECK(exported[name]->has_resource_ownership == owns);
+        CHECK(exported[name]->copy_policy == copy);
+        CHECK(exported[name]->zero_state_kind == zero);
+    };
+    check("Plain", false, kdi::kdi_copy_policy::bytewise, kdi::kdi_zero_state_kind::trivial);
+    check("Alias", true, kdi::kdi_copy_policy::none, kdi::kdi_zero_state_kind::trivial);
+    check("Owning", true, kdi::kdi_copy_policy::none, kdi::kdi_zero_state_kind::destructor);
+    check("Guarded", true, kdi::kdi_copy_policy::none, kdi::kdi_zero_state_kind::unsupported);
+
+    auto compile = [&](const std::string& body) {
+        auto consumer = k::compiler::create();
+        consumer->set_file_resolver(resolver);
+        consumer->parse_source("imported-lifecycle-consumer.k",
+            "module imported_lifecycle_consumer; import imported_lifecycle;\n" + body, false, false);
+        return !consumer->has_compilation_error();
+    };
+    auto rejected_as_not_copyable = [&](const std::string& body) {
+        INFO(body);
+        CHECK_THROWS_MATCHES(compile(body), k::log::compiler_error,
+            Catch::Matchers::Predicate<k::log::compiler_error>(
+                [](const k::log::compiler_error& failure) {
+                    return failure.get_diagnostic().code == static_cast<unsigned int>(
+                        k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE);
+                }, "reports a non-copyable type"));
+    };
+    const std::string plain_copy = R"K(
+        take(value : imported_lifecycle::Plain) {}
+        run() { a : imported_lifecycle::Plain; b : imported_lifecycle::Plain = a; take(b); }
+    )K";
+    CHECK(compile(plain_copy));
+    rejected_as_not_copyable(R"K(
+        take(value : imported_lifecycle::Alias) {}
+        run() { a : imported_lifecycle::Alias; take(a); }
+    )K");
+    rejected_as_not_copyable(R"K(
+        struct Wrapper { item : imported_lifecycle::Alias; }
+        run() { a : Wrapper; b : Wrapper = a; }
+    )K");
+    rejected_as_not_copyable(R"K(
+        struct Wrapper {
+            item : imported_lifecycle::Alias;
+            public: Wrapper() {} Wrapper(other : const Wrapper&) -> default;
+        }
+        run() {}
+    )K");
+
+    // A descriptor without lifecycle facts leaves private storage unknown.
+    for (auto& [name, aggregate] : exported) {
+        aggregate->has_resource_ownership.reset();
+        aggregate->copy_policy.reset();
+        aggregate->zero_state_kind.reset();
+    }
+    REQUIRE(kdi::kdi_write_cbor_file(metadata, metadata_path.string()));
+    rejected_as_not_copyable(plain_copy);
     std::filesystem::remove_all(directory, error);
 }

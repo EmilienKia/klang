@@ -597,6 +597,12 @@ Aggregate = {
   "bases"          : array[Base],
   ?"bases_complete": bool,           -- true when `bases` lists every declared
                                      -- direct base; absent means false
+  ?"has_resource_ownership": bool,   -- lifecycle metadata; absent in legacy files
+  ?"copy_policy"   : "bytewise" | "constructor" | "none",
+  ?"zero_state_kind": "trivial" | "destructor" | "unsupported",
+                                     -- semantics and reader rules: see
+                                     -- kdi-schema-abstract.md "Lifecycle metadata";
+                                     -- unknown values must be rejected
   "layout"         : array[LayoutField],
   "constructors"   : array[Constructor],
   ?"destructor"    : Destructor,

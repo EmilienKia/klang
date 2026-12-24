@@ -116,6 +116,7 @@ private:
 
     // ── Output ────────────────────────────────────────────────────────────────
     kdi::kdi_file _file;
+    std::shared_ptr<ns> _root; ///< Unit root, to find union definitions
 
     // ── Traversal state stacks ────────────────────────────────────────────────
     // Each push/pop pair wraps the visit of a namespace or aggregate.

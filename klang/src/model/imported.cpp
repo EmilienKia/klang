@@ -43,9 +43,11 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/GlobalVariable.h>
+#include <algorithm>
 #include <deque>
 #include <stdexcept>
 #include <unordered_set>
+#include <variant>
 
 namespace k::model {
 
@@ -163,6 +165,23 @@ imported_aggregate::imported_aggregate(std::shared_ptr<element> parent,
 }
 void imported_aggregate::update_mangled_name() {
     if (_kdi_aggregate) _mangled_name = _kdi_aggregate->mangled_name;
+}
+bool imported_aggregate::may_hold_hidden_resources() const {
+    if (!_kdi_aggregate) return true;
+    const auto& desc = *_kdi_aggregate;
+    // A compiler-generated destructor releases some member a bytewise copy would duplicate.
+    if (desc.destructor && desc.destructor->is_compiler_generated) return true;
+    // A class is never copied implicitly anyway, so "none" only informs struct copies.
+    if (desc.copy_policy && *desc.copy_policy != kdi::kdi_copy_policy::bytewise
+        && !(is_class() && *desc.copy_policy == kdi::kdi_copy_policy::none)) return true;
+    if (desc.has_resource_ownership) return *desc.has_resource_ownership;
+
+    // Legacy descriptor: private storage is opaque, and a base that could not be
+    // materialised cannot be inspected either.
+    if (std::any_of(desc.layout.begin(), desc.layout.end(), [](const auto& field) {
+            return std::holds_alternative<kdi::kdi_layout_opaque_block>(field); })) return true;
+    return std::any_of(get_bases().begin(), get_bases().end(),
+                       [](const auto& base) { return !base.base; });
 }
 
 // imported_structure

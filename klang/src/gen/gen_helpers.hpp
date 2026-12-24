@@ -919,16 +919,66 @@ inline llvm::Function* get_or_create_owned_container_cleanup_function(
     return cleanup;
 }
 
+/** True when a moved-from value of type `t` still refers to state its new holder now owns. */
+inline bool value_type_holds_transferable_state(const std::shared_ptr<type>& t) {
+    if (value_type_needs_cleanup(t)) return true;
+    auto bare = type::canonical(type::remove_const(type::canonical(t)));
+    if (auto array = std::dynamic_pointer_cast<sized_array_type>(bare))
+        return value_type_holds_transferable_state(array->get_subtype());
+    auto st = std::dynamic_pointer_cast<struct_type>(bare);
+    auto agg = st ? st->get_struct() : nullptr;
+    if (!agg) return false;
+    for (const auto& [name, var] : agg->variables()) {
+        auto member = std::dynamic_pointer_cast<member_variable_definition>(var);
+        if (member && value_type_holds_transferable_state(member->get_type())) return true;
+    }
+    return false;
+}
+
+// Disarms a moved-from value. Stale aliases of the source must not see its former
+// resources, so union payloads and aggregate fields are cleared recursively.
 inline void emit_transferred_value_reset(
     llvm::IRBuilder<>* builder, llvm::Value* storage, const std::shared_ptr<type>& value_type)
 {
-    auto bare = type::remove_const(type::canonical(value_type));
-    if (auto st = std::dynamic_pointer_cast<struct_type>(bare); st && st->get_union()) {
-        auto* disc = builder->CreateStructGEP(st->get_llvm_type(), storage, 0);
-        builder->CreateStore(builder->getInt32(-1), disc);
-        builder->CreateStore(builder->getInt32(0), union_live_state_slot(builder, storage));
-    } else if (type::is_sized_array(bare)) {
+    auto bare = type::canonical(type::remove_const(type::canonical(value_type)));
+    auto callable = std::dynamic_pointer_cast<callable_type>(bare);
+    if (type::is_owner(bare)) {
+        builder->CreateStore(llvm::ConstantPointerNull::get(
+            llvm::PointerType::get(builder->getContext(), 0)), storage);
+    } else if ((callable && callable->is_owner()) || type::is_sized_array(bare)) {
         builder->CreateStore(llvm::Constant::getNullValue(bare->get_llvm_type()), storage);
+    } else if (auto st = std::dynamic_pointer_cast<struct_type>(bare)) {
+        if (auto un = st->get_union()) {
+            auto* layout = st->get_llvm_type();
+            auto* disc_ptr = builder->CreateStructGEP(layout, storage, 0);
+            auto* fn = builder->GetInsertBlock()->getParent();
+            auto* done = llvm::BasicBlock::Create(builder->getContext(), "union_reset_done", fn);
+            auto* dispatch = builder->CreateSwitch(
+                builder->CreateLoad(builder->getInt32Ty(), disc_ptr), done);
+            for (const auto* alternative : un->all_alternatives_ptrs()) {
+                if (!value_type_holds_transferable_state(alternative->resolved_type)) continue;
+                auto* branch = llvm::BasicBlock::Create(builder->getContext(),
+                    "union_reset_" + alternative->name, fn);
+                dispatch->addCase(builder->getInt32(alternative->index), branch);
+                builder->SetInsertPoint(branch);
+                emit_transferred_value_reset(builder,
+                    builder->CreateStructGEP(layout, storage, 1), alternative->resolved_type);
+                builder->CreateBr(done);
+            }
+            builder->SetInsertPoint(done);
+            builder->CreateStore(builder->getInt32(-1), disc_ptr);
+            builder->CreateStore(builder->getInt32(0), union_live_state_slot(builder, storage));
+        } else if (auto agg = st->get_struct()) {
+            for (const auto& [name, var] : agg->variables()) {
+                auto member = std::dynamic_pointer_cast<member_variable_definition>(var);
+                if (!member || !value_type_holds_transferable_state(member->get_type())) continue;
+                if (auto field = st->get_member(member->get_short_name())) {
+                    emit_transferred_value_reset(builder,
+                        builder->CreateStructGEP(st->get_llvm_type(), storage, field->index),
+                        member->get_type());
+                }
+            }
+        }
     }
 }
 
@@ -966,6 +1016,7 @@ inline void emit_union_value_transfer(
         if (move) {
             auto* payload_type = alternative->resolved_type->get_llvm_type();
             builder->CreateStore(builder->CreateLoad(payload_type, source_payload), destination_payload);
+            emit_transferred_value_reset(builder, source_payload, alternative->resolved_type);
         } else {
             copy_value(destination_payload, source_payload, alternative->resolved_type);
         }
@@ -1015,6 +1066,10 @@ inline bool aggregate_type_is_trivially_copyable(const std::shared_ptr<type>& t)
                 if (!aggregate_type_is_trivially_copyable(alternative->resolved_type)) return false;
         return true;
     }
+
+    // Opaque imported storage may own resources.
+    if (auto imported = std::dynamic_pointer_cast<imported_aggregate>(st);
+        imported && imported->may_hold_hidden_resources()) return false;
 
     // A user or intrinsic destructor, or a copy constructor, signals that the
     // type manages its own resources and must not be copied bytewise.
@@ -1078,16 +1133,10 @@ inline bool aggregate_type_has_resource_field(const std::shared_ptr<type>& t) {
     // non-copyable: a bytewise copy would bypass the deletion.
     if (auto copy = st->get_copy_constructor(); copy && copy->is_deleted()) return true;
 
-    // An imported aggregate exposes only its public members; its private fields (owners,
-    // unions holding owners, ...) are opaque. A compiler-generated destructor exists only
-    // because some hidden member needs cleanup, so a bytewise copy would duplicate it.
-    if (st->is_imported()) {
-        auto imported_dtor = std::dynamic_pointer_cast<imported_destructor>(st->get_destructor());
-        if (imported_dtor && imported_dtor->get_kdi_destructor()
-            && imported_dtor->get_kdi_destructor()->is_compiler_generated) {
-            return true;
-        }
-    }
+    // An imported aggregate exposes only its public members: its lifecycle metadata (or
+    // its legacy layout) tells whether a bytewise copy could duplicate private resources.
+    if (auto imported = std::dynamic_pointer_cast<imported_aggregate>(st);
+        imported && imported->may_hold_hidden_resources()) return true;
 
     for (auto& bs : st->get_bases()) {
         if (bs.base && bs.base->get_struct_type()) {
@@ -1102,6 +1151,37 @@ inline bool aggregate_type_has_resource_field(const std::shared_ptr<type>& t) {
     }
 
     return false;
+}
+
+/**
+ * True when a value of type `t` (through arrays, bases and members) holds private storage
+ * of an imported aggregate that a bytewise copy could duplicate. Unions follow their own
+ * run-time lifecycle and are not inspected.
+ */
+inline bool holds_opaque_imported_state(const std::shared_ptr<type>& t);
+
+/** holds_opaque_imported_state() for the bases and members of @p agg. */
+inline bool subobjects_hold_opaque_imported_state(const aggregate& agg) {
+    for (const auto& bs : agg.get_bases()) {
+        if (bs.base && holds_opaque_imported_state(bs.base->get_struct_type())) return true;
+    }
+    for (const auto& [name, var] : agg.variables()) {
+        auto mv = std::dynamic_pointer_cast<member_variable_definition>(var);
+        if (mv && name != "__parent__" && holds_opaque_imported_state(mv->get_type())) return true;
+    }
+    return false;
+}
+
+inline bool holds_opaque_imported_state(const std::shared_ptr<type>& t) {
+    auto nt = type::remove_const(type::canonical(t));
+    if (auto arr = std::dynamic_pointer_cast<sized_array_type>(nt))
+        return holds_opaque_imported_state(arr->get_subtype());
+    auto st_type = std::dynamic_pointer_cast<struct_type>(nt);
+    auto agg = st_type ? st_type->get_struct() : nullptr;
+    if (!agg) return false;
+    if (auto imported = std::dynamic_pointer_cast<imported_aggregate>(agg);
+        imported && imported->may_hold_hidden_resources()) return true;
+    return subobjects_hold_opaque_imported_state(*agg);
 }
 
 /** True for the implicit root base ::k::Object, which is never a copy obstacle (local or imported). */
@@ -1329,6 +1409,25 @@ inline bool aggregate_needs_memberwise_copy(const aggregate& st, const std::shar
         if (!classify(mv->get_type())) return false;
     }
     return constructed;
+}
+
+/** True when @p copy is a bytewise generated copy that would duplicate opaque imported state. */
+inline bool generated_copy_duplicates_imported_state(const aggregate& agg,
+                                                     const std::shared_ptr<constructor>& copy) {
+    return copy && !copy->is_deleted() && copy->is_compiler_generated() && !copy->is_memberwise_copy()
+        && subobjects_hold_opaque_imported_state(agg) && !aggregate_needs_memberwise_copy(agg, copy);
+}
+
+/** Delete such a generated copy, and the generated assignment when no copy remains. */
+inline void forbid_generated_copy(aggregate& agg, constructor& copy) {
+    copy.set_aliasing(function::function_aliasing::DELETE);
+    copy.set_copy_unavailable_reason("an imported sub-object holds private state that cannot be copied bytewise");
+    const auto copies = ordinary_copy_constructors(agg);
+    if (!std::all_of(copies.begin(), copies.end(), [](const auto& c) { return c->is_deleted(); })) return;
+    for (const auto& assignment : agg.get_functions("__operator_aS_")) {
+        if (assignment && assignment->is_compiler_generated())
+            assignment->set_aliasing(function::function_aliasing::DELETE);
+    }
 }
 
 /** One base or member sub-object visited, in order, by a generated memberwise copy constructor. */
@@ -1728,10 +1827,8 @@ inline bool is_root_object_aggregate(const aggregate& agg) {
             && (agg.get_fq_name() == "k::Object" || agg.get_fq_name() == "::k::Object"));
 }
 
-// `top` is the union alternative itself: only there the activation code fixes up
-// an array count.
 inline void collect_zero_state_leaves(const std::shared_ptr<type>& t, const std::shared_ptr<ns>& root,
-                                      zero_state_profile& profile, zero_state_steps& steps, bool top) {
+                                      zero_state_profile& profile, zero_state_steps& steps) {
     if (!profile.valid) return;
     auto bare = type::canonical(type::remove_const(type::canonical(t)));
     if (!bare) { profile.valid = false; return; }
@@ -1747,10 +1844,12 @@ inline void collect_zero_state_leaves(const std::shared_ptr<type>& t, const std:
     if (type::is_primitive(bare) || type::is_pointer(bare) || type::is_link(bare)
         || type::is_view(bare)) return;
     if (auto array = std::dynamic_pointer_cast<sized_array_type>(bare)) {
-        if (!top) { profile.valid = false; return; }
-        // Elements are released by the array loop; only their resources matter here.
+        // An array holding resources is a single leaf, walked element by element.
+        zero_state_profile element;
         zero_state_steps element_steps;
-        collect_zero_state_leaves(array->get_subtype(), root, profile, element_steps, false);
+        collect_zero_state_leaves(array->get_subtype(), root, element, element_steps);
+        if (!element.valid) profile.valid = false;
+        else if (!element.leaves.empty()) profile.leaves.push_back({steps, bare});
         return;
     }
     auto st = std::dynamic_pointer_cast<struct_type>(bare);
@@ -1785,17 +1884,16 @@ inline void collect_zero_state_leaves(const std::shared_ptr<type>& t, const std:
             if (is_root_object_aggregate(*base_struct->get_struct())) continue;
         }
         steps.emplace_back(st, index);
-        collect_zero_state_leaves(member_type, root, profile, steps, false);
+        collect_zero_state_leaves(member_type, root, profile, steps);
         steps.pop_back();
         if (!profile.valid) return;
     }
 }
 
-inline zero_state_profile zero_state_of(const std::shared_ptr<type>& t, const std::shared_ptr<ns>& root,
-                                        bool top) {
+inline zero_state_profile zero_state_of(const std::shared_ptr<type>& t, const std::shared_ptr<ns>& root) {
     zero_state_profile profile;
     zero_state_steps steps;
-    collect_zero_state_leaves(t, root, profile, steps, top);
+    collect_zero_state_leaves(t, root, profile, steps);
     return profile;
 }
 
@@ -1811,8 +1909,92 @@ inline bool union_first_alternative_tracks_default(
     auto bare = type::canonical(type::remove_const(type::canonical(first->resolved_type)));
     auto st = std::dynamic_pointer_cast<struct_type>(bare);
     if (!type::is_sized_array(bare) && !(st && st->get_struct())) return false;
-    auto profile = zero_state_of(bare, root, true);
+    auto profile = zero_state_of(bare, root);
     return profile.valid && !profile.leaves.empty();
+}
+
+// Emits `body` for every element of the declared extent of `array`, last element first.
+inline void emit_for_each_array_slot(
+    llvm::IRBuilder<>* builder, llvm::Value* storage, const std::shared_ptr<sized_array_type>& array,
+    const std::function<void(llvm::Value*)>& body)
+{
+    if (array->get_size() == 0) return;
+    auto& ctx = builder->getContext();
+    auto* fn = builder->GetInsertBlock()->getParent();
+    auto* data = builder->CreateStructGEP(array->get_llvm_struct_type(), storage, array_type::FIELD_DATA);
+    auto* entry = builder->GetInsertBlock();
+    auto* loop = llvm::BasicBlock::Create(ctx, "array_slot_loop", fn);
+    auto* done = llvm::BasicBlock::Create(ctx, "array_slot_done", fn);
+    builder->CreateBr(loop);
+    builder->SetInsertPoint(loop);
+    auto* remaining = builder->CreatePHI(builder->getInt32Ty(), 2);
+    remaining->addIncoming(builder->getInt32(static_cast<uint32_t>(array->get_size())), entry);
+    auto* index = builder->CreateSub(remaining, builder->getInt32(1));
+    body(builder->CreateInBoundsGEP(array->get_llvm_data_array_type(), data,
+        {builder->getInt32(0), index}, "array_slot"));
+    remaining->addIncoming(index, builder->GetInsertBlock());
+    builder->CreateCondBr(builder->CreateICmpNE(index, builder->getInt32(0)), loop, done);
+    builder->SetInsertPoint(done);
+}
+
+// Releases one resource slot of an unconstructed aggregate, without running any
+// constructor or destructor. Nested array counts are never published there, so
+// the whole declared extent is released.
+inline void emit_default_slot_cleanup(
+    llvm::IRBuilder<>* builder, llvm::Module& mod,
+    const std::map<std::shared_ptr<function>, llvm::Function*>& functions,
+    llvm::Value* storage, const std::shared_ptr<type>& slot_type,
+    const virtual_call_emitter& emit_call)
+{
+    auto bare = type::canonical(type::remove_const(type::canonical(slot_type)));
+    if (auto array = std::dynamic_pointer_cast<sized_array_type>(bare)) {
+        emit_for_each_array_slot(builder, storage, array, [&](llvm::Value* element) {
+            emit_default_slot_cleanup(builder, mod, functions, element, array->get_subtype(), emit_call);
+        });
+        return;
+    }
+    auto st = std::dynamic_pointer_cast<struct_type>(bare);
+    if (st && st->get_struct()) {
+        auto profile = zero_state_of(st, nullptr);
+        if (!profile.valid)
+            throw std::runtime_error("Cannot release the default state of '" + st->to_string()
+                + "' field by field");
+        for (auto leaf = profile.leaves.rbegin(); leaf != profile.leaves.rend(); ++leaf) {
+            llvm::Value* slot = storage;
+            for (const auto& [step_type, index] : leaf->steps)
+                slot = builder->CreateStructGEP(step_type->get_llvm_type(), slot, index, "default_field");
+            emit_default_slot_cleanup(builder, mod, functions, slot, leaf->leaf_type, emit_call);
+        }
+        return;
+    }
+    emit_value_cleanup(builder, mod, functions, storage, slot_type, emit_call);
+}
+
+// True while every byte of the `size` bytes at `storage` is still zero.
+inline llvm::Value* emit_storage_is_zero_filled(
+    llvm::IRBuilder<>* builder, llvm::Value* storage, uint64_t size)
+{
+    if (size == 0) return builder->getTrue();
+    auto& ctx = builder->getContext();
+    auto* fn = builder->GetInsertBlock()->getParent();
+    auto* entry = builder->GetInsertBlock();
+    auto* loop = llvm::BasicBlock::Create(ctx, "zero_scan_loop", fn);
+    auto* done = llvm::BasicBlock::Create(ctx, "zero_scan_done", fn);
+    builder->CreateBr(loop);
+    builder->SetInsertPoint(loop);
+    auto* index = builder->CreatePHI(builder->getInt64Ty(), 2);
+    auto* bits = builder->CreatePHI(builder->getInt8Ty(), 2);
+    index->addIncoming(builder->getInt64(0), entry);
+    bits->addIncoming(builder->getInt8(0), entry);
+    auto* byte = builder->CreateLoad(builder->getInt8Ty(),
+        builder->CreateInBoundsGEP(builder->getInt8Ty(), storage, index));
+    auto* accumulated = builder->CreateOr(bits, byte);
+    auto* next = builder->CreateAdd(index, builder->getInt64(1));
+    index->addIncoming(next, loop);
+    bits->addIncoming(accumulated, loop);
+    builder->CreateCondBr(builder->CreateICmpULT(next, builder->getInt64(size)), loop, done);
+    builder->SetInsertPoint(done);
+    return builder->CreateICmpEQ(accumulated, builder->getInt8(0));
 }
 
 // Releases the resource slots of an unconstructed (zero-filled but escaped) union
@@ -1845,26 +2027,12 @@ inline void emit_default_payload_cleanup(
         builder->CreateStore(index, count_ptr);
         auto* child = builder->CreateInBoundsGEP(data_type, data,
             {builder->getInt32(0), index}, "default_arr_element");
-        emit_default_payload_cleanup(builder, mod, functions, child, element, emit_call);
+        emit_default_slot_cleanup(builder, mod, functions, child, element, emit_call);
         builder->CreateBr(test);
         builder->SetInsertPoint(done);
         return;
     }
-    auto st = std::dynamic_pointer_cast<struct_type>(bare);
-    if (st && st->get_struct()) {
-        auto profile = zero_state_of(st, nullptr, false);
-        if (!profile.valid)
-            throw std::runtime_error("Cannot release the default state of '" + st->to_string()
-                + "' field by field");
-        for (auto leaf = profile.leaves.rbegin(); leaf != profile.leaves.rend(); ++leaf) {
-            llvm::Value* slot = storage;
-            for (const auto& [step_type, index] : leaf->steps)
-                slot = builder->CreateStructGEP(step_type->get_llvm_type(), slot, index, "default_field");
-            emit_value_cleanup(builder, mod, functions, slot, leaf->leaf_type, emit_call);
-        }
-        return;
-    }
-    emit_value_cleanup(builder, mod, functions, storage, payload_type, emit_call);
+    emit_default_slot_cleanup(builder, mod, functions, storage, payload_type, emit_call);
 }
 
 // Mirrors the generator's union cleanup: a default (zero-filled) first alternative is not

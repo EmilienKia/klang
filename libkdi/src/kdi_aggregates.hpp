@@ -469,6 +469,20 @@ enum class kdi_aggregate_kind : uint8_t {
     annotation_,
 };
 
+/** How a consumer may copy a value of an aggregate. */
+enum class kdi_copy_policy : uint8_t {
+    bytewise,     ///< a bytewise copy is a valid copy
+    constructor,  ///< copies must call an exported copy constructor
+    none,         ///< no implicit copy exists
+};
+
+/** What releasing a zero-filled, never-constructed instance of an aggregate requires. */
+enum class kdi_zero_state_kind : uint8_t {
+    trivial,      ///< it never holds a releasable resource: no cleanup is needed
+    destructor,   ///< the exported destructor releases it safely
+    unsupported,  ///< resources written into it cannot be safely released
+};
+
 struct kdi_aggregate; // forward for nested aggregates
 struct kdi_union;     // forward for nested unions
 
@@ -500,6 +514,15 @@ struct kdi_aggregate {
     /// consumer must not conclude that this aggregate does NOT derive from a
     /// type merely because that type is missing from `bases`.
     bool bases_complete = false;
+
+    // Lifecycle facts about the complete layout, private storage included.
+    // Absent in legacy files: a consumer must then treat hidden storage as unknown.
+
+    /// True when some storage owns or aliases an external resource (owner, owning
+    /// callable, pointer, link, view, or union alternative needing cleanup).
+    std::optional<bool>                has_resource_ownership;
+    std::optional<kdi_copy_policy>     copy_policy;
+    std::optional<kdi_zero_state_kind> zero_state_kind;
 
     // Physical layout (complete LLVM field list in index order)
     std::vector<kdi_layout_field> layout;

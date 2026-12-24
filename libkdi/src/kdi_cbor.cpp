@@ -1112,6 +1112,38 @@ cbor_item_t* encode_template_param(const kdi_template_param& p);
 kdi_template_param decode_template_param(cbor_item_t* item, const std::string& path);
 kdi_alias decode_alias(cbor_item_t* item, const std::string& path);
 
+static const char* copy_policy_to_str(kdi_copy_policy p) {
+    switch (p) {
+        case kdi_copy_policy::bytewise:    return "bytewise";
+        case kdi_copy_policy::constructor: return "constructor";
+        default:                           return "none";
+    }
+}
+
+static kdi_copy_policy decode_copy_policy(cbor_item_t* item, const std::string& path) {
+    const std::string s = read_string(item, path);
+    if (s == "bytewise")    return kdi_copy_policy::bytewise;
+    if (s == "constructor") return kdi_copy_policy::constructor;
+    if (s == "none")        return kdi_copy_policy::none;
+    throw kdi_parse_error("unknown copy_policy '" + s + "' at " + path);
+}
+
+static const char* zero_state_kind_to_str(kdi_zero_state_kind k) {
+    switch (k) {
+        case kdi_zero_state_kind::trivial:    return "trivial";
+        case kdi_zero_state_kind::destructor: return "destructor";
+        default:                              return "unsupported";
+    }
+}
+
+static kdi_zero_state_kind decode_zero_state_kind(cbor_item_t* item, const std::string& path) {
+    const std::string s = read_string(item, path);
+    if (s == "trivial")     return kdi_zero_state_kind::trivial;
+    if (s == "destructor")  return kdi_zero_state_kind::destructor;
+    if (s == "unsupported") return kdi_zero_state_kind::unsupported;
+    throw kdi_parse_error("unknown zero_state_kind '" + s + "' at " + path);
+}
+
 cbor_item_t* encode_aggregate(const kdi_aggregate& agg) {
     cbor_item_t* m = cbor_new_indefinite_map();
 
@@ -1143,6 +1175,12 @@ cbor_item_t* encode_aggregate(const kdi_aggregate& agg) {
     for (auto& b : agg.bases) cbor_array_push(bases, cbor_move(encode_base(b)));
     map_push(m, "bases", bases);
     if (agg.bases_complete) map_push(m, "bases_complete", cbor_bool(true));
+    if (agg.has_resource_ownership)
+        map_push(m, "has_resource_ownership", cbor_bool(*agg.has_resource_ownership));
+    if (agg.copy_policy)
+        map_push(m, "copy_policy", cbor_str(copy_policy_to_str(*agg.copy_policy)));
+    if (agg.zero_state_kind)
+        map_push(m, "zero_state_kind", cbor_str(zero_state_kind_to_str(*agg.zero_state_kind)));
 
     // layout
     cbor_item_t* layout = cbor_new_indefinite_array();
@@ -1235,6 +1273,12 @@ kdi_aggregate decode_aggregate(cbor_item_t* item, const std::string& path) {
                                             path + ".bases[" + std::to_string(i) + "]"));
     }
     agg.bases_complete = opt_bool(item, "bases_complete");
+    if (auto* v = map_get(item, "has_resource_ownership"))
+        agg.has_resource_ownership = read_bool(v, path + ".has_resource_ownership");
+    if (auto* v = map_get(item, "copy_policy"))
+        agg.copy_policy = decode_copy_policy(v, path + ".copy_policy");
+    if (auto* v = map_get(item, "zero_state_kind"))
+        agg.zero_state_kind = decode_zero_state_kind(v, path + ".zero_state_kind");
     auto* la = map_get(item, "layout");
     if (la && cbor_isa_array(la)) {
         size_t n = cbor_array_size(la);

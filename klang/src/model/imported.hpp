@@ -170,6 +170,13 @@ public:
     bool is_class() const override { return false; }
     bool has_vtable() const override { return false; }
     bool is_imported() const override { return true; }
+
+    /**
+     * True when a bytewise copy could duplicate storage this module cannot see:
+     * the producer forbids it or declares owned resources, or the descriptor
+     * lacks the lifecycle facts needed to rule them out.
+     */
+    bool may_hold_hidden_resources() const;
 };
 
 class imported_structure : public imported_aggregate {

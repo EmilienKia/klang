@@ -6319,7 +6319,7 @@ void implementation_generator::activate_default_union_alternative(
 
 void implementation_generator::emit_default_aggregate_cleanup(
     llvm::Value* storage, const std::shared_ptr<struct_type>& agg_type, bool protect_remaining) {
-    auto profile = zero_state_of(agg_type, _unit.get_root_namespace(), false);
+    auto profile = zero_state_of(agg_type, _unit.get_root_namespace());
     if (!profile.valid) {
         throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F024), {},
             "Cannot release the default state of '{}' field by field", {agg_type->to_string()});
@@ -6331,59 +6331,113 @@ void implementation_generator::emit_default_aggregate_cleanup(
             slot = _builder->CreateStructGEP(step_type->get_llvm_type(), slot, index, "default_field");
         slots.push_back(slot);
     }
-    // A throwing release must not prevent the remaining slots from being released.
+    // Stage and disarm every resource slot before running a destructor.  This
+    // prevents reentrant writes through the enclosing union from corrupting a
+    // slot that the cleanup pass has not visited yet.
+    std::vector<llvm::Value*> staged_slots;
+    llvm::IRBuilder<> entry(_builder->getContext());
+    auto* fn = _builder->GetInsertBlock()->getParent();
+    entry.SetInsertPoint(&fn->getEntryBlock(), fn->getEntryBlock().begin());
     call_argument_cleanup_scope remaining(*this, protect_remaining);
-    for (size_t i = 0; i < slots.size(); ++i) remaining.track_storage(profile.leaves[i].leaf_type, slots[i]);
-    for (size_t i = slots.size(); i-- > 0;)
-        emit_union_payload_cleanup(slots[i], profile.leaves[i].leaf_type, false);
+    for (size_t i = 0; i < slots.size(); ++i) {
+        auto* staged = entry.CreateAlloca(_context->get_llvm_type(profile.leaves[i].leaf_type),
+                                          nullptr, "default_resource_staging");
+        auto* value = _builder->CreateLoad(
+            _context->get_llvm_type(profile.leaves[i].leaf_type), slots[i]);
+        _builder->CreateStore(value, staged);
+        emit_transferred_value_reset(_builder.get(), slots[i], profile.leaves[i].leaf_type);
+        staged_slots.push_back(staged);
+        remaining.track_storage(profile.leaves[i].leaf_type, staged);
+    }
+    for (size_t i = slots.size(); i-- > 0;) {
+        const auto& leaf_type = profile.leaves[i].leaf_type;
+        if (type::is_sized_array(leaf_type)) {
+            emit_default_slot_cleanup(_builder.get(), get_module(), _context->_functions,
+                staged_slots[i], leaf_type, make_virtual_call_emitter());
+        } else {
+            emit_union_payload_cleanup(staged_slots[i], leaf_type, false, true);
+        }
+    }
     remaining.transfer();
 }
 
 llvm::Value* implementation_generator::emit_default_aggregate_empty(
     llvm::Value* storage, const std::shared_ptr<struct_type>& agg_type) {
-    auto profile = zero_state_of(agg_type, _unit.get_root_namespace(), false);
+    auto profile = zero_state_of(agg_type, _unit.get_root_namespace());
     if (!profile.valid) {
         throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F024), {},
             "Cannot inspect the default state of '{}' field by field", {agg_type->to_string()});
     }
+    llvm::Value* empty = _builder->getTrue();
+    for (const auto& leaf : profile.leaves) {
+        llvm::Value* slot = storage;
+        for (const auto& [step_type, index] : leaf.steps)
+            slot = _builder->CreateStructGEP(step_type->get_llvm_type(), slot, index, "default_field");
+        empty = _builder->CreateAnd(empty, emit_default_slot_empty(slot, leaf.leaf_type));
+    }
+    return empty;
+}
+
+llvm::Value* implementation_generator::emit_default_slot_empty(
+    llvm::Value* slot, const std::shared_ptr<type>& slot_type) {
+    auto bare = type::canonical(type::remove_const(type::canonical(slot_type)));
     auto* ptr_type = llvm::PointerType::get(_builder->getContext(), 0);
     auto load_unaligned = [&](llvm::Type* value_type, llvm::Value* ptr) {
         auto* value = _builder->CreateLoad(value_type, ptr);
         value->setAlignment(llvm::Align(1));
         return value;
     };
-    llvm::Value* empty = _builder->getTrue();
-    for (const auto& leaf : profile.leaves) {
-        llvm::Value* slot = storage;
-        for (const auto& [step_type, index] : leaf.steps)
-            slot = _builder->CreateStructGEP(step_type->get_llvm_type(), slot, index, "default_field");
-        auto leaf_bare = type::canonical(type::remove_const(type::canonical(leaf.leaf_type)));
-        llvm::Value* leaf_empty = nullptr;
-        if (std::dynamic_pointer_cast<callable_type>(leaf_bare)) {
-            auto* callable_llvm = _context->get_or_create_callable_llvm_type();
-            auto* fn_value = load_unaligned(ptr_type, _builder->CreateStructGEP(callable_llvm, slot, 0));
-            auto* ctx_value = load_unaligned(ptr_type, _builder->CreateStructGEP(callable_llvm, slot, 1));
-            leaf_empty = _builder->CreateAnd(_builder->CreateIsNull(fn_value), _builder->CreateIsNull(ctx_value));
-        } else if (type::is_owner(leaf_bare)) {
-            leaf_empty = _builder->CreateIsNull(load_unaligned(ptr_type, slot));
-        } else {
-            auto leaf_struct = std::dynamic_pointer_cast<struct_type>(leaf_bare);
-            auto nested = leaf_struct ? find_union_by_struct_type(_unit.get_root_namespace(), leaf_struct) : nullptr;
-            if (!nested) {
-                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F024), {},
-                    "Cannot find union metadata while inspecting '{}'", {agg_type->to_string()});
-            }
-            auto* nested_type = nested->get_struct_type()->get_llvm_type();
-            auto* disc = load_unaligned(_builder->getInt32Ty(), _builder->CreateStructGEP(nested_type, slot, 0));
-            auto* state = load_unaligned(_builder->getInt32Ty(), union_live_state_ptr(slot, *nested));
-            leaf_empty = _builder->CreateOr(
-                _builder->CreateICmpEQ(disc, _builder->getInt32(-1)),
-                _builder->CreateAnd(_builder->CreateICmpEQ(disc, _builder->getInt32(0)),
-                                    _builder->CreateICmpEQ(state, _builder->getInt32(0))));
-        }
-        empty = _builder->CreateAnd(empty, leaf_empty);
+    if (auto callable = std::dynamic_pointer_cast<callable_type>(bare)) {
+        if (!callable->is_owner()) return _builder->getTrue();
+        auto* callable_llvm = _context->get_or_create_callable_llvm_type();
+        auto* fn_value = load_unaligned(ptr_type, _builder->CreateStructGEP(callable_llvm, slot, 0));
+        auto* ctx_value = load_unaligned(ptr_type, _builder->CreateStructGEP(callable_llvm, slot, 1));
+        return _builder->CreateAnd(_builder->CreateIsNull(fn_value), _builder->CreateIsNull(ctx_value));
     }
-    return empty;
+    if (type::is_owner(bare)) {
+        return _builder->CreateIsNull(load_unaligned(ptr_type, slot));
+    }
+    if (auto array = std::dynamic_pointer_cast<sized_array_type>(bare)) {
+        // The element count is unpublished in an unconstructed aggregate: scan the declared extent.
+        auto* fn = _builder->GetInsertBlock()->getParent();
+        llvm::IRBuilder<> entry(&fn->getEntryBlock(), fn->getEntryBlock().begin());
+        auto* all_empty = entry.CreateAlloca(entry.getInt1Ty(), nullptr, "default_array_empty");
+        _builder->CreateStore(_builder->getTrue(), all_empty);
+        emit_for_each_array_slot(_builder.get(), slot, array, [&](llvm::Value* element) {
+            auto* element_empty = emit_default_slot_empty(element, array->get_subtype());
+            _builder->CreateStore(_builder->CreateAnd(
+                _builder->CreateLoad(_builder->getInt1Ty(), all_empty), element_empty), all_empty);
+        });
+        return _builder->CreateLoad(_builder->getInt1Ty(), all_empty);
+    }
+    auto st = std::dynamic_pointer_cast<struct_type>(bare);
+    if (st && st->get_struct()) return emit_default_aggregate_empty(slot, st);
+    auto nested = st ? find_union_by_struct_type(_unit.get_root_namespace(), st) : nullptr;
+    if (!nested) {
+        throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F024), {},
+            "Cannot find union metadata while inspecting '{}'", {bare->to_string()});
+    }
+    auto* nested_type = nested->get_struct_type()->get_llvm_type();
+    auto* disc = load_unaligned(_builder->getInt32Ty(), _builder->CreateStructGEP(nested_type, slot, 0));
+    auto* state = load_unaligned(_builder->getInt32Ty(), union_live_state_ptr(slot, *nested));
+    llvm::Value* untouched = _builder->CreateAnd(_builder->CreateICmpEQ(disc, _builder->getInt32(0)),
+                                                 _builder->CreateICmpEQ(state, _builder->getInt32(0)));
+    // Some default first alternatives can hold resources without being activated.
+    const auto* first = nested->get_alternative_by_global_index(0);
+    if (first && first->resolved_type) {
+        auto first_type = type::canonical(type::remove_const(type::canonical(first->resolved_type)));
+        auto first_callable = std::dynamic_pointer_cast<callable_type>(first_type);
+        auto first_struct = std::dynamic_pointer_cast<struct_type>(first_type);
+        auto* payload = _builder->CreateStructGEP(nested_type, slot, 1);
+        if (holds_opaque_imported_state(first_type)) {
+            untouched = _builder->CreateAnd(untouched, emit_storage_is_zero_filled(_builder.get(), payload,
+                _context->module().getDataLayout().getTypeAllocSize(_context->get_llvm_type(first_type))));
+        } else if (type::is_owner(first_type) || (first_callable && first_callable->is_owner())
+                   || (first_struct && !first_struct->get_struct())) {
+            untouched = _builder->CreateAnd(untouched, emit_default_slot_empty(payload, first_type));
+        }
+    }
+    return _builder->CreateOr(_builder->CreateICmpEQ(disc, _builder->getInt32(-1)), untouched);
 }
 
 void implementation_generator::emit_union_payload_cleanup(
@@ -6421,7 +6475,13 @@ void implementation_generator::emit_union_payload_cleanup(
         _builder->CreateStore(index, count_ptr);
         auto* element = _builder->CreateInBoundsGEP(data_type, data_ptr,
             {_builder->getInt32(0), index}, "union_array_element");
-        emit_union_payload_cleanup(element, array->get_subtype(), protect_remaining, default_state);
+        auto element_type = type::canonical(type::remove_const(type::canonical(array->get_subtype())));
+        if (default_state && type::is_sized_array(element_type)) {
+            emit_default_slot_cleanup(_builder.get(), get_module(), _context->_functions,
+                element, element_type, make_virtual_call_emitter());
+        } else {
+            emit_union_payload_cleanup(element, array->get_subtype(), protect_remaining, default_state);
+        }
         _builder->CreateBr(test);
         _builder->SetInsertPoint(done);
         remaining.transfer();
@@ -6474,6 +6534,7 @@ void implementation_generator::emit_union_cleanup(llvm::Value* storage, union_ty
     auto* cur_fn = _builder->GetInsertBlock()->getParent();
     auto* merge_bb = llvm::BasicBlock::Create(**_context, "union_dtor_done", cur_fn);
     auto* dispatch_bb = llvm::BasicBlock::Create(**_context, "union_dtor_dispatch", cur_fn);
+    auto* retest_bb = llvm::BasicBlock::Create(**_context, "union_dtor_retest", cur_fn);
     const auto* first = udef.get_alternative_by_global_index(0);
     auto first_type = first && first->resolved_type
         ? type::canonical(type::remove_const(type::canonical(first->resolved_type))) : nullptr;
@@ -6491,6 +6552,7 @@ void implementation_generator::emit_union_cleanup(llvm::Value* storage, union_ty
     _builder->SetInsertPoint(dispatch_bb);
     const bool tracks_default = union_first_alternative_tracks_default(udef, _unit.get_root_namespace());
     auto alternatives = udef.all_alternatives_ptrs();
+    disc_val = _builder->CreateLoad(llvm::Type::getInt32Ty(**_context), disc_ptr, "union_dtor_disc_retest");
     auto* switch_inst = _builder->CreateSwitch(disc_val, merge_bb, alternatives.size());
     for (const auto* alt : alternatives) {
         auto* case_bb = llvm::BasicBlock::Create(**_context,
@@ -6515,12 +6577,18 @@ void implementation_generator::emit_union_cleanup(llvm::Value* storage, union_ty
             _builder->CreateCondBr(escaped_default, default_bb, live_bb);
             _builder->SetInsertPoint(default_bb);
             emit_union_payload_cleanup(storage_ptr, alt->resolved_type, true, true);
-            _builder->CreateBr(merge_bb);
+            _builder->CreateBr(retest_bb);
             _builder->SetInsertPoint(live_bb);
         }
         emit_union_payload_cleanup(storage_ptr, alt->resolved_type, true);
-        _builder->CreateBr(merge_bb);
+        _builder->CreateBr(retest_bb);
     }
+    _builder->SetInsertPoint(retest_bb);
+    disc_val = _builder->CreateLoad(llvm::Type::getInt32Ty(**_context), disc_ptr, "union_dtor_disc_reloaded");
+    auto* active_bb = llvm::BasicBlock::Create(**_context, "union_dtor_reactivated", cur_fn);
+    _builder->CreateCondBr(_builder->CreateICmpEQ(disc_val, _builder->getInt32(-1)), merge_bb, active_bb);
+    _builder->SetInsertPoint(active_bb);
+    _builder->CreateBr(dispatch_bb);
     _builder->SetInsertPoint(merge_bb);
 }
 

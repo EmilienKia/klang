@@ -1114,6 +1114,8 @@ public:
                                         bool protect_remaining);
     /** i1: every resource slot of an unconstructed aggregate is empty. */
     llvm::Value* emit_default_aggregate_empty(llvm::Value* storage, const std::shared_ptr<struct_type>& agg_type);
+    /** i1: one resource slot (possibly a nested array) of an unconstructed aggregate is empty. */
+    llvm::Value* emit_default_slot_empty(llvm::Value* slot, const std::shared_ptr<type>& slot_type);
     /** Mark a default-state first alternative "default, escaped" (live state 2). */
     void activate_default_union_alternative(llvm::Value* storage, union_type_def& udef);
     void emit_union_copy(llvm::Value* dest, llvm::Value* source, union_type_def& dest_def,
