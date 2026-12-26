@@ -5730,6 +5730,7 @@ constexpr const char* memberwise_assignment_source = R"K(
     dropSum : int = 0;
     attempts : int = 0;
     failId : int = 0;
+    failDropId : int = -1;
     code : int = 0;
     liveAfterAssign : int = 0;
     dropsAtFirstCopy : int = 0;
@@ -5749,6 +5750,7 @@ constexpr const char* memberwise_assignment_source = R"K(
             ++drops;
             dropSum = dropSum + id;
             order = order * 10 + id;
+            if (id == failDropId) throw Exception(932);
         }
     }
     struct Stem { root : Part; }
@@ -5766,7 +5768,7 @@ constexpr const char* memberwise_assignment_source = R"K(
         copied = h.root.id * 1000 + h.a.id * 100 + h.b.id * 10 + h.c.id;
     }
     reset(fail : int) {
-        live = 0; drops = 0; dropSum = 0; attempts = 0; failId = fail;
+        live = 0; drops = 0; dropSum = 0; attempts = 0; failId = fail; failDropId = -1;
         code = 0; liveAfterAssign = 0; dropsAtFirstCopy = -1; copied = 0; order = 0;
     }
 
@@ -5776,7 +5778,7 @@ constexpr const char* memberwise_assignment_source = R"K(
         stamp(source, 1);
         stamp(target, 5);
         try { target = source; }
-        catch (e : Throwable&) { code = e.getCode(); }
+        catch (e : Throwable&) { code = e.getCode(); failDropId = -1; }
         if (code == 0) observe(target);
     }
     fieldCase() {
@@ -5785,7 +5787,7 @@ constexpr const char* memberwise_assignment_source = R"K(
         stamp(source, 1);
         stamp(target.held, 5);
         try { target.held = source; }
-        catch (e : Throwable&) { code = e.getCode(); }
+        catch (e : Throwable&) { code = e.getCode(); failDropId = -1; }
         if (code == 0) observe(target.held);
     }
     arrayCase() {
@@ -5794,7 +5796,7 @@ constexpr const char* memberwise_assignment_source = R"K(
         stamp(source, 1);
         stamp(target[0], 5);
         try { target[0] = source; }
-        catch (e : Throwable&) { code = e.getCode(); }
+        catch (e : Throwable&) { code = e.getCode(); failDropId = -1; }
         if (code == 0) observe(target[0]);
     }
     referenceCase() {
@@ -5804,14 +5806,37 @@ constexpr const char* memberwise_assignment_source = R"K(
         stamp(source, 1);
         stamp(target, 5);
         try { view = source; }
-        catch (e : Throwable&) { code = e.getCode(); }
+        catch (e : Throwable&) { code = e.getCode(); failDropId = -1; }
         if (code == 0) observe(target);
+    }
+    ownerCase() {
+        source : Holder;
+        target : Holder! = new Holder();
+        stamp(source, 1);
+        stamp(*target, 5);
+        try { *target = source; }
+        catch (e : Throwable&) { code = e.getCode(); failDropId = -1; }
+        if (code == 0) observe(*target);
+    }
+    selfCase() {
+        target : Holder;
+        stamp(target, 1);
+        view : Holder& = target;
+        target = view;
+        observe(target);
     }
 
     runLocal(fail : int) { reset(fail); localCase(); }
     runField(fail : int) { reset(fail); fieldCase(); }
     runArray(fail : int) { reset(fail); arrayCase(); }
     runReference(fail : int) { reset(fail); referenceCase(); }
+    runOwner(fail : int) { reset(fail); ownerCase(); }
+    runSelf() { reset(-1); selfCase(); }
+    runLocalDropFailure() { reset(-1); failDropId = 7; localCase(); }
+    runFieldDropFailure() { reset(-1); failDropId = 7; fieldCase(); }
+    runArrayDropFailure() { reset(-1); failDropId = 7; arrayCase(); }
+    runReferenceDropFailure() { reset(-1); failDropId = 7; referenceCase(); }
+    runOwnerDropFailure() { reset(-1); failDropId = 7; ownerCase(); }
 
     getLive() : int { return live; }
     getDrops() : int { return drops; }
@@ -5836,7 +5861,7 @@ TEST_CASE("Generated memberwise assignment destroys the old target before copyin
         REQUIRE(getter);
         return getter();
     };
-    for (const auto* name : {"runLocal", "runField", "runArray", "runReference"}) {
+    for (const auto* name : {"runLocal", "runField", "runArray", "runReference", "runOwner"}) {
         INFO("optimize=" << optimize << " scenario=" << name);
         auto run = jit->lookup_symbol<void (*)(int)>(name);
         REQUIRE(run);
@@ -5853,6 +5878,14 @@ TEST_CASE("Generated memberwise assignment destroys the old target before copyin
         // Old target, then the replaced target, then the source; members in reverse order.
         CHECK(order() == int64_t{876543214321});
     }
+    auto self = jit->lookup_symbol<void (*)()>("runSelf");
+    REQUIRE(self);
+    REQUIRE_NOTHROW(self());
+    CHECK(get("getAttempts") == 0);
+    CHECK(get("getCopied") == 1234);
+    CHECK(get("getDrops") == 4);
+    CHECK(get("getDropSum") == 10);
+    CHECK(get("getLive") == 0);
 }
 
 TEST_CASE("Failed generated memberwise assignment destroys every part exactly once",
@@ -5865,17 +5898,42 @@ TEST_CASE("Failed generated memberwise assignment destroys every part exactly on
         REQUIRE(getter);
         return getter();
     };
-    for (const auto* name : {"runLocal", "runField", "runArray", "runReference"}) {
-        INFO("optimize=" << optimize << " scenario=" << name);
+    for (const auto* name : {"runLocal", "runField", "runArray", "runReference", "runOwner"}) {
         auto run = jit->lookup_symbol<void (*)(int)>(name);
         REQUIRE(run);
-        REQUIRE_NOTHROW(run(3));
-        CHECK(get("getCode") == 931);
-        CHECK(get("getAttempts") == 3);
-        // Eight default constructions and two completed copies; independent of
-        // whether the repair tracks liveness or stages the replacement.
-        CHECK(get("getDrops") == 10);
-        CHECK(get("getDropSum") == 39);
+        for (int fail = 1; fail <= 4; ++fail) {
+            INFO("optimize=" << optimize << " scenario=" << name << " failId=" << fail);
+            REQUIRE_NOTHROW(run(fail));
+            CHECK(get("getCode") == 931);
+            CHECK(get("getAttempts") == fail);
+            // Eight original objects and the successfully copied prefix.
+            CHECK(get("getDrops") == 8 + fail - 1);
+            CHECK(get("getDropSum") == 36 + fail * (fail - 1) / 2);
+            CHECK(get("getLive") == 0);
+        }
+    }
+}
+
+TEST_CASE("Throwing destination destruction does not repeat generated assignment cleanup",
+          "[.known-bug][gen][exceptions][assign][lifecycle][regression]") {
+    const bool optimize = GENERATE(false, true);
+    auto jit = gen_jit(memberwise_assignment_source, false, optimize);
+    REQUIRE(jit);
+    auto get = [&](const char* name) {
+        auto getter = jit->lookup_symbol<int (*)()>(name);
+        REQUIRE(getter);
+        return getter();
+    };
+    for (const auto* name : {"runLocalDropFailure", "runFieldDropFailure", "runArrayDropFailure",
+                             "runReferenceDropFailure", "runOwnerDropFailure"}) {
+        INFO("optimize=" << optimize << " scenario=" << name);
+        auto run = jit->lookup_symbol<void (*)()>(name);
+        REQUIRE(run);
+        REQUIRE_NOTHROW(run());
+        CHECK(get("getCode") == 932);
+        CHECK(get("getAttempts") == 0);
+        CHECK(get("getDrops") == 8);
+        CHECK(get("getDropSum") == 36);
         CHECK(get("getLive") == 0);
     }
 }

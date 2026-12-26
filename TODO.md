@@ -66,6 +66,18 @@
           and print it from the guard, in line with the "optional stack trace" of the diagnostic above;
         - a `--debug`-only mode that omits the guard.
     - [ ] `catch(...)` catch-all clause (catch any `Throwable`)
+- [ ] **Design object validity after a failed constructor or replacement.**
+  - [ ] Define and implement compile-time detection of uses of an object whose
+        construction or in-place replacement may have failed and whose exception
+        was caught. Reject uses of the object and its members until full
+        reinitialization, including uses through aliases, references, pointers,
+        bases and array elements. Specify control-flow joins, exception paths,
+        alias escape and interprocedural behavior without incorrectly treating
+        failures before construction begins as a failed replacement.
+  - [ ] Design explicit syntax and semantics for fully reinitializing such an
+        object, including in a `catch` block. Define when its validity is
+        restored, how aliases and subobjects are handled, and cleanup when
+        reinitialization itself throws.
 - Switch/case expression
 - With-block - temporary change 'this' scope for a block of code (e.g. `with (obj) { ... }` to access members directly)
 - Add static code decoration and constraint (usage example : units of measurement)
@@ -164,8 +176,11 @@ Related clusters (navigation only; priorities are set by the sections below):
       destroy-then-copy order until that separate change is approved.
       The opt-in `Failed generated memberwise assignment destroys every part
       exactly once` regression in `klang/tests/test-gen-exceptions.cpp`
-      reproduces the failure for locals, fields, array elements and references,
-      with and without optimization. In-object tracking changes aggregate ABI;
+      covers every copy-failure position for locals, fields, array elements,
+      references and owner-held targets, with and without optimization. The
+      opt-in `Throwing destination destruction does not repeat generated
+      assignment cleanup` regression covers a throwing old-value destructor.
+      In-object tracking changes aggregate ABI;
       staging changes destruction order and may invalidate self-references.
       A possible order-preserving design is persistent per-object lifetime state:
       distinguish live, destruction-in-progress and dead states; on a failed
@@ -173,6 +188,10 @@ Related clusters (navigation only; priorities are set by the sections below):
       and enforce which operations are permitted on a dead object and how it can
       be reinitialized. Cover exceptions from both old-value destruction and copy
       construction, including cleanup of any successfully constructed prefix.
+      An embedded-state implementation must decide which aggregates need state
+      before LLVM layout is fixed: destructors can be synthesized later for
+      instantiated types. Imported layouts must carry compatible metadata even
+      when their destructors are private.
       State and destruction dispatch must work through aliases, fields, arrays,
       globals, owners, base subobjects and virtual inheritance, including imported
       types. An in-object state changes layout and ABI: synchronize KDI metadata
