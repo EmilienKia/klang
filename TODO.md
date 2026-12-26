@@ -367,7 +367,29 @@ Related clusters (navigation only; priorities are set by the sections below):
       `false`. For example, `a: int[1] = {7}; values: Vector<int> =
       Vector<int>(a); values.contains(7)` should be true but is false. This was
       found during crypto capability discovery, which explicitly checks values
-      instead. Add a sequential-collection regression when fixing membership.
+      instead.
+
+      A straightforward indexed scan using `_slot.get(i) == value` is not yet a
+      safe fix: template aggregate members are instantiated with the aggregate,
+      and existing vectors include element types without equality. An isolated
+      `libk_stdlib` compilation with that scan failed with error `00914` for
+      `Vector<CValue>`, even though membership was not requested. K currently
+      has neither comparison-capability traits nor template specialization.
+
+      The fix must compare live elements in index order using their `==`
+      semantics and short-circuit on a match, including through
+      `Collection<T>&`, without breaking vectors of non-comparable elements.
+      Design and implement a way to select the comparison only when available;
+      an explicit unsupported-operation error for membership on non-comparable
+      elements is a possible fallback, not an implemented behavior. Specify
+      and document that behavior, including interface calls and imported
+      template instantiations.
+
+      Add sequential-collection regressions for empty, present, absent,
+      duplicate and removed values, custom equality and short-circuiting,
+      interface dispatch, and continued use of vectors with non-comparable
+      elements. Cover the selected unsupported-membership behavior and
+      cross-module instantiation as well.
 
 - [ ] <a id="bug-interior-owner-free"></a>**Native non-vtable struct-base owners release an interior allocation address.**
       At `ce28f3a`, an accepted local initializer
