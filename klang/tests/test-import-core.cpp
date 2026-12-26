@@ -86,6 +86,47 @@ extern "C" kdi_native_point __k_test_kdi_native_point_late(int value) {
     return {value};
 }
 
+TEST_CASE("Imported structure owners cannot be converted to base structure owners",
+          "[import][owner][struct][regression]") {
+    auto producer = compile_model_with_stdlib(R"K(
+        module imported_struct_owner;
+        public struct Prefix { padding : int = 1; }
+        public struct Base { value : int = 2; }
+        public struct Derived : public Prefix, public Base {}
+    )K");
+    REQUIRE(producer);
+    k::model::kdi_builder exporter(*producer->get_context_for_test());
+    producer->get_unit()->accept(exporter);
+    auto descriptor = exporter.take();
+    const auto path = fs::current_path() / "imported_struct_owner.kdi";
+    REQUIRE_FALSE(fs::exists(path));
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove(path, ec); }
+    } cleanup{path};
+    REQUIRE(kdi::kdi_write_cbor_file(descriptor, path.string()));
+    auto compile_consumer = [&](const std::string& body) {
+        auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+        resolver->add_explicit_path("imported_struct_owner", path);
+        resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+        auto consumer = k::compiler::create();
+        consumer->set_file_resolver(resolver);
+        consumer->parse_source("imported_struct_owner_consumer.k",
+            "module imported_struct_owner_consumer; import imported_struct_owner; " + body,
+            false, false);
+        return consumer;
+    };
+    REQUIRE_NOTHROW(compile_consumer(R"K(
+        test() { owner : imported_struct_owner::Derived! = new imported_struct_owner::Derived(); }
+    )K"));
+    REQUIRE_THROWS_MATCHES(compile_consumer(R"K(
+        test() { owner : imported_struct_owner::Base! = new imported_struct_owner::Derived(); }
+    )K"), k::log::compiler_error,
+        Catch::Matchers::Predicate<k::log::compiler_error>([](const auto& error) {
+            return error.get_diagnostic().code == 0x0D17u;
+        }, "structure owner conversion diagnostic"));
+}
+
 TEST_CASE("KDI imports native and K callables with their exact symbols",
           "[import][kdi][ffi]") {
     auto producer = compile_model_with_stdlib(R"K(

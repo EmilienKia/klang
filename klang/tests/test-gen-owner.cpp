@@ -95,6 +95,96 @@ TEST_CASE("Parse owner type specifier '!'", "[parser][owner]") {
 // Symbol name convention: _KFN<namelen><funcname><modulelen><module>Ev
 // ─────────────────────────────────────────────────────────────────────────────
 
+TEST_CASE("structure owners cannot be converted to base structure owners",
+          "[gen][owner][struct][owner-cast][regression]") {
+    const std::string declarations = R"SRC(
+        module struct_owner_upcast;
+        struct Prefix { padding : int = 1; }
+        struct Base { value : int = 2; }
+        struct Derived : public Prefix, public Base {}
+        consume(value : Base!) {}
+    )SRC";
+    auto reject = [&](std::string_view body, unsigned code = 0) {
+        REQUIRE_THROWS_MATCHES(gen_jit_throws(declarations + std::string(body)), k::log::compiler_error,
+            Catch::Matchers::Predicate<k::log::compiler_error>(
+                [code](const k::log::compiler_error& error) {
+                    return code == 0 || error.get_diagnostic().code == code;
+                }, "expected ownership conversion diagnostic"));
+    };
+    SECTION("secondary-base initialization from a temporary") {
+        reject("test() { target : Base! = new Derived(); consume(target); }", 0x0D17u);
+    }
+    SECTION("initialization from an owner variable") {
+        reject("test() { source : Derived! = new Derived(); target : Base! = source; }", 0x0D17u);
+    }
+    SECTION("assignment from a temporary") {
+        reject("test() { target : Base!; target = new Derived(); }", 0x0918u);
+    }
+    SECTION("assignment from an owner variable") {
+        reject("test() { source : Derived! = new Derived(); target : Base!; target = source; }", 0x0918u);
+    }
+    SECTION("explicit owner cast") {
+        reject("test() { source : Derived! = new Derived(); target : Base! = (Base!)source; }", 0x0918u);
+    }
+    SECTION("explicit temporary owner cast") {
+        reject("test() { target : Base! = (Base!)new Derived(); }", 0x0918u);
+    }
+    SECTION("return") {
+        reject("make() : Base! { return new Derived(); }", 0x0E01u);
+    }
+    SECTION("return an owner variable") {
+        reject("make() : Base! { source : Derived! = new Derived(); return source; }", 0x0E01u);
+    }
+    SECTION("owning argument") {
+        reject("test() { consume(new Derived()); }", 0x0510u);
+    }
+    SECTION("alias-wrapped owner") {
+        reject("alias ParentOwner : Base!; test() { target : ParentOwner = new Derived(); }", 0x0D17u);
+    }
+    SECTION("alias-wrapped struct") {
+        reject("alias Parent : Base; test() { target : Parent! = new Derived(); }", 0x0D17u);
+    }
+    SECTION("null derived owner") {
+        reject("test() { source : Derived!; target : Base! = source; }", 0x0D17u);
+    }
+    SECTION("zero-offset base") {
+        REQUIRE_THROWS_AS(gen_jit_throws(R"SRC(
+            module struct_owner_zero_offset;
+            struct Base {}
+            struct Derived : public Base {}
+            test() { target : Base! = new Derived(); }
+        )SRC"), k::log::compiler_error);
+    }
+}
+
+TEST_CASE("structure owner moves and base observers retain complete ownership",
+          "[gen][owner][struct][owner-cast][regression]") {
+    auto jit = gen_jit_throws(R"SRC(
+        module struct_owner_borrow;
+        drops : int = 0;
+        struct Prefix { padding : int = 1; }
+        struct Base { value : int = 42; }
+        struct Derived : public Prefix, public Base {
+            ~Derived() { ++drops; }
+        }
+        test() : int {
+            drops = 0;
+            {
+                source : Derived! = new Derived();
+                observer : Base* = source;
+                if (observer->value != 42 || source == null) return -1;
+                target : Derived! = source;
+                if (source != null || target == null || observer->value != 42) return -2;
+            }
+            return drops;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(test);
+    CHECK(test() == 1);
+}
+
 TEST_CASE("explicit owner upcast arguments transfer the original source slot",
           "[gen][owner][owner-cast][cast][class][jit]") {
     auto jit = gen_jit(R"SRC(

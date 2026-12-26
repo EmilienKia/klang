@@ -976,6 +976,11 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
     }
 
     auto source_type = right->get_type();
+    if (is_struct_owner_upcast(source_type, target_type)) {
+        throw_error(static_cast<unsigned int>(k::diag::type_diag::ERR_CAST_INCOMPATIBLE), expr.first_lexeme(),
+            "Cannot convert a structure owner '{}' to a base structure owner '{}'",
+            {source_type->to_string(), target_type->to_string()});
+    }
 
     // Unwrap ref<link/ptr/pin/owner> for source-side checks
     auto effective_source_type = source_type;

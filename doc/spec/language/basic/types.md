@@ -503,12 +503,23 @@ ref   : Foo& = *owner;         // reference (via dereference, with null-check)
 
 An owner of a non-polymorphic type may only be assigned to an owner of the **exact same
 type**.  No implicit conversion is performed.
+In particular, an owner of a derived `struct` cannot be converted to an owner of
+a base `struct`, implicitly or explicitly, even if the base has offset zero.
+This applies to initialization, assignment, arguments, returns and casts.
+Structures carry no implicit metadata identifying the complete owned object or
+its destructor. A derived struct owner may instead be borrowed as a base
+reference or observer; that does not transfer ownership.
 
 ```k
 struct Pt { x : int; y : int; }
 a : Pt! = new Pt();
 b : Pt! = a;          // OK: same type (move)
 // c : int! = a;      // ERROR: Pt! cannot be converted to int!
+struct Base {}
+struct Derived : public Base {}
+d : Derived! = new Derived();
+// b : Base! = d;     // ERROR: struct owner upcast
+view : Base* = d;     // OK: borrow; d still owns Derived
 ```
 
 *Polymorphic types (`class`, `interface`) — static upcast (derived → base):*
@@ -1473,6 +1484,10 @@ An owner may only be assigned to an owner of the **exact same type**:
 | `T!` | `T!` | OK — implicit move |
 | `T!` | `U!` (U ≠ T) | **Compile error** |
 
+This includes explicit casts from an owner of a derived struct to an owner of
+its base, regardless of the base offset. Non-owning base references and
+observers remain available without transferring ownership.
+
 #### Polymorphic types — static upcast (derived → base)
 
 When `Derived` inherits from `Base` (`class` or `interface` only), a `Derived!` can be
@@ -1596,8 +1611,9 @@ and non-null casts throw `NullCastError`. Such casts must not remove pointee
 constness. See [Interface cross-casts](../structs/inheritance.md#dynamic-indirection-downcast-classinterface-only)
 for successful and failed examples.
 
-Note: explicit cast to `(T!)` is **not permitted** — owner values may only be produced by
-`new` or transferred from another owner variable.
+An explicit owner-to-owner cast transfers ownership when the conversion is
+permitted. It does not permit a derived-struct owner to become a base-struct
+owner.
 
 Applies only to `class` and `interface` types. **Not allowed for `struct` types** (no RTTI).
 

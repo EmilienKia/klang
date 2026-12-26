@@ -42,6 +42,23 @@
 
 namespace k::model::gen {
 
+inline bool is_struct_owner_upcast(std::shared_ptr<type> source, std::shared_ptr<type> target) {
+    source = type::remove_const(type::canonical(source));
+    target = type::remove_const(type::canonical(target));
+    if (type::is_reference(source))
+        source = type::remove_const(type::canonical(source->get_subtype()));
+    if (!type::is_owner(source) || !type::is_owner(target)) return false;
+    auto source_type = std::dynamic_pointer_cast<struct_type>(
+        type::remove_const(type::canonical(source->get_subtype())));
+    auto target_type = std::dynamic_pointer_cast<struct_type>(
+        type::remove_const(type::canonical(target->get_subtype())));
+    auto source_aggregate = source_type ? source_type->get_struct() : nullptr;
+    auto target_aggregate = target_type ? target_type->get_struct() : nullptr;
+    return source_aggregate && target_aggregate && source_aggregate != target_aggregate
+        && source_aggregate->is_struct() && target_aggregate->is_struct()
+        && source_aggregate->is_derived_from(target_aggregate);
+}
+
 inline bool is_enum_backing_const_reference(const std::shared_ptr<enum_type>& source,
                                             const std::shared_ptr<type>& target) {
     if (!source || !source->is_object_backed()) return false;

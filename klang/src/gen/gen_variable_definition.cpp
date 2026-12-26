@@ -1313,6 +1313,11 @@ void type_reference_resolver::validate_owner_variable(var_init_context& ctx) {
              arg_type ? arg_type->to_string() : "?"});
         return;
     }
+    if (is_struct_owner_upcast(effective_arg_type, ctx.var_type)) {
+        throw_error(static_cast<unsigned int>(k::diag::variable_diag::ERR_OWNER_VAR_INIT_MISMATCH), ctx.var_lexeme,
+            "Cannot convert a structure owner '{}' to a base structure owner '{}'",
+            {effective_arg_type->to_string(), ctx.var_type->to_string()});
+    }
     // Check owned-type compatibility
     bool needs_upcast = false;
     auto own_var = std::dynamic_pointer_cast<owner_type>(ctx.var_type);

@@ -127,6 +127,11 @@ void type_reference_resolver::visit_cast_expression(cast_expression& expr) {
     }
 
     auto source_type = sub_expr->get_type();
+    if (is_struct_owner_upcast(source_type, target_type)) {
+        throw_error(static_cast<unsigned int>(k::diag::type_diag::ERR_CAST_INCOMPATIBLE), expr.first_lexeme(),
+            "Cannot convert a structure owner '{}' to a base structure owner '{}'",
+            {source_type->to_string(), target_type->to_string()});
+    }
 
     // ── Alias / typedef casts ────────────────────────────────────────────────
     // A cast to or from an alias is valid exactly when the same cast between the

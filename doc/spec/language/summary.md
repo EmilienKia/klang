@@ -159,7 +159,8 @@ All observer indirection types share the same memory size (one pointer) and call
   Destructor failures follow the enclosing exception handler without retrying
   destruction through the cleared owner.
 - Only valid sources for `T!`: another `T!` (move), `new T(…)`, or `null`.
-- An explicit owner-to-owner cast transfers ownership: the source owner slot becomes null, including when the cast adjusts the pointer to a base subobject. Passing the result to an owning parameter must not leave a second owner in the caller.
+- An explicit owner-to-owner cast transfers ownership: the source owner slot becomes null, including when a permitted class/interface cast adjusts the pointer to a base subobject. Passing the result to an owning parameter must not leave a second owner in the caller.
+- A `struct` owner cannot be converted to an owner of a different base struct, implicitly or explicitly, even when the base is at offset zero. Structures carry no implicit dynamic ownership metadata. Borrowing a base reference or observer does not transfer ownership and remains permitted.
 - Observer assignment (`T!` → `T*`, `T+`, `T?`, `T&`) copies the address without ownership transfer.
 
 #### Drain (`T#`)
@@ -247,7 +248,9 @@ throws `NullCastError` for non-null targets (`T+`, `T&`).
 An explicit pointer, link, or view cast may not remove `const` from the pointed-to type.
 
 #### Owner Upcast/Downcast
-Owner follows the same rules as indirections for upcast/downcast, with the same move constraints.
+Class/interface owner upcasts and downcasts follow the corresponding indirection
+rules with ownership transfer. Struct owners cannot be converted to base struct
+owners; non-owning base upcasts remain available.
 An explicit owner-to-observer downcast or supported class/interface cross-cast uses
 the checked RTTI rules above without consuming or clearing the source owner,
 including on failure.

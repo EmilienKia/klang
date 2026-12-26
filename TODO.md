@@ -3,6 +3,16 @@
 
 #### Features to add
 
+- [ ] **Polymorphic ownership for structures.** Explore an owner representation
+  carrying both the object address and an address of metadata for the actual
+  owned type, without adding implicit metadata to structure objects. At minimum,
+  this could permit derived-to-base structure owner conversions while retaining
+  the complete allocation and most-derived destructor. Define the semantics,
+  representation and compatibility impact, including owner moves, null,
+  exceptions, base-subobject adjustment and cross-module/ABI interoperability.
+  Until such a feature is designed and implemented, structure owner upcasts
+  remain forbidden.
+
 - **Template-qualified type references in non-expression contexts**
   - Ensure support (with the same diagnostics quality) in every context that accepts
     type names and deferred symbol references.
@@ -391,24 +401,15 @@ Related clusters (navigation only; priorities are set by the sections below):
       elements. Cover the selected unsupported-membership behavior and
       cross-module instantiation as well.
 
-- [ ] <a id="bug-interior-owner-free"></a>**Native non-vtable struct-base owners release an interior allocation address.**
-      At `ce28f3a`, an accepted local initializer
-      `target : PlainBase! = new PlainMulti();`, where `PlainMulti` derives from
-      a prefix struct and `PlainBase`, stores the second base at allocation + 4.
-      Passing `target` to an ordinary `consume(value : PlainBase!)` aborts with
-      `free(): invalid pointer` (exit 134). GDB identifies `__libc_free` on the
-      interior address; emitted IR stores the base GEP and releases through
-      `PlainBaseD1Ev_destroy_and_free`. `emit_owner_object_destroy()` in
-      `klang/src/gen/gen_helpers.hpp` recovers a complete pointer only through
-      virtual destruction. Plain struct allocation in
-      `klang/src/gen/gen_expr_memory.cpp` is raw `malloc(sizeof(T))` with no
-      complete-object allocation/lifecycle record. The equivalent class-secondary
-      base initializer passes, including complete derived destruction.
-      Direct call-site owner upcasts separately report `00510` for both shapes;
-      the reproducer uses the accepted local initialization, not that call form.
-      RTTI-only owner-view metadata does not repair native-created interior owners.
-      Preserve native owner/struct layouts and track this ordinary conversion
-      defect separately from the dynamic invocation implementation.
+- [x] <a id="bug-interior-owner-free"></a>**Native non-vtable struct-base owners release an interior allocation address.**
+      A derived-struct owner could previously be converted to a base-struct owner,
+      causing an invalid free for a secondary base and skipping the derived
+      destructor even for a zero-offset base. The language and compiler now reject
+      these ownership conversions, including explicit casts, while preserving
+      non-owning base borrows and class/interface owner conversions. No implicit
+      structure lifecycle metadata is introduced.
+      Regressions: `klang/tests/test-gen-owner.cpp` and
+      `klang/tests/test-import-core.cpp`.
 
 - [ ] <a id="bug-abstract-base-vptr"></a>**Abstract base constructors clear the inherited vptr during derived construction.**
       `implementation_generator::emit_constructor_pre_block()` in

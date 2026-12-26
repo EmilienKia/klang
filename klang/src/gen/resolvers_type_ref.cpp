@@ -3325,6 +3325,7 @@ type_reference_resolver::compute_cast_weight(const std::shared_ptr<expression>& 
     if (!expr || !type_is_usable(tgt) || !type_is_usable(expr->get_type())) {
         return CAST_IMPOSSIBLE;
     }
+    if (is_struct_owner_upcast(expr->get_type(), tgt)) return CAST_IMPOSSIBLE;
 
     // Aliases (soft and strong) are nominal only: conversion weight is always
     // computed on the real underlying types. The nominal distinction of a
@@ -6496,6 +6497,7 @@ std::shared_ptr<expression> type_reference_resolver::adapt_type(std::shared_ptr<
         // Arguments must not be null, expr must have a type and types (expr and target) must be resolved.
         return nullptr;
     }
+    if (is_struct_owner_upcast(expr->get_type(), type)) return nullptr;
 
     // ── Context-driven element type for an unprefixed string literal ─────────────
     // If the literal has no encoding prefix and the target is an array of
