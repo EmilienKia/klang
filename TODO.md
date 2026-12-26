@@ -411,25 +411,25 @@ Related clusters (navigation only; priorities are set by the sections below):
       Regressions: `klang/tests/test-gen-owner.cpp` and
       `klang/tests/test-import-core.cpp`.
 
-- [ ] <a id="bug-abstract-base-vptr"></a>**Abstract base constructors clear the inherited vptr during derived construction.**
-      `implementation_generator::emit_constructor_pre_block()` in
-      `klang/src/gen/gen_function.cpp` zero-initializes the entire base subobject.
-      Abstract classes have no vtable global (`klang/src/gen/gen_class.cpp`,
-      `declaration_generator::visit_class` returns before creating one), so
-      `emit_vptr_store()` returns without replacing the cleared vptr.
-      A concrete derived constructor installs secondary vptrs before calling
-      its base constructor, but restores them only after its entire body.
-      Consequently, an inherited virtual call from that body can dispatch
-      through null even when the base fields are fully initialized.
-      Reproduction: an abstract base with a concrete non-final method and a
-      concrete derived constructor calling that inherited method.
-      Confirmed by the Application decorator construction IR and debugger:
-      the Application base constructor runs before slot 13 dispatch, whose
-      receiver vptr is null (`call *0x68(%rax)`, `rax == 0`).
-      Stream accessors and installation hooks are intentionally non-virtual;
-      fixing their API does not fix this general constructor-dispatch defect.
-      Add a compiler virtuality regression before changing constructor vptr
-      restoration or abstract construction vtable emission.
+- [ ] <a id="bug-abstract-base-vptr"></a>**Constructor dispatch is still wrong inside mismatched shared diamonds.**
+      Fixed for direct abstract and concrete bases, and where the shared bases
+      sit as in a complete object of the class under construction: abstract
+      classes have vtables, and vptrs are re-installed after base constructors.
+      Unresolved when a class `B` is constructed inside a larger object that
+      places a shared base elsewhere than a complete `B` would. There `B`'s C2
+      (`gen_function.cpp`, `emit_constructor_vptr_reinstall()`) skips the early
+      re-install and leaves the shared base's vptr alone. With `Root.value()`
+      returning 1, `Left : Root` overriding it with 2, `Right : Root` with 3,
+      `Diamond : Left, Right` with 4, and `read(r : Root&)`, a `read(this)` in
+      `Left()` while building a `Diamond` reaches `Root.value()` instead of
+      returning 2 (run natively: `Left()` sees 1, while the completed `Diamond`
+      gives 4). An abstract `Root.value()` would then call a null slot.
+      Likewise, a non-virtual base of `Left` keeps its own
+      table during `Left()`, so calls through it miss `Left`'s overrides, and an
+      abstract such base still crashes. A fix needs construction vtables for the
+      containing layout, passed to C2.
+      Related, older: a runtime cast from `B`'s primary or interface view to a
+      shared base uses complete-`B` offsets in such a layout (wrong address).
 
 - [ ] <a id="bug-implicit-struct-assign"></a>**Implicit struct assignment bypasses resource lifetime operations.**
       `klang/src/gen/gen_struct.cpp` generates implicit assignment.

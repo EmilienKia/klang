@@ -2731,6 +2731,58 @@ TEST_CASE("imported exception downcasts declare the defining library RTTI",
     CHECK(result.exit_code == 42);
 }
 
+TEST_CASE("imported abstract class constructors dispatch across modules",
+          "[import][virtual][vptr][regression]") {
+    constexpr std::string_view library = R"K(
+        module ctordispatchlib;
+        interface Named { name(): int; }
+        abstract class Base : public Named {
+        public:
+            seenInBase: int;
+            Base() { seenInBase = inherited() * 10 + readKind(this); }
+            abstract required(): int;
+            inherited(): int { return 7; }
+            kind(): int { return 1; }
+        }
+        readKind(base: Base&): int { return base.kind(); }
+        probe(base: Base&): int {
+            return base.inherited() * 100 + base.kind() * 10 + base.required();
+        }
+        readName(named: Named&): int { return named.name(); }
+    )K";
+    // Middle leaves the imported abstract methods unimplemented in its own vtables.
+    constexpr std::string_view consumer = R"K(
+        module ctordispatchconsumer;
+        import ctordispatchlib;
+        abstract class Middle : public ctordispatchlib::Base {
+        public:
+            seenInMiddle: int;
+            Middle() { seenInMiddle = ctordispatchlib::readKind(this); }
+        }
+        class Derived : public Middle {
+        public:
+            inBody: int;
+            Derived() {
+                inBody = ctordispatchlib::probe(this) * 10 + ctordispatchlib::readName(this);
+            }
+            override required(): int { return 5; }
+            override kind(): int { return 2; }
+            override name(): int { return 4; }
+        }
+        main(): int {
+            d: Derived;
+            if (d.seenInBase != 71) return 1;
+            if (d.seenInMiddle != 1) return 2;
+            if (d.inBody != 7254) return 3;
+            if (ctordispatchlib::probe(d) != 725) return 4;
+            return 42;
+        }
+    )K";
+    auto result = build_exec_with_lib(library, consumer);
+    INFO(result.err);
+    CHECK(result.exit_code == 42);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Phase 4 — kdi_importer: load, validate, store
 // ─────────────────────────────────────────────────────────────────────────────

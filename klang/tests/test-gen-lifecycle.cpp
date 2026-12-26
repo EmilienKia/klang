@@ -173,6 +173,101 @@ TEST_CASE("Lifecycle Cat1: Constructor with member-init list + dtor", "[gen][lif
     CHECK(get_val() == 42);
 }
 
+TEST_CASE("Lifecycle Cat1: constructors dispatch as their own class through base references",
+          "[gen][lifecycle][cat1][vptr][regression]") {
+    const bool optimize = GENERATE(false, true);
+    INFO("optimize=" << optimize);
+    auto jit = gen_jit(R"SRC(
+        module gen_lifecycle_ctor_dispatch;
+
+        inBase : int;
+        inMember : int;
+        inBody : int;
+        inSecond : int;
+
+        abstract class Base {
+            public:
+            Base() { inBase = inherited() * 10 + dispatch(this); }
+            abstract required() : int;
+            inherited() : int { return 7; }
+            kind() : int { return 1; }
+        }
+        abstract class Second {
+            public:
+            Second() { inSecond = dispatchSecond(this); }
+            abstract required() : int;
+            other() : int { return 3; }
+        }
+        dispatch(base : Base&) : int { return base.kind(); }
+        dispatchSecond(second : Second&) : int { return second.other(); }
+
+        class Derived : public Base, public Second {
+            public:
+            member : int;
+            Derived() : member(dispatch(this) * 10 + dispatchSecond(this)) {
+                inMember = member;
+                inBody = dispatch(this) * 100 + dispatchSecond(this) * 10 + required();
+            }
+            override required() : int { return 5; }
+            override kind() : int { return 2; }
+            override other() : int { return 4; }
+        }
+
+        test() : int {
+            d : Derived;
+            if (inBase != 71) return 1;
+            if (inSecond != 3) return 2;
+            if (inMember != 24) return 3;
+            if (inBody != 245) return 4;
+            if (dispatch(d) != 2 || dispatchSecond(d) != 4) return 5;
+            return 0;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int (*)()>("test");
+    REQUIRE(test);
+    CHECK(test() == 0);
+}
+
+TEST_CASE("Lifecycle Cat1: concrete base constructor hands dispatch over to the derived class",
+          "[gen][lifecycle][cat1][vptr][regression]") {
+    const bool optimize = GENERATE(false, true);
+    INFO("optimize=" << optimize);
+    auto jit = gen_jit(R"SRC(
+        module gen_lifecycle_concrete_ctor_dispatch;
+
+        inBase : int;
+        inMember : int;
+        inBody : int;
+
+        class Base {
+            public:
+            Base() { inBase = read(this); }
+            value() : int { return 1; }
+        }
+        read(base : Base&) : int { return base.value(); }
+
+        class Derived : public Base {
+            public:
+            member : int;
+            Derived() : member(read(this)) {
+                inMember = member;
+                inBody = read(this);
+            }
+            override value() : int { return 2; }
+        }
+
+        test() : int {
+            d : Derived;
+            return inBase * 100 + inMember * 10 + inBody;
+        }
+    )SRC", false, optimize);
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int (*)()>("test");
+    REQUIRE(test);
+    CHECK(test() == 122);
+}
+
 TEST_CASE("Lifecycle Cat1: Virtual call in constructor body uses the class vptr", "[gen][lifecycle][cat1][vptr]") {
     auto jit = gen_jit(R"SRC(
         module gen_lifecycle_05;

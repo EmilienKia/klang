@@ -1971,7 +1971,9 @@ llvm::Function* context::lookup_llvm_function(const std::shared_ptr<function>& f
 }
 
 llvm::Function* context::lookup_body_llvm_function(const std::shared_ptr<function>& func) const {
-    if (func && (func->is_deleted() || func->is_abstract_func())) return registered_llvm_function(func);
+    // An abstract slot has no body to link against (it may still have an imported declaration).
+    if (func && func->is_abstract_func()) return nullptr;
+    if (func && func->is_deleted()) return registered_llvm_function(func);
     return lookup_llvm_function(func);
 }
 

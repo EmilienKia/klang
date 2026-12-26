@@ -520,6 +520,9 @@ protected:
     std::map<std::shared_ptr<variable_definition>, llvm::AllocaInst*> _constructor_member_dtor_flags;
     std::vector<std::shared_ptr<variable_definition>> _constructor_initialized_members;
 
+    /** Last base-subobject constructor statement: vptrs are re-installed right after it. */
+    const statement* _vptr_reinstall_after = nullptr;
+
     /** Catch/finally boundary to leave on early exit (return/break/continue). */
     struct finally_context {
         std::shared_ptr<block> finally_body;  ///< The finally body block to emit
@@ -739,10 +742,14 @@ public:
     bool emit_copy_assignment_operator(function& function, llvm::Function* func);
 
     /**
-     * Emit post-block constructor IR: vptr stores (after base ctors so most-derived wins)
-     * and virtual base pointer initialization across sub-objects.
+     * Store the vptrs of the class under construction. Used once its base sub-objects are
+     * built (before member initializers and the body) and again after the body.
      */
     void emit_constructor_post_block(function& function);
+    void emit_constructor_vptr_reinstall(function& function);
+    llvm::Value* emit_virtual_base_layout_match(klass& kl, llvm::Value* this_ptr);
+    void emit_vptr_store_to_matching_virtual_bases(klass& kl, llvm::Value* this_ptr);
+    static const statement* last_base_initializer(const block& blk);
 
     /**
      * Emit destructor IR: member struct destructor calls (reverse declaration order),

@@ -2370,9 +2370,9 @@ void declaration_generator::visit_klass(klass& klass) {
         klass.get_vtable()->llvm_rtti_global = rtti_gv;
     }
 
-    // Abstract classes cannot be instantiated directly; their vtable is never used at runtime.
-    // Do not emit a vtable global for abstract classes.
-    if (klass.is_abstract()) return;
+    // Abstract classes need a vtable too: it is in force while their constructors run.
+    // Interfaces have no constructor.
+    if (klass.is_abstract() && dynamic_cast<const interface*>(&klass)) return;
 
     auto vt = klass.get_vtable();
     if (!vt->llvm_type) return;
@@ -2436,8 +2436,8 @@ void implementation_generator::visit_klass(klass& klass) {
     // Phase 0: Patch RTTI global with real vtable pointers, base/nested/enclosing
     //          lists, flags, annotations, and function/constructor descriptors.
     patch_rtti_global(klass);
-    // Abstract classes have no vtable global to fill (not emitted in declaration pass).
-    if (klass.is_abstract()) return;
+    // Abstract interfaces have no vtable global to fill (not emitted in declaration pass).
+    if (klass.is_abstract() && dynamic_cast<const interface*>(&klass)) return;
     // Phase 1: Fill the primary vtable with function pointers.
     fill_primary_vtable(klass);
     // Phase 2: Build secondary vtables using pre-computed model_materializer data.

@@ -1716,3 +1716,63 @@ TEST_CASE("Virtual lifecycle: standalone base initializer checks its declared ex
         REQUIRE_THROWS_AS(gen_jit_throws(source, false, false), k::log::compiler_error);
     }
 }
+
+TEST_CASE("Virtual lifecycle: constructors dispatch through an abstract shared base",
+          "[gen][virtual][diamond][vptr][regression]") {
+    const bool optimize = GENERATE(false, true);
+    INFO("optimize=" << optimize);
+    const auto* source = R"SRC(
+        module virtual_ctor_shared_dispatch;
+        inRoot : int;
+        inLeft : int;
+        inBody : int;
+        abstract class Root {
+            public:
+            Root() { inRoot = inherited(); }
+            abstract value() : int;
+            inherited() : int { return 7; }
+        }
+        read(root : Root&) : int { return root.value(); }
+        inExtra : int;
+        class Extra {
+            public:
+            Extra() {}
+            kind() : int { return 5; }
+        }
+        readExtra(extra : Extra&) : int { return extra.kind(); }
+        class Left : public Root, public Extra {
+            public:
+            Left() {
+                if (inRoot == 7) inLeft = 1;
+                inExtra = readExtra(this);
+            }
+            override value() : int { return 2; }
+            override kind() : int { return 6; }
+        }
+        class Right : public Root {
+            public:
+            Right() {}
+            override value() : int { return 3; }
+        }
+        class Diamond : public Left, public Right {
+            public:
+            Diamond() { inBody = read(this); }
+            override value() : int { return 4; }
+        }
+        single() : int {
+            seen : int = 0;
+            left : Left;
+            seen = read(left);
+            if (inRoot != 7 || inLeft != 1 || inExtra != 6) return 0;
+            return seen;
+        }
+        shared() : int {
+            inRoot = 0;
+            d : Diamond;
+            if (inRoot != 7) return 0;
+            return inBody * 10 + read(d);
+        }
+    )SRC";
+    CHECK(run_virtual_lifecycle(source, "single", optimize) == 2);
+    CHECK(run_virtual_lifecycle(source, "shared", optimize) == 44);
+}

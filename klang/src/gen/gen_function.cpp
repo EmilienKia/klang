@@ -1858,6 +1858,7 @@ void implementation_generator::visit_function(function &function) {
     _struct_param_dtor_flags.clear();
     _constructor_member_dtor_flags.clear();
     _constructor_initialized_members.clear();
+    _vptr_reinstall_after = nullptr;
     _lpad_depth_counter = 0;
     _function_cleanup_depth = 0;
     _pending_return_result.reset();
@@ -2105,6 +2106,9 @@ void implementation_generator::visit_function(function &function) {
     if (complete_wrapper) {
         emit_complete_object_constructor_body(function, func);
     } else if (!(variant == ctor_variant_mode::complete && function.shared_as<destructor>())) {
+        if (ctor_for_variant) {
+            _vptr_reinstall_after = last_base_initializer(*function.get_block());
+        }
         function.get_block()->accept(*this);
     }
 
@@ -2530,16 +2534,10 @@ bool implementation_generator::emit_copy_assignment_operator(function& function,
 }
 
 /**
- * Emit post-block constructor IR: the vptr stores of the object after its body ran.
- * The base-object variant leaves the live virtual bases to the complete-object constructor.
+ * Store the vptrs of the class under construction: after its base constructors (which
+ * install their own) and again after its body.
  */
 void implementation_generator::emit_constructor_post_block(function& function) {
-    // ── Class vptr initialization (after base ctors, so our vtable wins) ─────
-    // This must be done AFTER the block (which calls base constructors that also
-    // set their own vptrs). By setting the vptr last, we ensure the most-derived
-    // class's vtable pointer is what remains in the object. The base-object constructor
-    // only owns the object and its embedded bases: the live virtual bases are finalised
-    // by the complete-object constructor once it returns.
     auto ctor = function.shared_as<constructor>();
     if (!ctor) return;
 
@@ -2554,9 +2552,105 @@ void implementation_generator::emit_constructor_post_block(function& function) {
                 emit_vptr_store(*_builder, *kl, this_ptr, _context,
                     current_variant() == ctor_variant_mode::base_object
                         ? vptr_store_scope::base_object : vptr_store_scope::complete_object);
+                if (current_variant() == ctor_variant_mode::base_object) {
+                    emit_vptr_store_to_matching_virtual_bases(*kl, this_ptr);
+                }
             }
         }
     }
+}
+
+/**
+ * The re-install following the base constructors. A base-object constructor skips it when the
+ * shared virtual bases are not where a complete object of its class would put them: the offsets
+ * in the class's vtables and cast map would then give wrong addresses.
+ */
+void implementation_generator::emit_constructor_vptr_reinstall(function& function) {
+    auto ctor = function.shared_as<constructor>();
+    if (!ctor) return;
+    auto kl = std::dynamic_pointer_cast<klass>(ctor->get_owner());
+    if (!kl || !kl->has_vtable() || current_variant() != ctor_variant_mode::base_object) {
+        emit_constructor_post_block(function);
+        return;
+    }
+    auto this_it = _context->_function_this_variables.find(function.shared_as<model::function>());
+    if (this_it == _context->_function_this_variables.end()) return;
+    auto* this_ptr = _builder->CreateLoad(
+        kl->get_struct_type()->get_reference()->get_llvm_type(), this_it->second, "this_for_reinstall");
+    auto* matches = emit_virtual_base_layout_match(*kl, this_ptr);
+    if (!matches) return;
+
+    auto* func = _builder->GetInsertBlock()->getParent();
+    auto* reinstall_bb = llvm::BasicBlock::Create(**_context, "vptr_reinstall", func);
+    auto* done_bb = llvm::BasicBlock::Create(**_context, "vptr_reinstall_done", func);
+    _builder->CreateCondBr(matches, reinstall_bb, done_bb);
+    _builder->SetInsertPoint(reinstall_bb);
+    emit_constructor_post_block(function);
+    _builder->CreateBr(done_bb);
+    _builder->SetInsertPoint(done_bb);
+}
+
+/**
+ * Runtime test that every shared virtual base sits where a complete object of @p kl would put
+ * it. Returns null when there is no virtual base or the class does not own a copy of each.
+ */
+llvm::Value* implementation_generator::emit_virtual_base_layout_match(klass& kl, llvm::Value* this_ptr) {
+    auto vbases = kl.get_all_virtual_base_structs();
+    if (vbases.empty()) return nullptr;
+    auto st_type = kl.get_struct_type();
+    auto* st_llvm = _context->get_llvm_type(st_type);
+
+    std::vector<std::pair<std::shared_ptr<aggregate>, unsigned>> owned;
+    for (const auto& vbase : vbases) {
+        auto field = st_type->get_member("__vbase_" + vbase->get_short_name() + "__");
+        if (!field) return nullptr;
+        owned.emplace_back(vbase, static_cast<unsigned>(field->index));
+    }
+
+    llvm::Value* matches = _builder->getTrue();
+    for (const auto& [vbase, index] : owned) {
+        auto* live = emit_class_upcast(_builder.get(), _context.get(), &kl, st_type.get(),
+                                       vbase.get(), this_ptr);
+        auto* expected = _builder->CreateStructGEP(st_llvm, this_ptr, index, "vbase_expected");
+        matches = _builder->CreateAnd(matches, _builder->CreateICmpEQ(live, expected), "vbase_layout_matches");
+    }
+    return matches;
+}
+
+/**
+ * A base-object constructor may only retarget the shared virtual bases when they sit where
+ * a complete object of its class would put them: the this-adjustment thunks of its
+ * secondary vtables are valid for that layout only.
+ */
+void implementation_generator::emit_vptr_store_to_matching_virtual_bases(klass& kl, llvm::Value* this_ptr) {
+    auto* matches = emit_virtual_base_layout_match(kl, this_ptr);
+    if (!matches) return;
+
+    auto* func = _builder->GetInsertBlock()->getParent();
+    auto* store_bb = llvm::BasicBlock::Create(**_context, "vbase_vptr_store", func);
+    auto* done_bb = llvm::BasicBlock::Create(**_context, "vbase_vptr_done", func);
+    _builder->CreateCondBr(matches, store_bb, done_bb);
+    _builder->SetInsertPoint(store_bb);
+    emit_vptr_store(*_builder, kl, this_ptr, _context, vptr_store_scope::virtual_bases);
+    _builder->CreateBr(done_bb);
+    _builder->SetInsertPoint(done_bb);
+}
+
+/** The base-subobject constructor calls lead the constructor block. */
+const statement* implementation_generator::last_base_initializer(const block& blk) {
+    const statement* last = nullptr;
+    for (const auto& stmt : blk.get_statements()) {
+        auto expr_stmt = std::dynamic_pointer_cast<expression_statement>(stmt);
+        if (!expr_stmt) continue;
+        auto invocation = std::dynamic_pointer_cast<constructor_invocation_expression>(expr_stmt->get_expression());
+        if (!invocation || !invocation->constructed_symbol()) continue;
+        auto var = invocation->constructed_symbol()->get_variable_def();
+        if (var && (var->get_short_name().rfind("__base_", 0) == 0
+                    || var->get_short_name().rfind("__vbase_", 0) == 0)) {
+            last = stmt.get();
+        }
+    }
+    return last;
 }
 
 void implementation_generator::forget_function_bindings(function& function) {

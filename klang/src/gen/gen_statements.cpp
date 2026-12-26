@@ -5967,6 +5967,12 @@ void implementation_generator::visit_expression_statement(expression_statement& 
         // Destroy any struct temporaries created during expression evaluation
         emit_expression_temporaries_cleanup(get_statement_debug_lexeme(stmt));
     }
+
+    // Base constructors installed their own vptrs: take over before anything else runs.
+    if (&stmt == _vptr_reinstall_after && _current_function) {
+        _vptr_reinstall_after = nullptr;
+        emit_constructor_vptr_reinstall(*_current_function);
+    }
 }
 
 //

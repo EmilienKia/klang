@@ -441,9 +441,10 @@ public:
     }
 
     /**
-     * The LLVM Function holding the body of this model function. Deleted and abstract
-     * declarations own no body: a symbol-name fallback would borrow the body of a same-owner
-     * twin sharing their mangled name, so only their own registration is accepted.
+     * The LLVM Function holding the body of this model function. Abstract declarations
+     * own no body and yield null. Deleted ones own none either: a symbol-name fallback would
+     * borrow the body of a same-owner twin sharing their mangled name, so only their own
+     * registration is accepted.
      */
     llvm::Function* lookup_body_llvm_function(const std::shared_ptr<function>& func) const;
 
