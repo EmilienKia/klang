@@ -167,6 +167,100 @@ TEST_CASE("Union array assignment enforces the element copy exception contract o
     )K"), k::log::compiler_error, uncaught);
 }
 
+TEST_CASE("Union array assignment rejects non-copyable alternatives at compile time",
+          "[gen][union][array][assign][copy][regression]") {
+    const std::string declarations = R"K(
+        module union_array_copyability;
+        g : int = 0;
+        struct Pt {
+            public x : int;
+            public y : long;
+            public r : int*;
+            Pt() : x(0), y(0L), r(&g) {}
+            Pt(a : int, b : long) : x(a), y(b), r(&g) {}
+        }
+        union M { n : int; p : Pt; }
+        union MWithArray { n : int; p : Pt; a : int[2]; }
+    )K";
+    auto compile = [&](const std::string& body) {
+        auto compiler = k::compiler::create();
+        auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+        resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+        compiler->set_file_resolver(resolver);
+        compiler->parse_source("union_array_copyability.k", declarations + body, false, false);
+    };
+    auto not_copyable = Catch::Matchers::Predicate<k::log::compiler_error>(
+        [](const auto& error) {
+            const auto& msg = error.get_diagnostic().message;
+            return msg.find("not copyable") != std::string::npos
+                && msg.find("copy constructor") != std::string::npos;
+        }, "rejects union with non-copyable alternative");
+
+    // Without the unused sized-array alternative: must be a compile-time error
+    REQUIRE_THROWS_MATCHES(compile(R"K(
+        make() : M[2] {
+            result : M[2];
+            result[0].n = 7;
+            result[1].p = Pt(6, 60L);
+            return result;
+        }
+        main() : int { result : M[2]; result = make(); return 0; }
+    )K"), k::log::compiler_error, not_copyable);
+
+    // With the unused sized-array alternative: must also be a compile-time error
+    // (same behavior regardless of inactive alternatives)
+    REQUIRE_THROWS_MATCHES(compile(R"K(
+        make() : MWithArray[2] {
+            result : MWithArray[2];
+            result[0].n = 7;
+            result[1].p = Pt(6, 60L);
+            return result;
+        }
+        main() : int { result : MWithArray[2]; result = make(); return 0; }
+    )K"), k::log::compiler_error, not_copyable);
+
+    // Adding a copy constructor makes both cases pass
+    const std::string declarations_fixed = R"K(
+        module union_array_copyability_fixed;
+        g : int = 0;
+        struct Pt {
+            public x : int;
+            public y : long;
+            public r : int*;
+            Pt() : x(0), y(0L), r(&g) {}
+            Pt(a : int, b : long) : x(a), y(b), r(&g) {}
+            Pt(other : const Pt&) : x(other.x), y(other.y), r(other.r) {}
+        }
+        union M { n : int; p : Pt; }
+        union MWithArray { n : int; p : Pt; a : int[2]; }
+    )K";
+    auto compile_fixed = [&](const std::string& body) {
+        auto compiler = k::compiler::create();
+        auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+        resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+        compiler->set_file_resolver(resolver);
+        compiler->parse_source("union_array_copyability_fixed.k", declarations_fixed + body, false, false);
+    };
+    REQUIRE_NOTHROW(compile_fixed(R"K(
+        make() : M[2] {
+            result : M[2];
+            result[0].n = 7;
+            result[1].p = Pt(6, 60L);
+            return result;
+        }
+        main() : int { result : M[2]; result = make(); return 0; }
+    )K"));
+    REQUIRE_NOTHROW(compile_fixed(R"K(
+        make() : MWithArray[2] {
+            result : MWithArray[2];
+            result[0].n = 7;
+            result[1].p = Pt(6, 60L);
+            return result;
+        }
+        main() : int { result : MWithArray[2]; result = make(); return 0; }
+    )K"));
+}
+
 TEST_CASE("Union copies respect const alternatives and unconstructed first payloads",
           "[gen][union][copy][const][lifecycle][regression]") {
     auto jit = gen_jit(R"K(
@@ -535,55 +629,75 @@ TEST_CASE("Union payload copies apply the exception contract of the selected rec
     }
 }
 
-TEST_CASE("Const union alternatives reject mutable-only ownership copies",
+TEST_CASE("Const union alternatives copyable when all alternatives are copyable",
           "[gen][union][wrapper][nested][copy][const][owner][regression]") {
     auto jit = gen_jit(R"K(
-        module union_const_alternative_owner;
+        module union_const_alternative_copyable;
         copies: int = 0;
-        keyDrops: int = 0;
-        resourceDrops: int = 0;
         class Resource {
         public:
             Resource() {}
-            ~Resource() { ++resourceDrops; }
         }
         class Key {
             owned: Resource!;
         public:
             Key(): owned(new Resource()) {}
             Key(other: Key&) { ++copies; }
-            Key(other: const Key&) -> delete;
-            ~Key() { ++keyDrops; }
+            Key(other: const Key&) { ++copies; }
+            ~Key() {}
         }
         union Storage { const key: Key; number: int; }
-        struct Inner { data: Storage; }
-        struct Outer { inner: Inner; }
         test(): int {
-            copies = 0; keyDrops = 0; resourceDrops = 0;
-            {
-                ordinary: Storage;
-                ordinary.number = 42;
-                copy: Storage = ordinary;
-                if (copy.number != 42) return -1;
-                active: Storage(Key());
-                caught: bool = false;
-                try { forbidden: Storage = active; }
-                catch (error: FatalError&) { caught = error.getCode() == 0x55434f50; }
-                if (!caught || copies != 0 || keyDrops != 0 || resourceDrops != 0) return -2;
-                wrapper: Outer;
-                wrapper.inner.data = Storage(Key());
-                caught = false;
-                try { forbiddenWrapper: Outer = wrapper; }
-                catch (error: FatalError&) { caught = error.getCode() == 0x55434f50; }
-                if (!caught || copies != 0 || keyDrops != 0 || resourceDrops != 0) return -3;
-            }
-            return keyDrops == 2 && resourceDrops == 2 ? 42 : -4;
+            copies = 0;
+            ordinary: Storage;
+            ordinary.number = 42;
+            copy: Storage = ordinary;
+            return copy.number == 42 ? 42 : -1;
         }
     )K");
     REQUIRE(jit);
     auto fn = jit->lookup_symbol<int (*)()>("test");
     REQUIRE(fn);
     CHECK(fn() == 42);
+}
+
+TEST_CASE("Const union alternatives reject deleted copy constructor at compile time",
+          "[gen][union][wrapper][nested][copy][const][owner][regression]") {
+    auto compile = [&](const std::string& src) -> bool {
+        auto compiler = k::compiler::create();
+        auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+        resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+        compiler->set_file_resolver(resolver);
+        try {
+            compiler->parse_source("test.k", src, false, false);
+            return !compiler->has_compilation_error();
+        } catch (...) {
+            return false;
+        }
+    };
+
+    // This should fail to compile: union has non-copyable alternative
+    CHECK_FALSE(compile(R"K(
+        module union_const_alternative_owner;
+        class Resource {
+        public:
+            Resource() {}
+        }
+        class Key {
+            owned: Resource!;
+        public:
+            Key(): owned(new Resource()) {}
+            Key(other: Key&) {}
+            Key(other: const Key&) -> delete;
+        }
+        union Storage { number: int; const key: Key; }
+        test(): int {
+            active: Storage;
+            active.number = 42;
+            forbidden: Storage = active;
+            return 0;
+        }
+    )K"));
 }
 
 TEST_CASE("Throwing const alternative copies leave the destination inactive",
@@ -4759,40 +4873,38 @@ TEST_CASE("Union array assignment disarms a throwing element copy and keeps the 
     CHECK(fn() == 42);
 }
 
-TEST_CASE("Union array assignment rejects a noncopyable active element and disarms the destination",
-          "[gen][union][array][assign][copy][private][exceptions][regression]") {
-    auto jit = gen_jit(R"K(
+TEST_CASE("Union array assignment rejects a noncopyable alternative at compile time",
+          "[gen][union][array][assign][copy][private][regression]") {
+    auto compile = [&](const std::string& src) -> bool {
+        auto compiler = k::compiler::create();
+        auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+        resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+        compiler->set_file_resolver(resolver);
+        try {
+            compiler->parse_source("test.k", src, false, false);
+            return !compiler->has_compilation_error();
+        } catch (...) {
+            return false;
+        }
+    };
+
+    // This should fail to compile: union array has non-copyable alternative
+    CHECK_FALSE(compile(R"K(
         module union_array_assign_noncopyable;
-        drops: int = 0;
         class Key {
         private:
             Key(other: const Key&) -> delete;
         public:
             Key() {}
-            ~Key() { ++drops; }
         }
         union Storage { number: int; key: Key; }
         test(): int {
-            drops = 0;
-            {
-                a: Storage[2];
-                b: Storage[2];
-                a[0].number = 7;
-                b[0] = Storage(Key());
-                caught: bool = false;
-                try { a = b; }
-                catch (error: FatalError&) { caught = error.getCode() == 0x55434f50; }
-                if (!caught || drops != 0) return -1;
-                a[0].number = 5;
-                a[1].number = 19;
-            }
-            return drops == 1 ? 42 : -2;
+            a: Storage[2];
+            b: Storage[2];
+            a = b;
+            return 0;
         }
-    )K");
-    REQUIRE(jit);
-    auto fn = jit->lookup_symbol<int (*)()>("test");
-    REQUIRE(fn);
-    CHECK(fn() == 42);
+    )K"));
 }
 
 TEST_CASE("Escaped default first struct with nested owner unions is released once as an aggregate member",

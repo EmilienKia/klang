@@ -625,6 +625,29 @@ void type_reference_resolver::validate_struct_variable(var_init_context& ctx) {
 
     // Union types have no aggregate/constructor — skip constructor resolution.
     if (!struct_model) {
+        // Compile-time check: all union alternatives must be copyable when
+        // initializing from an lvalue (not a prvalue/temporary).
+        // For `T var = expr;`, the init is a constructor invocation with expr as argument.
+        // Check the argument's type to determine if it's an lvalue copy.
+        std::shared_ptr<expression> init_arg = nullptr;
+        if (ctx.init_expr && ctx.init_expr->arguments().size() == 1) {
+            init_arg = ctx.init_expr->argument(0);
+        } else if (ctx.init_expr_base && !std::dynamic_pointer_cast<constructor_invocation_expression>(ctx.init_expr_base)) {
+            init_arg = ctx.init_expr_base;
+        }
+        if (init_arg && !std::dynamic_pointer_cast<temporary_construction_expression>(init_arg)) {
+            auto init_type = init_arg->get_type();
+            bool is_lvalue = type::is_reference(init_type);
+            if (is_lvalue) {
+                if (auto issue = union_copyability_issue(st_type, _unit.get_root_namespace());
+                    !issue.empty()) {
+                    throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                        ctx.var_lexeme,
+                        "Cannot copy union '{}': {} Add a copy constructor to the alternative type or avoid copying the union.",
+                        {st_type->to_string(), issue});
+                }
+            }
+        }
         // Null constructor signals that codegen should handle default init (zero-init + discriminant=0).
         ctx.var.set_var_constructor(nullptr);
         if (ctx.init_expr) {

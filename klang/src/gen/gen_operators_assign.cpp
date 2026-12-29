@@ -1130,6 +1130,16 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
                     "Type '{}' is not copyable: array assignment requires a copy constructor{}",
                     {target_type->to_string(), class_copy_opt_in_advice(dest_arr->get_subtype(), _unit.get_root_namespace())});
             }
+            // Compile-time check: all union alternatives must be copyable,
+            // regardless of which code path (bytewise or per-payload) will be used.
+            if (auto issue = union_copyability_issue(dest_arr->get_subtype(), _unit.get_root_namespace());
+                !issue.empty()) {
+                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                    expr.first_lexeme(),
+                    "Cannot copy array of unions: element type is not copyable ({}). "
+                    "Add a copy constructor to the alternative type or avoid copying the union.",
+                    {issue});
+            }
         }
         auto member = std::dynamic_pointer_cast<member_of_object_expression>(left);
         auto parent_type = member && member->sub_expr() ? member->sub_expr()->get_type() : nullptr;
@@ -1407,6 +1417,14 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
                                     expr.first_lexeme(), "Union '{}' is not copyable: owned payloads require a drain",
                                     {st_type->to_string()});
                             }
+                            // Compile-time check: all union alternatives must be copyable
+                            if (auto issue = union_copyability_issue(st_type, _unit.get_root_namespace());
+                                !issue.empty()) {
+                                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                                    expr.first_lexeme(),
+                                    "Cannot copy union '{}': {} Add a copy constructor to the alternative type or avoid copying the union.",
+                                    {st_type->to_string(), issue});
+                            }
                             check_union_payload_copy_contract(src_st, source_const, expr.first_lexeme());
                             reject_uncopyable_class(src_st);
                         }
@@ -1436,6 +1454,14 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
                                 throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
                                     expr.first_lexeme(), "Union '{}' is not copyable: owned payloads require a drain",
                                     {src_st->to_string()});
+                            }
+                            // Compile-time check: all union alternatives must be copyable
+                            if (auto issue = union_copyability_issue(src_st, _unit.get_root_namespace());
+                                !issue.empty()) {
+                                throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
+                                    expr.first_lexeme(),
+                                    "Cannot copy union '{}': {} Add a copy constructor to the alternative type or avoid copying the union.",
+                                    {src_st->to_string(), issue});
                             }
                             // Allow the assignment; do NOT wrap the source in load_value_expression
                             // so that codegen sees both as pointers (needed for field-by-field copy).

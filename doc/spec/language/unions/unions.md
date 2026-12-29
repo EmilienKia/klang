@@ -247,6 +247,62 @@ union Choice { first: Token; second: Other; }
 item: Choice = (Other)42; // activates second, not first
 ```
 
+#### Copyability of union alternatives
+
+A union value can be **copied** (from an lvalue) only if **every** alternative
+in its declaration is copyable. This rule applies uniformly, regardless of
+which alternative is currently active or whether any alternative is ever used
+at runtime. If any alternative is not copyable, copying the union is a
+**compile-time error** with a diagnostic naming the offending alternative and
+advising to add a copy constructor or avoid copying the union.
+
+An alternative type is **copyable** when it is one of:
+
+| Category | Examples | Copy mechanism |
+|---|---|---|
+| Primitives | `int`, `long`, `bool`, `double`, … | Value copy |
+| Trivially copyable structs | Structs with only copyable fields and no user-provided constructors | Bytewise `memcpy` |
+| Aggregates with an accessible copy constructor | Structs/classes with an explicit `T(const T&)` or `T(T&)` copy constructor, a `-> default` copy constructor, or the `@CopyConstructor` annotation | Call the copy constructor |
+| Addressors | `T*` (pointer), `T+` (link), `T?` (view) | Copy the address value |
+| Owners | `T!` | Ownership transfer (move semantics) |
+| Sized arrays of copyable elements | `int[2]`, `String[4]` | Element-wise copy |
+
+An alternative type is **not copyable** when it is:
+
+- An aggregate (struct or class) without a copy constructor that is not
+  trivially copyable (e.g., a struct with a raw resource field like `int*`
+  and no copy constructor).
+- An aggregate with an explicitly deleted copy constructor (`T(T&) -> delete;`).
+- An aggregate whose copy constructor is not accessible from the copy site.
+- Any type not listed in the copyable table above.
+
+The copyability check is performed at **compile time** for all copy operations
+on unions: assignment, by-value parameter passing, by-value return, and
+initialization. It does not depend on runtime state, the active discriminant,
+or whether any particular alternative is ever instantiated.
+
+```k
+struct Pt {
+    public r : int*;
+    Pt() : r(&g) {}
+    // No copy constructor, not trivially copyable → NOT copyable
+}
+
+union Bad { n : int; p : Pt; }   // Union is not copyable
+// invalid: Bad a; Bad b = a;    // Compile-time error: alternative 'p' is not copyable
+
+struct PtFixed {
+    public r : int*;
+    PtFixed() : r(&g) {}
+    PtFixed(other : const PtFixed&) : r(other.r) {}  // Copy constructor added
+}
+
+union Good { n : int; p : PtFixed; }  // Union is copyable
+Good a; Good b = a;                    // OK
+```
+
+#### Move-only unions
+
 A union containing an owner, owning callable, or recursively move-only
 alternative other than the first one is move-only. Copying such a union from an
 lvalue must be rejected at compile time, even when its current alternative is
