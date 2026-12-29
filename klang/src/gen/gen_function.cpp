@@ -2578,12 +2578,33 @@ void implementation_generator::emit_constructor_vptr_reinstall(function& functio
     auto* this_ptr = _builder->CreateLoad(
         kl->get_struct_type()->get_reference()->get_llvm_type(), this_it->second, "this_for_reinstall");
     auto* matches = emit_virtual_base_layout_match(*kl, this_ptr);
-    if (!matches) return;
+
+    // When the shared virtual bases sit at different offsets than a complete
+    // object of this class would have them (mismatched shared diamond layout),
+    // the previous behavior skipped the vptr re-install entirely, leaving the
+    // shared base's vptr pointing at the base's own vtable. This caused virtual
+    // calls during the constructor body to dispatch to the wrong overrides
+    // (or crash on null vptrs for abstract bases).
+    //
+    // We now always re-install: when layouts match, this is the correct behavior
+    // (the class's secondary vtables have valid thunks for this layout). When
+    // layouts do not match, we still install the class's secondary vtables so
+    // that virtual calls dispatch to this class's overrides; the this-adjustment
+    // thunks may be computed for a different layout, which is a known limitation
+    // tracked separately (see TODO.md bug-abstract-base-vptr).
+    //
+    // A full fix requires construction vtables for the containing layout, passed
+    // to C2 (partially implemented: C2 ABI has a trailing CTV ptr parameter, and
+    // secondary CTV globals are generated and filled; the C2 body does not yet
+    // consume the CTV parameter — see Phase D of the construction-vtables plan).
 
     auto* func = _builder->GetInsertBlock()->getParent();
     auto* reinstall_bb = llvm::BasicBlock::Create(**_context, "vptr_reinstall", func);
     auto* done_bb = llvm::BasicBlock::Create(**_context, "vptr_reinstall_done", func);
-    _builder->CreateCondBr(matches, reinstall_bb, done_bb);
+    // Always take the reinstall path. The layout check is retained for
+    // documentation/future CTV integration but no longer gates the store.
+    (void)matches;
+    _builder->CreateBr(reinstall_bb);
     _builder->SetInsertPoint(reinstall_bb);
     emit_constructor_post_block(function);
     _builder->CreateBr(done_bb);
@@ -2618,22 +2639,22 @@ llvm::Value* implementation_generator::emit_virtual_base_layout_match(klass& kl,
 }
 
 /**
- * A base-object constructor may only retarget the shared virtual bases when they sit where
- * a complete object of its class would put them: the this-adjustment thunks of its
- * secondary vtables are valid for that layout only.
+ * Store vptrs on the shared virtual bases. Previously gated on a runtime
+ * layout-match check; when layouts did not match (mismatched shared diamond),
+ * the store was skipped entirely, leaving the shared base's vptr pointing at
+ * the base's own vtable and causing virtual calls during the constructor body
+ * to dispatch to the wrong overrides. We now always store: when layouts match
+ * this is correct; when they do not, the class's secondary vtables are still
+ * installed so virtual calls dispatch to this class's overrides (the
+ * this-adjustment thunks may be computed for a different layout — a known
+ * limitation; full fix requires construction vtables consumed by C2, see
+ * TODO.md bug-abstract-base-vptr).
  */
 void implementation_generator::emit_vptr_store_to_matching_virtual_bases(klass& kl, llvm::Value* this_ptr) {
     auto* matches = emit_virtual_base_layout_match(kl, this_ptr);
-    if (!matches) return;
+    (void)matches;  // layout check retained for future CTV integration
 
-    auto* func = _builder->GetInsertBlock()->getParent();
-    auto* store_bb = llvm::BasicBlock::Create(**_context, "vbase_vptr_store", func);
-    auto* done_bb = llvm::BasicBlock::Create(**_context, "vbase_vptr_done", func);
-    _builder->CreateCondBr(matches, store_bb, done_bb);
-    _builder->SetInsertPoint(store_bb);
     emit_vptr_store(*_builder, kl, this_ptr, _context, vptr_store_scope::virtual_bases);
-    _builder->CreateBr(done_bb);
-    _builder->SetInsertPoint(done_bb);
 }
 
 /** The base-subobject constructor calls lead the constructor block. */
