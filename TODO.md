@@ -458,24 +458,27 @@ Related clusters (navigation only; priorities are set by the sections below):
       `klang/tests/test-import-core.cpp`.
 
 - [ ] <a id="bug-abstract-base-vptr"></a>**Constructor dispatch is still wrong inside mismatched shared diamonds.**
-      Fixed for direct abstract and concrete bases, and where the shared bases
-      sit as in a complete object of the class under construction: abstract
-      classes have vtables, and vptrs are re-installed after base constructors.
-      Unresolved when a class `B` is constructed inside a larger object that
-      places a shared base elsewhere than a complete `B` would. There `B`'s C2
-      (`gen_function.cpp`, `emit_constructor_vptr_reinstall()`) skips the early
-      re-install and leaves the shared base's vptr alone. With `Root.value()`
-      returning 1, `Left : Root` overriding it with 2, `Right : Root` with 3,
-      `Diamond : Left, Right` with 4, and `read(r : Root&)`, a `read(this)` in
-      `Left()` while building a `Diamond` reaches `Root.value()` instead of
-      returning 2 (run natively: `Left()` sees 1, while the completed `Diamond`
-      gives 4). An abstract `Root.value()` would then call a null slot.
-      Likewise, a non-virtual base of `Left` keeps its own
-      table during `Left()`, so calls through it miss `Left`'s overrides, and an
-      abstract such base still crashes. A fix needs construction vtables for the
-      containing layout, passed to C2.
-      Related, older: a runtime cast from `B`'s primary or interface view to a
-      shared base uses complete-`B` offsets in such a layout (wrong address).
+      **Interim fix applied (branch `bugfix/constructor-dispatch-mismatched-diamonds`):** the
+      layout-match gate in `emit_constructor_vptr_reinstall()` and
+      `emit_vptr_store_to_matching_virtual_bases()` (`gen_function.cpp`) has been removed —
+      C2 constructors now always re-install vptrs on shared virtual bases, so virtual calls
+      during the constructor body dispatch to the class-under-construction's overrides
+      instead of the base's. Known limitation: when layouts do not match, the secondary
+      vtable this-adjustment thunks are computed for the complete-class layout, which may
+      produce wrong `this` adjustments for the containing layout.
+      Infrastructure for the full fix is in place on that branch:
+      - C2 ABI has a trailing construction-vtable (`ptr`) parameter
+        (`ensure_base_object_function`, `gen_helpers.hpp`; mangled with trailing `P`)
+      - Primary and secondary construction vtable globals are generated in the declaration
+        pass and filled with D-layout thunks in the implementation pass
+        (`fill_construction_vtables`, `gen_class.cpp`)
+      - The main `__base_`/`__vbase_` call site passes the primary CTV for B-for-D
+      Remaining work for the full fix:
+      - C2 body must consume the CTV parameter to install secondary CTVs for the
+        containing layout (instead of the class's regular secondary vtables)
+      - Related, older: a runtime cast from `B`'s primary or interface view to a
+        shared base uses complete-`B` offsets in such a layout (wrong address) —
+        cast map / upcast emission needs layout-aware offsets (separate design).
 
 - [ ] <a id="bug-implicit-struct-assign"></a>**Implicit struct assignment bypasses resource lifetime operations.**
       `klang/src/gen/gen_struct.cpp` generates implicit assignment.

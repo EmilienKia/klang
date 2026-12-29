@@ -1776,3 +1776,52 @@ TEST_CASE("Virtual lifecycle: constructors dispatch through an abstract shared b
     CHECK(run_virtual_lifecycle(source, "single", optimize) == 2);
     CHECK(run_virtual_lifecycle(source, "shared", optimize) == 44);
 }
+
+TEST_CASE("Virtual lifecycle: constructor dispatch in mismatched shared diamond layout",
+          "[gen][virtual][diamond][vptr][regression]") {
+    const bool optimize = GENERATE(false, true);
+    INFO("optimize=" << optimize);
+    // Reproducer for the "mismatched shared diamonds" bug:
+    // When Left's C2 constructor runs inside Diamond, the shared Root base is
+    // at a different offset than in a complete Left object. The previous
+    // behavior skipped vptr re-install in this case, causing read(this) in
+    // Left()'s constructor body to dispatch to Root.value() (returns 1)
+    // instead of Left.value() (returns 2).
+    //
+    // Interim fix: C2 always re-installs vptrs, so read(this) dispatches to
+    // Left.value() (returns 2). The full fix (consuming the CTV parameter to
+    // install secondary CTVs with D-layout thunks) is tracked in TODO.md.
+    const auto* source = R"SRC(
+        module virtual_ctor_mismatched_diamond;
+        inLeft : int;
+        class Root {
+            Root() {}
+            value() : int { return 1; }
+        }
+        read(root : Root&) : int { return root.value(); }
+        class Left : public Root {
+            Left() { inLeft = read(this); }
+            override value() : int { return 2; }
+        }
+        class Right : public Root {
+            Right() {}
+            override value() : int { return 3; }
+        }
+        class Diamond : public Left, public Right {
+            Diamond() {}
+            override value() : int { return 4; }
+        }
+        test() : int {
+            inLeft = 0;
+            d : Diamond;
+            // During Left()'s construction inside Diamond, read(this) should
+            // dispatch to Left.value() (returns 2), not Root.value() (returns 1).
+            // After construction, read(d) should dispatch to Diamond.value() (returns 4).
+            if (inLeft != 2) return 0;
+            return read(d);
+        }
+    )SRC";
+    // inLeft should be 2 (Left's override during construction), and read(d)
+    // should return 4 (Diamond's override after construction).
+    CHECK(run_virtual_lifecycle(source, "test", optimize) == 4);
+}
