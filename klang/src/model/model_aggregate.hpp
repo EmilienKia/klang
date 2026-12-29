@@ -574,14 +574,22 @@ protected:
     std::unordered_map<std::string, std::shared_ptr<vtable_layout>> _construction_vtables;
 
     /**
+     * Info for a secondary construction vtable: the containing class D,
+     * the virtual base V, and the vtable layout.
+     */
+    struct construction_secondary_vtable_info {
+        std::shared_ptr<aggregate> containing;  // D — the most-derived class
+        std::shared_ptr<aggregate> vbase;       // V — the virtual base of this class
+        std::shared_ptr<vtable_layout> layout;  // the secondary CTV layout
+    };
+
+    /**
      * Secondary construction vtable layouts for this class B under construction
      * inside each containing (most-derived) class D, for each virtual base V of B.
-     * Keyed by: outer key = mangled containing class name (D),
-     *           inner key = mangled virtual base class name (V).
-     * Used when B's C2 constructor installs vptrs on the shared virtual base V
-     * inside D: the secondary construction vtable carries V's slots with B's
-     * own overrides and this-adjustment thunks computed for D's layout.
+     * A list (for iteration in the implementation pass) and a lookup map
+     * (keyed by mangled D name then mangled V name, for the C2 call site).
      */
+    std::vector<construction_secondary_vtable_info> _construction_secondary_vtables_list;
     std::unordered_map<std::string,
         std::unordered_map<std::string, std::shared_ptr<vtable_layout>>>
         _construction_secondary_vtables;
@@ -635,6 +643,22 @@ public:
                                            const std::string& vbase_mangled_name,
                                            std::shared_ptr<vtable_layout> vt) {
         _construction_secondary_vtables[containing_mangled_name][vbase_mangled_name] = std::move(vt);
+    }
+
+    void add_construction_secondary_vtable_full(
+        const std::string& containing_mangled_name,
+        const std::string& vbase_mangled_name,
+        std::shared_ptr<aggregate> containing,
+        std::shared_ptr<aggregate> vbase,
+        std::shared_ptr<vtable_layout> vt) {
+        _construction_secondary_vtables[containing_mangled_name][vbase_mangled_name] = vt;
+        _construction_secondary_vtables_list.push_back(
+            construction_secondary_vtable_info{containing, vbase, std::move(vt)});
+    }
+
+    const std::vector<construction_secondary_vtable_info>&
+    get_construction_secondary_vtables_list() const {
+        return _construction_secondary_vtables_list;
     }
 
     std::shared_ptr<vtable_layout> get_construction_secondary_vtable(

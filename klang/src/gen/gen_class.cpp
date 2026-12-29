@@ -2327,8 +2327,10 @@ void declaration_generator::visit_klass(klass& klass) {
                 sec_ctv_layout->llvm_global = sec_ctv_gv;
                 sec_ctv_layout->llvm_type = vbase_vt->llvm_type;
                 std::string vbase_key = mangler::mangle_vtable(vbase_klass->get_name());
-                base_klass->add_construction_secondary_vtable(
-                    vbase_containing_key, vbase_key, sec_ctv_layout);
+                base_klass->add_construction_secondary_vtable_full(
+                    vbase_containing_key, vbase_key,
+                    klass.shared_as<aggregate>(), vbase_klass,
+                    sec_ctv_layout);
             }
         };
 
