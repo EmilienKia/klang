@@ -1,4 +1,5 @@
 ---
+name: language-change-sync
 description: Keep compiler behavior, tests, and language spec/docs synchronized.
 ---
 

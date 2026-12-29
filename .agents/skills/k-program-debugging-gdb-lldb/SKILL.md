@@ -1,4 +1,5 @@
 ---
+name: k-program-debugging-gdb-lldb
 description: Debug a compiled K program with gdb/lldb, including build flags, breakpoints, run control, and backtraces.
 ---
 

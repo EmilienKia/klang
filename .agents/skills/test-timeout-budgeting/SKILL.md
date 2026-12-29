@@ -1,4 +1,5 @@
 ---
+name: test-timeout-budgeting
 description: Rebalance test executables to stay within timeout budgets by category.
 ---
 

@@ -1,4 +1,5 @@
 ---
+name: regression-test-promotion
 description: Convert temporary repros into permanent, categorized regression tests.
 ---
 
