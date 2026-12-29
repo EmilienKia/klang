@@ -110,6 +110,10 @@ namespace k::lex {
 
         size_t index = 0;
 
+        /** Whether the last get() call consumed a real token (vs hitting EOF).
+         *  Used by unget() to avoid rewinding a real token after an EOF get(). */
+        bool _last_get_consumed = false;
+
         numeric_base base = numeric_base::DECIMAL;
         bool unsigned_num = false;
         integer_size size = INT;

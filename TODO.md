@@ -472,10 +472,14 @@ Related clusters (navigation only; priorities are set by the sections below):
 
 ##### P2
 
-- [ ] **Ungetting after end of input rewinds a real token.** `lexer::get()`
-      (`klang/src/lex/lexer.cpp`) does not advance at EOF, but the parser's usual
-      `get()` then `unget()` pattern still steps back one token. Truncated sources may be
-      re-read or misdiagnosed. Found by code inspection, not yet reproduced.
+- [x] **Fixed: Ungetting after end of input rewinds a real token.** `lexer::get()`
+      (`klang/src/lex/lexer.cpp`) did not advance at EOF, but the parser's usual
+      `get()` then `unget()` pattern still stepped back one token. Fixed by tracking
+      whether the last `get()` consumed a real token (`_last_get_consumed` flag):
+      `get()` sets it `true` when returning a token and `false` at EOF; `unget()`
+      is a no-op when the flag is `false`. `seek()` intentionally does not reset
+      the flag, preserving the `lex_holder::rollback()` + `unget()` pattern used
+      by the parser (e.g. `const` lambda parsing).
 
 - [x] **Template value argument arithmetic is untyped.**
       Fixed: template value argument arithmetic now applies runtime promotion

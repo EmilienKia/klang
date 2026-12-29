@@ -1193,13 +1193,18 @@ namespace k::lex {
             lex::any_lexeme & lex = lexemes[index++];
             if(!std::holds_alternative<lex::comment>(lex)
                && !std::holds_alternative<lex::doc_comment>(lex)){
+                _last_get_consumed = true;
                 return std::ref(lex);
             }
         }
+        _last_get_consumed = false;
         return {};
     }
 
     void lexer::unget(size_t count) {
+        if (!_last_get_consumed) {
+            return;  // Last get() hit EOF: nothing to unget
+        }
         while(index>0 && count>0) {
             const lex::any_lexeme & lex = lexemes[--index];
             if(!std::holds_alternative<lex::comment>(lex)
