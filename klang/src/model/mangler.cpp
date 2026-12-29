@@ -964,6 +964,21 @@ std::string mangler::mangle_construction_vtable(
     return mangle_vtable(class_name) + "_ctorfor_" + mangle_vtable(containing_class_name);
 }
 
+/**
+ * Mangle a secondary construction vtable name for a class B under construction
+ * inside a containing (most-derived) class D, for a specific virtual base V of B.
+ * The secondary construction vtable carries V's slots with B's own overrides
+ * and this-adjustment thunks computed for D's layout, used when B's C2
+ * constructor installs vptrs on the shared virtual base V inside D.
+ * Convention: _KTVN<B>E_ctorfor__KTVN<D>E_for__KTVN<V>E
+ */
+std::string mangler::mangle_construction_secondary_vtable(
+    const name& class_name, const name& containing_class_name,
+    const name& virtual_base_name) {
+    return mangle_construction_vtable(class_name, containing_class_name)
+         + "_for_" + mangle_vtable(virtual_base_name);
+}
+
 // RTTI global variable prefix: _KTRI
 #define SYMBOL_RTTI_PREFIX "TRI"
 

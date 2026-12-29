@@ -2289,6 +2289,47 @@ void declaration_generator::visit_klass(klass& klass) {
             // mangled containing class name.
             std::string containing_key = mangler::mangle_vtable(klass.get_name());
             base_klass->add_construction_vtable(containing_key, ctv_layout);
+
+            // Also create secondary construction vtable globals for each virtual
+            // base V of B. The secondary CTV for B-for-D-for-V carries V's slots
+            // with B's overrides and thunks for D's layout, used when B's C2
+            // installs vptrs on the shared virtual base V inside D.
+            std::string vbase_containing_key = mangler::mangle_vtable(klass.get_name());
+            for (auto& vbase : base_klass->get_all_virtual_base_structs()) {
+                if (!vbase) continue;
+                auto vbase_klass = std::dynamic_pointer_cast<k::model::klass>(vbase);
+                if (!vbase_klass) continue;
+                if (!vbase_klass->has_vtable()) continue;
+                auto vbase_vt = vbase_klass->get_vtable();
+                if (!vbase_vt || !vbase_vt->llvm_type) continue;
+
+                std::string sec_ctv_name = mangler::mangle_construction_secondary_vtable(
+                    base_klass->get_name(), klass.get_name(), vbase_klass->get_name());
+                if (_context->module().getNamedGlobal(sec_ctv_name)) continue;
+
+                std::vector<llvm::Constant*> sec_null_init;
+                sec_null_init.push_back(llvm::ConstantPointerNull::get(
+                    llvm::cast<llvm::PointerType>(ptr_ty)));
+                for (size_t i = 0; i < vbase_vt->slot_count(); ++i)
+                    sec_null_init.push_back(llvm::ConstantPointerNull::get(
+                        llvm::cast<llvm::PointerType>(ptr_ty)));
+                llvm::Constant* sec_null_struct =
+                    llvm::ConstantStruct::get(vbase_vt->llvm_type, sec_null_init);
+                auto sec_ctv_gv = new llvm::GlobalVariable(
+                    _context->module(), vbase_vt->llvm_type,
+                    true, llvm::GlobalValue::ExternalLinkage,
+                    sec_null_struct, sec_ctv_name);
+                if (should_merge_aggregate_symbols(klass)) {
+                    apply_instantiation_linkage(_context->module(), sec_ctv_gv, sec_ctv_name);
+                }
+
+                auto sec_ctv_layout = std::make_shared<vtable_layout>();
+                sec_ctv_layout->llvm_global = sec_ctv_gv;
+                sec_ctv_layout->llvm_type = vbase_vt->llvm_type;
+                std::string vbase_key = mangler::mangle_vtable(vbase_klass->get_name());
+                base_klass->add_construction_secondary_vtable(
+                    vbase_containing_key, vbase_key, sec_ctv_layout);
+            }
         };
 
         // Direct non-virtual bases.

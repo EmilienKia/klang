@@ -574,6 +574,19 @@ protected:
     std::unordered_map<std::string, std::shared_ptr<vtable_layout>> _construction_vtables;
 
     /**
+     * Secondary construction vtable layouts for this class B under construction
+     * inside each containing (most-derived) class D, for each virtual base V of B.
+     * Keyed by: outer key = mangled containing class name (D),
+     *           inner key = mangled virtual base class name (V).
+     * Used when B's C2 constructor installs vptrs on the shared virtual base V
+     * inside D: the secondary construction vtable carries V's slots with B's
+     * own overrides and this-adjustment thunks computed for D's layout.
+     */
+    std::unordered_map<std::string,
+        std::unordered_map<std::string, std::shared_ptr<vtable_layout>>>
+        _construction_secondary_vtables;
+
+    /**
      * Synthetic vptr member variables (one per vtable — primary + secondaries).
      */
     std::vector<std::shared_ptr<member_variable_definition>> _vptrs;
@@ -612,6 +625,25 @@ public:
     std::shared_ptr<vtable_layout> get_construction_vtable(const std::string& containing_mangled_name) const {
         auto it = _construction_vtables.find(containing_mangled_name);
         return it != _construction_vtables.end() ? it->second : nullptr;
+    }
+
+    const std::unordered_map<std::string,
+        std::unordered_map<std::string, std::shared_ptr<vtable_layout>>>&
+    get_construction_secondary_vtables() const { return _construction_secondary_vtables; }
+
+    void add_construction_secondary_vtable(const std::string& containing_mangled_name,
+                                           const std::string& vbase_mangled_name,
+                                           std::shared_ptr<vtable_layout> vt) {
+        _construction_secondary_vtables[containing_mangled_name][vbase_mangled_name] = std::move(vt);
+    }
+
+    std::shared_ptr<vtable_layout> get_construction_secondary_vtable(
+        const std::string& containing_mangled_name,
+        const std::string& vbase_mangled_name) const {
+        auto outer_it = _construction_secondary_vtables.find(containing_mangled_name);
+        if (outer_it == _construction_secondary_vtables.end()) return nullptr;
+        auto inner_it = outer_it->second.find(vbase_mangled_name);
+        return inner_it != outer_it->second.end() ? inner_it->second : nullptr;
     }
 
     const std::vector<std::shared_ptr<member_variable_definition>>& get_vptrs() const { return _vptrs; }
