@@ -2229,6 +2229,79 @@ void declaration_generator::visit_klass(klass& klass) {
         }
     }
 
+    // ── Pre-create construction vtable globals ───────────────────────────────
+    // For each base sub-object B of klass (the containing/most-derived class D)
+    // that itself has virtual bases (i.e. needs C2/C1 constructor variants),
+    // create a construction vtable global for B-for-D. The construction vtable
+    // carries B's own overrides with this-adjustment thunks computed for D's
+    // layout, used when B's C2 constructor runs inside D and the shared virtual
+    // bases sit at different offsets than a complete B would have them.
+    //
+    // The globals are null-initialized here and filled in
+    // implementation_generator::visit_klass (fill_construction_vtables).
+    {
+        llvm::LLVMContext& llvm_ctx = **_context;
+        llvm::Type* ptr_ty = llvm::PointerType::get(llvm_ctx, 0);
+
+        // Collect the bases that need construction vtables: direct non-virtual
+        // bases and all virtual bases of klass. For each such base B, if B is a
+        // local klass with virtual bases (needs C2/C1 variants), create a
+        // construction vtable global for B-for-klass.
+        std::unordered_set<const k::model::aggregate*> ctv_created;
+
+        auto create_ctv_for_base = [&](std::shared_ptr<aggregate> base_agg) {
+            if (!base_agg) return;
+            auto base_klass = std::dynamic_pointer_cast<k::model::klass>(base_agg);
+            if (!base_klass) return;  // only local classes need C2 variants
+            if (!needs_base_object_variants(*base_klass)) return;  // no virtual bases
+            if (ctv_created.count(base_klass.get())) return;
+            ctv_created.insert(base_klass.get());
+
+            auto base_vt = base_klass->get_vtable();
+            if (!base_vt || !base_vt->llvm_type) return;
+
+            std::string ctv_name = mangler::mangle_construction_vtable(
+                base_klass->get_name(), klass.get_name());
+
+            // Check if already exists (e.g. from another containing class visit).
+            if (_context->module().getNamedGlobal(ctv_name)) return;
+
+            std::vector<llvm::Constant*> null_init;
+            null_init.push_back(llvm::ConstantPointerNull::get(
+                llvm::cast<llvm::PointerType>(ptr_ty)));
+            for (size_t i = 0; i < base_vt->slot_count(); ++i)
+                null_init.push_back(llvm::ConstantPointerNull::get(
+                    llvm::cast<llvm::PointerType>(ptr_ty)));
+            llvm::Constant* null_struct =
+                llvm::ConstantStruct::get(base_vt->llvm_type, null_init);
+            auto ctv_gv = new llvm::GlobalVariable(
+                _context->module(), base_vt->llvm_type,
+                true, llvm::GlobalValue::ExternalLinkage,
+                null_struct, ctv_name);
+            if (should_merge_aggregate_symbols(klass)) {
+                apply_instantiation_linkage(_context->module(), ctv_gv, ctv_name);
+            }
+
+            auto ctv_layout = std::make_shared<vtable_layout>();
+            ctv_layout->llvm_global = ctv_gv;
+            ctv_layout->llvm_type = base_vt->llvm_type;
+            // Store the construction vtable on the base class B, keyed by the
+            // mangled containing class name.
+            std::string containing_key = mangler::mangle_vtable(klass.get_name());
+            base_klass->add_construction_vtable(containing_key, ctv_layout);
+        };
+
+        // Direct non-virtual bases.
+        for (auto& bs : klass.get_bases()) {
+            if (!bs.base || bs.is_virtual) continue;
+            create_ctv_for_base(bs.base);
+        }
+        // All virtual bases (direct or indirect through other bases).
+        for (auto& vbase : klass.get_all_virtual_base_structs()) {
+            create_ctv_for_base(vbase);
+        }
+    }
+
     visit_aggregate(klass);
 
     if (!klass.has_vtable()) return;
