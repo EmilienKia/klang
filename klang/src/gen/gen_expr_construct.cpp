@@ -935,6 +935,7 @@ void implementation_generator::visit_constructor_invocation_expression(construct
         }
         // Base and virtual-base subobjects are built by their base-object constructor.
         bool is_c2_call = false;
+        llvm::Value* ctv_ptr = nullptr;
         if (st && needs_base_object_variants(*st)
             && (var_def->get_short_name().rfind("__base_", 0) == 0
                 || var_def->get_short_name().rfind("__vbase_", 0) == 0)) {
@@ -946,13 +947,35 @@ void implementation_generator::visit_constructor_invocation_expression(construct
                     {st_type->to_string()});
             }
             is_c2_call = true;
+
+            // Determine the containing (most-derived) class D from the variable's
+            // owner, and look up the primary construction vtable for B-for-D.
+            // For local classes only; imported classes pass null (CTV generated
+            // locally by the importing module in a future phase).
+            if (auto base_klass = std::dynamic_pointer_cast<k::model::klass>(st)) {
+                auto containing_agg = var_def->get_owner();
+                if (containing_agg) {
+                    auto containing_klass = std::dynamic_pointer_cast<k::model::klass>(containing_agg);
+                    if (containing_klass && containing_klass.get() != base_klass.get()) {
+                        std::string containing_key =
+                            mangler::mangle_vtable(containing_klass->get_name());
+                        auto ctv_layout = base_klass->get_construction_vtable(containing_key);
+                        if (ctv_layout && ctv_layout->llvm_global) {
+                            ctv_ptr = ctv_layout->llvm_global;
+                        }
+                    }
+                }
+            }
         }
         // C2 constructors carry a trailing construction-vtable pointer parameter.
-        // Pass null for now; Phase 3 will pass the actual construction vtable
-        // for the containing layout.
+        // Pass the primary CTV for B-for-D when available, or null otherwise.
         if (is_c2_call) {
-            args.push_back(llvm::ConstantPointerNull::get(
-                llvm::PointerType::get(**_context, 0)));
+            if (ctv_ptr) {
+                args.push_back(ctv_ptr);
+            } else {
+                args.push_back(llvm::ConstantPointerNull::get(
+                    llvm::PointerType::get(**_context, 0)));
+            }
         }
         _value = create_constructor_call(*function, llvm_func, args);
 
