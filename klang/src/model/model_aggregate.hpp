@@ -564,6 +564,16 @@ protected:
     std::vector<std::pair<std::shared_ptr<aggregate>, std::shared_ptr<vtable_layout>>> _secondary_vtables;
 
     /**
+     * Construction vtable layouts for this class under construction inside each
+     * containing (most-derived) class layout. Keyed by the mangled containing
+     * class name. Used when shared virtual bases sit at different offsets than
+     * a complete object of this class would have them: the construction vtable
+     * carries this class's own overrides with this-adjustment thunks computed
+     * for the containing layout.
+     */
+    std::unordered_map<std::string, std::shared_ptr<vtable_layout>> _construction_vtables;
+
+    /**
      * Synthetic vptr member variables (one per vtable — primary + secondaries).
      */
     std::vector<std::shared_ptr<member_variable_definition>> _vptrs;
@@ -589,6 +599,19 @@ public:
 
     void add_secondary_vtable(std::shared_ptr<aggregate> base, std::shared_ptr<vtable_layout> vt) {
         _secondary_vtables.emplace_back(std::move(base), std::move(vt));
+    }
+
+    const std::unordered_map<std::string, std::shared_ptr<vtable_layout>>&
+    get_construction_vtables() const { return _construction_vtables; }
+
+    void add_construction_vtable(const std::string& containing_mangled_name,
+                                 std::shared_ptr<vtable_layout> vt) {
+        _construction_vtables[containing_mangled_name] = std::move(vt);
+    }
+
+    std::shared_ptr<vtable_layout> get_construction_vtable(const std::string& containing_mangled_name) const {
+        auto it = _construction_vtables.find(containing_mangled_name);
+        return it != _construction_vtables.end() ? it->second : nullptr;
     }
 
     const std::vector<std::shared_ptr<member_variable_definition>>& get_vptrs() const { return _vptrs; }

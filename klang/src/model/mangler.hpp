@@ -179,6 +179,17 @@ public:
         const name& class_name, const name& base_class_name);
 
     /**
+     * Mangle a construction vtable name for a class under construction inside a
+     * containing (most-derived) class layout. The construction vtable carries
+     * the class's own overrides with this-adjustment thunks computed for the
+     * containing layout, used when shared virtual bases sit at different
+     * offsets than a complete object of the class would have them.
+     * Convention: _KTVN<class>E_ctorfor__KTVN<containing>E
+     */
+    static std::string mangle_construction_vtable(
+        const name& class_name, const name& containing_class_name);
+
+    /**
      * Mangle the RTTI global variable name for a class or interface.
      * Convention: _KTRIN<class>E
      *
