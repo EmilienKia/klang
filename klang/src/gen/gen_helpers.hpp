@@ -1580,6 +1580,13 @@ inline bool needs_base_object_variants(const aggregate& agg) {
  * attributes of the complete-object function. Imported functions only ever use the symbol
  * published by their provider, so a missing provider entry yields nullptr instead of a
  * guessed name or a complete-object fallback.
+ *
+ * For constructors (C2), the function type carries one additional trailing `ptr`
+ * parameter: the construction vtable for the containing (most-derived) class layout.
+ * It is null when the caller does not provide one. The construction vtable carries
+ * the class's own overrides with this-adjustment thunks computed for the containing
+ * layout, used when shared virtual bases sit at different offsets than a complete
+ * object of the class would have them (see emit_constructor_vptr_reinstall).
  */
 inline llvm::Function* ensure_base_object_function(context& ctx, const std::shared_ptr<function>& fn) {
     if (!fn) return nullptr;
@@ -1588,26 +1595,40 @@ inline llvm::Function* ensure_base_object_function(context& ctx, const std::shar
     if (!complete) return nullptr;
 
     std::string symbol;
+    bool is_ctor = false;
     if (auto imported_ctor = std::dynamic_pointer_cast<imported_constructor>(fn)) {
         symbol = imported_ctor->get_c2_mangled_name();
+        is_ctor = true;
     } else if (auto imported_dtor = std::dynamic_pointer_cast<imported_destructor>(fn)) {
         symbol = imported_dtor->get_d2_mangled_name();
     } else if (auto model_ctx = fn->get_context()) {
         if (auto ctor = std::dynamic_pointer_cast<constructor>(fn)) {
             symbol = mangler(model_ctx).mangle_constructor_c2(*ctor);
+            is_ctor = true;
         } else if (auto dtor = std::dynamic_pointer_cast<destructor>(fn)) {
             symbol = mangler(model_ctx).mangle_destructor_d2(*dtor);
         }
     }
     if (symbol.empty()) return nullptr;
 
+    // Build the C2 function type. For constructors, append the trailing
+    // construction-vtable pointer parameter.
+    llvm::FunctionType* c2_type = complete->getFunctionType();
+    if (is_ctor) {
+        std::vector<llvm::Type*> params;
+        for (auto* p : complete->getFunctionType()->params())
+            params.push_back(p);
+        params.push_back(llvm::PointerType::get(ctx.llvm_context(), 0));
+        c2_type = llvm::FunctionType::get(complete->getReturnType(), params, false);
+    }
+
     auto& module = ctx.module();
     llvm::Function* base_object = nullptr;
     if (auto* existing = module.getNamedValue(symbol)) {
         base_object = llvm::dyn_cast<llvm::Function>(existing);
-        if (!base_object || base_object->getFunctionType() != complete->getFunctionType()) return nullptr;
+        if (!base_object || base_object->getFunctionType() != c2_type) return nullptr;
     } else {
-        base_object = llvm::Function::Create(complete->getFunctionType(), llvm::Function::ExternalLinkage,
+        base_object = llvm::Function::Create(c2_type, llvm::Function::ExternalLinkage,
                                              symbol, module);
         base_object->setCallingConv(complete->getCallingConv());
         base_object->setAttributes(complete->getAttributes());

@@ -2865,6 +2865,11 @@ void implementation_generator::emit_complete_object_constructor_body(function& f
     for (auto& [param, flag] : _struct_param_dtor_flags) {
         _builder->CreateStore(_builder->getFalse(), flag);
     }
+    // C2 constructors carry a trailing construction-vtable pointer parameter.
+    // Pass null for now; Phase 3 will pass the actual construction vtable
+    // for the containing layout.
+    arguments.push_back(llvm::ConstantPointerNull::get(
+        llvm::PointerType::get(**_context, 0)));
     auto* call = create_call_or_invoke(base_object_ctor->getFunctionType(), base_object_ctor, arguments);
     if (auto* call_base = llvm::dyn_cast<llvm::CallBase>(call)) {
         call_base->setCallingConv(base_object_ctor->getCallingConv());

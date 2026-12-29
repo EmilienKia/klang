@@ -907,6 +907,10 @@ std::string mangler::mangle_constructor_c2(const constructor& ctor) const {
             mangled << mangle_type(*param->get_type());
         }
     }
+    // Trailing construction-vtable pointer parameter (compiler-generated, always
+    // present on the C2 ABI). Carries the construction vtable for the containing
+    // layout, or null when the caller does not provide one.
+    mangled << SYMBOL_MODIFIER_PTR;
     return mangled.str();
 }
 

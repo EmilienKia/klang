@@ -934,6 +934,7 @@ void implementation_generator::visit_constructor_invocation_expression(construct
                 {st_type->to_string()});
         }
         // Base and virtual-base subobjects are built by their base-object constructor.
+        bool is_c2_call = false;
         if (st && needs_base_object_variants(*st)
             && (var_def->get_short_name().rfind("__base_", 0) == 0
                 || var_def->get_short_name().rfind("__vbase_", 0) == 0)) {
@@ -944,6 +945,14 @@ void implementation_generator::visit_constructor_invocation_expression(construct
                     "rebuild the library that provides it",
                     {st_type->to_string()});
             }
+            is_c2_call = true;
+        }
+        // C2 constructors carry a trailing construction-vtable pointer parameter.
+        // Pass null for now; Phase 3 will pass the actual construction vtable
+        // for the containing layout.
+        if (is_c2_call) {
+            args.push_back(llvm::ConstantPointerNull::get(
+                llvm::PointerType::get(**_context, 0)));
         }
         _value = create_constructor_call(*function, llvm_func, args);
 

@@ -727,6 +727,7 @@ void implementation_generator::emit_value_copy_or_move(llvm::Value* dest, llvm::
             auto cc_it = _context->_functions.find(cc->shared_as<k::model::function>());
             if (cc_it != _context->_functions.end()) {
                 llvm::Function* callee = cc_it->second;
+                bool is_c2_callee = false;
                 if (base_object_role && needs_base_object_variants(*agg)) {
                     callee = ensure_base_object_function(*_context, cc->shared_as<k::model::function>());
                     if (!callee) {
@@ -735,8 +736,17 @@ void implementation_generator::emit_value_copy_or_move(llvm::Value* dest, llvm::
                             "rebuild the library that provides it",
                             {nt ? nt->to_string() : "?"});
                     }
+                    is_c2_callee = true;
                 }
-                create_constructor_call(*cc, callee, {dest, src});
+                std::vector<llvm::Value*> ctor_args = {dest, src};
+                // C2 constructors carry a trailing construction-vtable pointer
+                // parameter. Pass null for now; Phase 3 will pass the actual
+                // construction vtable for the containing layout.
+                if (is_c2_callee) {
+                    ctor_args.push_back(llvm::ConstantPointerNull::get(
+                        llvm::PointerType::get(**_context, 0)));
+                }
+                create_constructor_call(*cc, callee, ctor_args);
                 return;
             }
             throw_error(static_cast<unsigned int>(k::diag::codegen_diag::INTERNAL_ERR_F031), lexeme,
