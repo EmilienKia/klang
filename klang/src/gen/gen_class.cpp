@@ -2690,6 +2690,11 @@ void implementation_generator::visit_klass(klass& klass) {
             }
         }
     }
+
+    // Phase 5: Fill construction vtables for this class B under construction
+    // inside each containing class D. For each (D, V) pair, fill the secondary
+    // CTV with V's slots, B's overrides, and D-layout this-adjustment thunks.
+    fill_construction_vtables(klass);
 }
 
 
@@ -3758,6 +3763,157 @@ void implementation_generator::fill_secondary_vtables(klass& klass) {
         sec_gv->setInitializer(sec_struct);
     }
 
+}
+
+/**
+ * Fill construction vtables for this class B under construction inside each
+ * containing (most-derived) class D. For each (D, V) pair where V is a virtual
+ * base of B, fill the secondary CTV with:
+ *   - Slot 0: RTTI pointer (same as B's primary vtable)
+ *   - Slots 1..N: B's override functions for V's virtual functions
+ *   - Thunks: this-adjustment computed for D's layout (not complete-B layout)
+ *
+ * The slot matching reuses B's existing secondary vtable specs (computed by
+ * model_materializer::compute_secondary_vtable_specs for complete-B layout);
+ * we only recompute the this-adjustment thunks for D's layout.
+ */
+void implementation_generator::fill_construction_vtables(klass& klass) {
+    auto vt = klass.get_vtable();
+    if (!vt) return;
+
+    const auto& ctv_list = klass.get_construction_secondary_vtables_list();
+    if (ctv_list.empty()) return;
+
+    llvm::LLVMContext& llvm_ctx = **_context;
+    llvm::Type* ptr_ty = llvm::PointerType::get(llvm_ctx, 0);
+    const auto& dl = _context->module().getDataLayout();
+
+    for (const auto& info : ctv_list) {
+        auto& containing = info.containing;  // D
+        auto& vbase = info.vbase;            // V
+        auto& ctv_layout = info.layout;      // the secondary CTV layout
+
+        if (!containing || !vbase || !ctv_layout) continue;
+        if (!ctv_layout->llvm_global || !ctv_layout->llvm_type) continue;
+
+        auto vbase_klass = std::dynamic_pointer_cast<klass>(vbase);
+        if (!vbase_klass || !vbase_klass->has_vtable()) continue;
+        auto vbase_vt = vbase_klass->get_vtable();
+        if (!vbase_vt || !vbase_vt->llvm_type) continue;
+
+        // Find B's secondary vtable spec for V (from complete-B layout).
+        // This gives us the slot matching: which of B's functions override
+        // each of V's virtual functions.
+        const secondary_vtable_spec* spec_for_v = nullptr;
+        for (const auto& spec : vt->secondary_vtables) {
+            if (spec.base_class && spec.base_class.get() == vbase.get()) {
+                spec_for_v = &spec;
+                break;
+            }
+        }
+
+        llvm::GlobalVariable* ctv_gv = ctv_layout->llvm_global;
+        std::vector<llvm::Constant*> ctv_init;
+
+        // Slot 0: RTTI pointer (same as B's primary vtable)
+        llvm::Constant* rtti_slot = vt->llvm_rtti_global
+            ? llvm::cast<llvm::Constant>(vt->llvm_rtti_global)
+            : llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptr_ty));
+        ctv_init.push_back(rtti_slot);
+
+        // Compute V's location in D's layout (authoritative, final DataLayout)
+        const auto v_loc = locate_subobject_in(
+            *containing, *vbase, dl, {}, subobject_lookup::complete_object);
+        if (!v_loc.present || !v_loc.embedded) continue;  // vbptr-only V: no inline vptr
+
+        // For each slot in V's vtable
+        for (size_t slot_idx = 0; slot_idx < vbase_vt->entries.size(); ++slot_idx) {
+            const auto& v_entry = vbase_vt->entries[slot_idx];
+
+            // Find B's override function for this slot.
+            std::shared_ptr<function> b_override = nullptr;
+            if (spec_for_v && slot_idx < spec_for_v->slot_thunks.size()) {
+                b_override = spec_for_v->slot_thunks[slot_idx].real_func;
+            }
+            // Fallback: if no spec, use V's own function for this slot
+            if (!b_override) b_override = v_entry.func;
+
+            if (!b_override) {
+                ctv_init.push_back(llvm::ConstantPointerNull::get(
+                    llvm::cast<llvm::PointerType>(ptr_ty)));
+                continue;
+            }
+
+            llvm::Function* real_llvm_func = _context->lookup_body_llvm_function(b_override);
+            if (!real_llvm_func) {
+                ctv_init.push_back(llvm::ConstantPointerNull::get(
+                    llvm::cast<llvm::PointerType>(ptr_ty)));
+                continue;
+            }
+
+            auto owner = implementation_receiver_owner(*b_override);
+            if (!owner) {
+                ctv_init.push_back(llvm::ConstantPointerNull::get(
+                    llvm::cast<llvm::PointerType>(ptr_ty)));
+                continue;
+            }
+
+            // Compute this-adjustment for D's layout: from V's address in D
+            // to the owner's (B's) subobject address in D.
+            const auto adjustment = resolve_subobject_adjustment_in(
+                *containing, *vbase, *owner, dl, v_loc);
+
+            if (!adjustment.needs_thunk()) {
+                ctv_init.push_back(real_llvm_func);
+                continue;
+            }
+
+            // Create a thunk that adjusts 'this' from V's address in D
+            // to the owner's subobject address in D, then calls the real function.
+            std::string thunk_name = real_llvm_func->getName().str()
+                + adjustment.suffix(*vbase);
+            llvm::Function* thunk = _context->module().getFunction(thunk_name);
+            if (!thunk) {
+                llvm::FunctionType* fn_ty = real_llvm_func->getFunctionType();
+                thunk = llvm::Function::Create(fn_ty,
+                    llvm::Function::InternalLinkage,
+                    thunk_name,
+                    _context->module());
+
+                llvm::BasicBlock* bb = llvm::BasicBlock::Create(llvm_ctx, "entry", thunk);
+                llvm::IRBuilder<> tb(bb);
+
+                bool thunk_has_sret = real_llvm_func->hasParamAttribute(0, llvm::Attribute::StructRet);
+                unsigned this_arg_index = thunk_has_sret ? 1 : 0;
+
+                std::vector<llvm::Value*> fwd_args;
+                for (unsigned i = 0; i < thunk->arg_size(); ++i) {
+                    llvm::Argument* arg = thunk->getArg(i);
+                    if (i == this_arg_index) {
+                        fwd_args.push_back(emit_receiver_adjustment(tb, arg, ptr_ty, adjustment));
+                    } else {
+                        fwd_args.push_back(arg);
+                    }
+                }
+
+                if (real_llvm_func->getReturnType()->isVoidTy()) {
+                    tb.CreateCall(fn_ty, real_llvm_func, fwd_args);
+                    tb.CreateRetVoid();
+                } else {
+                    llvm::Value* result = tb.CreateCall(fn_ty, real_llvm_func, fwd_args, "res");
+                    tb.CreateRet(result);
+                }
+            }
+            ctv_init.push_back(thunk);
+        }
+
+        // Set the CTV initializer
+        if (ctv_init.size() == (size_t)(1 + vbase_vt->slot_count())) {
+            llvm::Constant* ctv_struct = llvm::ConstantStruct::get(
+                ctv_layout->llvm_type, ctv_init);
+            ctv_gv->setInitializer(ctv_struct);
+        }
+    }
 }
 
 /**

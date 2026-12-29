@@ -681,6 +681,11 @@ public:
 
     /** Build secondary vtables for imported (external) base classes. */
     void fill_imported_base_vtables(klass& klass);
+
+    /** Fill construction vtables for this class B under construction inside
+     * each containing class D. For each (D, V) pair, fill the secondary CTV
+     * with V's slots, B's overrides, and D-layout this-adjustment thunks. */
+    void fill_construction_vtables(klass& klass);
     void visit_global_variable_definition(global_variable_definition &) override;
 
     /** Map of generated thread-local initialization functions. */
