@@ -3796,7 +3796,7 @@ void implementation_generator::fill_construction_vtables(klass& klass) {
         if (!containing || !vbase || !ctv_layout) continue;
         if (!ctv_layout->llvm_global || !ctv_layout->llvm_type) continue;
 
-        auto vbase_klass = std::dynamic_pointer_cast<klass>(vbase);
+        auto vbase_klass = std::dynamic_pointer_cast<k::model::klass>(vbase);
         if (!vbase_klass || !vbase_klass->has_vtable()) continue;
         auto vbase_vt = vbase_klass->get_vtable();
         if (!vbase_vt || !vbase_vt->llvm_type) continue;

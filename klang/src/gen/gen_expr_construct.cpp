@@ -948,12 +948,13 @@ void implementation_generator::visit_constructor_invocation_expression(construct
             }
             is_c2_call = true;
 
-            // Determine the containing (most-derived) class D from the variable's
-            // owner, and look up the primary construction vtable for B-for-D.
+            // Determine the containing (most-derived) class D from the current
+            // function's owner (the constructor being generated belongs to D),
+            // and look up the primary construction vtable for B-for-D.
             // For local classes only; imported classes pass null (CTV generated
             // locally by the importing module in a future phase).
             if (auto base_klass = std::dynamic_pointer_cast<k::model::klass>(st)) {
-                auto containing_agg = var_def->get_owner();
+                auto containing_agg = function->get_owner();
                 if (containing_agg) {
                     auto containing_klass = std::dynamic_pointer_cast<k::model::klass>(containing_agg);
                     if (containing_klass && containing_klass.get() != base_klass.get()) {
