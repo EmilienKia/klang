@@ -1302,7 +1302,10 @@ inline std::string class_copy_opt_in_advice(const std::shared_ptr<type>& t,
 
 /**
  * Checks whether a union alternative type is copyable at compile time.
- * Returns an empty string if copyable, or a description of why it is not copyable.
+ * Returns std::nullopt if copyable, or the error message if not copyable.
+ *
+ * NOTE: When the project switches to C++23, migrate this to
+ * std::expected<void, std::string> for better semantics.
  *
  * Copyable types:
  * - Primitives, pointers, links, views (addressors) — value/address copy
@@ -1316,113 +1319,25 @@ inline std::string class_copy_opt_in_advice(const std::shared_ptr<type>& t,
  * - Classes without copy constructors
  * - Owner types (move-only, lvalue copy transfers no ownership)
  */
-inline std::string union_alternative_copyability_issue(const std::shared_ptr<type>& alt_type,
-                                                        const std::shared_ptr<ns>& root) {
-    auto nt = type::remove_const(type::canonical(alt_type));
-    if (!nt) return {};
-
-    // Primitives, pointers, links, views, references — copyable as values
-    if (!std::dynamic_pointer_cast<struct_type>(nt)
-        && !std::dynamic_pointer_cast<sized_array_type>(nt)
-        && !std::dynamic_pointer_cast<owner_type>(nt)
-        && !std::dynamic_pointer_cast<callable_type>(nt)) {
-        return {}; // primitive or simple indirection
-    }
-
-    // Owners and owning callables are move-only, not lvalue-copyable
-    if (type::is_owner(nt)) {
-        return "owner type '" + nt->to_string() + "' is move-only; lvalue copy transfers no ownership";
-    }
-    if (auto callable = std::dynamic_pointer_cast<callable_type>(nt); callable && callable->is_owner()) {
-        return "owning callable '" + nt->to_string() + "' is move-only";
-    }
-
-    // Sized arrays: check element type recursively
-    if (auto arr = std::dynamic_pointer_cast<sized_array_type>(nt)) {
-        return union_alternative_copyability_issue(arr->get_subtype(), root);
-    }
-
-    auto st_type = std::dynamic_pointer_cast<struct_type>(nt);
-    if (!st_type) return {};
-
-    auto agg = st_type->get_struct();
-    if (!agg) {
-        // Union: check all its alternatives recursively
-        auto un = st_type->get_union();
-        if (!un && root) un = find_union_by_struct_type(root, st_type);
-        if (!un) return {};
-        for (const auto* alt : un->all_alternatives_ptrs()) {
-            if (!alt || !alt->resolved_type) continue;
-            if (auto issue = union_alternative_copyability_issue(alt->resolved_type, root); !issue.empty()) {
-                return "union alternative '" + alt->name + "': " + issue;
-            }
-        }
-        return {};
-    }
-
-    // Check for deleted copy constructor — check ALL copy constructors, not just the first
-    for (const auto& ctor : agg->constructors()) {
-        if (ctor && agg->is_copy_constructor(*ctor) && ctor->is_deleted()) {
-            return "aggregate '" + agg->get_short_name() + "' has a deleted copy constructor";
-        }
-    }
-
-    // Classes never copy implicitly — need explicit copy constructor
-    if (agg->is_class()) {
-        if (!agg->get_copy_constructor() && !is_implicit_root_object(*agg)) {
-            return "class '" + agg->get_short_name() + "' has no copy constructor";
-        }
-        return {};
-    }
-
-    // Structs: a struct with resource fields (pointer, owner, link, view) and no
-    // copy constructor is NOT copyable — matches the variable initialization
-    // check which prioritizes resource fields over trivial copyability.
-    bool has_copy_ctor = agg->get_copy_constructor() != nullptr;
-    bool has_resource_field = aggregate_type_has_resource_field(nt);
-
-    if (!has_copy_ctor && has_resource_field) {
-        return "struct '" + agg->get_short_name() + "' has resource fields but no copy constructor";
-    }
-
-    // Recurse into sub-objects (bases and members) for classes/structs without copy ctor
-    if (!has_copy_ctor) {
-        if (auto found = find_class_without_copy(nt, root)) {
-            return "sub-object class '" + found->get_short_name() + "' has no copy constructor";
-        }
-    }
-
-    return {};
-}
+std::optional<std::string> check_union_alternative_copyable(
+    const std::shared_ptr<type>& alt_type,
+    const std::shared_ptr<ns>& root);
 
 /**
  * Checks whether a union type is copyable at compile time.
- * Returns an empty string if copyable, or a description of the first non-copyable alternative.
- * If the type is not a union, returns an empty string.
+ * Returns std::nullopt if copyable, or the error message describing the first
+ * non-copyable alternative.
+ *
+ * NOTE: When the project switches to C++23, migrate this to
+ * std::expected<void, std::string> for better semantics.
  *
  * Alternative 0 (the default state) is excluded from the static check, matching
  * the existing spec: it doubles as the default unconstructed state and can be
  * copied by value. Its resources are checked at runtime by the union copy.
  */
-inline std::string union_copyability_issue(const std::shared_ptr<type>& union_type,
-                                           const std::shared_ptr<ns>& root) {
-    auto nt = type::remove_const(type::canonical(union_type));
-    if (!nt) return {};
-    auto st_type = std::dynamic_pointer_cast<struct_type>(nt);
-    if (!st_type) return {};
-    auto un = st_type->get_union();
-    if (!un && root) un = find_union_by_struct_type(root, st_type);
-    if (!un) return {};
-    for (const auto* alt : un->all_alternatives_ptrs()) {
-        if (!alt || !alt->resolved_type) continue;
-        // Alternative 0 is the default state and is excluded from the static check
-        if (alt->index == 0) continue;
-        if (auto issue = union_alternative_copyability_issue(alt->resolved_type, root); !issue.empty()) {
-            return "alternative '" + alt->name + "': " + issue;
-        }
-    }
-    return {};
-}
+std::optional<std::string> check_union_copyable(
+    const std::shared_ptr<type>& union_type,
+    const std::shared_ptr<ns>& root);
 
 /** How a member or base sub-object is copied by a synthesized memberwise copy constructor. */
 enum class member_copy_kind {

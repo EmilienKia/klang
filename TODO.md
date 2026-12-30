@@ -3,6 +3,26 @@
 
 #### Features to add
 
+- [ ] **Switch to C++23 to benefit from `std::expected`.** The project currently
+  uses C++20. Upgrading to C++23 would enable `std::expected<void, std::string>`
+  which provides better semantics than `std::optional<std::string>` for
+  error-returning functions. Affected functions include
+  `check_union_copyable` and `check_union_alternative_copyable` in
+  `gen_union_copyability.cpp`, which currently use `std::optional<std::string>`
+  with a comment noting the future migration.
+
+- [ ] **Fix drain expression detection in union copyability checks.** The
+  compile-time union copyability check (`check_union_copyable` in
+  `gen_union_copyability.cpp`) currently rejects drain operations (`#source`)
+  because drain expression types are adapted to reference types during
+  assignment resolution, making them indistinguishable from lvalue copies via
+  `type::is_reference()`. Affected call sites: `gen_operators_assign.cpp`
+  (direct union assignment, union inheritance assignment) and
+  `gen_variable_definition.cpp` (variable initialization). The AST-based
+  approach (`std::dynamic_pointer_cast<drain_expression>`) was attempted but
+  the right operand is replaced/wrapped before the check runs. Needs further
+  investigation into the `target_scope` adaptation mechanism.
+
 - [ ] **Polymorphic ownership for structures.** Explore an owner representation
   carrying both the object address and an address of metadata for the actual
   owned type, without adding implicit metadata to structure objects. At minimum,

@@ -637,14 +637,16 @@ void type_reference_resolver::validate_struct_variable(var_init_context& ctx) {
         }
         if (init_arg && !std::dynamic_pointer_cast<temporary_construction_expression>(init_arg)) {
             auto init_type = init_arg->get_type();
+            // TODO: Drain expressions (#source) are currently adapted to reference
+            // types during resolution. See TODO.md for details.
             bool is_lvalue = type::is_reference(init_type);
             if (is_lvalue) {
-                if (auto issue = union_copyability_issue(st_type, _unit.get_root_namespace());
-                    !issue.empty()) {
+                if (auto issue = check_union_copyable(st_type, _unit.get_root_namespace());
+                    issue.has_value()) {
                     throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),
                         ctx.var_lexeme,
                         "Cannot copy union '{}': {} Add a copy constructor to the alternative type or avoid copying the union.",
-                        {st_type->to_string(), issue});
+                        {st_type->to_string(), *issue});
                 }
             }
         }
