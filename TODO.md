@@ -23,6 +23,32 @@
   the right operand is replaced/wrapped before the check runs. Needs further
   investigation into the `target_scope` adaptation mechanism.
 
+- [ ] **Extend union copyability checks to by-value parameter passing.** When
+  a union with non-copyable alternatives is passed by value to a function
+  (e.g., `consume(u);`), the copy should be rejected at compile time with a
+  clear diagnostic. Currently only assignment and variable initialization
+  paths are covered. Needs to be added to function call resolution
+  (`gen_expr_invocation.cpp` or `gen_callable.cpp`).
+
+- [ ] **Extend union copyability checks to by-value return statements.** When
+  a union with non-copyable alternatives is returned by value from a function
+  (e.g., `return u;`), the copy should be rejected at compile time. Currently
+  only assignment and variable initialization paths are covered. Needs to be
+  added to return statement resolution (`gen_statements.cpp`).
+
+- [ ] **Extend union copyability checks to constructor initialization of
+  aggregates containing unions.** When a struct/class containing a union field
+  is initialized or copied (e.g., `Wrapper w(u);` or `Wrapper b = a;`), the
+  union field copy should be checked at compile time. Currently only direct
+  union operations are covered. Needs to be added to struct copy resolution
+  (`gen_variable_definition.cpp`, `gen_struct.cpp`).
+
+- [ ] **Extend union copyability checks to array element assignment.** When
+  assigning to an array element that is a union (e.g., `arr[i] = u;`), the
+  element copy should be checked at compile time. Currently only whole-array
+  assignment (`M[2] = M[2];`) is covered. Needs to be added to subscript
+  assignment resolution (`gen_operators_assign.cpp`).
+
 - [ ] **Polymorphic ownership for structures.** Explore an owner representation
   carrying both the object address and an address of metadata for the actual
   owned type, without adding implicit metadata to structure objects. At minimum,
