@@ -1,4 +1,5 @@
 ---
+name: kdi-change-impact-checklist
 description: Apply KDI changes safely across DTO, codecs, interop, tests, and specs.
 ---
 

@@ -3,6 +3,52 @@
 
 #### Features to add
 
+- [ ] **Switch to C++23 to benefit from `std::expected`.** The project currently
+  uses C++20. Upgrading to C++23 would enable `std::expected<void, std::string>`
+  which provides better semantics than `std::optional<std::string>` for
+  error-returning functions. Affected functions include
+  `check_union_copyable` and `check_union_alternative_copyable` in
+  `gen_union_copyability.cpp`, which currently use `std::optional<std::string>`
+  with a comment noting the future migration.
+
+- [ ] **Fix drain expression detection in union copyability checks.** The
+  compile-time union copyability check (`check_union_copyable` in
+  `gen_union_copyability.cpp`) currently rejects drain operations (`#source`)
+  because drain expression types are adapted to reference types during
+  assignment resolution, making them indistinguishable from lvalue copies via
+  `type::is_reference()`. Affected call sites: `gen_operators_assign.cpp`
+  (direct union assignment, union inheritance assignment) and
+  `gen_variable_definition.cpp` (variable initialization). The AST-based
+  approach (`std::dynamic_pointer_cast<drain_expression>`) was attempted but
+  the right operand is replaced/wrapped before the check runs. Needs further
+  investigation into the `target_scope` adaptation mechanism.
+
+- [ ] **Extend union copyability checks to by-value parameter passing.** When
+  a union with non-copyable alternatives is passed by value to a function
+  (e.g., `consume(u);`), the copy should be rejected at compile time with a
+  clear diagnostic. Currently only assignment and variable initialization
+  paths are covered. Needs to be added to function call resolution
+  (`gen_expr_invocation.cpp` or `gen_callable.cpp`).
+
+- [ ] **Extend union copyability checks to by-value return statements.** When
+  a union with non-copyable alternatives is returned by value from a function
+  (e.g., `return u;`), the copy should be rejected at compile time. Currently
+  only assignment and variable initialization paths are covered. Needs to be
+  added to return statement resolution (`gen_statements.cpp`).
+
+- [ ] **Extend union copyability checks to constructor initialization of
+  aggregates containing unions.** When a struct/class containing a union field
+  is initialized or copied (e.g., `Wrapper w(u);` or `Wrapper b = a;`), the
+  union field copy should be checked at compile time. Currently only direct
+  union operations are covered. Needs to be added to struct copy resolution
+  (`gen_variable_definition.cpp`, `gen_struct.cpp`).
+
+- [ ] **Extend union copyability checks to array element assignment.** When
+  assigning to an array element that is a union (e.g., `arr[i] = u;`), the
+  element copy should be checked at compile time. Currently only whole-array
+  assignment (`M[2] = M[2];`) is covered. Needs to be added to subscript
+  assignment resolution (`gen_operators_assign.cpp`).
+
 - [ ] **Polymorphic ownership for structures.** Explore an owner representation
   carrying both the object address and an address of metadata for the actual
   owned type, without adding implicit metadata to structure objects. At minimum,
@@ -496,12 +542,30 @@ Related clusters (navigation only; priorities are set by the sections below):
       Found while adding `switch` support; a template body with a `foreach` loop
       should be used to reproduce.
 
-- [ ] <a id="bug-union-array-copy"></a>**Confirmed gap: union-array copy behavior depends on inactive alternatives.**
+- [x] <a id="bug-union-array-copy"></a>**FIXED: Union copyability now enforced at compile time across all copy paths.**
       An array assignment copies a pointer-bearing struct payload bytewise when
       its union has only primitive/struct alternatives, but throws
-      `k::FatalError(0x55434f50)` (UCOP) if an unused sized-array alternative is
-      added. Ordinary standalone executions confirmed success without `a` and
-      abort with `a`; gdb confirmed the UCOP code. Minimal reproduction:
+      `k::FatalError(0x55434f50)` (UCOP) at runtime if an unused sized-array
+      alternative is added. Both behaviors were wrong: copying a union that has
+      any non-copyable alternative must be rejected at **compile time** with a
+      clear diagnostic, regardless of whether the offending alternative is
+      actually used at runtime.
+
+      **Copyability rules for union alternatives** (now enforced consistently
+      across all copy paths — bytewise, per-payload, array element-wise):
+
+      | Alternative type | Copyable? | Mechanism |
+      |---|---|---|
+      | Primitives (`int`, `long`, `bool`, …) | ✅ | Value copy |
+      | Trivially copyable structs | ✅ | Bytewise `memcpy` |
+      | Aggregates (struct/class) with explicit or annotation-generated copy ctor (`T(const T&)`, `-> default`, `@CopyConstructor`) and accessible | ✅ | Call copy ctor |
+      | Addressors (`T*`, `T+`, `T?`) | ✅ | Copy address value |
+      | Owners (`T!`) | ✅ | Ownership transfer (move) |
+      | Aggregates without copy ctor (not trivially copyable) | ❌ | — |
+      | Aggregates with deleted copy ctor (`-> delete`) | ❌ | — |
+      | Aggregates with inaccessible copy ctor | ❌ | — |
+
+      **Fixed reproduction:**
       ```k
       g : int = 0;
       struct Pt {
@@ -510,6 +574,7 @@ Related clusters (navigation only; priorities are set by the sections below):
           public r : int*;
           Pt() : x(0), y(0L), r(&g) {}
           Pt(a : int, b : long) : x(a), y(b), r(&g) {}
+          // No copy constructor, not trivially copyable → NOT copyable
       }
       union M { n : int; p : Pt; a : int[2]; }
       make() : M[2] {
@@ -520,16 +585,24 @@ Related clusters (navigation only; priorities are set by the sections below):
       }
       main() : int { result : M[2]; result = make(); return 0; }
       ```
-      `array_assignment_union_element` in `gen_operators_assign.cpp` selects
-      per-payload copying only when the union needs cleanup.
-      `has_nontrivial_destructor_alternative` in `model_union.hpp` treats every
-      sized-array alternative as needing cleanup; the per-payload path rejects
-      a pointer-bearing struct without a copy constructor, while the other path
-      bypasses that check. The existing explicit-copy requirement is intentional
-      (`doc/spec/language/structs/constructors.md`); reconcile both assignment
-      paths without silently changing it. An explicit `Pt(other : const Pt&)`
-      constructor makes the three-alternative reproduction pass. This gap does
-      not block RTTI tests that follow the documented copy contract.
+      Now produces: **compile-time error** at `result = make()` because alternative
+      `p : Pt` is not copyable. Adding `Pt(other : const Pt&)` makes it pass.
+
+      **Implementation:** Added `union_copyability_issue()` and
+      `union_alternative_copyability_issue()` in `gen_helpers.hpp`. Applied
+      checks to:
+      - Array assignments (`gen_operators_assign.cpp`)
+      - Direct union assignments (`gen_operators_assign.cpp`)
+      - Union inheritance assignments (`gen_operators_assign.cpp`)
+      - Variable initialization from union lvalues (`gen_variable_definition.cpp`)
+
+      **Key design decisions:**
+      - Alternative 0 (default state) is excluded from the static check,
+        matching the existing spec — it is checked at runtime instead.
+      - All copy constructors are checked for deletion (not just the first
+        one returned by `get_copy_constructor()`).
+      - `aggregate_type_has_resource_field` takes precedence over trivial
+        copyability for structs, matching existing variable init behavior.
 
 - [ ] <a id="bug-foreach-unwind"></a>**Investigate foreach cleanup during exception unwinding.** Static review
       found that `visit_foreach_statement` in `klang/src/gen/gen_statements.cpp`

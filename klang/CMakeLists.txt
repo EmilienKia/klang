@@ -59,6 +59,7 @@ add_library(klang
         src/gen/gen_operators_overload.cpp
         src/gen/gen_operators_arithmetic.cpp
         src/gen/gen_operators_assign.cpp
+        src/gen/gen_union_copyability.cpp
         src/gen/gen_operators_unary.cpp
         src/gen/gen_operators_logical.cpp
         src/gen/gen_operators_spaceship.cpp

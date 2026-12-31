@@ -1,4 +1,5 @@
 ---
+name: bug-triage-and-routing
 description: Route a bug quickly to the correct subsystem and first investigation files.
 ---
 

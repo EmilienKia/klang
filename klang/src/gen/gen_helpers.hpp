@@ -1300,6 +1300,45 @@ inline std::string class_copy_opt_in_advice(const std::shared_ptr<type>& t,
            + "&) -> default;') or annotate it with @CopyConstructor";
 }
 
+/**
+ * Checks whether a union alternative type is copyable at compile time.
+ * Returns std::nullopt if copyable, or the error message if not copyable.
+ *
+ * NOTE: When the project switches to C++23, migrate this to
+ * std::expected<void, std::string> for better semantics.
+ *
+ * Copyable types:
+ * - Primitives, pointers, links, views (addressors) — value/address copy
+ * - Trivially copyable structs — bytewise copy
+ * - Aggregates with an accessible, non-deleted copy constructor
+ * - Owners — via move semantics (lvalue copy of move-only unions is rejected separately)
+ *
+ * Not copyable:
+ * - Aggregates (struct/class) with resource fields but no copy constructor
+ * - Aggregates with explicitly deleted copy constructors
+ * - Classes without copy constructors
+ * - Owner types (move-only, lvalue copy transfers no ownership)
+ */
+std::optional<std::string> check_union_alternative_copyable(
+    const std::shared_ptr<type>& alt_type,
+    const std::shared_ptr<ns>& root);
+
+/**
+ * Checks whether a union type is copyable at compile time.
+ * Returns std::nullopt if copyable, or the error message describing the first
+ * non-copyable alternative.
+ *
+ * NOTE: When the project switches to C++23, migrate this to
+ * std::expected<void, std::string> for better semantics.
+ *
+ * Alternative 0 (the default state) is excluded from the static check, matching
+ * the existing spec: it doubles as the default unconstructed state and can be
+ * copied by value. Its resources are checked at runtime by the union copy.
+ */
+std::optional<std::string> check_union_copyable(
+    const std::shared_ptr<type>& union_type,
+    const std::shared_ptr<ns>& root);
+
 /** How a member or base sub-object is copied by a synthesized memberwise copy constructor. */
 enum class member_copy_kind {
     plain,        ///< copied bytewise

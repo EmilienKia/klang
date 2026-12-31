@@ -1,4 +1,5 @@
 ---
+name: klangc-compiler-debugging-gdb-lldb
 description: Debug the klangc compiler itself with gdb/lldb, including phase breakpoints, AST/model inspection, and crash diagnosis.
 ---
 
