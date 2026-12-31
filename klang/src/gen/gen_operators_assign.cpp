@@ -1463,11 +1463,13 @@ void type_reference_resolver::visit_assignation_expression(assignation_expressio
                                     {src_st->to_string()});
                             }
                             // Compile-time check: all union alternatives must be copyable
-                            // Only for lvalue copies (references).
+                            // Only for lvalue copies (references), not temporaries or casts.
                             // TODO: Drain expressions (#source) are currently adapted to
                             // reference types during resolution, making them indistinguishable
                             // from lvalue copies. See TODO.md for details.
-                            if (type::is_reference(source_type)) {
+                            bool is_prvalue = std::dynamic_pointer_cast<temporary_construction_expression>(right) != nullptr
+                                || std::dynamic_pointer_cast<k::model::cast_expression>(right) != nullptr;
+                            if (type::is_reference(source_type) && !is_prvalue) {
                                 if (auto issue = check_union_copyable(src_st, _unit.get_root_namespace());
                                     issue.has_value()) {
                                     throw_error(static_cast<unsigned int>(k::diag::codegen_diag::ERR_TYPE_NOT_COPYABLE),

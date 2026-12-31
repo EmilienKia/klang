@@ -1621,9 +1621,22 @@ TEST_CASE("Union array cleanup continues after an element destructor throws",
     CHECK(fn() == 42);
 }
 
-TEST_CASE("Union copy declares its failure constructor without an explicit error reference",
+TEST_CASE("Union copy with deleted copy constructor alternative fails at compile time",
           "[gen][union][copy][exceptions][regression]") {
-    auto jit = gen_jit(R"K(
+    auto compile = [&](const std::string& src) -> bool {
+        auto compiler = k::compiler::create();
+        auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+        resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+        compiler->set_file_resolver(resolver);
+        try {
+            compiler->parse_source("test.k", src, false, false);
+            return !compiler->has_compilation_error();
+        } catch (...) {
+            return false;
+        }
+    };
+
+    CHECK_FALSE(compile(R"K(
         module union_copy_implicit_error;
         class Key {
         public:
@@ -1638,11 +1651,7 @@ TEST_CASE("Union copy declares its failure constructor without an explicit error
             second: Storage = first;
             return second.number;
         }
-    )K");
-    REQUIRE(jit);
-    auto fn = jit->lookup_symbol<int (*)()>("test");
-    REQUIRE(fn);
-    CHECK(fn() == 42);
+    )K"));
 }
 
 TEST_CASE("Whole union copies dispatch the active copy constructor and handle self assignment",
@@ -1685,57 +1694,52 @@ TEST_CASE("Whole union copies dispatch the active copy constructor and handle se
     CHECK(fn() == 42);
 }
 
-TEST_CASE("Whole union rejects a noncopyable active payload with an unwinding error",
+TEST_CASE("Whole union with noncopyable alternative rejects copies at compile time",
           "[gen][union][copy][exceptions][regression]") {
-    auto jit = gen_jit(R"K(
+    auto compile = [&](const std::string& src) -> bool {
+        auto compiler = k::compiler::create();
+        auto resolver = std::make_shared<k::path_lookup_file_resolver>();
+        resolver->add_search_dir(KLANG_STDLIB_LIB_DIR);
+        compiler->set_file_resolver(resolver);
+        try {
+            compiler->parse_source("test.k", src, false, false);
+            return !compiler->has_compilation_error();
+        } catch (...) {
+            return false;
+        }
+    };
+
+    const std::string declarations = R"K(
         module union_whole_noncopyable;
-        drops: int = 0;
-        markerDrops: int = 0;
         class Key {
         private:
             handle: int* = null;
             Key(other: const Key&) -> delete;
         public:
             Key() {}
-            ~Key() { ++drops; }
-        }
-        class Marker {
-        public:
-            Marker() {}
-            ~Marker() { ++markerDrops; }
         }
         union Storage { number: int; key: Key; }
-        consume(marker: Marker, value: Storage) {}
+    )K";
+
+    // Copy construction from lvalue
+    CHECK_FALSE(compile(declarations + R"K(
         test(): int {
-            drops = 0; markerDrops = 0;
-            {
-                first: Storage;
-                first.number = 42;
-                second: Storage = first;
-                if (second.number != 42) return -1;
-                owned: Storage(Key());
-                caught: bool = false;
-                try { forbidden: Storage = owned; }
-                catch (error: FatalError&) { caught = error.getCode() == 0x55434f50; }
-                if (!caught || drops != 0) return -2;
-                caught = false;
-                try { consume(Marker(), owned); }
-                catch (error: FatalError&) { caught = error.getCode() == 0x55434f50; }
-                if (!caught || drops != 0 || markerDrops != 1) return -4;
-                caught = false;
-                try { second = owned; }
-                catch (error: FatalError&) { caught = error.getCode() == 0x55434f50; }
-                if (!caught || drops != 0) return -5;
-                second.number = 19;
-                if (second.number != 19) return -6;
-            }
-            return drops == 1 ? 42 : -3;
+            first: Storage;
+            first.number = 42;
+            second: Storage = first;
+            return 0;
         }
-    )K");
-    REQUIRE(jit);
-    auto fn = jit->lookup_symbol<int (*)()>("test");
-    REQUIRE(fn);
-    CHECK(fn() == 42);
+    )K"));
+
+    // Assignment from lvalue with active noncopyable alternative
+    CHECK_FALSE(compile(declarations + R"K(
+        test(): int {
+            owned: Storage(Key());
+            second: Storage;
+            second = owned;
+            return 0;
+        }
+    )K"));
 }
 
 TEST_CASE("Copying a default union does not construct or destroy its first payload",
