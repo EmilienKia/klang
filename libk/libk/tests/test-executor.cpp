@@ -782,3 +782,50 @@ TEST_CASE("Executor: template execute<R> on ThreadPoolExecutor concurrent future
     REQUIRE(fn);
     REQUIRE(fn() == 60);
 }
+
+// =============================================================================
+// Nested same-executor waits (fiber runtime baseline)
+// =============================================================================
+
+TEST_CASE("SingleThreadExecutor: nested wait on same executor blocks its only worker", "[libk][executor][single][nested-wait]") {
+    // Characterization of the unmanaged (platform thread) executor: a task
+    // waiting for a task queued behind it on the same single worker cannot
+    // make progress, so the inner wait times out. Managed executors must not
+    // exhibit this starvation.
+    auto jit = jit_k(R"SRC(
+        module __test_single_exec_nested_wait__;
+
+        g_exec : SingleThreadExecutor* = null;
+
+        inner() : int {
+            return 7;
+        }
+
+        outer() : int {
+            try {
+                f : Future<int>! = execute<int>(*g_exec, inner);
+                return f->get(Duration::ofMillis(200L));
+            } catch (e: TimeoutException&) {
+                return -2;
+            } catch (e: Throwable&) {
+                return -3;
+            }
+            return -4;
+        }
+
+        test() : int throws(Throwable) {
+            exec : SingleThreadExecutor;
+            g_exec = &exec;
+            f : Future<int>! = execute<int>(exec, outer);
+            res : int = f->get(Duration::ofSeconds(5L));
+            exec.shutdown();
+            exec.awaitTermination(Duration::ofSeconds(5L));
+            g_exec = null;
+            return res;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == -2);
+}

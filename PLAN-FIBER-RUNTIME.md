@@ -1,0 +1,169 @@
+# Fiber runtime — architecture, development and test plan (transient)
+
+> Transient file: remove once the feature is developed and stabilized.
+> Branch: `feature/fiber-runtime`.
+
+## 1. Goal
+
+Give libk a cooperative, fiber-based execution substrate so that every
+*suspending* operation (Future waits, sync primitives, sleep, I/O Sync
+adapters, join, ...) executed inside a **managed task** suspends the task
+instead of blocking its carrier OS thread. Executor capacity can then no longer
+be starved or deadlocked by blocking variants called from executor callbacks
+(including proactor I/O callbacks). Later phases add compiler safe-point polls
+for cooperative time slicing of CPU-bound K code.
+
+Reference prototype: `testaio` `2a07226` (fibers) on top of `4f3a1dc`
+(callback → Future → Sync layers). We port the stackful model, not its
+scheduler (see the design analysis for the prototype's defects: ignored
+timeouts, notify/switch race, unpinned migration, no parked-task shutdown).
+
+## 2. Guarantees and non-goals
+
+- **Managed wait guarantee**: a supported blocking operation in a managed task
+  suspends the task, never its carrier; another admitted task can run, even on
+  a one-carrier pool. Outside managed tasks behavior is unchanged.
+- **Progress guarantee**: kernel completion, Future publication, timers,
+  cancellation and waking an admitted waiter never depend on free capacity in a
+  bounded user queue and never run user callbacks inline.
+- **Fairness** (phase 5): opt-in compiler polls at loop back-edges / function
+  entries; cooperative, not signal preemption.
+- **Non-goals**: breaking true dependency cycles, pumping a caller-driven
+  EventLoop nobody runs, preempting foreign native code.
+
+## 3. Architecture
+
+### 3.1 Fiber core (`runtime/fiber_runtime.[ch]`)
+
+- Context backend: `ucontext` (`makecontext`/`swapcontext`) behind a private
+  interface, replaceable by an audited asm backend later.
+- Stacks: `mmap` reservation (default 2 MiB, `K_FIBER_STACK_SIZE` override,
+  `MAP_NORESERVE`, demand-paged) with a 64 KiB `PROT_NONE` guard region at the
+  low end (K code has no stack probes). Stacks are pooled per scheduler and
+  released when the scheduler is destroyed.
+- **Pinning**: a started fiber only ever resumes on the carrier that started
+  it. TLS addresses cached by compiled code stay valid across a suspension.
+- **Logical thread record**: each *task* gets a fresh, refcounted
+  `KRuntimeThread` record (own interrupt token / futex word / state). While the
+  fiber runs, `k_current_thread` points to it, so `Thread.current()`,
+  `Thread.interrupted()`, `Thread.sleep()`, interruptible waits and
+  `Thread.current().interrupt()` all act on the *task*, like virtual threads.
+  `Thread.current()` in a task returns an owned handle retaining the record;
+  when the task ends the record becomes TERMINATED (join returns) and is
+  detached from the fiber under its `join_mutex`, so stale interrupts are
+  harmless and never reach a recycled fiber.
+- **Per-switch state** saved/restored by the scheduler:
+  - `k_current_thread` (logical record),
+  - sync ownership identity (`k_sync_current_thread_id` → fiber id),
+  - Itanium C++ ABI `__cxa_eh_globals` (`caughtExceptions`,
+    `uncaughtExceptions`; layout fixed by the Itanium ABI §2.2.2 — both
+    libstdc++ and libc++abi on non-ARM-EABI targets), so a fiber may suspend
+    inside a `catch` body or a cleanup pad without corrupting another fiber's
+    catch stack,
+  - K thrown-typeinfo slots (`__k_thrown_typeinfo_chain_addr/addr`),
+  - the I/O callback execution context and callback-cleanup flag
+    (`io_operation.c`),
+  - `errno`.
+- Native K `thread_local` and runtime TLS destructors remain **carrier**
+  scoped (documented).
+
+### 3.2 Park word abstraction
+
+All runtime blocking already funnels into "wait while my token futex word
+equals the sampled generation" (`park_lot.c`, `runtime_thread.c` sleep) and
+"bump word + futex wake" (`k_park_lot_wake_all`, `k_thread_interrupt`).
+Introduce:
+
+- `k_park_word_wait(self, expected, rel_timeout)`: futex wait for OS threads,
+  fiber park for fiber records.
+- `k_park_word_wake(t)`: futex wake for OS threads, fiber unpark for fiber
+  records.
+
+Fiber park protocol (no lost wake-up, no double resume):
+
+1. fiber samples `gen` under the primitive lock (unchanged), releases it, calls
+   `k_park_word_wait` → marks `PARKING`, switches to the scheduler stack;
+2. scheduler (own stack) takes the scheduler lock, re-reads the word: changed →
+   `READY` (requeued), else `PARKED` (+ deadline in the timer heap);
+3. waker bumps the word (release) *then* takes the scheduler lock: `PARKED` →
+   `READY` + enqueue + signal; `PARKING` → nothing (step 2 sees the bump);
+   `READY`/`RUNNING` → nothing.
+
+Timeouts: the carrier keeps a min-heap of parked deadlines and sleeps until the
+earliest; an expired fiber becomes `READY` and its wait loop re-evaluates (same
+semantics as `ETIMEDOUT` from the futex).
+
+### 3.3 Managed executor endpoints (`executor_runtime.c`)
+
+- Endpoint lock becomes a raw `pthread_mutex` + monotonic `pthread_cond`
+  (scheduler-internal locks must never park a fiber).
+- A managed endpoint runs each dequeued task in a fiber; each carrier has a
+  local ready list of resumed fibers (pinned) and an idle wait covering: shared
+  queue, local ready list, earliest park deadline, close.
+- Worker loop keeps the K `WorkerRunnable` shape; `dequeue_and_run` performs
+  one scheduling step; `__k_native_queue_drain_carrier` finishes resident
+  fibers after `shutdownNow()` stopped the worker loop (a parked task is an
+  active task; stacks are never abandoned).
+- Public surface: `FiberPoolExecutor(poolSize)` (opt-in). Defaults unchanged
+  until phase 6.
+
+### 3.4 I/O, lifecycle, time slicing
+
+See the design analysis (session artifact) — phases 3–5 below.
+
+## 4. Development plan
+
+- [x] **0. Baseline and repro**
+  - [x] Feature branch, transient plan
+  - [x] Baseline build + executor/thread-io tests
+  - [x] Characterization test: nested same-executor Future wait times out on
+        `SingleThreadExecutor` (blocking semantics preserved for unmanaged)
+- [x] **1. Fiber core and pinned scheduler**
+  - [x] `fiber_runtime.[ch]`: context backend, guarded stacks, fiber records,
+        per-switch state save/restore, scheduler-side lock/cond
+  - [x] Managed endpoint mode in `executor_runtime.c` (pthread lock, fiber
+        per task, local ready list, yield, drain)
+  - [x] `Thread.yield()` yields a managed task
+  - [x] `FiberPoolExecutor` in `executor.k`
+  - [x] Native tests (switch integrity, yield ordering, exceptions across
+        switches, identity, drain, guard page in a child process)
+  - [x] K tests (FiberPoolExecutor basic, Future, yield interleaving,
+        shutdownNow, exceptions in tasks)
+- [x] **2. Fiber-aware park, deadlines, identity**
+  - [x] `k_park_word_wait/wake` used by `park_lot.c`, sleep and interrupt
+  - [x] Fiber deadline heap; sync identity per fiber
+  - [x] Regressions: nested same-executor Future wait on a one-carrier
+        `FiberPoolExecutor`; mutex/condition between fibers of one carrier;
+        mutex stress fibers+threads; interrupt of a parked task; timed wait;
+        catch-body suspension (K and C++)
+- [ ] **3. Managed I/O dispatch and shutdown**
+  - [x] System dispatch executor managed (carriers drain resident fibers)
+  - [x] `KWaitCond`: `waitQuiescent` and callback-drop waits park fibers
+  - [x] I/O execution context switched per fiber; refcounted task records
+        (review findings)
+  - [x] `getIoSync` quiescence inside catch handlers: no longer an issue, the
+        C++ caught-exception stack is switched per fiber (kept as is)
+  - [x] Regressions: 8 blocking system callbacks rendezvous (> 4 carriers);
+        waitQuiescent + Sync in a one-carrier managed task
+  - [ ] Shutdown with parked callbacks; cancellation/partial bytes in a
+        managed Sync read; Direct lease from a managed dispatch
+- [ ] **4. Whole-runtime suspension and blocking isolation**
+  - [ ] join/destroy, EventLoop managed mode, resolver split, legacy stdio,
+        blocking-call inventory
+- [ ] **5. Compiler safe-point polls** (opt-in)
+- [ ] **6. Stabilization, performance, docs, default rollout**
+
+## 5. Known limitations (to address)
+
+- `future_state.c` `chain_mutex` (pthread) is held while K code assigns the
+  Future payload (`Promise.trySuccess`); a payload assignment that suspends
+  would block another fiber of the same carrier contending that future.
+  Step 4: make the chain lock fiber-aware or move user code out of it.
+- `Thread.join()`, `EventLoop.run()` and legacy stdio still block a carrier.
+
+## 6. Test commands
+
+```bash
+ninja -C cmake-build-debug -j3 libk_stdlib libk-tests-executor libk-thread-io-tests
+/usr/bin/ctest --test-dir cmake-build-debug -j1 -R "^(libk-tests-executor|libk-thread-io-tests-shard-[0-9]+)$" --output-on-failure
+```
