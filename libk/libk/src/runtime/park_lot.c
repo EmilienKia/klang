@@ -148,8 +148,12 @@ int k_park_until(KParkLot* lot,
                       int64_t timeout_nanos,
                       bool interruptible) {
     KRuntimeThread* self = k_thread_current();
-    const int64_t deadline =
-        timeout_nanos < 0 ? -1 : k_monotonic_nanos() + timeout_nanos;
+    int64_t deadline = -1;
+    if (timeout_nanos >= 0) {
+        int64_t now = k_monotonic_nanos();
+        deadline = timeout_nanos > INT64_MAX - now ? INT64_MAX
+                                                   : now + timeout_nanos;
+    }
     int result = K_PARK_OK;
 
     pthread_mutex_lock(&lot->lock);
@@ -158,6 +162,12 @@ int k_park_until(KParkLot* lot,
     }
 
     for (;;) {
+        /* Sample the park generation before reading any wake condition.
+         * Lot wakers bump it under the lot lock; k_thread_interrupt() does
+         * not take that lock, but sets its flag before bumping the word. */
+        uint32_t gen = self == NULL ? 0u
+            : atomic_load_explicit(&self->interrupt.futex_word,
+                                   memory_order_acquire);
         if (ready(ctx)) {
             result = K_PARK_OK;
             break;
@@ -211,10 +221,6 @@ int k_park_until(KParkLot* lot,
             continue;
         }
 
-        /* Sample the park generation under the lot lock: any waker must take
-         * the same lock to bump it, so no wake-up can slip through. */
-        uint32_t gen = atomic_load_explicit(&self->interrupt.futex_word,
-                                            memory_order_acquire);
         pthread_mutex_unlock(&lot->lock);
 
         /* A managed task suspends its fiber, a thread waits on its futex. */
