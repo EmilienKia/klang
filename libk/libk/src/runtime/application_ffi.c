@@ -44,8 +44,12 @@
 #include <string.h>
 #include <stdio.h>
 #include "io_runtime.h"
+#include "fiber_runtime.h"
 
 void __k_application_shutdown(void) {
+    /* main ended: its task terminates before the leftover tasks are awaited. */
+    k_fiber_main_task_end();
+    k_io_runtime_end_user_tasks();
     int rc = k_io_runtime_shutdown_if_started();
     if (rc < 0) {
         fprintf(stderr, "K runtime: Application shutdown failed: %s (%d)\n",
@@ -132,6 +136,8 @@ void __k_application_jit_host_leave(void) {
         __k_application_activation_error(K_APPLICATION_NOT_ACTIVE);
         abort();
     }
+    /* No hosted Application left: the host may use the executor again. */
+    if (count == 1) k_io_runtime_set_user_closed(false);
 }
 
 static int symbol_owner(void* symbol, struct link_map** owner) {
@@ -333,11 +339,13 @@ int __k_application_activate(void* application) {
         return K_APPLICATION_ALREADY_ACTIVE;
     }
     atomic_store_explicit(&anchor->frozen_stream_application, application, memory_order_release);
+    k_fiber_main_task_begin(); /* main runs as a task on this thread */
     return K_APPLICATION_OK;
 }
 
 void __k_application_begin_stream_configuration(void* application) {
     if (!application) return;
+    k_io_runtime_set_user_closed(false); /* a new Application (JIT hosts) */
     int status = K_APPLICATION_OK;
     KApplicationAnchorV1* anchor = resolve_application_anchor(&status, 1);
     if (!anchor) return;
@@ -357,6 +365,7 @@ int __k_application_standard_streams_frozen(void* application) {
 
 int __k_application_deactivate(void* application) {
     if (!application) return K_APPLICATION_NOT_ACTIVE;
+    k_fiber_main_task_end();
     int status = K_APPLICATION_OK;
     KApplicationAnchorV1* anchor = resolve_application_anchor(&status, 0);
     if (!anchor) {

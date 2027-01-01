@@ -775,8 +775,8 @@ protected:
 public:
     /**
      * The process-wide default executor. It is available without an Application
-     * instance (libraries), cannot be shut down, and drains its tasks before
-     * the Application is destroyed.
+     * instance (libraries) and cannot be shut down. Its tasks must end before
+     * main() does; see ApplicationExecutor.
      */
     public static executor() : ApplicationExecutor& {
         return g_applicationExecutor;

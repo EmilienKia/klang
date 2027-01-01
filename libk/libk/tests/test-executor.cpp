@@ -40,10 +40,12 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <fcntl.h>
 #include <mutex>
 #include <sched.h>
 #include <string>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -881,6 +883,45 @@ TEST_CASE("ThreadPoolExecutor: nested wait on the same one-thread pool completes
     REQUIRE(fn() == 7);
 }
 
+TEST_CASE("ThreadPoolExecutor: tasks have stacks as large as threads", "[libk][executor][pool][stack]") {
+    rlimit limit{};
+    REQUIRE(getrlimit(RLIMIT_STACK, &limit) == 0);
+    if ((limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < 8u * 1024u * 1024u) ||
+        std::getenv("K_FIBER_STACK_SIZE"))
+        SKIP("needs the default stack of at least 8 MiB");
+    // Over 1200 frames of 4 KiB: far more than 2 MiB.
+    auto jit = jit_k(R"SRC(
+        module __test_pool_exec_deep_stack__;
+
+        recurse(depth: int, previous: int&) : int {
+            frame : int[1024];
+            slot : int = depth % 1024;
+            frame[slot] = previous + 1;
+            if (depth == 0) return frame[slot];
+            deeper : int = recurse(depth - 1, frame[slot]);
+            return deeper + frame[slot] - previous - 1;
+        }
+
+        deep() : int {
+            start : int = 0;
+            return recurse(1200, start);
+        }
+
+        test() : int throws(Throwable) {
+            exec : ThreadPoolExecutor(1);
+            f : Future<int>! = execute<int>(exec, deep);
+            res : int = f->get(Duration::ofSeconds(10L));
+            exec.shutdown();
+            exec.awaitTermination(Duration::ofSeconds(5L));
+            return res;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 1201);
+}
+
 namespace {
 std::mutex blocker_mutex;
 std::condition_variable blocker_changed;
@@ -903,6 +944,62 @@ extern "C" void executor_test_release() noexcept {
     std::lock_guard lock(blocker_mutex);
     blocker_released = true;
     blocker_changed.notify_all();
+}
+namespace {
+int reset_blockers_and_count_carriers() {
+    {
+        std::lock_guard lock(blocker_mutex);
+        blocker_arrived = 0;
+        blocker_released = false;
+    }
+    cpu_set_t cpus;
+    REQUIRE(sched_getaffinity(0, sizeof(cpus), &cpus) == 0);
+    return std::max(4, CPU_COUNT(&cpus));
+}
+}
+
+TEST_CASE("Application::executor: busy user tasks do not delay I/O callbacks",
+          "[libk][executor][application-executor][callback]") {
+    auto jit = jit_k(R"SRC(
+        module __test_app_exec_io_lane__;
+
+        @ffi::Extern("C") executor_test_block() : void;
+        @ffi::Extern("C") executor_test_wait_blocked(count: int) : int;
+        @ffi::Extern("C") executor_test_release() : void;
+
+        g_delivered : CountDownLatch(1L);
+
+        blocker() : void {
+            executor_test_block();
+        }
+
+        test(carriers: int) : int throws(Throwable) {
+            exec : ApplicationExecutor& = Application::executor();
+            i : int = 0;
+            while (i < carriers) {
+                exec.execute(blocker);
+                ++i;
+            }
+            delivered : bool = false;
+            if (executor_test_wait_blocked(carriers) != 0) {
+                path : k::io::file::Path("/dev/null");
+                completion : k::io::IoCompletion<k::io::file::FileChannel> =
+                    [](r: k::io::IoResult<k::io::file::FileChannel>) {
+                        g_delivered.countDown();
+                    };
+                operation : k::io::IoOperation! = k::io::file::FileChannel::open(
+                    path, k::io::file::OPEN_READ, completion);
+                delivered = g_delivered.await(Duration::ofSeconds(5L));
+            }
+            executor_test_release();
+            if (!exec.awaitIdle(Duration::ofSeconds(10L))) return -1;
+            return delivered ? 1 : 0;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)(int)>("test");
+    REQUIRE(fn);
+    REQUIRE(fn(reset_blockers_and_count_carriers()) == 1);
 }
 
 TEST_CASE("Application::executor: max(4, CPUs) threads, cancelAll drops queued and interrupts started tasks",
@@ -966,9 +1063,7 @@ TEST_CASE("Application::executor: max(4, CPUs) threads, cancelAll drops queued a
     REQUIRE(jit);
     auto fn = jit->lookup_symbol<int(*)(int)>("test");
     REQUIRE(fn);
-    cpu_set_t cpus;
-    REQUIRE(sched_getaffinity(0, sizeof(cpus), &cpus) == 0);
-    const int carriers = std::max(4, CPU_COUNT(&cpus));
+    const int carriers = reset_blockers_and_count_carriers();
     REQUIRE(fn(carriers) == carriers);
 }
 
@@ -1076,6 +1171,41 @@ TEST_CASE("Application::executor: cancelAll from a task spares the caller",
     auto fn = jit->lookup_symbol<int(*)()>("test");
     REQUIRE(fn);
     REQUIRE(fn() == 111);
+}
+
+TEST_CASE("Application::executor: a pending interrupt wins over idleness in awaitIdle",
+          "[libk][executor][application-executor][interrupt]") {
+    // The order cancelAll() produces when its target resumes late: interrupted
+    // first, and nothing else left pending when it reaches the wait.
+    auto jit = jit_k(R"SRC(
+        module __test_app_exec_await_interrupted__;
+
+        g_result : int = 0;
+
+        waiter() : void {
+            try {
+                self : Thread! = Thread::current();
+                self->interrupt();
+                if (Application::executor().awaitIdle(Duration::ofSeconds(5L))) g_result = 2;
+            } catch (e: ThreadInterruptionException&) {
+                g_result = 1;
+                if (Thread::interrupted()) g_result = 3;
+            } catch (e: Throwable&) {
+                g_result = 4;
+            }
+        }
+
+        test() : int throws(Throwable) {
+            exec : ApplicationExecutor& = Application::executor();
+            exec.execute(waiter);
+            if (!exec.awaitIdle(Duration::ofSeconds(10L))) return -1;
+            return g_result;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 1);
 }
 
 // =============================================================================

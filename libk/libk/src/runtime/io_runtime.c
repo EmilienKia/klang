@@ -76,7 +76,14 @@ static pthread_once_t lifecycle_once = PTHREAD_ONCE_INIT;
 /*
  * The default application executor: one managed pool running the user tasks of
  * Application::executor() and ExecutorLease::system(), and I/O deliveries.
+ * Deliveries have carriers of their own: user tasks, even CPU-bound or blocking
+ * in foreign code, never delay them.
  */
+#define K_DELIVERY_CARRIERS 4u
+#define K_EXIT_GRACE_NANOS   50000000LL   /* tasks just completing */
+#define K_EXIT_WARNING_NANOS 5000000000LL
+#define K_EXIT_SLICE_NANOS   100000000LL
+
 typedef struct KSystemExecutor {
     void* queue; /* released once the workers ended (system_mutex) */
     KRuntimeThread** workers;
@@ -85,13 +92,18 @@ typedef struct KSystemExecutor {
 } KSystemExecutor;
 static KSystemExecutor* system_executor;
 static pthread_mutex_t system_mutex = PTHREAD_MUTEX_INITIALIZER;
-
+static bool user_submissions_closed; /* system_mutex; an Application is exiting */
 static void system_worker(void* queue) {
     k_io_runtime_enter_worker();
     while (__k_native_queue_dequeue_and_run(queue)) {}
     __k_native_queue_drain_carrier(queue);
 }
-/* max(4, CPUs available to the process). */
+static void delivery_worker(void* queue) {
+    k_io_runtime_enter_worker();
+    while (k_executor_serve_deliveries(queue)) {}
+    __k_native_queue_drain_carrier(queue);
+}
+/* Carriers of user tasks: max(4, CPUs available to the process). */
 static unsigned system_carrier_count(void) {
     cpu_set_t set;
     long cpus = sched_getaffinity(getpid(), sizeof(set), &set) == 0
@@ -114,7 +126,8 @@ KExecutorLease* k_executor_system_lease(void) {
     pthread_mutex_lock(&system_mutex);
     if (!system_executor && !shutdown_requested) {
         KSystemExecutor* ex = calloc(1, sizeof(*ex));
-        unsigned count = system_carrier_count();
+        unsigned users = system_carrier_count();
+        unsigned count = users + K_DELIVERY_CARRIERS;
         /* Managed: a task that blocks (Sync I/O, Future.get, locks) suspends
          * its fiber instead of starving the other tasks and deliveries. */
         if (ex) {
@@ -127,9 +140,12 @@ KExecutorLease* k_executor_system_lease(void) {
             pthread_mutex_unlock(&system_mutex);
             return NULL;
         }
+        /* Started for deliveries only while an Application exits. */
+        k_executor_set_user_closed(ex->queue, user_submissions_closed);
         unsigned started = 0;
         for (; started < count; ++started) {
-            ex->workers[started] = k_runtime_thread_create(system_worker, ex->queue);
+            ex->workers[started] = k_runtime_thread_create(
+                started < users ? system_worker : delivery_worker, ex->queue);
             if (!ex->workers[started] || k_runtime_thread_start(ex->workers[started])) break;
         }
         if (started != count) {
@@ -164,13 +180,31 @@ static void* system_queue_retain(void) {
     return queue;
 }
 
+void k_io_runtime_set_user_closed(bool closed) {
+    if (fork_child) return;
+    pthread_mutex_lock(&system_mutex);
+    user_submissions_closed = closed;
+    if (system_executor && system_executor->queue)
+        k_executor_set_user_closed(system_executor->queue, closed);
+    pthread_mutex_unlock(&system_mutex);
+}
+
+static bool user_closed(void) {
+    if (fork_child) return false;
+    pthread_mutex_lock(&system_mutex);
+    bool closed = user_submissions_closed;
+    pthread_mutex_unlock(&system_mutex);
+    return closed;
+}
+
 int __k_application_executor_submit(KCallable run, KCallable drop, void* arg,
                                     int priority) {
     if (run.ctx || drop.ctx) {
         k_callable_drop(drop, arg);
         return -EINVAL;
     }
-    KExecutorLease* lease = k_executor_system_lease();
+    /* A rejected submission does not start the pool. */
+    KExecutorLease* lease = user_closed() ? NULL : k_executor_system_lease();
     if (!lease) {
         k_callable_drop(drop, arg);
         return -ESHUTDOWN;
@@ -199,6 +233,122 @@ unsigned __k_application_executor_pending(void) {
     unsigned pending = k_executor_user_pending(queue);
     __k_native_queue_release(queue);
     return pending;
+}
+
+/* ── Leftover cancellation at Application exit ─────────────────────────── */
+
+#define K_EXIT_RESOLVER_MAX 512u /* both resolver lanes full, plus running jobs */
+
+typedef struct {
+    KNativeIoOperation** ops; /* retained */
+    size_t count;
+    size_t capacity;
+} KPendingIo;
+
+/* Consumes the reference. */
+static void pending_add(KPendingIo* list, KNativeIoOperation* op, unsigned pass) {
+    if (list->count == list->capacity) {
+        size_t capacity = list->capacity ? list->capacity * 2 : 64;
+        KNativeIoOperation** grown = realloc(list->ops, capacity * sizeof(*grown));
+        if (!grown) {
+            k_io_operation_release(op);
+            return;
+        }
+        list->ops = grown;
+        list->capacity = capacity;
+    }
+    if (!op->exit_pass) op->exit_pass = pass;
+    list->ops[list->count++] = op;
+}
+
+/* The operations in flight: in the kernel, in the resolver, or queued behind
+ * one of those on the same handle. */
+static void pending_collect(KPendingIo* list, unsigned pass) {
+    KIoRuntime* rt = runtime;
+    if (!rt || shutdown_requested) return;
+    KNativeIoOperation* jobs[K_EXIT_RESOLVER_MAX];
+    pthread_mutex_lock(&rt->mutex);
+    /* The resolver outlives a RUNNING state observed under this mutex. */
+    unsigned resolving = atomic_load(&rt->state) == K_RT_RUNNING
+        ? k_io_resolver_snapshot(rt->resolver, jobs, K_EXIT_RESOLVER_MAX) : 0;
+    for (unsigned i = 0; i < K_IO_REGISTRY_MAX_CAP; ++i) {
+        KNativeIoOperation* op = rt->slots[i].op;
+        if (!op) continue;
+        k_io_operation_retain(op);
+        pending_add(list, op, pass);
+    }
+    pthread_mutex_unlock(&rt->mutex);
+    for (unsigned i = 0; i < resolving; ++i) pending_add(list, jobs[i], pass);
+    size_t direct = list->count;
+    for (size_t i = 0; i < direct; ++i) {
+        KIoHandle* h = k_io_operation_retain_handle(list->ops[i]);
+        if (!h) continue;
+        pthread_mutex_lock(&h->mutex);
+        for (KNativeIoOperation* op = h->inflight_head; op; op = op->next) {
+            k_io_operation_retain(op);
+            pending_add(list, op, pass);
+        }
+        pthread_mutex_unlock(&h->mutex);
+        k_io_handle_release(h);
+    }
+}
+
+/* Cancel, as IoOperation.cancel() would, what was first seen by pass `limit`.
+ * Kernel leases are still released by the completions only. */
+static void pending_cancel(KPendingIo* list, unsigned limit) {
+    for (size_t i = 0; i < list->count; ++i) {
+        KNativeIoOperation* op = list->ops[i];
+        if (op->exit_pass <= limit) {
+            k_io_operation_cancel(op);
+            uint64_t tag = op->tag;
+            /* Retry a full cancellation SQ, as shutdown does. */
+            if (op->opcode != K_IO_OP_CLOSE && tag && !k_io_operation_is_io_done(op))
+                while (k_io_runtime_cancel(runtime, tag) == -EBUSY) {}
+        }
+        k_io_operation_release(op);
+    }
+    free(list->ops);
+    *list = (KPendingIo){0};
+}
+
+/* User tasks still unfinished when main ends are a program error: report them,
+ * cancel them and wait before anything they may use is torn down. */
+void k_io_runtime_end_user_tasks(void) {
+    if (fork_child || runtime_worker_context || reaper_context) return;
+    /* Also without a pool: destructors must not start background tasks. */
+    k_io_runtime_set_user_closed(true);
+    void* queue = system_queue_retain();
+    if (!queue) return;
+    unsigned pending = 0;
+    if (k_executor_await_user_idle(queue, K_EXIT_GRACE_NANOS) != K_PARK_OK)
+        pending = k_executor_user_pending(queue);
+    if (pending) {
+        fprintf(stderr, "K runtime: Application exited with %u unfinished "
+                        "task(s); cancelling them\n", pending);
+        KPendingIo io = {0};
+        unsigned pass = 1;
+        /* Collected before the interrupts: I/O the tasks start to clean up is
+         * spared. Cancelling it ends uninterruptible waits on it. */
+        pending_collect(&io, pass);
+        k_executor_cancel_user(queue);
+        pending_cancel(&io, pass);
+        int64_t warning = k_monotonic_nanos() + K_EXIT_WARNING_NANOS;
+        for (;;) {
+            /* Tasks may wait for loops only this thread can pump. */
+            bool pumped = k_event_loop_pump_owned(5000000LL);
+            if (k_executor_await_user_idle(queue, pumped ? 0 : K_EXIT_SLICE_NANOS)
+                == K_PARK_OK) break;
+            if (k_monotonic_nanos() < warning) continue;
+            warning += K_EXIT_WARNING_NANOS;
+            fprintf(stderr, "K runtime: still waiting for %u cancelled task(s) "
+                            "to end\n", k_executor_user_pending(queue));
+            /* Also cancel I/O in flight since the previous pass or before. */
+            ++pass;
+            pending_collect(&io, pass);
+            pending_cancel(&io, pass - 1);
+        }
+    }
+    __k_native_queue_release(queue);
 }
 
 int k_io_runtime_dispatch(void (*run)(void*), void (*drop)(void*), void* arg) {

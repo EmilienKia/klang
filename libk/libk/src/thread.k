@@ -229,7 +229,8 @@ public:
      * callback) this is the task itself: interrupt(), join() and isInterrupted() act on the task,
      * not on its carrier thread. The returned handle keeps the task record
      * alive, so it stays valid after the task ends (join() returns, interrupt()
-     * has no effect). Otherwise the wrapper borrows the OS thread's handle.
+     * has no effect). The Application main() is such a task, running on the
+     * process main thread. Otherwise the wrapper borrows the OS thread's handle.
      */
     static current() : Thread! {
         retained : NativeThread* = __k_thread_current_retained();

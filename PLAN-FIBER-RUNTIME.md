@@ -37,7 +37,8 @@ timeouts, notify/switch race, unpinned migration, no parked-task shutdown).
 
 - Context backend: `ucontext` (`makecontext`/`swapcontext`) behind a private
   interface, replaceable by an audited asm backend later.
-- Stacks: `mmap` reservation (default 2 MiB, `K_FIBER_STACK_SIZE` override,
+- Stacks: `mmap` reservation (default `ulimit -s` as for threads, 8 MiB if
+  unlimited, at most 64 MiB; `K_FIBER_STACK_SIZE` override,
   `MAP_NORESERVE`, demand-paged) with a 64 KiB `PROT_NONE` guard region at the
   low end (K code has no stack probes). Stacks are pooled per scheduler and
   released when the scheduler is destroyed.
@@ -181,7 +182,7 @@ See the design analysis (session artifact) — phases 3–5 below.
 - [x] **Compiler safe-point polls** (opt-in): implemented and tested, then parked
       on `feature/safepoint-polls` (not part of the default plan; measured
       overhead up to x8.5). See `PLAN-SAFEPOINT-POLLS.md` on that branch.
-- [ ] **5. Default application executor, hidden fiber engine**
+- [x] **5. Default application executor, hidden fiber engine**
   - [x] 5a. Hide the engine: `FiberPoolExecutor`/`FiberEventLoop` move to
         `k::lowlevel` (no root alias), removed from the stdlib user docs and
         documented for library implementors (`doc/howtos/fiber-runtime.md`)
@@ -191,12 +192,16 @@ See the design analysis (session artifact) — phases 3–5 below.
         with `cancelAll()`, `awaitIdle(timeout)` and pending-task count;
         `ThreadPoolExecutor` tasks run in fibers
         - User tasks (`Application::executor()`, `ExecutorLease::system()`) are
-          tracked in the system endpoint, with their own 1024 queue capacity;
-          exit drains them without interrupting (5d adds the diagnostic)
-  - [ ] 5c. `main` runs as a managed task pinned to the main thread, on its
-        native stack (unchanged stack size, TLS, exception propagation)
-  - [ ] 5d. Leftover tasks when `main` returns or throws are a program error:
-        diagnostic, then cancel (drop queued, interrupt started) and wait, before
+          tracked in the system endpoint, with their own 1024 queue capacity
+  - [x] 5c. `main` runs as a task pinned to the main thread, on its native stack
+        (unchanged stack size, TLS, exception propagation, no compiler change)
+        - A fiber-less task record set by `__k_application_activate`; the main
+          thread serves no tasks (they would be stranded while `main` computes)
+        - I/O deliveries have 4 reserved carriers, apart from the user ones
+  - [x] 5d. Leftover tasks when `main` returns or throws are a program error:
+        diagnostic (after a 50 ms grace), then cancel (drop queued, interrupt
+        started, cancelling in-flight I/O without stopping the runtime) and wait
+        with periodic warnings, rejecting new tasks, before
         I/O shutdown, stream flush and `Application` destruction
   - Open decision (user): `SingleThreadExecutor` and `EventLoop` keep platform
         threads and their one-task-at-a-time guarantee until it is taken

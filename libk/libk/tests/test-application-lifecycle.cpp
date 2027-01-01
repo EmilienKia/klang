@@ -9,7 +9,6 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/raw_ostream.h>
-#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -759,9 +758,7 @@ extern "C" void lifecycle_parked_outcome(int outcome) noexcept {
 TEST_CASE("Lifecycle child: shutdown drains system callbacks parked in fibers",
           "[.application-lifecycle-child]") {
     alarm(60); // a shutdown hang must fail the child, not stall the suite
-    constexpr size_t default_carriers = 4; // see system_carrier_count()
-    const size_t callbacks =
-        std::max<size_t>(default_carriers, std::thread::hardware_concurrency()) + 2;
+    constexpr size_t callbacks = 6; // more than the four delivery carriers
     ApplicationFixture state;
     MockHandle handle(state.runtime);
     fixture = &state;
@@ -805,10 +802,10 @@ TEST_CASE("Lifecycle child: shutdown drains system callbacks parked in fibers",
             }
             lifecycle_parked_outcome(first * 100 + second * 10 + third);
         }
-        arm(count: int) : int throws(Throwable) {
+        arm() : int throws(Throwable) {
             lease : ExecutorLease! = ExecutorLease::system();
             i : int = 0;
-            while (i < count) {
+            while (i < 6) {
                 completion : k::io::IoCompletion<int> = parked;
                 op : k::io::IoOperation! = k::io::prepareOperation<int>(
                     1, lifecycle_handle(), null, 0, 0L, 0, completion, *lease, decode);
@@ -819,9 +816,9 @@ TEST_CASE("Lifecycle child: shutdown drains system callbacks parked in fibers",
         }
     )K", LIBK_KDI_DIR, LIBK_LIB_DIR);
     REQUIRE(jit);
-    auto arm = jit->lookup_symbol<int (*)(int)>("arm");
+    auto arm = jit->lookup_symbol<int (*)()>("arm");
     REQUIRE(arm);
-    REQUIRE(arm((int) callbacks) == 1);
+    REQUIRE(arm() == 1);
     std::vector<KIoBackendRequest> requests;
     REQUIRE(state.runtime.backend->wait_requests(callbacks, requests));
     for (const auto& request : requests) state.runtime.backend->complete(request.tag, 0);
@@ -1143,31 +1140,243 @@ TEST_CASE("Lifecycle child: compiled K loopback fields release only after runtim
     REQUIRE(result.exit_code == 0);
 }
 
-TEST_CASE("Lifecycle child: application executor tasks end before Application destruction",
+TEST_CASE("Lifecycle child: leftover tasks are reported then cancelled and awaited on return",
           "[.application-lifecycle-child]") {
     auto result = build_and_exec(R"K(
-        module __lifecycle_application_executor__;
-        g_done : int = 0;
-        work() : void {
+        module __lifecycle_leftover_tasks__;
+        g_started     : CountDownLatch(1L);
+        g_interrupted : int = 0;
+        g_rejected    : int = 0;
+        nothing() : void {}
+        stubborn() : void {
+            g_started.countDown();
             try {
-                Thread::sleep(Duration::ofMillis(100L));
+                Thread::sleep(Duration::ofSeconds(30L));
             } catch (e: ThreadInterruptionException&) {
-                return;
+                g_interrupted = 1;
+                Thread::interrupted();
+                try {
+                    k::Application::executor().execute(nothing);
+                } catch (r: RejectedExecutionException&) {
+                    g_rejected = 1;
+                }
+                // Ignore the cancellation long enough to be warned about.
+                try {
+                    Thread::sleep(Duration::ofMillis(5500L));
+                } catch (again: ThreadInterruptionException&) {
+                    g_interrupted = 2;
+                }
             }
-            g_done = 1;
         }
         class Application : public k::Application {
             ~Application() {
-                if (g_done != 1) throw Exception(729);
+                if (g_interrupted != 1 || g_rejected != 1) throw Exception(729);
                 if (k::Application::executor().pendingTaskCount() != 0u) throw Exception(730);
             }
             public main() : int throws(Throwable) {
-                executor().execute(work);
+                executor().execute(stubborn);
+                g_started.await();
+                return 7;
+            }
+        }
+    )K");
+    INFO(result.err);
+    REQUIRE(result.exit_code == 7);
+    REQUIRE(result.err.find("1 unfinished task(s)") != std::string::npos);
+    REQUIRE(result.err.find("still waiting for 1 cancelled task(s)") != std::string::npos);
+}
+
+TEST_CASE("Lifecycle child: leftover tasks are cancelled when main throws",
+          "[.application-lifecycle-child]") {
+    auto result = build_and_exec(R"K(
+        module __lifecycle_leftover_throw__;
+        sleeper() : void {
+            try {
+                Thread::sleep(Duration::ofSeconds(30L));
+            } catch (e: ThreadInterruptionException&) {
+            }
+        }
+        class Application : public k::Application {
+            public main() : int throws(Throwable) {
+                executor().execute(sleeper);
+                throw Exception(732);
+            }
+        }
+    )K");
+    INFO(result.err);
+    REQUIRE(result.exit_code != 0);
+    REQUIRE(result.err.find("1 unfinished task(s)") != std::string::npos);
+}
+
+TEST_CASE("Lifecycle child: leftover uninterruptible I/O waits end by cancelling the I/O",
+          "[.application-lifecycle-child]") {
+    auto result = build_and_exec(R"K(
+        module __lifecycle_leftover_io__;
+        g_waiting : CountDownLatch(1L);
+        g_ok      : int = 0;
+        waiter() : void {
+            try {
+                deadline : Duration = Duration::ofSeconds(5L);
+                local : k::io::NetworkAddress("127.0.0.1", 0);
+                server : k::io::ServerSocket! = k::io::ServerSocket::bind(local);
+                remote : k::io::NetworkAddress("127.0.0.1", server->localPort());
+                accepted : Future<k::io::SocketChannel>! = server->acceptAsync(deadline);
+                client : k::io::SocketChannel = k::io::SocketChannel::connectSync(remote, deadline);
+                peer : k::io::SocketChannel = accepted->get(deadline);
+                buffer : k::io::ByteBuffer! = k::io::ByteBuffer::allocateDirect(1u);
+                // Neither completes in time by itself: nobody connects again or writes.
+                reading : k::io::IoOperation! = peer.read(buffer, Duration::ofSeconds(30L),
+                    [](r: k::io::IoResult<int>) {});
+                accepting : k::io::IoOperation! = server->accept(
+                    [](r: k::io::IoResult<k::io::SocketChannel>) {});
+                g_waiting.countDown();
+                if (accepting->waitQuiescent() == 0 && reading->waitQuiescent() == 0
+                        && buffer->leaseCount() == 0u) {
+                    g_ok = 1;
+                }
+            } catch (e: Throwable&) {
+                g_ok = -1;
+                g_waiting.countDown();
+            }
+        }
+        class Application : public k::Application {
+            ~Application() {
+                if (g_ok != 1) throw Exception(734);
+            }
+            public main() : int throws(Throwable) {
+                try { k::io::IoRuntime::initialize(); }
+                catch (e: k::io::IOException&) {
+                    code : int = e.getCode();
+                    if (code == 95 || code == 38 || code == 1 || code == 13) return 77;
+                    throw Exception(code);
+                }
+                executor().execute(waiter);
+                g_waiting.await();
+                return 7;
+            }
+        }
+    )K");
+    INFO(result.err);
+    if (result.exit_code == 77) SKIP("io_uring unavailable or prohibited");
+    REQUIRE(result.exit_code == 7);
+    REQUIRE(result.err.find("1 unfinished task(s)") != std::string::npos);
+    REQUIRE(result.err.find("still waiting") == std::string::npos);
+}
+
+extern "C" int lifecycle_run_index() noexcept {
+    static int runs = 0;
+    return ++runs;
+}
+
+TEST_CASE("Lifecycle child: destructors cannot submit tasks even to an unused executor",
+          "[.application-lifecycle-child]") {
+    auto result = build_and_exec(R"K(
+        module __lifecycle_late_submission__;
+        nothing() : void {}
+        class Application : public k::Application {
+            ~Application() {
+                rejected : int = 0;
+                try {
+                    k::Application::executor().execute(nothing);
+                } catch (e: RejectedExecutionException&) {
+                    rejected = rejected + 1;
+                }
+                try {
+                    // Starts the pool, for deliveries only.
+                    lease : ExecutorLease! = ExecutorLease::system();
+                    lease->execute(nothing);
+                } catch (e: RejectedExecutionException&) {
+                    rejected = rejected + 1;
+                }
+                if (rejected != 2) throw Exception(735);
+            }
+            public main() : int { return 7; }
+        }
+    )K");
+    INFO(result.err);
+    REQUIRE(result.exit_code == 7);
+}
+
+TEST_CASE("Lifecycle child: a later JIT Application may submit tasks again",
+          "[.application-lifecycle-child]") {
+    alarm(60);
+    auto jit = gen_jit_with_stdlib(R"K(
+        module __lifecycle_reactivation__;
+        @ffi::Extern("C") lifecycle_run_index() : int;
+        class Application : public k::Application {
+            public main() : int throws(Throwable) {
+                if (lifecycle_run_index() == 1) return 41; // leaves the runtime unused
+                exec : ApplicationExecutor& = executor();
+                f : Future<int>! = exec.execute<int>([]() : int { return 42; });
+                return f->get(Duration::ofSeconds(5L));
+            }
+        }
+    )K", LIBK_KDI_DIR, LIBK_LIB_DIR);
+    REQUIRE(jit);
+    REQUIRE(run_main(*jit) == 41);
+    REQUIRE(run_main(*jit) == 42);
+}
+
+TEST_CASE("Lifecycle child: main is a task of the process main thread",
+          "[.application-lifecycle-child]") {
+    auto result = build_and_exec(R"K(
+        module __lifecycle_main_task__;
+        @ffi::Extern("C") getpid() : int;
+        @ffi::Extern("C") gettid() : int;
+        g_main   : Thread! = null;
+        g_joined : int = 0;
+        waker() : void {
+            try {
+                Thread::sleep(Duration::ofMillis(20L));
+            } catch (e: ThreadInterruptionException&) {
+            }
+            g_main->interrupt();
+        }
+        joiner() : void {
+            try {
+                g_main->join(Duration::ofSeconds(10L));
+                g_joined = 1;
+            } catch (e: Throwable&) {
+            }
+        }
+        sleeper() : void {
+            try {
+                Thread::sleep(Duration::ofSeconds(30L));
+            } catch (e: ThreadInterruptionException&) {
+            }
+        }
+        class Application : public k::Application {
+            ~Application() {
+                // main's task ended before the leftover tasks were awaited.
+                if (g_joined != 1) throw Exception(733);
+                delete g_main;
+                g_main = null;
+            }
+            public main() : int throws(Throwable) {
+                if (getpid() != gettid()) return 1;
+                g_main = Thread::current();
+                exec : ApplicationExecutor& = executor();
+                exec.execute(waker);
+                woken : bool = false;
+                try {
+                    Thread::sleep(Duration::ofSeconds(10L));
+                } catch (e: ThreadInterruptionException&) {
+                    woken = true;
+                }
+                if (!woken || !Thread::interrupted()) return 2;
+                f : Future<int>! = exec.execute<int>([]() : int { return 5; });
+                if (f->get(Duration::ofSeconds(5L)) != 5) return 3;
+                exec.execute(sleeper);
+                exec.cancelAll();
+                if (!exec.awaitIdle(Duration::ofSeconds(5L))) return 4;
+                exec.execute(joiner);
                 return 0;
             }
         }
     )K");
+    INFO(result.err);
     REQUIRE(result.exit_code == 0);
+    REQUIRE(result.err.find("unfinished") == std::string::npos);
 }
 
 TEST_CASE("Application lifecycle: isolated native and compiled K exit gates",
@@ -1191,7 +1400,12 @@ TEST_CASE("Application lifecycle: isolated native and compiled K exit gates",
         "Lifecycle child: executor-only failed I/O retains and drops queued delivery",
         "Lifecycle child: inherited runtime is rejected without locking or closing parent",
         "Lifecycle child: compiled K loopback fields release only after runtime stop",
-        "Lifecycle child: application executor tasks end before Application destruction");
+        "Lifecycle child: leftover tasks are reported then cancelled and awaited on return",
+        "Lifecycle child: leftover tasks are cancelled when main throws",
+        "Lifecycle child: leftover uninterruptible I/O waits end by cancelling the I/O",
+        "Lifecycle child: destructors cannot submit tasks even to an unused executor",
+        "Lifecycle child: a later JIT Application may submit tasks again",
+        "Lifecycle child: main is a task of the process main thread");
     INFO(selector);
     pid_t child = fork();
     REQUIRE(child >= 0);

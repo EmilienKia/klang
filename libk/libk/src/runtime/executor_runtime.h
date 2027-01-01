@@ -13,8 +13,13 @@ void* __k_native_queue_create(void);
 /* Managed endpoint: every task runs in a fiber pinned to its carrier. */
 void* __k_native_queue_create_managed(void);
 /* Managed endpoint which also tracks user tasks (the system pool).  User tasks
- * have their own capacity; other submissions are runtime deliveries. */
+ * have their own capacity and queue; other submissions are runtime deliveries,
+ * served only by k_executor_serve_deliveries(). */
 void* k_executor_create_tracked(void);
+/* One scheduling step of a carrier reserved for deliveries; 0 once closed. */
+int k_executor_serve_deliveries(void* queue);
+/* Reject (or accept again) user tasks, as while an Application exits. */
+void k_executor_set_user_closed(void* queue, bool closed);
 /* Consumes the carrier like enqueue. */
 int k_executor_submit_user(void* queue, void (*run)(void*), void (*drop)(void*),
                            void* arg, int priority);

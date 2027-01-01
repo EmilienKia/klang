@@ -160,6 +160,8 @@ struct KNativeIoOperation {
     /* Fiber scheduler running the callback, if managed; guarded by lock. */
     KFiberScheduler*        callback_sched;
     _Atomic uint32_t        callback_dispatched;
+    /* Application exit pass which first found it in flight, 0 if none. */
+    unsigned                exit_pass;
     bool                    callback_counted;
     KOwnedCallback          continuation;           /* Internal payload publisher */
     bool                    result_published;       /* guarded by lock */

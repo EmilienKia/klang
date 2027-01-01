@@ -30,14 +30,29 @@ A managed task runs in its own cooperative fiber. The threads running fibers are
   interleaved on it.
 - Nothing is atomic across a suspension: protect state shared between tasks, even
   on a single carrier.
-- Each task has a guarded stack of 2 MiB by default; the `K_FIBER_STACK_SIZE`
-  environment variable overrides it.
+- Each task has a guarded stack as large as a thread's by default (`ulimit -s`,
+  8 MiB if unlimited, at most 64 MiB); the `K_FIBER_STACK_SIZE` environment
+  variable, in bytes, overrides it.
 
 Code that blocks without going through the runtime (a foreign function, loading a
 module) blocks the carrier and every task pinned to it. Fibers do not break a
 genuine dependency cycle between tasks. See
 [blocking system calls](../spec/stdlib/executors.md#blocking-system-calls-in-managed-tasks)
 for the calls handled by the runtime.
+
+### Application executor and main
+
+The default [application executor](../spec/stdlib/executors.md#11-application-executor)
+is one fiber endpoint with two lanes: `max(4, CPUs)` carriers run user tasks and
+four reserved carriers run only runtime deliveries (I/O callbacks), so a task
+that does not suspend never delays them. A callback stays on its delivery carrier
+across suspensions.
+
+The application's `main` is a task without a fiber: it keeps the main thread and
+its native stack, but has its own record for `Thread::current()` and
+interruption. The main thread is not a carrier: a fiber started there would be
+stranded whenever `main` computes or blocks in foreign code. `main` may drive a
+`FiberEventLoop`.
 
 ## 2. `FiberPoolExecutor`
 

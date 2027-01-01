@@ -112,6 +112,9 @@ struct KRuntimeThread {
      * `refs` counts the task plus every owned Thread handle on it. */
     void*               fiber;
     bool                logical;
+    /* Logical record of a task without a fiber (the Application main task on
+     * the process main thread): woken like a thread. */
+    bool                native_stack;
     _Atomic uint32_t    refs;
 };
 

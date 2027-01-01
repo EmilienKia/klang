@@ -87,11 +87,18 @@ Unless fully qualified, paths below are relative to `libk/libk/src/`.
   `__cxa_eh_globals`, K thrown-typeinfo slots, I/O context and errno. Runtime
   locks taken around a possible suspension must be park-lot/`KWaitCond`
   based, never a raw pthread wait.
-- **Application executor**: the system pool of `io_runtime.c` (`max(4, CPUs)`
-  carriers) is a *tracking* endpoint: K-side submissions (`Application::executor()`,
+- **Application executor**: the system pool of `io_runtime.c` is a *tracking*
+  endpoint: K-side submissions (`Application::executor()`,
   `ExecutorLease::system()`) are user tasks (`cancelAll`/`awaitIdle`/pending
-  count), C-side submissions are runtime deliveries with separate queue capacity.
+  count) run by `max(4, CPUs)` carriers; C-side submissions are runtime
+  deliveries with their own queue and 4 reserved carriers.
+  User submissions are closed process-wide from the end of `main` until the next
+  Application construction or the last JIT host leaves.
   Runtime shutdown is permanent: never exit an Application in a shared test process.
+- **Main task**: `__k_application_activate` gives the main thread a fiber-less
+  task record (`k_fiber_main_task_begin`); `__k_application_shutdown` ends it,
+  then cancels and awaits leftover user tasks (and in-flight I/O) before the I/O
+  shutdown.
 - **Blocking lane**: `runtime/blocking_lane.[ch]`. Any syscall or libc call that
   may block (files, stdio, pipes, metadata) must go through `k_blocking_call`,
   which runs it on an elastic helper thread while the task parks (direct outside

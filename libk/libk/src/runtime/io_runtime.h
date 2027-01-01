@@ -65,6 +65,12 @@ void k_io_runtime_shutdown(void);
 int k_io_runtime_request_shutdown(void);
 /* Application exit is a no-op for an unused runtime, unlike explicit shutdown. */
 int k_io_runtime_shutdown_if_started(void);
+/* Before the exit shutdown: report, cancel and await unfinished user tasks of
+ * the application executor, rejecting new ones. */
+void k_io_runtime_end_user_tasks(void);
+/* Process-wide: closed by an exiting Application, including for a pool started
+ * later, until the next Application or the last JIT host leaves. */
+void k_io_runtime_set_user_closed(bool closed);
 
 /**
  * Return true if the runtime is currently running and ready to accept operations.

@@ -95,6 +95,12 @@ Manages a pool of $N$ worker threads that process tasks from an internal thread-
   wait for work queued on the same pool.
 - **Fault isolation:** An uncaught exception within a task does not terminate the worker thread.
 
+> **A `ThreadPoolExecutor(1)` does not serialise its tasks.** While a task waits
+> (a lock, a Future, `Thread::sleep`, I/O, `Thread::yield()`), the single worker
+> runs other tasks, which can observe and modify the state the waiting task was
+> working on. Use [`SingleThreadExecutor`](#5-singlethreadexecutor) when at most
+> one task must be in progress at a time, or protect the state with a `Mutex`.
+
 ```k
 public class ThreadPoolExecutor : public Executor {
 public:
@@ -141,7 +147,9 @@ public:
 ```
 
 Guarantees sequential execution of tasks with at most one active task at any
-time. A task must therefore not wait for work queued on the same executor.
+time: a task runs to completion, waits included, before the next one starts. A
+`ThreadPoolExecutor(1)` does not give this guarantee. A task must therefore not
+wait for work queued on the same executor.
 
 ---
 
@@ -250,6 +258,8 @@ delivers, are managed tasks. The tasks of a `SingleThreadExecutor` or an
   joining act on the task. Lock ownership is also per task.
 - **Thread-local storage:** `threadlocal` variables belong to the thread and are
   shared by the tasks running on it.
+- **Stack:** each task has a stack as large as a thread's by default
+  (`ulimit -s`, 8 MiB if unlimited, at most 64 MiB).
 - **Blocking system calls:** legacy [file streams](io-file.md), standard
   streams and path operations do not block the thread; see
   [below](#blocking-system-calls-in-managed-tasks).
@@ -306,15 +316,18 @@ public:
 }
 ```
 
-- **Pool:** one pool of `max(4, CPUs)` threads, started by the first submission.
-  `ExecutorLease::system()` designates the same pool, which also delivers I/O
-  callbacks.
+- **Pool:** one pool, started by the first submission. `max(4, CPUs)` threads run
+  tasks; other threads of the pool deliver I/O callbacks, so that tasks, even
+  computing or blocked in foreign code, never delay them.
+  `ExecutorLease::system()` designates the same executor.
 - **Tasks:** they are [managed tasks](#10-managed-tasks). Scheduling is
   cooperative: a task that computes without ever waiting or yielding keeps its
-  thread, delaying other tasks and I/O callbacks.
+  thread, delaying other tasks.
 - **Lifetime:** it cannot be shut down by user code. It needs no `Application`
-  instance. Runtime shutdown, including [application exit](application.md#exit-lifecycle),
-  runs the remaining tasks and then rejects new ones.
+  instance. In an application, tasks must end before `main` does:
+  [application exit](application.md#exit-lifecycle) reports and cancels
+  leftovers, and rejects further submissions. An explicit runtime shutdown runs
+  the remaining tasks and then rejects new ones.
 - **Capacity:** at most 1024 user tasks can be waiting to start; further
   submissions throw `RejectedExecutionException`. I/O callbacks have a separate
   capacity.
@@ -329,7 +342,7 @@ are not user tasks: the following methods ignore them.
 |--------|-------------|
 | `pendingTaskCount() : unsigned int` | Number of user tasks queued or started and not finished, including suspended ones. |
 | `cancelAll() : void` | Drop queued user tasks, releasing their captures (their Futures are cancelled), and interrupt started ones. It does not wait for them to end, and later submissions are accepted. |
-| `awaitIdle(timeout) : bool` | Wait until no user task is pending. Returns `false` if the timeout elapses first; a non-positive timeout polls once. Throws `ThreadInterruptionException` if the caller is interrupted. |
+| `awaitIdle(timeout) : bool` | Wait until no user task is pending. Returns `false` if the timeout elapses first; a non-positive timeout polls once. Throws `ThreadInterruptionException` if the caller is interrupted, even when the executor is idle. |
 
 Both may be called from a user task:
 

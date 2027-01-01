@@ -31,6 +31,7 @@
 #include <unistd.h>
 #include <linux/futex.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 
 #if defined(__arm__)
@@ -110,7 +111,9 @@ typedef enum {
 #define K_FIBER_NOT_IN_HEAP   UINT_MAX
 #define K_FIBER_POOL_MAX      64u
 #define K_FIBER_MAX_RESIDENT  4096u
-#define K_FIBER_DEFAULT_STACK (2u * 1024u * 1024u)
+/* Default stack: as the threads pthread creates, from `ulimit -s`. */
+#define K_FIBER_FALLBACK_STACK (8u * 1024u * 1024u)  /* unlimited or unknown */
+#define K_FIBER_MAX_DEFAULT_STACK (64u * 1024u * 1024u)
 /* Large enough that a big frame cannot jump over it without stack probes. */
 #define K_FIBER_GUARD_SIZE    (64u * 1024u)
 #define K_FIBER_MIN_STACK     (64u * 1024u)
@@ -170,10 +173,21 @@ static size_t         g_page_size;
 static size_t         g_guard_size;
 static pthread_once_t g_stack_once = PTHREAD_ONCE_INIT;
 
+static size_t default_stack_size(void) {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_STACK, &limit) != 0 ||
+        limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur == 0)
+        return K_FIBER_FALLBACK_STACK;
+    if (limit.rlim_cur > K_FIBER_MAX_DEFAULT_STACK)
+        return K_FIBER_MAX_DEFAULT_STACK;
+    return limit.rlim_cur < K_FIBER_MIN_STACK ? K_FIBER_MIN_STACK
+                                              : (size_t)limit.rlim_cur;
+}
+
 static void stack_config_init(void) {
     long page = sysconf(_SC_PAGESIZE);
     g_page_size = page > 0 ? (size_t)page : 4096u;
-    size_t size = K_FIBER_DEFAULT_STACK;
+    size_t size = default_stack_size();
     const char* env = getenv("K_FIBER_STACK_SIZE");
     if (env && *env) {
         char* end = NULL;
@@ -223,9 +237,11 @@ void k_fiber_record_release(KRuntimeThread* t) {
 
 KRuntimeThread* k_fiber_record_retain_current(void) {
     KFiber* f = t_fiber;
-    if (!f) return NULL;
-    atomic_fetch_add_explicit(&f->logical->refs, 1u, memory_order_relaxed);
-    return f->logical;
+    KRuntimeThread* t = f ? f->logical
+                      : k_current_thread && k_current_thread->native_stack
+                      ? k_current_thread : NULL;
+    if (t) atomic_fetch_add_explicit(&t->refs, 1u, memory_order_relaxed);
+    return t;
 }
 
 /* The task ended: joins return and late wakers no longer reach the fiber. */
@@ -235,6 +251,27 @@ static void record_terminate(KRuntimeThread* t) {
     pthread_mutex_unlock(&t->fiber_mutex);
     k_runtime_thread_publish_termination(t);
     k_fiber_record_release(t);
+}
+
+/* ── Main task ──────────────────────────────────────────────────────────── */
+
+static _Thread_local KRuntimeThread* t_main_task;
+
+void k_fiber_main_task_begin(void) {
+    if (k_current_thread) return;
+    KRuntimeThread* t = record_create(NULL);
+    if (!t) return; /* main then runs without a task identity, as a library */
+    t->native_stack = true;
+    t_main_task = t;
+    k_current_thread = t;
+}
+
+void k_fiber_main_task_end(void) {
+    KRuntimeThread* t = t_main_task;
+    if (!t || k_current_thread != t) return;
+    t_main_task = NULL;
+    k_current_thread = NULL;
+    record_terminate(t);
 }
 
 /* ── Fiber allocation ───────────────────────────────────────────────────── */
@@ -651,7 +688,7 @@ void k_park_word_wait(KRuntimeThread* self, uint32_t expected,
 
 void k_park_word_wake(KRuntimeThread* t) {
     if (!t) return;
-    if (!t->logical) {
+    if (!t->logical || t->native_stack) {
         k_futex_wake_word((uint32_t*)&t->interrupt.futex_word, 1);
         return;
     }

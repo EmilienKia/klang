@@ -12,6 +12,14 @@ See the language reference [Main Function](../language/basic/main.md) for the
 full entry-point mechanism (implicit `main`, user-declared `class
 Application`, and multi-level application entry-point chains).
 
+## Main task
+
+The resolved `main` method runs as a task on the process main thread, using that
+thread's stack and `threadlocal` storage. Within it, `Thread::current()` is the
+main task: it can be interrupted, which wakes its interruptible waits, and
+joined, which returns once `main` has ended. A wait in `main` blocks the main
+thread only; it runs no other task.
+
 ## Exit lifecycle
 
 On normal return from the selected `main`, or when it unwinds with an exception,
@@ -21,10 +29,29 @@ request cooperative interruption of running I/O callbacks, and await their
 return and completed capture/lease cleanup. Consequently, those callbacks must
 not access Application fields or module globals after their destruction.
 
-Shutdown also runs the remaining user tasks of the
-[application executor](executors.md#11-application-executor) and waits for them.
-It does not interrupt them: a task waiting for an event that never happens keeps
-the application from exiting.
+Before the I/O shutdown, the *user tasks* of the
+[application executor](executors.md#11-application-executor) must have ended:
+returning from `main`, or leaving it by an exception, with unfinished tasks is a
+design error. The entry point then:
+
+1. rejects further user submissions (`RejectedExecutionException`), also if the
+   executor was never used: the `Application` destructor and global destructors
+   cannot start background tasks. In a JIT host, submissions are accepted again
+   when the next `Application` is constructed or the host leaves;
+2. reports the number of unfinished tasks on standard error;
+3. cancels them: queued tasks are dropped and started ones interrupted. I/O
+   operations then in flight are cancelled as by `IoOperation.cancel()`, which
+   ends even uninterruptible waits on them; buffers stay leased until their
+   operation has actually completed;
+4. waits for them to end, printing a warning every five seconds while some
+   remain, and also cancelling I/O still in flight since the previous warning.
+
+Tasks ending within 50 milliseconds of `main` are not reported. The exit status
+is unchanged. A task ignoring interruption, or waiting uninterruptibly, keeps
+the application from exiting. A program must end its tasks itself, typically by
+waiting for their results or with
+`Application::executor().awaitIdle(timeout)`, after `cancelAll()` if they must
+stop.
 
 Application fields are destroyed next, followed by the generated argv array and
 main-thread TLS finalizers. Module-global finalization at normal process exit

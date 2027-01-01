@@ -34,6 +34,9 @@ typedef int (*KIoResolverLookup)(const char*, const char*, const struct addrinfo
                                  struct addrinfo**);
 /* Native deterministic fixtures install a lookup before admitting jobs. */
 void k_io_resolver_set_test_lookup(KIoResolver* resolver, KIoResolverLookup lookup);
+/* Retain up to `max` queued or running operations into `out`; returns the count. */
+unsigned k_io_resolver_snapshot(KIoResolver* resolver, KNativeIoOperation** out,
+                                unsigned max);
 
 /**
  * Create a bounded resolver worker pool.  DNS lookups and fallback control

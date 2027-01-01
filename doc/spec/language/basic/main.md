@@ -236,8 +236,8 @@ The K compiler synthesises a C-compatible `main(int argc, char** argv)` entry po
    environment map returned by `env()`.
 3. If the resolved entry-point `main` declares a `const String[]` parameter, builds the
    array from `argc`/`argv`.
-4. Publishes the fully constructed object's `::k::Application` base subobject, then invokes the resolved entry-point `main` (including virtual dispatch). The object remains active while shutdown drains callbacks and finalizers.
-5. Completes process I/O shutdown, if started; queued callbacks are suppressed/dropped and running callbacks return with captures/leases released.
+4. Publishes the fully constructed object's `::k::Application` base subobject, then invokes the resolved entry-point `main` (including virtual dispatch), which runs as the [main task](../../stdlib/application.md#main-task). The object remains active while shutdown drains callbacks and finalizers.
+5. Reports, cancels and awaits [unfinished user tasks](../../stdlib/application.md#exit-lifecycle), then completes process I/O shutdown, if started; queued callbacks are suppressed/dropped and running callbacks return with captures/leases released.
 6. Withdraws the active Application on normal or exceptional exit, then destroys the concrete Application and owned argv; runs main-thread TLS finalizers.
 7. Returns the exit code; process-global destructors run after the shutdown barrier.
 

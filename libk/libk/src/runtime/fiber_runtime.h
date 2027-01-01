@@ -143,6 +143,18 @@ KRuntimeThread* k_fiber_record_retain_current(void);
 void k_fiber_record_release(KRuntimeThread* t);
 
 /**
+ * Make the calling thread run a managed task on its native stack until
+ * k_fiber_main_task_end() (the Application entry point around main).  The task
+ * has its own record, so Thread.current() and interruption act on it, but it is
+ * not a carrier: its waits block the thread.  Does nothing on a thread already
+ * having a record.
+ */
+void k_fiber_main_task_begin(void);
+
+/** Terminate the calling thread's main task, if any: joins on it return. */
+void k_fiber_main_task_end(void);
+
+/**
  * Yield the current fiber to its carrier, which resumes it after the other
  * runnable work.  Returns false (doing nothing) outside a fiber.
  */

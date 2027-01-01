@@ -202,7 +202,7 @@ they throw.
 
 | Signature | Description |
 |-----------|-------------|
-| `static current() : Thread!` | A `Thread` handle on the calling thread, or on the calling task inside a [managed task](executors.md#10-managed-tasks). Destroying it does not join anything; a task handle stays valid after the task ends. |
+| `static current() : Thread!` | A `Thread` handle on the calling thread, or on the calling task inside a [managed task](executors.md#10-managed-tasks) or the application's [`main`](application.md#main-task). Destroying it does not join anything; a task handle stays valid after the task ends. |
 | `static sleep(duration: const Duration&) : void throws(ThreadInterruptionException)` | Suspend the calling thread for at least `duration`. A non-positive duration returns immediately. |
 | `static yield() : void` | Hint to the scheduler that the calling thread is willing to give up the CPU. |
 

@@ -536,6 +536,9 @@ struct WorkerNode {
  * Each task is a managed task: a blocking wait suspends it instead of its
  * worker thread, which then runs other tasks. A task always resumes on the
  * worker that started it.
+ *
+ * Hence a pool of one worker does not serialise its tasks across waits: use
+ * SingleThreadExecutor for that.
  */
 public class ThreadPoolExecutor : public Executor {
 protected:
@@ -770,12 +773,14 @@ public:
  * ApplicationExecutor — access to the default executor of the process, obtained
  * from Application::executor().
  *
- * It is one pool of max(4, CPUs) threads, started by the first submission, which
- * also delivers I/O callbacks. Its tasks are managed tasks: a blocking wait
- * suspends the task instead of its thread. It cannot be shut down.
+ * It is one pool, started by the first submission: max(4, CPUs) threads run the
+ * *user tasks*, submitted through it or ExecutorLease::system(), and other
+ * threads deliver I/O callbacks, which user tasks therefore never delay. All
+ * are managed tasks: a blocking wait suspends the task instead of its thread.
+ * It cannot be shut down.
  *
- * *User tasks* are those submitted through it or ExecutorLease::system();
- * I/O callbacks are not user tasks.
+ * User tasks must end before main does: leftovers are reported and cancelled,
+ * and further submissions rejected.
  */
 public final class ApplicationExecutor : public Executor {
 public:
@@ -786,8 +791,8 @@ public:
     }
 
     /**
-     * @throws RejectedExecutionException when too many user tasks are queued or
-     *         the runtime is shut down.
+     * @throws RejectedExecutionException when too many user tasks are queued,
+     *         the Application is exiting or the runtime is shut down.
      */
     override const execute(task: !(), priority: int) : void throws(RejectedExecutionException) {
         if (task == null) {

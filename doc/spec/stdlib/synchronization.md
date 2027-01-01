@@ -46,9 +46,11 @@ Every blocking operation comes in three flavours:
 | Interruptible | `lockInterruptibly()`, `acquire()`, `await()` | Throws `ThreadInterruptionException` if the calling thread is interrupted, **clearing** the interrupted flag. The operation has no effect: no permit is consumed, no lock is acquired. |
 | Timed | `tryLock(Duration&)`, `tryAcquire(Duration&)`, `await(Duration&)` | Also interruptible. Returns `false` (or `-1` for `CyclicBarrier.await`) when the deadline expires. A non-positive `Duration` degrades to the non-blocking `try…` form. |
 
-Only threads created through `k::Thread` are interruptible. Code running on the
-process main thread (or on a thread not created by `k::Thread`) blocks
-correctly but cannot be woken by `interrupt()`.
+Only threads created through `k::Thread`, [managed tasks](executors.md#10-managed-tasks)
+and the application's `main` are interruptible. Code running on a thread not
+created by `k::Thread` (such as the process main thread outside `main`, for
+example in global constructors) blocks correctly but cannot be woken by
+`interrupt()`.
 
 ### 2.2 Wait outcome constants
 
@@ -395,9 +397,9 @@ runtime threads. A blocked thread parks on the futex word of its own interrupt
 token — the very word `Thread.interrupt()` bumps — so interruptibility and
 timeouts come for free and uniformly.
 
-Because that token belongs to `k::Thread`, a thread not created by `k::Thread`
-(such as the process main thread) has none; it falls back to a short polling
-loop, which blocks correctly but cannot be interrupted.
+Because that token belongs to `k::Thread`, to managed tasks and to the
+application's `main`, any other thread has none; it falls back to a blocking wait
+which cannot be interrupted.
 
 Only the K API described here is public; the C entry points and the
 `Native*` opaque structs are internal to `libk` and are not part of the stable

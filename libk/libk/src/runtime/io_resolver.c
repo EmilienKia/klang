@@ -252,6 +252,22 @@ void k_io_resolver_stop_accepting(KIoResolver* r) {
         k_io_operation_cancel(job->op);
     pthread_mutex_unlock(&r->mutex);
 }
+unsigned k_io_resolver_snapshot(KIoResolver* r, KNativeIoOperation** out,
+                                unsigned max) {
+    if (!r) return 0;
+    unsigned found = 0;
+    pthread_mutex_lock(&r->mutex);
+    for (unsigned l = 0; l < K_LANE_COUNT; ++l) {
+        const KResolverLane* lane = &r->lanes[l];
+        for (unsigned i = 0; i < lane->count && found < max; ++i)
+            out[found++] = lane->queue[(lane->head + i) % r->capacity].op;
+    }
+    for (KResolverJob* job = r->running; job && found < max; job = job->next)
+        out[found++] = job->op;
+    for (unsigned i = 0; i < found; ++i) k_io_operation_retain(out[i]);
+    pthread_mutex_unlock(&r->mutex);
+    return found;
+}
 void k_io_resolver_set_test_lookup(KIoResolver* r, KIoResolverLookup lookup) {
     pthread_mutex_lock(&r->mutex);
     r->lookup = lookup ? lookup : getaddrinfo;
