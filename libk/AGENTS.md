@@ -75,7 +75,8 @@ Unless fully qualified, paths below are relative to `libk/libk/src/`.
 - **Sync primitives**: `sync/*.k` + `sync_primitives.c` + `sync_ffi.c`
 - **Shared park/wakeup substrate**: `park_lot.c` (used by sync and async paths)
 - **Fibers (managed tasks)**: `runtime/fiber_runtime.[ch]` + managed endpoints in
-  `executor_runtime.c` (I/O system dispatch, `k::lowlevel::FiberPoolExecutor`,
+  `executor_runtime.c` (`ThreadPoolExecutor`, the application executor,
+  `k::lowlevel::FiberPoolExecutor`,
   `k::lowlevel::FiberEventLoop`). The engine is hidden from application code:
   fiber types live in `k::lowlevel` without root aliases, `doc/spec/stdlib/`
   describes only user-visible "managed task" behavior, and implementor
@@ -86,6 +87,11 @@ Unless fully qualified, paths below are relative to `libk/libk/src/`.
   `__cxa_eh_globals`, K thrown-typeinfo slots, I/O context and errno. Runtime
   locks taken around a possible suspension must be park-lot/`KWaitCond`
   based, never a raw pthread wait.
+- **Application executor**: the system pool of `io_runtime.c` (`max(4, CPUs)`
+  carriers) is a *tracking* endpoint: K-side submissions (`Application::executor()`,
+  `ExecutorLease::system()`) are user tasks (`cancelAll`/`awaitIdle`/pending
+  count), C-side submissions are runtime deliveries with separate queue capacity.
+  Runtime shutdown is permanent: never exit an Application in a shared test process.
 - **Blocking lane**: `runtime/blocking_lane.[ch]`. Any syscall or libc call that
   may block (files, stdio, pipes, metadata) must go through `k_blocking_call`,
   which runs it on an elastic helper thread while the task parks (direct outside

@@ -185,11 +185,14 @@ See the design analysis (session artifact) — phases 3–5 below.
   - [x] 5a. Hide the engine: `FiberPoolExecutor`/`FiberEventLoop` move to
         `k::lowlevel` (no root alias), removed from the stdlib user docs and
         documented for library implementors (`doc/howtos/fiber-runtime.md`)
-  - [ ] 5b. Default application executor: one managed pool
+  - [x] 5b. Default application executor: one managed pool
         (`max(4, CPUs)` carriers, lazily started) that also delivers I/O
         callbacks (`ExecutorLease::system()`), public `Application::executor()`
         with `cancelAll()`, `awaitIdle(timeout)` and pending-task count;
         `ThreadPoolExecutor` tasks run in fibers
+        - User tasks (`Application::executor()`, `ExecutorLease::system()`) are
+          tracked in the system endpoint, with their own 1024 queue capacity;
+          exit drains them without interrupting (5d adds the diagnostic)
   - [ ] 5c. `main` runs as a managed task pinned to the main thread, on its
         native stack (unchanged stack size, TLS, exception propagation)
   - [ ] 5d. Leftover tasks when `main` returns or throws are a program error:

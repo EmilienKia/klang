@@ -445,7 +445,7 @@ static void make_ready_locked(KFiber* f) {
 
 /* Same as k_thread_interrupt() for a resident task, whose record cannot end
  * while the scheduler lock is held. */
-static void interrupt_resident_locked(KFiber* f) {
+void k_fiber_interrupt_locked(KFiber* f) {
     atomic_store_explicit(&f->logical->interrupt.interrupted, 1u,
                           memory_order_release);
     atomic_fetch_add_explicit(&f->logical->interrupt.futex_word, 1u,
@@ -465,7 +465,7 @@ unsigned k_fiber_scheduler_other_residents_locked(const KFiberScheduler* s) {
 void k_fiber_scheduler_cancel_locked(KFiberScheduler* s) {
     s->cancelled = true;
     for (KFiber* f = s->residents; f; f = f->resident_next) {
-        if (f != t_fiber) interrupt_resident_locked(f);
+        if (f != t_fiber) k_fiber_interrupt_locked(f);
     }
 }
 
@@ -527,7 +527,7 @@ KFiber* k_fiber_create(KFiberCarrier* c, void (*entry)(void*), void* arg) {
     f->resident_next = s->residents;
     if (s->residents) s->residents->resident_prev = f;
     s->residents = f;
-    if (s->cancelled) interrupt_resident_locked(f);
+    if (s->cancelled) k_fiber_interrupt_locked(f);
     pthread_mutex_unlock(s->lock);
     return f;
 }

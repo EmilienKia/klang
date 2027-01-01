@@ -74,7 +74,8 @@ public:
         if (rc != 0) throw IOException(-rc);
     }
     /** Permanent completed stop, including before initialization. Not callable
-     * from runtime workers, I/O callbacks (even custom executors), or their cleanup,
+     * from runtime workers (including application executor tasks), I/O callbacks
+     * (even custom executors), or their cleanup,
      * nor from a managed task while its thread owns another event loop with a
      * suspended callback (IllegalStateException). Called on the thread owning
      * such a loop outside a task, it pumps the loop, running its queued tasks

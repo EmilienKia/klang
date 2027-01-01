@@ -36,6 +36,15 @@ typedef struct KTask {
     int64_t deadline;
     uint64_t sequence;
     struct KTask* next;
+    /* User task of a tracking endpoint, NULL for any other task. */
+    struct KEndpoint* tracker;
+    /* Dequeued user task: where to deliver a cancellation (endpoint lock). */
+    struct KTask* active_prev;
+    struct KTask* active_next;
+    KFiber* fiber;
+    KRuntimeThread* thread; /* only when it runs without a fiber */
+    bool active;
+    bool cancelled;
 } KTask;
 
 typedef struct KEndpoint {
@@ -58,11 +67,71 @@ typedef struct KEndpoint {
     uint64_t owner;
     struct KEndpoint* owned_next;
     pid_t creator_pid;
+    /* Tracking endpoint (the system pool): user tasks are accounted apart from
+     * runtime deliveries, and can be cancelled and awaited. */
+    bool tracking;
+    unsigned user_queued;
+    unsigned user_pending; /* accepted and not yet run and dropped */
+    unsigned idle_waiters; /* user tasks waiting for the others */
+    uint64_t idle_epoch;   /* bumped whenever the user tasks become idle */
+    KTask* active;
+    /* Lock order: idle.lock, then mutex. */
+    KParkLot idle;
 } KEndpoint;
 
+/* Whether nothing but tasks waiting for idleness is pending.  Lock held. */
+static bool mark_idle_locked(KEndpoint* ep) {
+    if (ep->user_pending > ep->idle_waiters) return false;
+    ++ep->idle_epoch;
+    return true;
+}
+
+static void idle_broadcast(KEndpoint* ep) {
+    pthread_mutex_lock(&ep->idle.lock);
+    k_park_lot_wake_all(&ep->idle);
+    pthread_mutex_unlock(&ep->idle.lock);
+}
+
+static bool is_current_task(const KTask* task) {
+    if (task->fiber) return task->fiber == k_fiber_current();
+    return task->thread && task->thread == k_thread_current();
+}
+
+static void tracked_enter(KTask* task) {
+    KEndpoint* ep = task->tracker;
+    pthread_mutex_lock(&ep->mutex);
+    task->fiber = k_fiber_current();
+    if (!task->fiber) task->thread = k_thread_current();
+    if (task->cancelled) {
+        if (task->fiber) k_fiber_interrupt_locked(task->fiber);
+        else if (task->thread) k_thread_interrupt(task->thread);
+    }
+    pthread_mutex_unlock(&ep->mutex);
+}
+
+static void tracked_leave(KTask* task) {
+    KEndpoint* ep = task->tracker;
+    pthread_mutex_lock(&ep->mutex);
+    if (task->active) {
+        if (task->active_prev) task->active_prev->active_next = task->active_next;
+        else ep->active = task->active_next;
+        if (task->active_next) task->active_next->active_prev = task->active_prev;
+    }
+    /* A carrier thread outlives the task: do not leak its cancellation. */
+    if (task->thread && task->cancelled) (void)k_thread_interrupted_and_clear();
+    --ep->user_pending;
+    bool idle = mark_idle_locked(ep);
+    pthread_mutex_unlock(&ep->mutex);
+    if (idle) idle_broadcast(ep);
+}
+
 static void dispose_task(KTask* task, bool run) {
-    if (run && task->run) task->run(task->arg);
+    if (run && task->run) {
+        if (task->tracker) tracked_enter(task);
+        task->run(task->arg);
+    }
     if (task->drop) task->drop(task->arg);
+    if (task->tracker) tracked_leave(task);
     free(task);
 }
 
@@ -80,6 +149,7 @@ static void endpoint_clear(KEndpoint* ep) {
     }
     ep->timer_count = 0;
     ep->count = 0;
+    ep->user_queued = 0;
     pthread_mutex_unlock(&ep->mutex);
     /* Cleanup is arbitrary K code: never run it under the queue lock. */
     while (list) {
@@ -95,6 +165,7 @@ static void endpoint_release(KExecutorLease* lease) {
     KEndpoint* ep = lease->ctx;
     endpoint_clear(ep);
     k_fiber_scheduler_destroy(ep->sched);
+    if (ep->tracking) k_park_lot_destroy(&ep->idle);
     pthread_cond_destroy(&ep->changed);
     pthread_mutex_destroy(&ep->mutex);
     free(ep);
@@ -130,8 +201,31 @@ static KTask* timer_pop(KEndpoint* ep) {
     return result;
 }
 
+/* Dequeue the next ready task (or due timer).  Lock held. */
+static KTask* take_locked(KEndpoint* ep, bool timer) {
+    KTask* task;
+    if (timer) {
+        task = timer_pop(ep);
+    } else {
+        task = ep->head;
+        ep->head = task->next;
+    }
+    task->next = NULL;
+    --ep->count;
+    if (task->tracker) {
+        --ep->user_queued;
+        task->active = true;
+        task->active_next = ep->active;
+        if (ep->active) ep->active->active_prev = task;
+        ep->active = task;
+    }
+    return task;
+}
+
+/* `user` tasks are tracked by a tracking endpoint, with their own capacity:
+ * they can never crowd out runtime deliveries. */
 static int enqueue(KEndpoint* ep, void (*run)(void*), void (*drop)(void*),
-                   void* arg, int priority, int64_t delay) {
+                   void* arg, int priority, int64_t delay, bool user) {
     if (ep && ep->creator_pid != getpid()) {
         if (drop) drop(arg);
         return -ENOTSUP;
@@ -147,11 +241,19 @@ static int enqueue(KEndpoint* ep, void (*run)(void*), void (*drop)(void*),
     task->arg = arg;
     task->priority = priority;
     pthread_mutex_lock(&ep->mutex);
-    if (ep->closed || ep->count == K_EXECUTOR_CAPACITY) {
+    user = user && ep->tracking;
+    unsigned used = !ep->tracking ? ep->count
+                  : user ? ep->user_queued : ep->count - ep->user_queued;
+    if (ep->closed || used == K_EXECUTOR_CAPACITY) {
         int rc = ep->closed ? -ESHUTDOWN : -EBUSY;
         pthread_mutex_unlock(&ep->mutex);
         dispose_task(task, false);
         return rc;
+    }
+    if (user) {
+        task->tracker = ep;
+        ++ep->user_queued;
+        ++ep->user_pending;
     }
     task->sequence = ++ep->sequence;
     if (delay > 0) {
@@ -172,7 +274,7 @@ static int enqueue(KEndpoint* ep, void (*run)(void*), void (*drop)(void*),
 
 static int endpoint_submit(KExecutorLease* lease, void (*run)(void*),
                            void (*drop)(void*), void* arg) {
-    return enqueue(lease->ctx, run, drop, arg, 0, 0);
+    return enqueue(lease->ctx, run, drop, arg, 0, 0, false);
 }
 
 static const KExecutorLeaseOps endpoint_ops = {
@@ -218,6 +320,116 @@ void* __k_native_queue_create_managed(void) {
     return endpoint_create(true);
 }
 
+void* k_executor_create_tracked(void) {
+    KEndpoint* ep = endpoint_create(true);
+    if (ep && k_park_lot_init(&ep->idle) != 0) {
+        endpoint_release(&ep->lease);
+        return NULL;
+    }
+    if (ep) ep->tracking = true;
+    return ep;
+}
+
+int k_executor_submit_user(void* queue, void (*run)(void*), void (*drop)(void*),
+                           void* arg, int priority) {
+    return enqueue(queue, run, drop, arg, priority, 0, true);
+}
+
+void k_executor_cancel_user(void* queue) {
+    KEndpoint* ep = queue;
+    if (!ep || ep->creator_pid != getpid()) return;
+    KTask* dropped = NULL;
+    KTask** tail = &dropped;
+    pthread_mutex_lock(&ep->mutex);
+    KTask** cursor = &ep->head;
+    while (*cursor) {
+        KTask* task = *cursor;
+        if (!task->tracker) {
+            cursor = &task->next;
+            continue;
+        }
+        *cursor = task->next;
+        task->next = NULL;
+        *tail = task;
+        tail = &task->next;
+        --ep->count;
+        --ep->user_queued;
+    }
+    for (KTask* task = ep->active; task; task = task->active_next) {
+        if (is_current_task(task)) continue;
+        /* Not entered yet: tracked_enter() delivers it. */
+        task->cancelled = true;
+        if (task->fiber) k_fiber_interrupt_locked(task->fiber);
+        else if (task->thread) k_thread_interrupt(task->thread);
+    }
+    pthread_mutex_unlock(&ep->mutex);
+    while (dropped) {
+        KTask* next = dropped->next;
+        dispose_task(dropped, false);
+        dropped = next;
+    }
+}
+
+typedef struct {
+    KEndpoint* ep;
+    bool task; /* the waiter is a tracked task, which cannot count itself */
+    uint64_t epoch;
+} KIdleWait;
+
+/* Runs under the idle lot lock, as do the two hooks below. */
+static bool idle_ready(void* ctx) {
+    KIdleWait* wait = ctx;
+    KEndpoint* ep = wait->ep;
+    pthread_mutex_lock(&ep->mutex);
+    bool ready = wait->task ? ep->idle_epoch != wait->epoch : ep->user_pending == 0;
+    pthread_mutex_unlock(&ep->mutex);
+    return ready;
+}
+
+static void idle_enter(void* ctx) {
+    KIdleWait* wait = ctx;
+    KEndpoint* ep = wait->ep;
+    pthread_mutex_lock(&ep->mutex);
+    for (const KTask* task = ep->active; task && !wait->task; task = task->active_next)
+        wait->task = is_current_task(task);
+    wait->epoch = ep->idle_epoch;
+    bool idle = false;
+    if (wait->task) {
+        ++ep->idle_waiters;
+        idle = mark_idle_locked(ep);
+    }
+    pthread_mutex_unlock(&ep->mutex);
+    if (idle) k_park_lot_wake_all(&ep->idle);
+}
+
+static void idle_exit(void* ctx, int result) {
+    (void)result;
+    KIdleWait* wait = ctx;
+    if (!wait->task) return;
+    pthread_mutex_lock(&wait->ep->mutex);
+    --wait->ep->idle_waiters;
+    pthread_mutex_unlock(&wait->ep->mutex);
+}
+
+int k_executor_await_user_idle(void* queue, int64_t timeout) {
+    KEndpoint* ep = queue;
+    if (!ep || ep->creator_pid != getpid()) return K_PARK_OK;
+    KIdleWait wait = { .ep = ep };
+    int rc = k_park_until(&ep->idle, idle_enter, idle_ready, idle_exit, &wait,
+                          timeout < 0 ? 0 : timeout, true);
+    if (rc == K_PARK_INTERRUPTED) (void)k_thread_interrupted_and_clear();
+    return rc;
+}
+
+unsigned k_executor_user_pending(void* queue) {
+    KEndpoint* ep = queue;
+    if (!ep || ep->creator_pid != getpid()) return 0;
+    pthread_mutex_lock(&ep->mutex);
+    unsigned pending = ep->user_pending;
+    pthread_mutex_unlock(&ep->mutex);
+    return pending;
+}
+
 void __k_native_queue_retain(void* queue) {
     if (queue) endpoint_retain(&((KEndpoint*)queue)->lease);
 }
@@ -243,7 +455,7 @@ int __k_native_queue_enqueue(void* queue, KCallable run, KCallable drop,
         return -EINVAL;
     }
     return enqueue(queue, (void (*)(void*))run.fn, (void (*)(void*))drop.fn,
-                   arg, priority, 0);
+                   arg, priority, 0, false);
 }
 
 /* Wait on the endpoint condition until `deadline` (monotonic, <0: none). */
@@ -276,12 +488,11 @@ static int take_and_run(KEndpoint* ep, int64_t timeout, bool serial) {
         now = k_monotonic_nanos();
         if (serial && ep->closed) break;
         if (ep->timer_count && ep->timers[0]->deadline <= now) {
-            task = timer_pop(ep);
+            task = take_locked(ep, true);
             break;
         }
         if (ep->head) {
-            task = ep->head;
-            ep->head = task->next;
+            task = take_locked(ep, false);
             break;
         }
         if (ep->closed || now >= deadline) break;
@@ -290,7 +501,6 @@ static int take_and_run(KEndpoint* ep, int64_t timeout, bool serial) {
             wake = ep->timers[0]->deadline;
         endpoint_wait_until(ep, wake);
     }
-    if (task) --ep->count;
     pthread_mutex_unlock(&ep->mutex);
     if (task) dispose_task(task, true);
     if (serial) {
@@ -343,13 +553,7 @@ static int managed_step(KEndpoint* ep, bool accept_new, bool serial,
             break;
         }
         if (fresh) {
-            if (timer_due) {
-                task = timer_pop(ep);
-            } else {
-                task = ep->head;
-                ep->head = task->next;
-            }
-            --ep->count;
+            task = take_locked(ep, timer_due);
             break;
         }
         if (k_fiber_carrier_resident_locked(carrier) == 0u &&
@@ -367,7 +571,6 @@ static int managed_step(KEndpoint* ep, bool accept_new, bool serial,
         return 1;
     }
     if (task) {
-        task->next = NULL;
         fiber = k_fiber_create(carrier, managed_task_entry, task);
         if (!fiber) {
             /* Admitted work is never dropped: degrade to running it on the
@@ -430,7 +633,12 @@ int __k_executor_lease_submit(void* lease, KCallable run,
         k_callable_drop(drop, arg);
         return -EINVAL;
     }
-    return k_executor_lease_submit(lease, (void (*)(void*))run.fn,
+    KExecutorLease* target = lease;
+    /* Submitted from K code, as opposed to a runtime delivery: a user task. */
+    if (target && target->ops == &endpoint_ops)
+        return enqueue(target->ctx, (void (*)(void*))run.fn,
+                       (void (*)(void*))drop.fn, arg, 0, 0, true);
+    return k_executor_lease_submit(target, (void (*)(void*))run.fn,
                                    (void (*)(void*))drop.fn, arg);
 }
 
@@ -472,7 +680,7 @@ int __k_event_loop_submit(void* loop, KCallable run,
         return -EINVAL;
     }
     return enqueue(loop, (void (*)(void*))run.fn, (void (*)(void*))drop.fn,
-                   arg, 0, delay);
+                   arg, 0, delay, false);
 }
 /* ── Managed EventLoop: tasks are fibers of the pumping thread ──────────── */
 

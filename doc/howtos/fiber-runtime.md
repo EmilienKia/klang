@@ -42,7 +42,8 @@ for the calls handled by the runtime.
 ## 2. `FiberPoolExecutor`
 
 A [`ThreadPoolExecutor`](../spec/stdlib/executors.md#4-threadpoolexecutor) whose
-worker threads are carriers.
+worker threads are carriers. `ThreadPoolExecutor` currently behaves the same way;
+use this type when a library depends on fiber execution.
 
 ```k
 public class FiberPoolExecutor : public ThreadPoolExecutor {

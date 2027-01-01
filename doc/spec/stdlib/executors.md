@@ -24,6 +24,7 @@ Related documents: [Threading and Time](threading.md), [Synchronisation Primitiv
 | [`DirectExecutor`](#3-directexecutor) | `class` | Executes submitted tasks synchronously in the caller's thread. |
 | [`ThreadPoolExecutor`](#4-threadpoolexecutor) | `class` | Manages a fixed pool of worker threads executing priority-queued tasks. |
 | [`SingleThreadExecutor`](#5-singlethreadexecutor) | `class` | Manages a single worker thread executing tasks sequentially in priority/FIFO order. |
+| [`ApplicationExecutor`](#11-application-executor) | `class` | The process-wide default executor, returned by `Application::executor()`. |
 | [`RejectedExecutionException`](#6-rejectedexecutionexception) | `class` | Thrown when a task cannot be accepted for execution. |
 | [`ExecutorLease`](#8-executorlease) | `class` | Strong, shareable endpoint for task and I/O callback delivery. |
 | [`EventLoop`](#9-eventloop) | `class` | Serial FIFO executor with monotonic timers and blocking wakeup. |
@@ -87,7 +88,11 @@ public:
 Manages a pool of $N$ worker threads that process tasks from an internal thread-safe priority queue.
 
 - **Priority ordering:** Tasks with higher priority integers are dequeued before lower-priority tasks.
-- **FIFO guarantee:** Tasks with identical priority are executed in the order they were submitted.
+- **FIFO guarantee:** Tasks with identical priority are started in the order they were submitted.
+- **Managed tasks:** every task is a [managed task](#10-managed-tasks). A task
+  that waits leaves its worker free to start the next one, so tasks may finish in
+  another order and more than $N$ tasks may be unfinished at once. It may also
+  wait for work queued on the same pool.
 - **Fault isolation:** An uncaught exception within a task does not terminate the worker thread.
 
 ```k
@@ -125,16 +130,18 @@ public:
 
 ## 5. `SingleThreadExecutor`
 
-A convenience subclass of `ThreadPoolExecutor` initialized with a pool size of 1.
+A `ThreadPoolExecutor` with a single worker, whose tasks are not managed tasks:
+a blocking wait blocks the worker thread.
 
 ```k
 public class SingleThreadExecutor : public ThreadPoolExecutor {
 public:
-    SingleThreadExecutor() : ThreadPoolExecutor(1) {}
+    SingleThreadExecutor();
 }
 ```
 
-Guarantees sequential execution of tasks with at most one active task at any time.
+Guarantees sequential execution of tasks with at most one active task at any
+time. A task must therefore not wait for work queued on the same executor.
 
 ---
 
@@ -169,7 +176,7 @@ if destruction stops that executor, surviving leases reject new submissions.
 | Method | Description |
 |--------|-------------|
 | `share() : ExecutorLease!` | Create another owning lease to the same endpoint. |
-| `static system() : ExecutorLease!` | Acquire the process system callback executor; throws `RejectedExecutionException` if unavailable or permanently stopped. |
+| `static system() : ExecutorLease!` | Acquire the [application executor](#11-application-executor); throws `RejectedExecutionException` if unavailable or permanently stopped. |
 | `execute(task: !()) : void throws(RejectedExecutionException)` | Submit an owned task through this endpoint. |
 | `execute(command: Runnable+) : void throws(RejectedExecutionException)` | Submit a borrowed Runnable adapter; the command must outlive execution. |
 
@@ -186,7 +193,7 @@ through the `IoOperation` and still drops the completion capture once.
 Future publication is independent of user callback dispatch.
 
 A DirectExecutor lease runs inline on the thread dispatching that native task,
-which need not be the original I/O caller. System leases use the callback pool;
+which need not be the original I/O caller. System leases use the application executor;
 EventLoop leases enqueue serial delivery. None performs the channel's transport
 or DNS work. A callback must not block the native completion thread.
 
@@ -226,9 +233,10 @@ code remains responsible for unrelated tasks and external workers.
 ## 10. Managed tasks
 
 A **managed task** is a task whose blocking operations suspend the task instead
-of blocking the thread running it. The system executor, which delivers I/O
-callbacks by default and accepts work through `ExecutorLease::system()`, runs its
-tasks as managed tasks.
+of blocking the thread running it. The tasks of a `ThreadPoolExecutor` and of the
+[application executor](#11-application-executor), including the I/O callbacks it
+delivers, are managed tasks. The tasks of a `SingleThreadExecutor` or an
+`EventLoop` are not.
 
 - **Suspension:** in a managed task, `Future::get`, the
   [synchronisation primitives](synchronization.md), `Thread::sleep`,
@@ -277,6 +285,67 @@ calls are made directly, as before.
   in their constructors and destructors block the thread.
 - **Capacity:** at most 512 calls can be blocked this way at once; beyond that
   (or if no thread can be created) a call blocks its thread.
+
+---
+
+## 11. Application executor
+
+[`Application::executor()`](application.md#executor--applicationexecutor) returns
+the default executor of the process.
+
+```k
+public final class ApplicationExecutor : public Executor {
+public:
+    override const execute(task: !()) : void throws(RejectedExecutionException);
+    override const execute(task: !(), priority: int) : void throws(RejectedExecutionException);
+    override acquireLease() : ExecutorLease! throws(RejectedExecutionException);
+
+    const cancelAll() : void;
+    const awaitIdle(timeout: const Duration&) : bool throws(ThreadInterruptionException);
+    const pendingTaskCount() : unsigned int;
+}
+```
+
+- **Pool:** one pool of `max(4, CPUs)` threads, started by the first submission.
+  `ExecutorLease::system()` designates the same pool, which also delivers I/O
+  callbacks.
+- **Tasks:** they are [managed tasks](#10-managed-tasks). Scheduling is
+  cooperative: a task that computes without ever waiting or yielding keeps its
+  thread, delaying other tasks and I/O callbacks.
+- **Lifetime:** it cannot be shut down by user code. It needs no `Application`
+  instance. Runtime shutdown, including [application exit](application.md#exit-lifecycle),
+  runs the remaining tasks and then rejects new ones.
+- **Capacity:** at most 1024 user tasks can be waiting to start; further
+  submissions throw `RejectedExecutionException`. I/O callbacks have a separate
+  capacity.
+
+### User tasks
+
+The *user tasks* are those submitted through the application executor or a lease
+returned by `ExecutorLease::system()`. I/O callbacks dispatched by the runtime
+are not user tasks: the following methods ignore them.
+
+| Method | Description |
+|--------|-------------|
+| `pendingTaskCount() : unsigned int` | Number of user tasks queued or started and not finished, including suspended ones. |
+| `cancelAll() : void` | Drop queued user tasks, releasing their captures (their Futures are cancelled), and interrupt started ones. It does not wait for them to end, and later submissions are accepted. |
+| `awaitIdle(timeout) : bool` | Wait until no user task is pending. Returns `false` if the timeout elapses first; a non-positive timeout polls once. Throws `ThreadInterruptionException` if the caller is interrupted. |
+
+Both may be called from a user task:
+
+- `cancelAll()` does not drop or interrupt the calling task.
+- `awaitIdle()` does not wait for the calling task, nor for other user tasks also
+  waiting in `awaitIdle()`: it returns once every other user task has finished.
+  A task must not wait for idleness *through* another thread or executor, which
+  would be a dependency cycle.
+
+```k
+executor : ApplicationExecutor& = Application::executor();
+result : Future<int>! = executor.execute<int>([]() : int { return 42; });
+if (!executor.awaitIdle(Duration::ofSeconds(5L))) {
+    executor.cancelAll();
+}
+```
 
 ---
 

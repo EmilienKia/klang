@@ -266,7 +266,9 @@ compact, force or remap until native drain; prohibited mutation raises
 
 ## 5. Executors, operation tracking and safe lifetime
 
-The default callback endpoint comes from `ExecutorLease::system()`. A custom
+The default callback endpoint comes from `ExecutorLease::system()`, the
+[application executor](../spec/stdlib/executors.md#11-application-executor),
+which runs callbacks as managed tasks. A custom
 executor supplies a strong native endpoint through `acquireLease()`. The lease
 retains that endpoint, not a borrowed address of the K executor wrapper.
 Stopping/shutting down an executor is terminal and can reject delivery even

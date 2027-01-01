@@ -82,6 +82,12 @@ unsigned k_fiber_carrier_leave(const KFiberScheduler* sched);
  */
 void k_fiber_scheduler_cancel_locked(KFiberScheduler* sched);
 
+/**
+ * Interrupt the task of an unfinished fiber, as k_thread_interrupt() would.
+ * The scheduler lock must be held.
+ */
+void k_fiber_interrupt_locked(KFiber* fiber);
+
 /** Number of unfinished tasks, not counting the calling one.  Lock held. */
 unsigned k_fiber_scheduler_other_residents_locked(const KFiberScheduler* sched);
 

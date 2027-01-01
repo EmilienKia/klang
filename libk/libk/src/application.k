@@ -214,6 +214,8 @@ private __k_module_error_from_code(code: int): LoadModuleError {
 
 // ── ::k::Application — abstract base for all K application entry points ──────
 
+private g_applicationExecutor : ApplicationExecutor;
+
 /**
  * Abstract base class for all K application entry points.
  *
@@ -771,6 +773,15 @@ protected:
     }
 
 public:
+    /**
+     * The process-wide default executor. It is available without an Application
+     * instance (libraries), cannot be shut down, and drains its tasks before
+     * the Application is destroyed.
+     */
+    public static executor() : ApplicationExecutor& {
+        return g_applicationExecutor;
+    }
+
     /**
      * Return a read-only view of the process environment variables.
      *

@@ -1057,7 +1057,7 @@ TEST_CASE("FileChannel primitives: blocking system callbacks suspend instead of 
 TEST_CASE("FileChannel primitives: blocking Direct callbacks from managed dispatch suspend",
           "[libk][io][file-channel][proactor][callback][fiber][direct]") {
     // A Direct lease runs the callback inside the dispatcher's own fiber: eight
-    // callbacks rendezvous and issue a nested Sync call on four carriers.
+    // callbacks rendezvous and issue a nested Sync call.
     FileFixture fixture;
     auto jit = jit_k(fixture.source(R"SRC(
         module __fc_direct_callbacks__;
@@ -1109,6 +1109,43 @@ TEST_CASE("FileChannel primitives: blocking Direct callbacks from managed dispat
     auto elapsed = std::chrono::steady_clock::now() - start;
     CHECK(result == 8);
     CHECK(elapsed < std::chrono::seconds(4));
+}
+
+TEST_CASE("FileChannel primitives: I/O callbacks are not application executor user tasks",
+          "[libk][io][file-channel][proactor][callback][application-executor]") {
+    FileFixture fixture;
+    auto jit = jit_k(fixture.source(R"SRC(
+        module __fc_callback_not_user_task__;
+        g_done    : CountDownLatch(1L);
+        g_pending : int = -1;
+        onSize(r: k::io::IoResult<long>) : void {
+            try {
+                if (Application::executor().awaitIdle(Duration::ofMillis(0L))) {
+                    g_pending = (int) Application::executor().pendingTaskCount();
+                }
+            } catch (e: Throwable&) {
+            }
+            g_done.countDown();
+        }
+        test() : int throws(Throwable) {
+            deadline : Duration = Duration::ofSeconds(5L);
+            path : k::io::file::Path("@FILE@");
+            channel : k::io::file::FileChannel = k::io::file::FileChannel::openSync(
+                path.nativePath(), k::io::file::OPEN_READ, deadline);
+            completion : k::io::IoCompletion<long> = onSize;
+            op : k::io::IoOperation! = channel.size(deadline, completion);
+            if (!g_done.await(Duration::ofSeconds(10L))) return -10;
+            channel.closeSync();
+            return g_pending;
+        }
+    )SRC"));
+    write_file(fixture.path(), "abc");
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int (*)()>("test");
+    REQUIRE(test);
+    int result = -1;
+    REQUIRE_NOTHROW(result = test());
+    CHECK(result == 0);
 }
 
 TEST_CASE("FileChannel primitives: waitQuiescent and Sync in a managed task suspend the task",

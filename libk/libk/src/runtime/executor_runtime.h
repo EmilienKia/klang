@@ -12,6 +12,19 @@ void __k_executor_report_failure(int origin, int code);
 void* __k_native_queue_create(void);
 /* Managed endpoint: every task runs in a fiber pinned to its carrier. */
 void* __k_native_queue_create_managed(void);
+/* Managed endpoint which also tracks user tasks (the system pool).  User tasks
+ * have their own capacity; other submissions are runtime deliveries. */
+void* k_executor_create_tracked(void);
+/* Consumes the carrier like enqueue. */
+int k_executor_submit_user(void* queue, void (*run)(void*), void (*drop)(void*),
+                           void* arg, int priority);
+/* Drop queued user tasks and interrupt started ones, except the caller's. */
+void k_executor_cancel_user(void* queue);
+/* Wait until no user task is pending; for a user task, until all pending ones
+ * are waiting here.  Returns K_PARK_OK, K_PARK_INTERRUPTED (flag cleared) or
+ * K_PARK_TIMEOUT.  A non-positive timeout polls. */
+int k_executor_await_user_idle(void* queue, int64_t timeout);
+unsigned k_executor_user_pending(void* queue);
 /* Finish the calling carrier's resident fibers without taking new tasks. */
 void __k_native_queue_drain_carrier(void* queue);
 void __k_native_queue_retain(void* queue);

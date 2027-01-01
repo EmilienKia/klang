@@ -9,6 +9,7 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/raw_ostream.h>
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -758,7 +759,9 @@ extern "C" void lifecycle_parked_outcome(int outcome) noexcept {
 TEST_CASE("Lifecycle child: shutdown drains system callbacks parked in fibers",
           "[.application-lifecycle-child]") {
     alarm(60); // a shutdown hang must fail the child, not stall the suite
-    constexpr size_t callbacks = 6; // more than the four dispatch carriers
+    constexpr size_t default_carriers = 4; // see system_carrier_count()
+    const size_t callbacks =
+        std::max<size_t>(default_carriers, std::thread::hardware_concurrency()) + 2;
     ApplicationFixture state;
     MockHandle handle(state.runtime);
     fixture = &state;
@@ -802,10 +805,10 @@ TEST_CASE("Lifecycle child: shutdown drains system callbacks parked in fibers",
             }
             lifecycle_parked_outcome(first * 100 + second * 10 + third);
         }
-        arm() : int throws(Throwable) {
+        arm(count: int) : int throws(Throwable) {
             lease : ExecutorLease! = ExecutorLease::system();
             i : int = 0;
-            while (i < 6) {
+            while (i < count) {
                 completion : k::io::IoCompletion<int> = parked;
                 op : k::io::IoOperation! = k::io::prepareOperation<int>(
                     1, lifecycle_handle(), null, 0, 0L, 0, completion, *lease, decode);
@@ -816,9 +819,9 @@ TEST_CASE("Lifecycle child: shutdown drains system callbacks parked in fibers",
         }
     )K", LIBK_KDI_DIR, LIBK_LIB_DIR);
     REQUIRE(jit);
-    auto arm = jit->lookup_symbol<int (*)()>("arm");
+    auto arm = jit->lookup_symbol<int (*)(int)>("arm");
     REQUIRE(arm);
-    REQUIRE(arm() == 1);
+    REQUIRE(arm((int) callbacks) == 1);
     std::vector<KIoBackendRequest> requests;
     REQUIRE(state.runtime.backend->wait_requests(callbacks, requests));
     for (const auto& request : requests) state.runtime.backend->complete(request.tag, 0);
@@ -1140,6 +1143,33 @@ TEST_CASE("Lifecycle child: compiled K loopback fields release only after runtim
     REQUIRE(result.exit_code == 0);
 }
 
+TEST_CASE("Lifecycle child: application executor tasks end before Application destruction",
+          "[.application-lifecycle-child]") {
+    auto result = build_and_exec(R"K(
+        module __lifecycle_application_executor__;
+        g_done : int = 0;
+        work() : void {
+            try {
+                Thread::sleep(Duration::ofMillis(100L));
+            } catch (e: ThreadInterruptionException&) {
+                return;
+            }
+            g_done = 1;
+        }
+        class Application : public k::Application {
+            ~Application() {
+                if (g_done != 1) throw Exception(729);
+                if (k::Application::executor().pendingTaskCount() != 0u) throw Exception(730);
+            }
+            public main() : int throws(Throwable) {
+                executor().execute(work);
+                return 0;
+            }
+        }
+    )K");
+    REQUIRE(result.exit_code == 0);
+}
+
 TEST_CASE("Application lifecycle: isolated native and compiled K exit gates",
           "[libk][application][application-lifecycle]") {
     auto selector = GENERATE(
@@ -1160,7 +1190,8 @@ TEST_CASE("Application lifecycle: isolated native and compiled K exit gates",
         "Lifecycle child: mapped leases and sparse registration drain before backend destruction",
         "Lifecycle child: executor-only failed I/O retains and drops queued delivery",
         "Lifecycle child: inherited runtime is rejected without locking or closing parent",
-        "Lifecycle child: compiled K loopback fields release only after runtime stop");
+        "Lifecycle child: compiled K loopback fields release only after runtime stop",
+        "Lifecycle child: application executor tasks end before Application destruction");
     INFO(selector);
     pid_t child = fork();
     REQUIRE(child >= 0);

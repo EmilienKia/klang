@@ -21,6 +21,11 @@ request cooperative interruption of running I/O callbacks, and await their
 return and completed capture/lease cleanup. Consequently, those callbacks must
 not access Application fields or module globals after their destruction.
 
+Shutdown also runs the remaining user tasks of the
+[application executor](executors.md#11-application-executor) and waits for them.
+It does not interrupt them: a task waiting for an event that never happens keeps
+the application from exiting.
+
 Application fields are destroyed next, followed by the generated argv array and
 main-thread TLS finalizers. Module-global finalization at normal process exit
 must occur after this shutdown barrier. The `int` result is preserved; an
@@ -50,6 +55,7 @@ the child must not lock or close inherited runtime state.
 ```k
 public abstract class Application : public Object {
     public static getApplication() : OptionalRef<Application>;
+    public static executor() : ApplicationExecutor&;
     public final stdin() : io::InputStream<byte>&;
     public final stdinBytes() : io::InputStream<byte>&;
     public final stdinReader() : io::BufferedReader&;
@@ -78,6 +84,17 @@ protected:
 ```
 ---
 ## Methods
+### `executor() : ApplicationExecutor&`
+Return the process-wide default
+[application executor](executors.md#11-application-executor). It is static: it
+needs no active `Application` and also works in libraries.
+
+```k
+executor().execute([]() {
+    // Runs as a managed task
+});
+```
+
 ### `getApplication() : OptionalRef<Application>`
 Return an empty optional when no application entry point is active; otherwise
 return a borrowed reference to the exact `Application` base subobject of the

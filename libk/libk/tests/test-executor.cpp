@@ -36,9 +36,13 @@
 
 #include "../../klang/tests/helpers.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <fcntl.h>
+#include <mutex>
+#include <sched.h>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -834,6 +838,244 @@ TEST_CASE("SingleThreadExecutor: nested wait on same executor blocks its only wo
     auto fn = jit->lookup_symbol<int(*)()>("test");
     REQUIRE(fn);
     REQUIRE(fn() == -2);
+}
+
+// =============================================================================
+// ThreadPoolExecutor tasks are managed; Application::executor()
+// =============================================================================
+
+TEST_CASE("ThreadPoolExecutor: nested wait on the same one-thread pool completes", "[libk][executor][pool][nested-wait]") {
+    auto jit = jit_k(R"SRC(
+        module __test_pool_exec_nested_wait__;
+
+        g_exec : ThreadPoolExecutor* = null;
+
+        inner() : int {
+            return 7;
+        }
+
+        outer() : int {
+            try {
+                f : Future<int>! = execute<int>(*g_exec, inner);
+                return f->get(Duration::ofSeconds(5L));
+            } catch (e: Throwable&) {
+                return -2;
+            }
+            return -3;
+        }
+
+        test() : int throws(Throwable) {
+            exec : ThreadPoolExecutor(1);
+            g_exec = &exec;
+            f : Future<int>! = execute<int>(exec, outer);
+            res : int = f->get(Duration::ofSeconds(10L));
+            exec.shutdown();
+            exec.awaitTermination(Duration::ofSeconds(5L));
+            g_exec = null;
+            return res;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 7);
+}
+
+namespace {
+std::mutex blocker_mutex;
+std::condition_variable blocker_changed;
+int blocker_arrived = 0;
+bool blocker_released = false;
+}
+// Foreign calls block their thread, which a managed wait would not.
+extern "C" void executor_test_block() noexcept {
+    std::unique_lock lock(blocker_mutex);
+    ++blocker_arrived;
+    blocker_changed.notify_all();
+    blocker_changed.wait_for(lock, std::chrono::seconds(20), [] { return blocker_released; });
+}
+extern "C" int executor_test_wait_blocked(int count) noexcept {
+    std::unique_lock lock(blocker_mutex);
+    return blocker_changed.wait_for(lock, std::chrono::seconds(10),
+                                    [&] { return blocker_arrived >= count; });
+}
+extern "C" void executor_test_release() noexcept {
+    std::lock_guard lock(blocker_mutex);
+    blocker_released = true;
+    blocker_changed.notify_all();
+}
+
+TEST_CASE("Application::executor: max(4, CPUs) threads, cancelAll drops queued and interrupts started tasks",
+          "[libk][executor][application-executor]") {
+    auto jit = jit_k(R"SRC(
+        module __test_app_exec_cancel__;
+
+        @ffi::Extern("C") executor_test_block() : void;
+        @ffi::Extern("C") executor_test_wait_blocked(count: int) : int;
+        @ffi::Extern("C") executor_test_release() : void;
+
+        g_lock        : Mutex;
+        g_interrupted : int = 0;
+
+        blocker() : void {
+            executor_test_block();
+            if (Thread::interrupted()) {
+                g_lock.lock();
+                g_interrupted = g_interrupted + 1;
+                try { g_lock.unlock(); } catch (e: IllegalMonitorStateException&) {}
+            }
+        }
+
+        finish(code: int) : int throws(Throwable) {
+            executor_test_release();
+            Application::executor().awaitIdle(Duration::ofSeconds(10L));
+            return code;
+        }
+
+        test(carriers: int) : int throws(Throwable) {
+            exec : ApplicationExecutor& = Application::executor();
+            i : int = 0;
+            while (i < carriers) {
+                exec.execute(blocker);
+                ++i;
+            }
+            // Every thread of the pool is now occupied.
+            if (executor_test_wait_blocked(carriers) == 0) return finish(-1);
+            queued : Future<int>! = exec.execute<int>([]() : int { return 1; });
+            if (exec.pendingTaskCount() != (unsigned int) carriers + 1u) return finish(-2);
+            exec.cancelAll();
+            if (exec.pendingTaskCount() != (unsigned int) carriers) return finish(-3);
+            dropped : int = 0;
+            try {
+                v : int = queued->get(Duration::ofSeconds(1L));
+            } catch (e: CancellationException&) {
+                dropped = 1;
+            } catch (e: Throwable&) {
+            }
+            if (dropped != 1) return finish(-4);
+            if (exec.awaitIdle(Duration::ofMillis(10L))) return finish(-5);
+            executor_test_release();
+            if (!exec.awaitIdle(Duration::ofSeconds(10L))) return -6;
+            after : Future<int>! = exec.execute<int>([]() : int { return 7; });
+            if (after->get(Duration::ofSeconds(5L)) != 7) return -7;
+            if (!exec.awaitIdle(Duration::ofSeconds(5L))) return -8;
+            if (exec.pendingTaskCount() != 0u) return -9;
+            return g_interrupted;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)(int)>("test");
+    REQUIRE(fn);
+    cpu_set_t cpus;
+    REQUIRE(sched_getaffinity(0, sizeof(cpus), &cpus) == 0);
+    const int carriers = std::max(4, CPU_COUNT(&cpus));
+    REQUIRE(fn(carriers) == carriers);
+}
+
+TEST_CASE("Application::executor: awaitIdle from tasks and from outside",
+          "[libk][executor][application-executor]") {
+    auto jit = jit_k(R"SRC(
+        module __test_app_exec_await_idle__;
+
+        g_gate    : CountDownLatch(1L);
+        g_done    : CountDownLatch(2L);
+        g_lock    : Mutex;
+        g_awaited : int = 0;
+
+        worker() : void {
+            try {
+                g_gate.await(Duration::ofSeconds(10L));
+            } catch (e: ThreadInterruptionException&) {
+            }
+        }
+
+        awaiter() : void {
+            try {
+                // Two tasks waiting here must not wait for each other.
+                if (Application::executor().awaitIdle(Duration::ofSeconds(10L))) {
+                    g_lock.lock();
+                    g_awaited = g_awaited + 1;
+                    g_lock.unlock();
+                }
+            } catch (e: Throwable&) {
+            }
+            g_done.countDown();
+        }
+
+        test() : int throws(Throwable) {
+            exec : ApplicationExecutor& = Application::executor();
+            lease : ExecutorLease! = ExecutorLease::system();
+            lease->execute(worker); // a user task too
+            if (exec.pendingTaskCount() != 1u) return -1;
+            if (exec.awaitIdle(Duration::ofMillis(20L))) return -2;
+            exec.execute(awaiter);
+            exec.execute(awaiter);
+            early : bool = g_done.await(Duration::ofMillis(50L));
+            g_gate.countDown();
+            if (early) return -3;
+            if (!g_done.await(Duration::ofSeconds(15L))) return -4;
+            if (!exec.awaitIdle(Duration::ofSeconds(5L))) return -5;
+            return g_awaited;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 2);
+}
+
+TEST_CASE("Application::executor: cancelAll from a task spares the caller",
+          "[libk][executor][application-executor][interrupt]") {
+    auto jit = jit_k(R"SRC(
+        module __test_app_exec_cancel_self__;
+
+        g_started : CountDownLatch(2L);
+        g_sleeper : int = 0;
+        g_waiter  : int = 0;
+        g_self    : int = 0;
+
+        sleeper() : void {
+            g_started.countDown();
+            try {
+                Thread::sleep(Duration::ofSeconds(10L));
+            } catch (e: ThreadInterruptionException&) {
+                g_sleeper = 1;
+            }
+        }
+
+        waiter() : void {
+            g_started.countDown();
+            try {
+                Application::executor().awaitIdle(Duration::ofSeconds(10L));
+            } catch (e: ThreadInterruptionException&) {
+                g_waiter = 1;
+            } catch (e: Throwable&) {
+            }
+        }
+
+        canceller() : void {
+            try {
+                g_started.await(Duration::ofSeconds(5L));
+                Thread::sleep(Duration::ofMillis(30L));
+                Application::executor().cancelAll();
+                if (!Thread::interrupted()) g_self = 1;
+            } catch (e: Throwable&) {
+            }
+        }
+
+        test() : int throws(Throwable) {
+            exec : ApplicationExecutor& = Application::executor();
+            exec.execute(sleeper);
+            exec.execute(waiter);
+            exec.execute(canceller);
+            if (!exec.awaitIdle(Duration::ofSeconds(15L))) return -1;
+            return g_sleeper * 100 + g_waiter * 10 + g_self;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 111);
 }
 
 // =============================================================================

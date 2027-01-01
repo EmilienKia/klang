@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include <signal.h>
+#include <sched.h>
 #include <netinet/in.h>
 
 #define K_IO_REGISTRY_MAX_CAP 8192u
@@ -72,9 +73,14 @@ static _Thread_local bool reaper_context;
 static _Thread_local bool runtime_worker_context;
 static pthread_once_t lifecycle_once = PTHREAD_ONCE_INIT;
 
+/*
+ * The default application executor: one managed pool running the user tasks of
+ * Application::executor() and ExecutorLease::system(), and I/O deliveries.
+ */
 typedef struct KSystemExecutor {
-    void* queue;
-    KRuntimeThread* workers[4];
+    void* queue; /* released once the workers ended (system_mutex) */
+    KRuntimeThread** workers;
+    unsigned worker_count;
     bool stopped;
 } KSystemExecutor;
 static KSystemExecutor* system_executor;
@@ -84,6 +90,13 @@ static void system_worker(void* queue) {
     k_io_runtime_enter_worker();
     while (__k_native_queue_dequeue_and_run(queue)) {}
     __k_native_queue_drain_carrier(queue);
+}
+/* max(4, CPUs available to the process). */
+static unsigned system_carrier_count(void) {
+    cpu_set_t set;
+    long cpus = sched_getaffinity(getpid(), sizeof(set), &set) == 0
+              ? CPU_COUNT(&set) : sysconf(_SC_NPROCESSORS_ONLN);
+    return cpus > 4 ? (unsigned)cpus : 4u;
 }
 static void atfork_child(void) { fork_child = 1; }
 static void register_lifecycle(void) {
@@ -101,20 +114,25 @@ KExecutorLease* k_executor_system_lease(void) {
     pthread_mutex_lock(&system_mutex);
     if (!system_executor && !shutdown_requested) {
         KSystemExecutor* ex = calloc(1, sizeof(*ex));
-        /* Managed: a delivery that blocks (Sync I/O, Future.get, locks) in a
-         * callback suspends its fiber instead of starving the dispatchers. */
-        if (ex) ex->queue = __k_native_queue_create_managed();
+        unsigned count = system_carrier_count();
+        /* Managed: a task that blocks (Sync I/O, Future.get, locks) suspends
+         * its fiber instead of starving the other tasks and deliveries. */
+        if (ex) {
+            ex->workers = calloc(count, sizeof(*ex->workers));
+            if (ex->workers) ex->queue = k_executor_create_tracked();
+        }
         if (!ex || !ex->queue) {
+            if (ex) free(ex->workers);
             free(ex);
             pthread_mutex_unlock(&system_mutex);
             return NULL;
         }
         unsigned started = 0;
-        for (; started < 4; ++started) {
+        for (; started < count; ++started) {
             ex->workers[started] = k_runtime_thread_create(system_worker, ex->queue);
             if (!ex->workers[started] || k_runtime_thread_start(ex->workers[started])) break;
         }
-        if (started != 4) {
+        if (started != count) {
             __k_native_queue_close(ex->queue);
             /* system_mutex is held: a managed caller must not suspend here. */
             k_runtime_thread_forbid_suspension();
@@ -122,10 +140,12 @@ KExecutorLease* k_executor_system_lease(void) {
                 k_runtime_thread_destroy(ex->workers[i]);
             k_runtime_thread_allow_suspension();
             __k_native_queue_release(ex->queue);
+            free(ex->workers);
             free(ex);
             pthread_mutex_unlock(&system_mutex);
             return NULL;
         }
+        ex->worker_count = count;
         system_executor = ex;
     }
     KExecutorLease* lease = system_executor && !system_executor->stopped
@@ -133,6 +153,54 @@ KExecutorLease* k_executor_system_lease(void) {
     pthread_mutex_unlock(&system_mutex);
     return lease; /* owning native reference */
 }
+/* The system pool's queue if it was started and is not torn down, retained.
+ * Observing or cancelling user tasks never starts the pool. */
+static void* system_queue_retain(void) {
+    if (fork_child) return NULL;
+    pthread_mutex_lock(&system_mutex);
+    void* queue = system_executor ? system_executor->queue : NULL;
+    __k_native_queue_retain(queue);
+    pthread_mutex_unlock(&system_mutex);
+    return queue;
+}
+
+int __k_application_executor_submit(KCallable run, KCallable drop, void* arg,
+                                    int priority) {
+    if (run.ctx || drop.ctx) {
+        k_callable_drop(drop, arg);
+        return -EINVAL;
+    }
+    KExecutorLease* lease = k_executor_system_lease();
+    if (!lease) {
+        k_callable_drop(drop, arg);
+        return -ESHUTDOWN;
+    }
+    int rc = k_executor_submit_user(lease->ctx, (void (*)(void*))run.fn,
+                                    (void (*)(void*))drop.fn, arg, priority);
+    k_executor_lease_release(lease);
+    return rc;
+}
+
+void __k_application_executor_cancel_all(void) {
+    void* queue = system_queue_retain();
+    k_executor_cancel_user(queue);
+    __k_native_queue_release(queue);
+}
+
+int __k_application_executor_await_idle(int64_t timeout) {
+    void* queue = system_queue_retain();
+    int rc = k_executor_await_user_idle(queue, timeout);
+    __k_native_queue_release(queue);
+    return rc;
+}
+
+unsigned __k_application_executor_pending(void) {
+    void* queue = system_queue_retain();
+    unsigned pending = k_executor_user_pending(queue);
+    __k_native_queue_release(queue);
+    return pending;
+}
+
 int k_io_runtime_dispatch(void (*run)(void*), void (*drop)(void*), void* arg) {
     KExecutorLease* lease = k_executor_system_lease();
     int rc = k_executor_lease_submit(lease, run, drop, arg);
@@ -750,9 +818,13 @@ static int shutdown_runtime(bool only_if_started) {
     }
     pthread_mutex_unlock(&system_mutex);
     if (ex) {
-        for (unsigned i = 0; i < 4; ++i) k_runtime_thread_destroy(ex->workers[i]);
-        __k_native_queue_release(ex->queue);
+        for (unsigned i = 0; i < ex->worker_count; ++i)
+            k_runtime_thread_destroy(ex->workers[i]);
+        pthread_mutex_lock(&system_mutex);
+        void* queue = ex->queue;
         ex->queue = NULL;
+        pthread_mutex_unlock(&system_mutex);
+        __k_native_queue_release(queue);
     }
     if (rt) {
         k_io_buffer_shutdown_registration();

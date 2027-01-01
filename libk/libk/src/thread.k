@@ -225,8 +225,8 @@ public:
     /**
      * Return the Thread object for the calling thread.
      *
-     * Inside a managed task (such as an I/O callback on the system executor)
-     * this is the task itself: interrupt(), join() and isInterrupted() act on the task,
+     * Inside a managed task (executor pool, Application::executor() or I/O
+     * callback) this is the task itself: interrupt(), join() and isInterrupted() act on the task,
      * not on its carrier thread. The returned handle keeps the task record
      * alive, so it stays valid after the task ends (join() returns, interrupt()
      * has no effect). Otherwise the wrapper borrows the OS thread's handle.

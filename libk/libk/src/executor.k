@@ -71,6 +71,10 @@ struct NativeTaskQueue {
 @ffi::Extern("C") private __k_executor_lease_create_direct() : NativeExecutorLease*;
 @ffi::Extern("C") private __k_executor_lease_submit(lease: NativeExecutorLease*, run: *(byte*), drop: *(byte*), arg: byte*) : int;
 @ffi::Extern("C") private __k_io_system_lease() : NativeExecutorLease*;
+@ffi::Extern("C") private __k_application_executor_submit(run: *(byte*), drop: *(byte*), arg: byte*, priority: int) : int;
+@ffi::Extern("C") private __k_application_executor_cancel_all() : void;
+@ffi::Extern("C") private __k_application_executor_await_idle(timeout: long) : int;
+@ffi::Extern("C") private __k_application_executor_pending() : unsigned int;
 /**
  * Non-throwing native stderr diagnostic for failures contained at a C boundary.
  * Origins: 1 task run, 2 task drop, 3 I/O decode, 4 I/O callback,
@@ -529,7 +533,9 @@ struct WorkerNode {
  * ThreadPoolExecutor — manages a pool of worker threads to execute tasks.
  *
  * Submitted tasks are held in an internal thread-safe priority queue.
- * Idle worker threads pull tasks from the queue as soon as they become available.
+ * Each task is a managed task: a blocking wait suspends it instead of its
+ * worker thread, which then runs other tasks. A task always resumes on the
+ * worker that started it.
  */
 public class ThreadPoolExecutor : public Executor {
 protected:
@@ -547,7 +553,7 @@ public:
      * @param poolSize Number of worker threads to maintain in the pool.
      */
     ThreadPoolExecutor(poolSize: unsigned int) {
-        initPool(poolSize, false);
+        initPool(poolSize, true);
     }
 
     /**
@@ -575,7 +581,7 @@ public:
     }
 
 protected:
-    /** Reserved for k::lowlevel: `managed` selects managed-task execution. */
+    /** With `managed` false, tasks run directly on the worker threads. */
     ThreadPoolExecutor(poolSize: unsigned int, managed: bool) {
         initPool(poolSize, managed);
     }
@@ -745,14 +751,88 @@ public:
  * off an internal priority queue.
  *
  * Tasks are guaranteed to execute sequentially, and no more than one task
- * will be active at any given time.
+ * will be active at any given time: unlike other pools, a blocking task blocks
+ * the worker thread.
  */
 public class SingleThreadExecutor : public ThreadPoolExecutor {
 public:
     /**
      * Create an executor that uses a single worker thread.
      */
-    SingleThreadExecutor() : ThreadPoolExecutor(1) {}
+    SingleThreadExecutor() : ThreadPoolExecutor(1, false) {}
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// ApplicationExecutor — the process-wide default executor
+// ═════════════════════════════════════════════════════════════════════════════
+
+/**
+ * ApplicationExecutor — access to the default executor of the process, obtained
+ * from Application::executor().
+ *
+ * It is one pool of max(4, CPUs) threads, started by the first submission, which
+ * also delivers I/O callbacks. Its tasks are managed tasks: a blocking wait
+ * suspends the task instead of its thread. It cannot be shut down.
+ *
+ * *User tasks* are those submitted through it or ExecutorLease::system();
+ * I/O callbacks are not user tasks.
+ */
+public final class ApplicationExecutor : public Executor {
+public:
+    ApplicationExecutor() -> default;
+
+    override const execute(task: !()) : void throws(RejectedExecutionException) {
+        execute(task, 0);
+    }
+
+    /**
+     * @throws RejectedExecutionException when too many user tasks are queued or
+     *         the runtime is shut down.
+     */
+    override const execute(task: !(), priority: int) : void throws(RejectedExecutionException) {
+        if (task == null) {
+            return;
+        }
+        carrier : KTaskCarrier* = new KTaskCarrier(task);
+        runFn : *(byte*) = KTaskCarrier::runAndDestroy;
+        dropFn : *(byte*) = KTaskCarrier::dropAndDestroy;
+        if (__k_application_executor_submit(runFn, dropFn, (byte*) carrier, priority) != 0) {
+            throw RejectedExecutionException();
+        }
+    }
+
+    override acquireLease() : ExecutorLease! throws(RejectedExecutionException) {
+        return ExecutorLease::system();
+    }
+
+    /**
+     * Drop queued user tasks and interrupt started ones, except the calling
+     * task. Does not wait for them; new tasks are still accepted.
+     */
+    const cancelAll() : void {
+        __k_application_executor_cancel_all();
+    }
+
+    /**
+     * Wait until no user task is queued or unfinished. Called from a user task,
+     * wait until every other one has finished or is also waiting here.
+     *
+     * @param timeout Maximum wait; a non-positive duration polls once.
+     * @return false if the timeout elapsed first.
+     * @throws ThreadInterruptionException if interrupted while waiting.
+     */
+    const awaitIdle(timeout: const Duration&) : bool throws(ThreadInterruptionException) {
+        result : int = __k_application_executor_await_idle(timeout.toNanos());
+        if (result == 1) {
+            throw ThreadInterruptionException();
+        }
+        return result == 0;
+    }
+
+    /** Number of user tasks queued or unfinished. */
+    const pendingTaskCount() : unsigned int {
+        return __k_application_executor_pending();
+    }
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -764,6 +844,9 @@ namespace lowlevel {
 /**
  * FiberPoolExecutor — a thread pool whose worker threads are *carriers*: each
  * task runs in its own fiber, pinned to the carrier that started it.
+ *
+ * ThreadPoolExecutor currently behaves the same way; this type states that
+ * fiber execution is required.
  *
  * A managed task that yields (Thread::yield()) lets the other runnable tasks
  * of its carrier run. While running in a managed task, Thread::current(),
@@ -778,6 +861,6 @@ public:
      *
      * @param poolSize Number of carrier threads (at least one).
      */
-    FiberPoolExecutor(poolSize: unsigned int) : ThreadPoolExecutor(poolSize, true) {}
+    FiberPoolExecutor(poolSize: unsigned int) : ThreadPoolExecutor(poolSize) {}
 }
 }

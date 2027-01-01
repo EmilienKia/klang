@@ -1246,6 +1246,7 @@ libk_add_test_sharded(libk-thread-io-tests 120 3
 libk_add_test(libk-tests-executor 120
     tests/test-executor.cpp
 )
+target_link_options(libk-tests-executor PRIVATE -Wl,--export-dynamic)
 libk_add_test(libk-tests-fiber 120
     tests/test-fiber-native.cpp
 )
