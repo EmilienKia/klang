@@ -592,6 +592,7 @@ add_custom_command(
     COMMAND ${CMAKE_C_COMPILER} ${FATAL_C_FLAGS}
             -o ${MODULE_FFI_OBJ} ${MODULE_FFI_C}
     DEPENDS ${MODULE_FFI_C}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/rtti_manifest.h
     COMMENT "Compiling K dynamic module loading FFI helpers (module_ffi.c)"
     VERBATIM
 )
