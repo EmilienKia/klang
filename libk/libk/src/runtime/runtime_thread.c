@@ -157,6 +157,7 @@ void k_runtime_thread_exit(KRuntimeThread* t) {
 }
 
 void k_runtime_thread_destroy(KRuntimeThread* t) {
+    if (!t) return;
     if (t->logical) {
         /* A managed task's record is shared with its fiber. */
         k_fiber_record_release(t);
