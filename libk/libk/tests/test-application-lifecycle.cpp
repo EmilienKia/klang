@@ -841,7 +841,7 @@ TEST_CASE("Lifecycle child: shutdown pumps a callback suspended in the caller's 
     auto jit = gen_jit_with_stdlib(R"K(
         module __lifecycle_loop_shutdown__;
         @ffi::Extern("C") lifecycle_handle() : k::io::NativeIoHandle*;
-        g_loop     : k::io::FiberEventLoop! = null;
+        g_loop     : k::lowlevel::FiberEventLoop! = null;
         g_released : CountDownLatch(1L);
         g_outcome  : int = 0;
         decode(value: long) : int { return (int) value; }
@@ -856,7 +856,7 @@ TEST_CASE("Lifecycle child: shutdown pumps a callback suspended in the caller's 
             }
         }
         arm() : int throws(Throwable) {
-            g_loop = new k::io::FiberEventLoop();
+            g_loop = new k::lowlevel::FiberEventLoop();
             lease : ExecutorLease! = g_loop->acquireLease();
             completion : k::io::IoCompletion<int> = suspended;
             op : k::io::IoOperation! = k::io::prepareOperation<int>(
@@ -877,7 +877,7 @@ TEST_CASE("Lifecycle child: shutdown pumps a callback suspended in the caller's 
             }
         }
         fromTask() : int throws(Throwable) {
-            other : k::io::FiberEventLoop! = new k::io::FiberEventLoop();
+            other : k::lowlevel::FiberEventLoop! = new k::lowlevel::FiberEventLoop();
             other->execute(shutdownFromTask);
             other->runOnce(Duration::ofSeconds(5L));
             return g_rejected;
@@ -948,7 +948,7 @@ TEST_CASE("Lifecycle child: shutdown from managed tasks parks them until callbac
             return g_entered.await(Duration::ofSeconds(5L)) ? 1 : 0;
         }
         run() : int throws(Throwable) {
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             exec.execute(first);
             exec.execute(second);
             exec.execute(release);

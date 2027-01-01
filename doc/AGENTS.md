@@ -10,7 +10,8 @@ Scope: language spec, KDI spec, stdlib references, and man pages.
 - `spec/kdi/`: KDI format specification.
 - `spec/stdlib/`: stdlib public/protected API docs.
 - `man/`: `klangc` and `kditool` user manuals.
-- `howtos/`: practical guides (compiler debugging, K program debugging, CMake integration).
+- `howtos/`: practical guides (compiler debugging, K program debugging, CMake integration,
+  fiber runtime for library implementors).
 
 ## 1.1 Investigation map
 

@@ -840,6 +840,17 @@ TEST_CASE("SingleThreadExecutor: nested wait on same executor blocks its only wo
 // FiberPoolExecutor tests (managed pool: one fiber per task)
 // =============================================================================
 
+TEST_CASE("FiberPoolExecutor: not visible outside k::lowlevel", "[libk][executor][fiber]") {
+    auto jit = jit_k(R"SRC(
+        module __test_fiber_exec_hidden__;
+
+        test() {
+            exec : FiberPoolExecutor(1);
+        }
+    )SRC");
+    REQUIRE_FALSE(jit);
+}
+
 TEST_CASE("FiberPoolExecutor: executes tasks and terminates", "[libk][executor][fiber]") {
     auto jit = jit_k(R"SRC(
         module __test_fiber_exec_basic__;
@@ -859,7 +870,7 @@ TEST_CASE("FiberPoolExecutor: executes tasks and terminates", "[libk][executor][
         }
 
         test() : int throws(Throwable) {
-            exec : FiberPoolExecutor(2);
+            exec : k::lowlevel::FiberPoolExecutor(2);
             i : int = 0;
             while (i < 8) {
                 exec.execute(task);
@@ -882,7 +893,7 @@ TEST_CASE("FiberPoolExecutor: execute<R> publishes the task result", "[libk][exe
         module __test_fiber_exec_future__;
 
         test() : int throws(Throwable) {
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             f : Future<int>! = exec.execute<int>([]() : int { return 42; });
             res : int = f->get(Duration::ofSeconds(5L));
             exec.shutdown();
@@ -930,7 +941,7 @@ TEST_CASE("FiberPoolExecutor: Thread::yield interleaves tasks of one carrier", "
         }
 
         test() : int throws(Throwable) {
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             exec.execute(taskA);
             exec.execute(taskB);
             g_latch.await();
@@ -981,7 +992,7 @@ TEST_CASE("FiberPoolExecutor: a throwing task does not stop its carrier", "[libk
         }
 
         test() : int throws(Throwable) {
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             exec.execute(failing);
             exec.execute(ok);
             g_latch.await();
@@ -1014,7 +1025,7 @@ TEST_CASE("FiberPoolExecutor: shutdownNow finishes started tasks", "[libk][execu
         }
 
         test() : int throws(Throwable) {
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             exec.execute(longTask);
             g_started.await();
             exec.shutdownNow();
@@ -1036,7 +1047,7 @@ TEST_CASE("FiberPoolExecutor: nested wait on same one-carrier executor completes
     auto jit = jit_k(R"SRC(
         module __test_fiber_exec_nested_wait__;
 
-        g_exec : FiberPoolExecutor* = null;
+        g_exec : k::lowlevel::FiberPoolExecutor* = null;
 
         inner() : int {
             return 7;
@@ -1055,7 +1066,7 @@ TEST_CASE("FiberPoolExecutor: nested wait on same one-carrier executor completes
         }
 
         test() : int throws(Throwable) {
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             g_exec = &exec;
             f : Future<int>! = execute<int>(exec, outer);
             res : int = f->get(Duration::ofSeconds(10L));
@@ -1103,7 +1114,7 @@ TEST_CASE("FiberPoolExecutor: interrupting a parked task wakes only that task", 
         }
 
         test() : int throws(Throwable) {
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             exec.execute(parked);
             g_started.await();
             exec.execute(other);
@@ -1159,7 +1170,7 @@ TEST_CASE("FiberPoolExecutor: timed wait in a task times out without blocking ot
         }
 
         test() : int throws(Throwable) {
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             exec.execute(waiter);
             exec.execute(ticker);
             g_done.await();
@@ -1231,7 +1242,7 @@ TEST_CASE("FiberPoolExecutor: tasks suspended inside catch keep their own except
         }
 
         test() : int throws(Throwable) {
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             exec.execute(taskA);
             exec.execute(taskB);
             g_done.await();
@@ -1292,7 +1303,7 @@ TEST_CASE("FiberPoolExecutor: Thread.join in a task suspends it, not its carrier
         }
 
         test() : int throws(Throwable) {
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             exec.execute(joiner);
             exec.execute(releaser);
             g_done.await();
@@ -1341,7 +1352,7 @@ TEST_CASE("FiberPoolExecutor: destroying a running Thread suspends the task", "[
         }
 
         test() : int throws(Throwable) {
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             exec.execute(dropper);
             exec.execute(releaser);
             g_done.await();
@@ -1388,7 +1399,7 @@ TEST_CASE("FiberPoolExecutor: a task joins another task of its carrier", "[libk]
         }
 
         test() : int throws(Throwable) {
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             exec.execute(joiner);
             exec.execute(peer);
             g_done.await();
@@ -1444,7 +1455,7 @@ TEST_CASE("FiberPoolExecutor: interrupt wakes a task suspended in join", "[libk]
         }
 
         test() : int throws(Throwable) {
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             exec.execute(joiner);
             g_started.await();
             Thread::sleep(Duration::ofMillis(50L));
@@ -1510,7 +1521,7 @@ TEST_CASE("FiberPoolExecutor: a suspending payload assignment does not block con
         test() : int throws(Throwable) {
             p : Promise<Slow>;
             g_promise = &p;
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             exec.execute(publishFirst);
             exec.execute(publishSecond);
             if (!g_done.await(Duration::ofSeconds(5L))) return -1;
@@ -1563,7 +1574,7 @@ TEST_CASE("FiberPoolExecutor: opening and reading a FIFO suspends only the task"
         }
 
         test() : int throws(Throwable) {
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             exec.execute(reader);
             exec.execute(writer);
             g_done.await();
@@ -1620,7 +1631,7 @@ TEST_CASE("FiberPoolExecutor: tasks closing one file stream close it once", "[li
             path : k::io::file::Path("@PATH@");
             g_out = new k::io::file::FileOutputStream(path);
             g_out->write((byte) 97);
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             exec.execute(closer);
             exec.execute(closer);
             g_done.await();
@@ -1732,7 +1743,7 @@ TEST_CASE("FiberPoolExecutor: buffered streams keep their data when an underlyin
             g_source = new SlowSource();
             g_out = new k::io::BufferedOutputStream((k::io::OutputStream<byte>*) &*g_sink, 4);
             g_in = new k::io::BufferedInputStream((k::io::InputStream<byte>*) &*g_source, 4);
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             exec.execute(writeA);
             exec.execute(writeB);
             g_writes.await();

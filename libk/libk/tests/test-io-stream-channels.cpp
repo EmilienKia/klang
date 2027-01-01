@@ -359,7 +359,7 @@ TEST_CASE("Stream API: interrupted or closed readFullySync in a managed task dra
             client = k::io::SocketChannel::connectSync(address, deadline);
             peer = accepted->get(deadline);
             buffer = k::io::ByteBuffer::allocateDirect(8u);
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             exec.execute(readTask);
             exec.execute(driveTask);
             limit : Duration = Duration::ofSeconds(30L);

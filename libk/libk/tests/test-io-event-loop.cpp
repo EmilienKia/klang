@@ -427,7 +427,7 @@ TEST_CASE("FiberEventLoop: a waiting task lets queued tasks and timers progress"
     auto jit = jit_k(R"SRC(
         module __fiberloop_progress__;
 
-        g_loop    : k::io::FiberEventLoop* = null;
+        g_loop    : k::lowlevel::FiberEventLoop* = null;
         g_promise : Promise<int>* = null;
         g_log     : int = 0;
 
@@ -454,7 +454,7 @@ TEST_CASE("FiberEventLoop: a waiting task lets queued tasks and timers progress"
         test() : int throws(Throwable) {
             p : Promise<int>;
             g_promise = &p;
-            loop : k::io::FiberEventLoop;
+            loop : k::lowlevel::FiberEventLoop;
             g_loop = &loop;
             loop.execute(waiter);
             loop.execute(other);
@@ -475,7 +475,7 @@ TEST_CASE("FiberEventLoop: runOnce starts and resumes tasks, nested pumping is r
     auto jit = jit_k(R"SRC(
         module __fiberloop_run_once__;
 
-        g_loop   : k::io::FiberEventLoop* = null;
+        g_loop   : k::lowlevel::FiberEventLoop* = null;
         g_nested : int = 0;
         g_done   : int = 0;
 
@@ -498,7 +498,7 @@ TEST_CASE("FiberEventLoop: runOnce starts and resumes tasks, nested pumping is r
         }
 
         test() : int throws(Throwable) {
-            loop : k::io::FiberEventLoop;
+            loop : k::lowlevel::FiberEventLoop;
             g_loop = &loop;
             loop.execute(sleeper);
             if (!loop.runOnce()) return -1;
@@ -519,7 +519,7 @@ TEST_CASE("FiberEventLoop: stop interrupts suspended tasks and run ends them", "
     auto jit = jit_k(R"SRC(
         module __fiberloop_stop__;
 
-        g_loop        : k::io::FiberEventLoop* = null;
+        g_loop        : k::lowlevel::FiberEventLoop* = null;
         g_promise     : Promise<int>* = null;
         g_interrupted : int = 0;
         g_slept       : int = 0;
@@ -560,7 +560,7 @@ TEST_CASE("FiberEventLoop: stop interrupts suspended tasks and run ends them", "
         test() : int throws(Throwable) {
             p : Promise<int>;
             g_promise = &p;
-            loop : k::io::FiberEventLoop;
+            loop : k::lowlevel::FiberEventLoop;
             g_loop = &loop;
             loop.execute(futureWaiter);
             loop.execute(sleeper);
@@ -583,7 +583,7 @@ TEST_CASE("FiberEventLoop: suspended tasks stay on their thread until destructio
     auto jit = jit_k(R"SRC(
         module __fiberloop_owner__;
 
-        g_loop    : k::io::FiberEventLoop* = null;
+        g_loop    : k::lowlevel::FiberEventLoop* = null;
         g_foreign : int = 0;
         g_ended   : int = 0;
 
@@ -607,7 +607,7 @@ TEST_CASE("FiberEventLoop: suspended tasks stay on their thread until destructio
         }
 
         test() : int throws(Throwable) {
-            loop : k::io::FiberEventLoop! = new k::io::FiberEventLoop();
+            loop : k::lowlevel::FiberEventLoop! = new k::lowlevel::FiberEventLoop();
             g_loop = loop;
             loop->execute(sleeper);
             if (!loop->runOnce(Duration::ofSeconds(1L))) return -1;
@@ -632,7 +632,7 @@ TEST_CASE("FiberEventLoop: Thread.join and Condition waits suspend the loop task
     auto jit = jit_k(R"SRC(
         module __fiberloop_join_condition__;
 
-        g_loop      : k::io::FiberEventLoop* = null;
+        g_loop      : k::lowlevel::FiberEventLoop* = null;
         g_release   : CountDownLatch(1L);
         g_lock      : Mutex;
         g_cond      : Condition* = null;
@@ -702,7 +702,7 @@ TEST_CASE("FiberEventLoop: Thread.join and Condition waits suspend the loop task
         test() : int throws(Throwable) {
             condition : Condition! = g_lock.newCondition();
             g_cond = condition;
-            loop : k::io::FiberEventLoop;
+            loop : k::lowlevel::FiberEventLoop;
             g_loop = &loop;
             loop.execute(joiner);
             loop.execute(waiter);
@@ -724,7 +724,7 @@ TEST_CASE("FiberEventLoop: an I/O callback reaches its lease while a loop task w
     auto jit = jit_k(R"SRC(
         module __fiberloop_io_callback__;
 
-        g_loop      : k::io::FiberEventLoop* = null;
+        g_loop      : k::lowlevel::FiberEventLoop* = null;
         g_delivered : CountDownLatch(1L);
         g_opened    : int = 0;
         g_result    : int = 0;
@@ -750,7 +750,7 @@ TEST_CASE("FiberEventLoop: an I/O callback reaches its lease while a loop task w
         }
 
         test() : int throws(Throwable) {
-            loop : k::io::FiberEventLoop;
+            loop : k::lowlevel::FiberEventLoop;
             g_loop = &loop;
             loop.execute(opener);
             loop.run();

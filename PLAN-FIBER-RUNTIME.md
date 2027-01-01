@@ -182,7 +182,7 @@ See the design analysis (session artifact) — phases 3–5 below.
       on `feature/safepoint-polls` (not part of the default plan; measured
       overhead up to x8.5). See `PLAN-SAFEPOINT-POLLS.md` on that branch.
 - [ ] **5. Default application executor, hidden fiber engine**
-  - [ ] 5a. Hide the engine: `FiberPoolExecutor`/`FiberEventLoop` move to
+  - [x] 5a. Hide the engine: `FiberPoolExecutor`/`FiberEventLoop` move to
         `k::lowlevel` (no root alias), removed from the stdlib user docs and
         documented for library implementors (`doc/howtos/fiber-runtime.md`)
   - [ ] 5b. Default application executor: one managed pool

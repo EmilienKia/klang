@@ -1147,7 +1147,7 @@ TEST_CASE("FileChannel primitives: waitQuiescent and Sync in a managed task susp
             g_done.countDown();
         }
         test() : int throws(Throwable) {
-            exec : FiberPoolExecutor(1);
+            exec : k::lowlevel::FiberPoolExecutor(1);
             exec.execute(waiter);
             exec.execute(ticker);
             if (!g_done.await(Duration::ofSeconds(10L))) return -10;

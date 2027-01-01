@@ -75,8 +75,11 @@ Unless fully qualified, paths below are relative to `libk/libk/src/`.
 - **Sync primitives**: `sync/*.k` + `sync_primitives.c` + `sync_ffi.c`
 - **Shared park/wakeup substrate**: `park_lot.c` (used by sync and async paths)
 - **Fibers (managed tasks)**: `runtime/fiber_runtime.[ch]` + managed endpoints in
-  `executor_runtime.c` (`FiberPoolExecutor`, `FiberEventLoop`, I/O system
-  dispatch). Every wait
+  `executor_runtime.c` (I/O system dispatch, `k::lowlevel::FiberPoolExecutor`,
+  `k::lowlevel::FiberEventLoop`). The engine is hidden from application code:
+  fiber types live in `k::lowlevel` without root aliases, `doc/spec/stdlib/`
+  describes only user-visible "managed task" behavior, and implementor
+  documentation goes in `doc/howtos/fiber-runtime.md`. Every wait
   goes through `k_park_word_wait/wake`: a task's logical `KRuntimeThread`
   record parks its fiber instead of blocking the carrier. Fibers are pinned to
   their carrier; each switch saves `k_current_thread`, sync id, C++
@@ -202,7 +205,7 @@ Unless fully qualified, paths below are relative to `libk/libk/src/`.
 - `libk-tests-io-proactor-kernel`: real io_uring pipe/timeout integration.
 - `libk-tests-io-foundations-api`: K buffers, operation carriers and publication.
 - `libk-tests-executor`: leases, queues, task cleanup and executor contracts
-  (including `FiberPoolExecutor`).
+  (including `k::lowlevel::FiberPoolExecutor`).
 - `libk-tests-fiber`: native fiber runtime (switch state, park/wake, identity,
   drain, guard page) through the libk C ABI.
 - `libk-tests-uuid`, `libk-tests-time`: UUID and temporal APIs.

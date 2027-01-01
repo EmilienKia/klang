@@ -75,9 +75,10 @@ public:
     }
     /** Permanent completed stop, including before initialization. Not callable
      * from runtime workers, I/O callbacks (even custom executors), or their cleanup,
-     * nor from a task while its thread owns another FiberEventLoop with a suspended
-     * callback (IllegalStateException). Called on the thread owning such a loop
-     * outside a task, it pumps the loop, running its queued tasks and timers. */
+     * nor from a managed task while its thread owns another event loop with a
+     * suspended callback (IllegalStateException). Called on the thread owning
+     * such a loop outside a task, it pumps the loop, running its queued tasks
+     * and timers. */
     static shutdown() {
         rc : int = __k_io_runtime_request_shutdown();
         if (rc == -35) throw IllegalStateException();

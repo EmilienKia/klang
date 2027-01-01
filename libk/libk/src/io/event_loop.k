@@ -162,7 +162,7 @@ public:
     shutdown() { stop(); }
 
 protected:
-    /** Used by FiberEventLoop: tasks run as fibers when `managed` is true. */
+    /** Reserved for k::lowlevel: `managed` selects managed-task execution. */
     EventLoop(managed: bool) {
         if (managed) {
             _native = __k_event_loop_create_managed();
@@ -172,6 +172,12 @@ protected:
         if (_native == null) throw OutOfMemory();
     }
 }
+}
+public alias EventLoop : io::EventLoop;
+public alias EventLoopLease : io::EventLoopLease;
+
+// Low-level surface for library implementors (doc/howtos/fiber-runtime.md).
+namespace lowlevel {
 
 /**
  * EventLoop whose tasks are managed tasks: each runs in its own fiber on the
@@ -186,11 +192,8 @@ protected:
  * suspended tasks can never end (another thread, or a task of the same thread
  * while nothing runs the loop) aborts the program with a diagnostic.
  */
-public class FiberEventLoop : public EventLoop {
+public class FiberEventLoop : public io::EventLoop {
 public:
     FiberEventLoop() : EventLoop(true) {}
 }
 }
-public alias EventLoop : io::EventLoop;
-public alias EventLoopLease : io::EventLoopLease;
-public alias FiberEventLoop : io::FiberEventLoop;

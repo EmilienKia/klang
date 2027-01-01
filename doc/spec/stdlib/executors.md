@@ -24,11 +24,12 @@ Related documents: [Threading and Time](threading.md), [Synchronisation Primitiv
 | [`DirectExecutor`](#3-directexecutor) | `class` | Executes submitted tasks synchronously in the caller's thread. |
 | [`ThreadPoolExecutor`](#4-threadpoolexecutor) | `class` | Manages a fixed pool of worker threads executing priority-queued tasks. |
 | [`SingleThreadExecutor`](#5-singlethreadexecutor) | `class` | Manages a single worker thread executing tasks sequentially in priority/FIFO order. |
-| [`FiberPoolExecutor`](#10-fiberpoolexecutor) | `class` | Thread pool whose tasks run in fibers, so blocking waits suspend the task instead of its thread. |
 | [`RejectedExecutionException`](#6-rejectedexecutionexception) | `class` | Thrown when a task cannot be accepted for execution. |
 | [`ExecutorLease`](#8-executorlease) | `class` | Strong, shareable endpoint for task and I/O callback delivery. |
 | [`EventLoop`](#9-eventloop) | `class` | Serial FIFO executor with monotonic timers and blocking wakeup. |
-| [`FiberEventLoop`](#fibereventloop) | `class` | `EventLoop` whose tasks run in fibers, so blocking waits suspend only the task. |
+
+See also [managed tasks](#10-managed-tasks), whose blocking operations do not
+occupy a thread.
 
 ---
 
@@ -215,110 +216,38 @@ are contained and diagnosed like other native lease delivery.
 
 I/O Futures can publish while an EventLoop task waits for them, because the
 proactor does not need that loop to run a callback first. Such a wait still
-blocks other tasks on the loop; use [`FiberEventLoop`](#fibereventloop) to avoid
-that. [Application exit](application.md#exit-lifecycle)
+blocks other tasks on the loop.
+[Application exit](application.md#exit-lifecycle)
 suppresses queued I/O callbacks and awaits running callback cleanup; application
 code remains responsible for unrelated tasks and external workers.
 
-### `FiberEventLoop`
-
-```k
-public class FiberEventLoop : public EventLoop {
-public:
-    FiberEventLoop();
-}
-```
-
-`k::io::FiberEventLoop` (root alias `k::FiberEventLoop`) is an opt-in
-`EventLoop` whose tasks are [managed tasks](#10-fiberpoolexecutor): each task,
-timer task and leased I/O callback runs in its own fiber on the thread calling
-`run()` or `runOnce()`. It has the `EventLoop` methods, with these differences.
-
-- **Suspension:** a blocking wait (`Future::get`, synchronisation primitives,
-  `Thread::sleep`, `Thread::join`, I/O waits) suspends only the waiting task.
-  Queued tasks, timers, callbacks and other suspended tasks keep progressing.
-  Tasks start in FIFO order but may finish in another order.
-- **No atomicity across suspension:** other loop tasks may run whenever a task
-  waits or calls `Thread::yield()`. State shared across such a point must be
-  protected, for example by a `Mutex`.
-- **Task identity:** `Thread::current()`, interruption and lock ownership refer
-  to the task. `threadlocal` variables belong to the pumping thread.
-- **`runOnce`:** starts one queued task or resumes one suspended task, until it
-  ends or suspends again, and returns `true`. With nothing ready it waits like
-  `EventLoop`; a timeout returns `false` and keeps tasks suspended.
-- **No nested pumping:** `run()` and `runOnce()` called from a loop task, or
-  from any other managed task, throw `IllegalStateException`.
-- **Thread affinity:** while tasks are suspended, only the thread that started
-  them may pump the loop; `run()` and `runOnce()` on another thread throw
-  `IllegalStateException`. Suspended tasks progress only while it pumps.
-- **`stop` / `shutdown`:** queued tasks, timers and later submissions are dropped
-  or rejected as for `EventLoop`. Suspended tasks are never abandoned: the first
-  stop interrupts each of them, except the task calling it, so interruptible
-  waits throw `ThreadInterruptionException`. `run()` returns once all have ended.
-  If the loop was pumped with `runOnce()`, call `run()` or `runOnce()` again on
-  the same thread to end them.
-- **Destruction:** the destructor stops the loop and, on the owning thread,
-  waits for suspended tasks to end. A task waiting uninterruptibly for an event
-  that never happens keeps `run()` or the destructor waiting. Destroy the loop
-  on the thread that pumps it: destroying it where suspended tasks can never end
-  (on another thread while no `run()` serves the loop, or from another task of
-  the owning thread) aborts the program with a diagnostic, as returning would
-  leave their locks held forever.
-- **Leased callbacks:** a callback delivered while a loop task waits runs during
-  that wait. After `stop()`, delivery is rejected as for `EventLoop`, and Future
-  publication is unaffected.
-- **Runtime shutdown:** shutdown waits for started callbacks. When it is called
-  outside a task on the thread owning the loop (including at application exit),
-  it pumps the loop itself until they end. **This also runs the loop's queued
-  tasks and due timers.** Called from a task of the same thread, which cannot
-  pump, while another loop of that thread holds a suspended callback, it throws
-  `IllegalStateException` instead of hanging. A callback suspended in a loop
-  owned by another thread still needs that thread to keep pumping.
-
 ---
 
-## 10. `FiberPoolExecutor`
+## 10. Managed tasks
 
-A `ThreadPoolExecutor` whose worker threads are **carriers**: every task runs in
-its own cooperative fiber (a *managed task*).
+A **managed task** is a task whose blocking operations suspend the task instead
+of blocking the thread running it. The system executor, which delivers I/O
+callbacks by default and accepts work through `ExecutorLease::system()`, runs its
+tasks as managed tasks.
 
-```k
-public class FiberPoolExecutor : public ThreadPoolExecutor {
-public:
-    FiberPoolExecutor(poolSize: unsigned int);
-}
-```
-
-- **Suspension instead of blocking:** in a managed task, `Future::get`, the
+- **Suspension:** in a managed task, `Future::get`, the
   [synchronisation primitives](synchronization.md), `Thread::sleep`,
-  `Thread::join` and I/O waits suspend the task. Its carrier keeps running other
-  tasks, so a task may wait for work queued on the same pool without deadlock.
-- **Cooperative scheduling:** a task runs until it waits, calls
-  `Thread::yield()` or returns. A task is resumed only by the carrier that
-  started it.
+  `Thread::join` and I/O waits suspend the task. Other tasks keep running, so a
+  task may wait for work queued on the same executor.
+- **Scheduling:** a task runs until it waits, calls `Thread::yield()` or returns,
+  and is always resumed on the same thread.
+- **No atomicity across suspension:** protect shared state, for example with a
+  `Mutex`.
 - **Task identity:** `Thread::current()` refers to the task, so interruption and
-  joining act on the task rather than on its carrier. Lock ownership is also per
-  task.
-- **Thread-local storage:** `threadlocal` variables belong to the carrier and are
-  shared by the tasks interleaved on it.
-- **Shutdown:** `shutdownNow()` drops queued tasks; tasks already started finish.
-- **Stacks:** each task has a guarded stack of 2 MiB by default; the
-  `K_FIBER_STACK_SIZE` environment variable overrides it.
+  joining act on the task. Lock ownership is also per task.
+- **Thread-local storage:** `threadlocal` variables belong to the thread and are
+  shared by the tasks running on it.
 - **Blocking system calls:** legacy [file streams](io-file.md), standard
-  streams and path operations do not block the carrier; see
+  streams and path operations do not block the thread; see
   [below](#blocking-system-calls-in-managed-tasks).
 - **Limits:** code that blocks without going through the runtime (for example a
-  foreign function, or loading a module) blocks its carrier. Fibers do not break
-  a genuine dependency cycle between tasks.
-
-The system executor used for default I/O callback delivery runs callbacks as
-managed tasks too.
-
-```k
-exec : FiberPoolExecutor(1);
-result : Future<int>! = exec.execute<int>([]() : int { return 42; });
-value : int = result->get(Duration::ofSeconds(1L));
-```
+  foreign function, or loading a module) blocks its thread. A genuine dependency
+  cycle between tasks still deadlocks.
 
 ### Blocking system calls in managed tasks
 
@@ -334,20 +263,20 @@ calls are made directly, as before.
   a descriptor that cannot block (a file, or a pipe, terminal or socket whose
   reader keeps up), such as unbuffered standard error, run directly.
 - **Ordering:** calls on the same stream are executed in the order they were
-  made, even if the caller is not resumed (a `FiberEventLoop` nobody pumps).
+  made, even if the caller is not resumed.
 - **Sharing:** a stream call may suspend the task, so other tasks of the same
-  carrier can run between the calls of a sequence. As between threads, guard a
+  thread can run between the calls of a sequence. As between threads, guard a
   stream shared by several tasks with a `Mutex`. The buffered adapters
   (`BufferedInputStream`, `BufferedOutputStream`, `BufferedReader`,
   `BufferedWriter`) lock each call, so a suspension inside one loses or
   duplicates no data. The application's standard output and error write each
   string in one call.
 - **Interruption:** as on a thread, a task blocked in such a call is not woken
-  by interruption. A `FiberEventLoop` stop waits for the call to return.
+  by interruption.
 - **Module loading:** loading and unloading shared modules never suspends: waits
-  in their constructors and destructors block the carrier.
+  in their constructors and destructors block the thread.
 - **Capacity:** at most 512 calls can be blocked this way at once; beyond that
-  (or if no thread can be created) a call blocks its carrier.
+  (or if no thread can be created) a call blocks its thread.
 
 ---
 

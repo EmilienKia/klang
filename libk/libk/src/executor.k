@@ -575,10 +575,7 @@ public:
     }
 
 protected:
-    /**
-     * Create a pool whose tasks run either directly on the worker threads or,
-     * when `managed` is true, each in a fiber carried by the worker threads.
-     */
+    /** Reserved for k::lowlevel: `managed` selects managed-task execution. */
     ThreadPoolExecutor(poolSize: unsigned int, managed: bool) {
         initPool(poolSize, managed);
     }
@@ -759,8 +756,10 @@ public:
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// FiberPoolExecutor — managed pool running each task in a fiber
+// Low-level surface for library implementors (doc/howtos/fiber-runtime.md)
 // ═════════════════════════════════════════════════════════════════════════════
+
+namespace lowlevel {
 
 /**
  * FiberPoolExecutor — a thread pool whose worker threads are *carriers*: each
@@ -780,4 +779,5 @@ public:
      * @param poolSize Number of carrier threads (at least one).
      */
     FiberPoolExecutor(poolSize: unsigned int) : ThreadPoolExecutor(poolSize, true) {}
+}
 }

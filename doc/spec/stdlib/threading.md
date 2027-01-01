@@ -180,9 +180,8 @@ and join explicitly when you need a bounded shutdown.
 | `join() : void throws(ThreadInterruptionException)` | Block until the thread terminates. |
 | `join(timeout: const Duration&) : void throws(ThreadInterruptionException, TimeoutException)` | Block until the thread terminates or `timeout` elapses, in which case `TimeoutException` is thrown and the thread keeps running. The deadline is measured on the monotonic clock; a non-positive `timeout` polls once. |
 
-Inside a managed task (`FiberPoolExecutor`, managed I/O dispatch), `join` and
-the destructor suspend only the task: its carrier thread keeps running other
-tasks.
+Inside a [managed task](executors.md#10-managed-tasks), `join` and the destructor
+suspend only the task: the thread running it keeps executing other tasks.
 
 ### Interruption
 
@@ -203,7 +202,7 @@ they throw.
 
 | Signature | Description |
 |-----------|-------------|
-| `static current() : Thread!` | A `Thread` handle on the calling thread, or on the calling task inside a [managed task](executors.md#10-fiberpoolexecutor). Destroying it does not join anything; a task handle stays valid after the task ends. |
+| `static current() : Thread!` | A `Thread` handle on the calling thread, or on the calling task inside a [managed task](executors.md#10-managed-tasks). Destroying it does not join anything; a task handle stays valid after the task ends. |
 | `static sleep(duration: const Duration&) : void throws(ThreadInterruptionException)` | Suspend the calling thread for at least `duration`. A non-positive duration returns immediately. |
 | `static yield() : void` | Hint to the scheduler that the calling thread is willing to give up the CPU. |
 
