@@ -909,6 +909,14 @@ Related clusters (navigation only; priorities are set by the sections below):
       an abandoned exception. The argument cleanup retry fix does not establish
       ownership correctness for all these paths.
 
+- [ ] <a id="bug-exception-object-dtor"></a>**STATIC candidate: a caught exception object's destructor never runs.**
+      The destructor passed to `__cxa_throw` is either null or the generated
+      `__k_exc_dtor_*` of `gen_statements.cpp`, which only releases `_cause_handle`.
+      A user `~Err()` (or a member's destructor) is therefore not called when the
+      last handler ends, leaking owned resources. Not runtime-confirmed. To
+      reproduce, throw a class whose destructor increments a counter, leave its
+      `catch` block normally and check the counter.
+
 - [ ] <a id="bug-template-bounds"></a>**Do not treat unresolved template base constraints as satisfied.**
       Stage A is done: `evaluate_template_arg_constraints` in
       `klang/src/model/template.cpp` returns a verified/invalid/deferred verdict;

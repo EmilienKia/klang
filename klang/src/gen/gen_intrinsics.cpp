@@ -967,7 +967,11 @@ void implementation_generator::emit_ctor_invoke_with_construction_exception_wrap
     // ── not_fatal: throw ConstructionException ──
     _builder->SetInsertPoint(not_fatal_bb);
 
-    // End the current catch (release the caught exception)
+    // Catch the original exception, then release it. Ending a catch that never
+    // began would leave it counted as uncaught, or end an enclosing handler.
+    auto cxa_begin = mod.getOrInsertFunction("__cxa_begin_catch",
+        llvm::FunctionType::get(ptr_ty, {ptr_ty}, false));
+    _builder->CreateCall(cxa_begin, {exc_ptr});
     auto cxa_end = mod.getOrInsertFunction("__cxa_end_catch",
         llvm::FunctionType::get(void_ty, false));
     _builder->CreateCall(cxa_end);

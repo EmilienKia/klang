@@ -2349,6 +2349,60 @@ TEST_CASE("ConstructionException: UniSlot construct — non-throwing constructor
     REQUIRE(fn() == 10);
 }
 
+TEST_CASE("ConstructionException: a wrapped failure keeps the enclosing handler's exception",
+          "[gen][exceptions][construction][intrinsic][rethrow][regression]") {
+    // The wrapper must end the catch of the constructor's exception, not the enclosing one:
+    // otherwise the later rethrow finds no current exception and terminates.
+    auto res = build_and_exec(R"(
+        module gen_exceptions_construction_in_handler;
+
+        class OuterErr : public Exception {
+        public:
+            OuterErr() : Exception(41) {}
+        }
+        class InitErr : public Exception {
+        public:
+            InitErr() : Exception(7) {}
+        }
+        struct Widget {
+            val : int;
+            Widget(v : int) throws(InitErr) { throw InitErr(); }
+        }
+
+        construct() : int {
+            slot : UniSlot<Widget>;
+            try { slot.construct<int>(1); }
+            catch (e : ConstructionException&) { return e.getCode(); }
+            return -1;
+        }
+
+        check() : int throws(Exception) {
+            try {
+                try { throw OuterErr(); }
+                catch (e : OuterErr&) {
+                    if (construct() != 6) return 1;
+                    throw;
+                }
+            } catch (e : OuterErr&) {
+                return e.getCode();
+            }
+            return 2;
+        }
+
+        main() : int {
+            try {
+                if (check() != 41) return 3;
+            } catch (e : Exception&) {
+                return 4;
+            }
+            return 0;
+        }
+    )");
+    if (!res.out.empty()) INFO("stdout: " << res.out);
+    if (!res.err.empty()) INFO("stderr: " << res.err);
+    REQUIRE(res.exit_code == 0);
+}
+
 TEST_CASE("ConstructionException: no throws declaration needed — FatalError propagates freely",
           "[gen][exceptions][construction][contract]") {
     // ConstructionException is now a FatalError, so calling UniSlot::construct
