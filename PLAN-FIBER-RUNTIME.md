@@ -156,33 +156,49 @@ See the design analysis (session artifact) — phases 3–5 below.
   - [x] Regressions: shutdown with callbacks parked in fibers, including new
         I/O submitted during shutdown; interrupted/closed `readFullySync` in a
         one-carrier task (partial bytes, quiescence); blocking Direct-lease
-        callbacks from managed dispatch (build/test run pending)
-- [ ] **4. Whole-runtime suspension and blocking isolation**
+        callbacks from managed dispatch
+- [x] **4. Whole-runtime suspension and blocking isolation**
   - [x] 4a. `Thread.join` (plain/timed) and thread destruction suspend managed
         tasks (joiners wait on a per-record park lot); Future publication lock
         parks instead of holding a pthread mutex across K payload assignment
-        (build/test run pending)
   - [x] 4a. Fixes found on the way: interrupt did not wake `join`; timed join
         deadline restarted on every wake-up (wall clock); non-positive join
         timeout waited forever; park lot could lose an interrupt and overflowed
         on huge timeouts; destroying a never-created runtime thread crashed
   - [x] 4b. Opt-in `FiberEventLoop` (default `EventLoop` unchanged): suspension
         of loop tasks, join/condition waits, stop/shutdown, leased callbacks
-        (build/test run pending)
   - [x] 4c. Blocking lane (`runtime/blocking_lane.[ch]`) for legacy
         stdio/file streams, path/directory operations, mapped-buffer calls, time
-        zone data and crypto serialization files (build/test run pending)
-  - [x] 4c. Resolver: separate DNS and control lanes (build/test run pending)
+        zone data and crypto serialization files
+  - [x] 4c. Resolver: separate DNS and control lanes
   - [x] 4c. Shutdown parks in managed tasks during the kernel drain and pumps
-        `FiberEventLoop`s owned by its thread (build/test run pending)
+        `FiberEventLoop`s owned by its thread
   - [x] 4c. Blocking-call inventory (section 5)
   - [x] Review fixes: close() detaches first; stream ordering no longer depends
         on fiber resumption; non-blocking writes stay inline; buffered adapters
         locked; no suspension around the loader; shutdown rejects stranded
         callbacks from a task; destroying an uncompletable FiberEventLoop aborts
-        (build/test run pending)
-- [ ] **5. Compiler safe-point polls** (opt-in)
-- [ ] **6. Stabilization, performance, docs, default rollout**
+- [x] **Compiler safe-point polls** (opt-in): implemented and tested, then parked
+      on `feature/safepoint-polls` (not part of the default plan; measured
+      overhead up to x8.5). See `PLAN-SAFEPOINT-POLLS.md` on that branch.
+- [ ] **5. Default application executor, hidden fiber engine**
+  - [ ] 5a. Hide the engine: `FiberPoolExecutor`/`FiberEventLoop` move to
+        `k::lowlevel` (no root alias), removed from the stdlib user docs and
+        documented for library implementors (`doc/howtos/fiber-runtime.md`)
+  - [ ] 5b. Default application executor: one managed pool
+        (`max(4, CPUs)` carriers, lazily started) that also delivers I/O
+        callbacks (`ExecutorLease::system()`), public `Application::executor()`
+        with `cancelAll()`, `awaitIdle(timeout)` and pending-task count;
+        `ThreadPoolExecutor` tasks run in fibers
+  - [ ] 5c. `main` runs as a managed task pinned to the main thread, on its
+        native stack (unchanged stack size, TLS, exception propagation)
+  - [ ] 5d. Leftover tasks when `main` returns or throws are a program error:
+        diagnostic, then cancel (drop queued, interrupt started) and wait, before
+        I/O shutdown, stream flush and `Application` destruction
+  - Open decision (user): `SingleThreadExecutor` and `EventLoop` keep platform
+        threads and their one-task-at-a-time guarantee until it is taken
+- [ ] **6. Stabilization, performance (assembly context switch instead of
+      `swapcontext`), stress tests, docs**
 
 ## 5. Blocking-call inventory and known limitations
 
