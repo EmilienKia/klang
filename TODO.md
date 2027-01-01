@@ -191,6 +191,9 @@ Related clusters (navigation only; priorities are set by the sections below):
 - **Constructor and destructor behavior/order:** [cleared base vptr](#bug-abstract-base-vptr),
   [member initializer order](#bug-ctor-init-order), [member destructor order](#bug-dtor-order),
   [default owner initializers](#bug-default-owner-init).
+- **Construction, casts and ABI:** [constructor dispatch](#bug-abstract-base-vptr),
+  [layout-aware casts/upcasts](#bug-layout-aware-casts),
+  [C2 construction-context ABI](#bug-c2-context-abi).
 - **Vector:** [membership](#bug-vector-contains), [self-assignment](#bug-vector-self-assign).
 
 ##### P1
@@ -467,9 +470,109 @@ Related clusters (navigation only; priorities are set by the sections below):
       guarded before any array access. Required physical adjustments with unknown offsets
       are compilation diagnostics rather than silent zero/ancestor offsets.
       Regressions cover local, nested, abstract/secondary-base and cross-module dispatch.
-      Related, older and separate: a runtime cast from `B`'s primary or interface view to a
-      shared base can still use complete-`B` offsets in such a layout (wrong address) —
-      cast map / upcast emission needs layout-aware offsets.
+      The remaining cast/upcast and cross-artifact ABI gaps are tracked separately in
+      [layout-aware casts/upcasts](#bug-layout-aware-casts) and
+      [C2 construction-context ABI](#bug-c2-context-abi).
+
+- [ ] <a id="bug-layout-aware-casts"></a>**Runtime casts/upcasts to a shared virtual base use complete-object offsets in mismatched containing layouts.**
+      This is separate from the constructor-dispatch fix above. In a mismatched shared
+      diamond, a class `B` can be a base subobject of another class/layout while the
+      shared virtual base is at a different address from the one in a complete `B`
+      object. A runtime cast from `B`'s primary or interface view to that shared base
+      can therefore use the complete-`B` cast-map/upcast offset and return a wrong
+      address even though C2 constructor dispatch now installs the right vtables.
+
+      `klang/src/gen/gen_class.cpp` emits each class/interface cast map as constant
+      `{type_info, offset, vtable}` entries. Its non-virtual and virtual-base offsets
+      are computed from the class's own LLVM layout. `libk/libk/src/rtti.c`
+      (`__k_dynamic_cast_adjust`) returns `object - source.offset + target.offset`;
+      those offsets are only valid for the layout that produced the map. The static
+      upcast paths in `klang/src/gen/gen_expr_cast.cpp` also walk `__base_...`,
+      `__vbptr_...` and `__vbase_...` fields and have a final "return as-is" fallback.
+      These paths must be audited for the actual containing layout, not just the
+      static class layout. Direct synthetic-field lookups in
+      `klang/src/gen/gen_expressions.cpp`, `klang/src/gen/gen_callable_compat.cpp`,
+      `klang/src/model/tools/kdi_exporter.cpp`, and `klang/src/model/context.cpp`
+      are related audit points; the cast-map/upcast symptom is the confirmed gap,
+      not a claim that every one of those lookups is broken.
+
+      A single map keyed only by `B` cannot describe every containing layout. The
+      design must either key maps by containing layout/source vtable or derive the
+      adjustment from live links and path metadata at runtime. Required future
+      behavior: use the live virtual-base link (`__vbptr_...`) when present, compute
+      embedded offsets with the final `DataLayout` of the actual containing layout,
+      and handle nested/transitive paths without using a dead embedded
+      `__vbase_...` copy. Imported bases must use their authoritative KDI layout.
+      An unknown static adjustment must be a compilation diagnostic; an ambiguous
+      runtime cast must produce the established failure result rather than guessing
+      zero or returning the source pointer. Preserve RTTI identity plus source-vtable
+      matching, duplicate-subobject handling, null propagation, and non-null cast
+      failure semantics.
+
+      Regressions: add local and imported mismatched-diamond cases that cast from a
+      `B` primary view and from a secondary/interface view to the shared virtual
+      base, then use the result and, where the subobject is unambiguous, cast back or
+      downcast. Cover nested containing layouts and imported/template bases as well
+      as null and failed casts. Existing constructor regressions in
+      `klang/tests/test-gen-virtual-inheritance.cpp` and
+      `klang/tests/test-import-templates.cpp` do not by themselves prove cast addresses.
+
+- [ ] <a id="bug-c2-context-abi"></a>**C2 prototypes and construction-context records have no enforceable cross-artifact ABI compatibility check.**
+      C2 constructors are the base-object variant and, unlike D2, receive a trailing
+      `ptr` construction-context argument. The C2 mangled name includes that pointer
+      (`klang/src/model/mangler.cpp`), but ELF linking does not validate function
+      signatures. KDI currently stores `mangled_name_c2` while `llvm_def` describes
+      only C1 (`libkdi/src/kdi_aggregates.hpp` and
+      `klang/src/model/tools/kdi_exporter.cpp`). Consequently a consumer has no
+      exported C2 prototype to compare with the provider's actual function. The
+      specifications' instruction to derive C2 from `llvm_def` plus a trailing
+      pointer is only a local convention; it does not prove that the provider
+      exported that prototype.
+
+      `ensure_base_object_function` in `klang/src/gen/gen_helpers.hpp` constructs the
+      expected C2 type locally as the C1 parameter list plus a trailing `ptr`. It
+      type-checks an already-existing module symbol, but when it creates a new external
+      declaration there is no independent provider-prototype validation. A stale or
+      incompatible provider can therefore link under the same C2 symbol and be called
+      with an incompatible argument list.
+
+      The current `__k.construction_vtable_set` record in
+      `klang/src/gen/gen_construction_vtables.cpp` has four pointer fields (primary
+      table, secondary-table array, direct-base child array, virtual-base child array)
+      followed by three `i64` counts for the three arrays. It has no version, magic,
+      or layout identifier. Null/array/index guards in `load_context_entry` and the
+      checked vptr stores are memory-safety/fallback guards, not ABI version checks;
+      an older or differently laid-out non-null record can be interpreted as the
+      current record. The KDI specifications (`doc/spec/kdi/kdi-cbor-schema.md` and
+      `doc/spec/kdi/kdi-schema-abstract.md`) only document that artifacts exchanging
+      non-null contexts must be rebuilt with a matching compiler ABI; schema version
+      `0.1` does not enforce that requirement.
+
+      Required future behavior: define and enforce an explicit C2/context ABI
+      contract. Export the C2 prototype (or equivalent structured signature metadata)
+      and a context ABI version/magic (and any needed layout identifier) through KDI
+      and the generated artifacts; validate the provider symbol, prototype, and context
+      version before a non-null context is used. Missing or incompatible metadata must
+      produce a clear compilation diagnostic rather than silently selecting the legacy
+      fallback. Empty C2 entries already have meanings such as deleted or unavailable;
+      new compatibility metadata must distinguish those cases from an old producer
+      that simply lacks the metadata. If metadata is added, update the libkdi DTO and
+      both JSON/CBOR codecs with parity tests, including the importer/converter path,
+      and update both KDI specifications. Keep schema version `0.1` until the
+      project's stabilization policy changes.
+
+      Preserve the existing compatibility contract while designing this: complete
+      objects of imported classes do not require C2/D2, null contexts retain the
+      documented legacy fallback for legacy callers, and base-role construction with
+      missing C2 entries must still produce the expected rebuilt-provider diagnostic
+      unless that contract is deliberately changed.
+
+      Regressions: cover matching producer/consumer artifacts, an old KDI without C2
+      prototype/context metadata, an incompatible C2 signature, and a stale non-null
+      context record. Verify explicit diagnostics for invalid mixed artifacts, while
+      complete-object-only imports and documented null-context cases retain their
+      behavior. Include JSON/CBOR round trips and cross-module/template construction
+      tests; the current constructor tests do not establish mixed-artifact safety.
 
 - [ ] <a id="bug-implicit-struct-assign"></a>**Implicit struct assignment bypasses resource lifetime operations.**
       `klang/src/gen/gen_struct.cpp` generates implicit assignment.
