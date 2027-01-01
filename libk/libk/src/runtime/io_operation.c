@@ -18,6 +18,9 @@ static _Thread_local bool callback_cleanup_context;
 bool k_io_operation_is_callback_cleanup(void) { return callback_cleanup_context; }
 KNativeIoOperation* k_execution_context_current(void) { return current_context; }
 void k_execution_context_set_current(KNativeIoOperation* op) { current_context = op; }
+/* Switched with every fiber (fiber_runtime.c): a suspended callback keeps its own. */
+void** k_io_execution_context_slot(void) { return (void**)&current_context; }
+bool* k_io_callback_cleanup_slot(void) { return &callback_cleanup_context; }
 bool k_execution_context_is_cancellation_requested(void) {
     return current_context && k_io_operation_is_interruption_requested(current_context);
 }

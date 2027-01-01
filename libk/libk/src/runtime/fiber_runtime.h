@@ -1,0 +1,180 @@
+/*
+ * K Language runtime — cooperative fibers for managed executors
+ *
+ * Copyright 2023-2026 Emilien Kia
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *         http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*
+ * A managed executor endpoint runs each of its tasks in a stackful fiber.
+ * The OS threads serving the endpoint are *carriers*: a fiber is started by a
+ * carrier and is only ever resumed by that same carrier (pinning), so TLS
+ * addresses cached by compiled code remain valid across a suspension.
+ *
+ * Each fiber owns a logical KRuntimeThread record installed in
+ * k_current_thread while it runs: interruption, sleep and every park-lot wait
+ * act on the task, not on its carrier.  The scheduler also saves and restores
+ * the per-thread exception state (Itanium __cxa_eh_globals and the K thrown
+ * typeinfo slots), the sync ownership identity and errno on every switch.
+ *
+ * Locking: the scheduler shares the lock and condition variable of the
+ * endpoint that owns it.  Functions suffixed _locked require that lock.
+ * Scheduler internals never use park-lot primitives, so they never park a
+ * fiber themselves.
+ */
+
+#ifndef KLANG_FIBER_RUNTIME_H
+#define KLANG_FIBER_RUNTIME_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <pthread.h>
+
+#include "runtime_thread.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct KFiber          KFiber;
+typedef struct KFiberCarrier   KFiberCarrier;
+typedef struct KFiberScheduler KFiberScheduler;
+
+/* ── Scheduler (one per managed endpoint) ───────────────────────────────── */
+
+/** Create a scheduler sharing the endpoint's lock and condition. */
+KFiberScheduler* k_fiber_scheduler_create(pthread_mutex_t* lock,
+                                          pthread_cond_t* changed);
+
+/** Destroy a scheduler; no fiber may still be resident. */
+void k_fiber_scheduler_destroy(KFiberScheduler* sched);
+
+/* ── Carrier (one per OS thread serving a scheduler) ────────────────────── */
+
+/**
+ * Return the calling thread's carrier for `sched`, creating it on first use.
+ * Returns NULL when called from a fiber, when the thread already carries
+ * resident fibers of another scheduler, or on allocation failure.
+ */
+KFiberCarrier* k_fiber_carrier_bind(KFiberScheduler* sched);
+
+/** Release the calling thread's carrier if it has no resident fiber. */
+void k_fiber_carrier_unbind_if_idle(KFiberCarrier* carrier);
+
+/** Number of fibers started by this carrier and not finished yet. */
+unsigned k_fiber_carrier_resident_locked(const KFiberCarrier* carrier);
+
+/** Whether a new fiber may be admitted on this carrier. */
+bool k_fiber_carrier_can_admit_locked(const KFiberCarrier* carrier);
+
+/**
+ * Make every parked fiber whose deadline elapsed ready again and return the
+ * earliest remaining deadline (CLOCK_MONOTONIC nanoseconds), or -1.
+ */
+int64_t k_fiber_carrier_expire_locked(KFiberCarrier* carrier, int64_t now);
+
+/** Whether this carrier has a ready fiber. */
+bool k_fiber_carrier_has_ready_locked(const KFiberCarrier* carrier);
+
+/** Pop the next ready fiber of this carrier, or NULL. */
+KFiber* k_fiber_carrier_pop_ready_locked(KFiberCarrier* carrier);
+
+/**
+ * Create (or recycle) a fiber bound to `carrier` that will run entry(arg).
+ * Call without the scheduler lock.  Returns NULL on resource exhaustion.
+ */
+KFiber* k_fiber_create(KFiberCarrier* carrier, void (*entry)(void*), void* arg);
+
+/**
+ * Switch to `fiber` until it yields, parks or finishes, then commit its new
+ * state under the scheduler lock.  Call without the lock.
+ */
+void k_fiber_carrier_run(KFiberCarrier* carrier, KFiber* fiber);
+
+/* ── Execution context queries and suspension ───────────────────────────── */
+
+/** The fiber running on the calling thread, or NULL. */
+KFiber* k_fiber_current(void);
+
+/** Whether `t` is the logical record of a managed task. */
+bool k_fiber_is_record(const KRuntimeThread* t);
+
+/**
+ * Retain the current managed task's logical record (NULL outside a task).
+ * The record outlives its task: once the task ends it is TERMINATED, joins
+ * return and interrupts are no-ops.
+ */
+KRuntimeThread* k_fiber_record_retain_current(void);
+
+/** Release a reference on a logical record. */
+void k_fiber_record_release(KRuntimeThread* t);
+
+/**
+ * Yield the current fiber to its carrier, which resumes it after the other
+ * runnable work.  Returns false (doing nothing) outside a fiber.
+ */
+bool k_fiber_yield(void);
+
+/**
+ * Wait while `self`'s park word equals `expected`, for at most
+ * `timeout_nanos` (negative: no limit).  Spurious returns are allowed; the
+ * caller re-evaluates its condition.  A fiber record suspends its fiber; an
+ * OS thread record uses a futex wait.
+ */
+void k_park_word_wait(KRuntimeThread* self, uint32_t expected,
+                      int64_t timeout_nanos);
+
+/**
+ * Wake the waiter parked on `t`'s park word.  The caller must have bumped the
+ * word (release) before calling.
+ */
+void k_park_word_wake(KRuntimeThread* t);
+
+/* ── Fiber-aware condition for runtime-internal pthread-mutex waits ────── */
+
+/*
+ * A pthread condition (CLOCK_MONOTONIC) that also suspends managed waiters:
+ * a fiber registers its logical record and parks on its word instead of
+ * blocking its carrier.  Waits and broadcasts require the associated mutex.
+ */
+typedef struct {
+    pthread_cond_t   cond;
+    KRuntimeThread** waiters;
+    unsigned         count;
+    unsigned         capacity;
+} KWaitCond;
+
+int  k_wait_cond_init(KWaitCond* c);
+void k_wait_cond_destroy(KWaitCond* c);
+
+/**
+ * Wait on `c` with `mutex` held, until a broadcast, a spurious wake-up or the
+ * absolute CLOCK_MONOTONIC `deadline` (nanoseconds, negative: none).
+ * Returns 0 or ETIMEDOUT; callers loop on their predicate.
+ */
+int  k_wait_cond_wait(KWaitCond* c, pthread_mutex_t* mutex, int64_t deadline);
+
+/** Wake every waiter; `mutex` must be held. */
+void k_wait_cond_broadcast(KWaitCond* c);
+
+/* ── Diagnostics (tests) ─────────────────────────────────────────────────── */
+
+/** Usable stack size of a fiber, in bytes. */
+size_t k_fiber_stack_size(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* KLANG_FIBER_RUNTIME_H */

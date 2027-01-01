@@ -74,11 +74,14 @@ struct NativeTaskQueue {
 /**
  * Non-throwing native stderr diagnostic for failures contained at a C boundary.
  * Origins: 1 task run, 2 task drop, 3 I/O decode, 4 I/O callback,
- * 5 callback drop, 6 Future publication, 7 Future drop, 8 worker dispatch.
+ * 5 callback drop, 6 Future publication, 7 Future drop, 8 worker dispatch,
+ * 9 fiber creation (task degraded to run on its carrier).
  */
 @ffi::Extern("C") private __k_executor_report_failure(origin: int, code: int) : void;
 
 @ffi::Extern("C") private __k_native_queue_create() : NativeTaskQueue*;
+@ffi::Extern("C") private __k_native_queue_create_managed() : NativeTaskQueue*;
+@ffi::Extern("C") private __k_native_queue_drain_carrier(q: NativeTaskQueue*) : void;
 @ffi::Extern("C") private __k_native_queue_retain(q: NativeTaskQueue*) : void;
 @ffi::Extern("C") private __k_native_queue_release(q: NativeTaskQueue*) : void;
 @ffi::Extern("C") private __k_native_queue_enqueue(q: NativeTaskQueue*, run: *(byte*), drop: *(byte*), arg: byte*, priority: int) : int;
@@ -480,6 +483,9 @@ public:
                 __k_executor_report_failure(8, e.getCode());
             }
         }
+        // A suspended managed task is still an active task: finish the fibers
+        // this carrier started (no-op for unmanaged queues).
+        __k_native_queue_drain_carrier(_queue);
 
         {
             locker : MutexLocker(*_lock);
@@ -541,27 +547,7 @@ public:
      * @param poolSize Number of worker threads to maintain in the pool.
      */
     ThreadPoolExecutor(poolSize: unsigned int) {
-        if (poolSize == 0) {
-            poolSize = 1;
-        }
-        _poolSize = poolSize;
-        _activeThreads = poolSize;
-        _termCond = _lock.newCondition();
-        _queue = __k_native_queue_create();
-
-        i : unsigned int = 0;
-        while (i < poolSize) {
-            worker : WorkerRunnable! = new WorkerRunnable(_queue, &_lock, _termCond, &_activeThreads);
-            wPtr : WorkerRunnable* = worker;
-            thread : Thread! = new Thread(wPtr);
-            tPtr : Thread* = thread;
-            tPtr->start();
-
-            node : WorkerNode! = new WorkerNode(worker, thread);
-            node._next = _workersHead;
-            _workersHead = node;
-            ++i;
-        }
+        initPool(poolSize, false);
     }
 
     /**
@@ -587,6 +573,46 @@ public:
             _termCond = null;
         }
     }
+
+protected:
+    /**
+     * Create a pool whose tasks run either directly on the worker threads or,
+     * when `managed` is true, each in a fiber carried by the worker threads.
+     */
+    ThreadPoolExecutor(poolSize: unsigned int, managed: bool) {
+        initPool(poolSize, managed);
+    }
+
+private:
+    initPool(poolSize: unsigned int, managed: bool) : void {
+        if (poolSize == 0) {
+            poolSize = 1;
+        }
+        _poolSize = poolSize;
+        _activeThreads = poolSize;
+        _termCond = _lock.newCondition();
+        if (managed) {
+            _queue = __k_native_queue_create_managed();
+        } else {
+            _queue = __k_native_queue_create();
+        }
+
+        i : unsigned int = 0;
+        while (i < poolSize) {
+            worker : WorkerRunnable! = new WorkerRunnable(_queue, &_lock, _termCond, &_activeThreads);
+            wPtr : WorkerRunnable* = worker;
+            thread : Thread! = new Thread(wPtr);
+            tPtr : Thread* = thread;
+            tPtr->start();
+
+            node : WorkerNode! = new WorkerNode(worker, thread);
+            node._next = _workersHead;
+            _workersHead = node;
+            ++i;
+        }
+    }
+
+public:
 
     /**
      * Execute a task with default priority (0).
@@ -730,4 +756,28 @@ public:
      * Create an executor that uses a single worker thread.
      */
     SingleThreadExecutor() : ThreadPoolExecutor(1) {}
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// FiberPoolExecutor — managed pool running each task in a fiber
+// ═════════════════════════════════════════════════════════════════════════════
+
+/**
+ * FiberPoolExecutor — a thread pool whose worker threads are *carriers*: each
+ * task runs in its own fiber, pinned to the carrier that started it.
+ *
+ * A managed task that yields (Thread::yield()) lets the other runnable tasks
+ * of its carrier run. While running in a managed task, Thread::current(),
+ * interruption and sleep refer to the task itself, not to its carrier.
+ * Native `threadlocal` storage remains carrier-scoped: tasks interleaved on
+ * one carrier share it.
+ */
+public class FiberPoolExecutor : public ThreadPoolExecutor {
+public:
+    /**
+     * Create a managed pool with the given number of carrier threads.
+     *
+     * @param poolSize Number of carrier threads (at least one).
+     */
+    FiberPoolExecutor(poolSize: unsigned int) : ThreadPoolExecutor(poolSize, true) {}
 }

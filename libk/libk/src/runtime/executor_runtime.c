@@ -3,11 +3,14 @@
 #include "sync_primitives.h"
 #include "park_lot.h"
 #include "io_runtime.h"
+#include "fiber_runtime.h"
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
+#include <time.h>
 #include <unistd.h>
 
 #define K_EXECUTOR_CAPACITY 1024u
@@ -15,7 +18,8 @@
 void __k_executor_report_failure(int origin, int code) {
     static const char* const origins[] = {
         "unknown", "task.run", "task.drop", "io.decode", "io.callback",
-        "io.callback.drop", "io.promise.publish", "io.promise.drop", "worker.dispatch"
+        "io.callback.drop", "io.promise.publish", "io.promise.drop", "worker.dispatch",
+        "fiber.create"
     };
     const char* name = origin > 0 && (unsigned)origin < sizeof(origins) / sizeof(origins[0])
                      ? origins[origin] : origins[0];
@@ -36,8 +40,10 @@ typedef struct KTask {
 
 typedef struct KEndpoint {
     KExecutorLease lease;
-    KMutex* mutex;
-    KCondition* changed;
+    /* Raw pthread primitives: scheduler-internal locks never park a fiber. */
+    pthread_mutex_t mutex;
+    pthread_cond_t changed;
+    KFiberScheduler* sched; /* non-NULL for a managed (fiber) endpoint */
     KTask* head;
     KTask* timers[K_EXECUTOR_CAPACITY];
     unsigned timer_count;
@@ -61,7 +67,7 @@ static void endpoint_retain(KExecutorLease* lease) {
 }
 
 static void endpoint_clear(KEndpoint* ep) {
-    k_mutex_lock(ep->mutex);
+    pthread_mutex_lock(&ep->mutex);
     KTask* list = ep->head;
     ep->head = NULL;
     for (unsigned i = 0; i < ep->timer_count; ++i) {
@@ -70,7 +76,7 @@ static void endpoint_clear(KEndpoint* ep) {
     }
     ep->timer_count = 0;
     ep->count = 0;
-    k_mutex_unlock(ep->mutex);
+    pthread_mutex_unlock(&ep->mutex);
     /* Cleanup is arbitrary K code: never run it under the queue lock. */
     while (list) {
         KTask* next = list->next;
@@ -84,8 +90,9 @@ static void endpoint_release(KExecutorLease* lease) {
     if (atomic_fetch_sub_explicit(&lease->refs, 1u, memory_order_acq_rel) != 1u) return;
     KEndpoint* ep = lease->ctx;
     endpoint_clear(ep);
-    k_condition_destroy(ep->changed);
-    k_mutex_destroy(ep->mutex);
+    k_fiber_scheduler_destroy(ep->sched);
+    pthread_cond_destroy(&ep->changed);
+    pthread_mutex_destroy(&ep->mutex);
     free(ep);
 }
 
@@ -135,10 +142,10 @@ static int enqueue(KEndpoint* ep, void (*run)(void*), void (*drop)(void*),
     task->drop = drop;
     task->arg = arg;
     task->priority = priority;
-    k_mutex_lock(ep->mutex);
+    pthread_mutex_lock(&ep->mutex);
     if (ep->closed || ep->count == K_EXECUTOR_CAPACITY) {
         int rc = ep->closed ? -ESHUTDOWN : -EBUSY;
-        k_mutex_unlock(ep->mutex);
+        pthread_mutex_unlock(&ep->mutex);
         dispose_task(task, false);
         return rc;
     }
@@ -154,8 +161,8 @@ static int enqueue(KEndpoint* ep, void (*run)(void*), void (*drop)(void*),
         *cursor = task;
     }
     ++ep->count;
-    k_condition_signal_all(ep->changed);
-    k_mutex_unlock(ep->mutex);
+    pthread_cond_broadcast(&ep->changed);
+    pthread_mutex_unlock(&ep->mutex);
     return 0;
 }
 
@@ -168,13 +175,27 @@ static const KExecutorLeaseOps endpoint_ops = {
     endpoint_retain, endpoint_release, endpoint_submit
 };
 
-void* __k_native_queue_create(void) {
+static KEndpoint* endpoint_create(bool managed) {
     KEndpoint* ep = calloc(1, sizeof(*ep));
     if (!ep) return NULL;
-    ep->mutex = k_mutex_create(false);
-    if (ep->mutex) ep->changed = k_condition_create(ep->mutex);
-    if (!ep->changed) {
-        k_mutex_destroy(ep->mutex);
+    if (pthread_mutex_init(&ep->mutex, NULL) != 0) {
+        free(ep);
+        return NULL;
+    }
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    int rc = pthread_cond_init(&ep->changed, &attr);
+    pthread_condattr_destroy(&attr);
+    if (rc == 0 && managed) {
+        ep->sched = k_fiber_scheduler_create(&ep->mutex, &ep->changed);
+        if (!ep->sched) {
+            pthread_cond_destroy(&ep->changed);
+            rc = ENOMEM;
+        }
+    }
+    if (rc != 0) {
+        pthread_mutex_destroy(&ep->mutex);
         free(ep);
         return NULL;
     }
@@ -183,6 +204,14 @@ void* __k_native_queue_create(void) {
     ep->creator_pid = getpid();
     atomic_init(&ep->lease.refs, 1u);
     return ep;
+}
+
+void* __k_native_queue_create(void) {
+    return endpoint_create(false);
+}
+
+void* __k_native_queue_create_managed(void) {
+    return endpoint_create(true);
 }
 
 void __k_native_queue_retain(void* queue) {
@@ -198,10 +227,10 @@ void __k_native_queue_close(void* queue) {
     if (!queue) return;
     KEndpoint* ep = queue;
     if (ep->creator_pid != getpid()) return;
-    k_mutex_lock(ep->mutex);
+    pthread_mutex_lock(&ep->mutex);
     ep->closed = true;
-    k_condition_signal_all(ep->changed);
-    k_mutex_unlock(ep->mutex);
+    pthread_cond_broadcast(&ep->changed);
+    pthread_mutex_unlock(&ep->mutex);
 }
 int __k_native_queue_enqueue(void* queue, KCallable run, KCallable drop,
                              void* arg, int priority) {
@@ -213,16 +242,29 @@ int __k_native_queue_enqueue(void* queue, KCallable run, KCallable drop,
                    arg, priority, 0);
 }
 
+/* Wait on the endpoint condition until `deadline` (monotonic, <0: none). */
+static void endpoint_wait_until(KEndpoint* ep, int64_t deadline) {
+    if (deadline < 0 || deadline == INT64_MAX) {
+        pthread_cond_wait(&ep->changed, &ep->mutex);
+        return;
+    }
+    struct timespec ts = {
+        .tv_sec = (time_t)(deadline / 1000000000LL),
+        .tv_nsec = (long)(deadline % 1000000000LL)
+    };
+    pthread_cond_timedwait(&ep->changed, &ep->mutex, &ts);
+}
+
 static int take_and_run(KEndpoint* ep, int64_t timeout, bool serial) {
     if (ep->creator_pid != getpid()) return -ENOTSUP;
     int64_t now = k_monotonic_nanos();
     int64_t deadline = timeout < 0 || timeout > INT64_MAX - now
                      ? INT64_MAX : now + timeout;
     KTask* task = NULL;
-    k_mutex_lock(ep->mutex);
+    pthread_mutex_lock(&ep->mutex);
     if (serial && (ep->stepping ||
         (ep->running && ep->run_thread != k_sync_current_thread_id()))) {
-        k_mutex_unlock(ep->mutex);
+        pthread_mutex_unlock(&ep->mutex);
         return -EBUSY;
     }
     if (serial) ep->stepping = true;
@@ -239,45 +281,130 @@ static int take_and_run(KEndpoint* ep, int64_t timeout, bool serial) {
             break;
         }
         if (ep->closed || now >= deadline) break;
-        int64_t wait = deadline == INT64_MAX ? -1 : deadline - now;
-        if (ep->timer_count) {
-            int64_t until_timer = ep->timers[0]->deadline - now;
-            if (wait < 0 || until_timer < wait) wait = until_timer;
-        }
-        int rc = k_condition_await(ep->changed, wait, false);
-        if (rc == K_SYNC_ILLEGAL) break;
+        int64_t wake = deadline;
+        if (ep->timer_count && ep->timers[0]->deadline < wake)
+            wake = ep->timers[0]->deadline;
+        endpoint_wait_until(ep, wake);
     }
     if (task) --ep->count;
-    k_mutex_unlock(ep->mutex);
+    pthread_mutex_unlock(&ep->mutex);
     if (task) dispose_task(task, true);
     if (serial) {
-        k_mutex_lock(ep->mutex);
+        pthread_mutex_lock(&ep->mutex);
         ep->stepping = false;
-        k_condition_signal_all(ep->changed);
-        k_mutex_unlock(ep->mutex);
+        pthread_cond_broadcast(&ep->changed);
+        pthread_mutex_unlock(&ep->mutex);
     }
     return task ? 1 : 0;
 }
 
+/* ── Managed (fiber) endpoints ──────────────────────────────────────────── */
+
+static void managed_task_entry(void* arg) {
+    dispose_task((KTask*)arg, true);
+}
+
+static _Thread_local unsigned t_carrier_tick;
+
+/*
+ * One scheduling step of the calling carrier: resume a ready fiber of this
+ * carrier or start a dequeued task in a new fiber, alternating when both are
+ * available so neither resumed nor fresh work starves.  With `accept_new`
+ * false only resident fibers are served (drain after shutdownNow()).
+ * Returns 1 after a step, 0 once nothing is left for this carrier, or -EAGAIN
+ * when no carrier can be bound (caller then runs the task unmanaged).
+ */
+static int managed_step(KEndpoint* ep, bool accept_new) {
+    if (ep->creator_pid != getpid()) return -ENOTSUP;
+    KFiberCarrier* carrier = k_fiber_carrier_bind(ep->sched);
+    if (!carrier) return accept_new ? -EAGAIN : 0;
+    KFiber* fiber = NULL;
+    KTask* task = NULL;
+    pthread_mutex_lock(&ep->mutex);
+    for (;;) {
+        int64_t now = k_monotonic_nanos();
+        int64_t wake = k_fiber_carrier_expire_locked(carrier, now);
+        bool ready = k_fiber_carrier_has_ready_locked(carrier);
+        bool can_take = accept_new && k_fiber_carrier_can_admit_locked(carrier);
+        bool timer_due = can_take && ep->timer_count &&
+                         ep->timers[0]->deadline <= now;
+        bool fresh = can_take && (timer_due || ep->head);
+        if (ready && (!fresh || (t_carrier_tick++ & 1u) == 0u)) {
+            fiber = k_fiber_carrier_pop_ready_locked(carrier);
+            break;
+        }
+        if (fresh) {
+            if (timer_due) {
+                task = timer_pop(ep);
+            } else {
+                task = ep->head;
+                ep->head = task->next;
+            }
+            --ep->count;
+            break;
+        }
+        if (k_fiber_carrier_resident_locked(carrier) == 0u &&
+            (!accept_new || ep->closed)) break;
+        if (can_take && ep->timer_count &&
+            (wake < 0 || ep->timers[0]->deadline < wake))
+            wake = ep->timers[0]->deadline;
+        endpoint_wait_until(ep, wake);
+    }
+    pthread_mutex_unlock(&ep->mutex);
+
+    if (fiber) {
+        k_fiber_carrier_run(carrier, fiber);
+        return 1;
+    }
+    if (task) {
+        task->next = NULL;
+        fiber = k_fiber_create(carrier, managed_task_entry, task);
+        if (!fiber) {
+            /* Admitted work is never dropped: degrade to running it on the
+             * carrier itself, where a blocking wait blocks the carrier. */
+            __k_executor_report_failure(9, -ENOMEM);
+            dispose_task(task, true);
+            return 1;
+        }
+        k_fiber_carrier_run(carrier, fiber);
+        return 1;
+    }
+    k_fiber_carrier_unbind_if_idle(carrier);
+    return 0;
+}
+
 int __k_native_queue_dequeue_and_run(void* queue) {
-    return queue ? take_and_run(queue, -1, false) : 0;
+    if (!queue) return 0;
+    KEndpoint* ep = queue;
+    if (ep->sched) {
+        int rc = managed_step(ep, true);
+        if (rc != -EAGAIN) return rc;
+    }
+    return take_and_run(queue, -1, false);
+}
+
+void __k_native_queue_drain_carrier(void* queue) {
+    if (!queue) return;
+    KEndpoint* ep = queue;
+    if (!ep->sched || ep->creator_pid != getpid()) return;
+    while (managed_step(ep, false) > 0) {}
 }
 int __k_native_queue_size(void* queue) {
     if (!queue) return 0;
     KEndpoint* ep = queue;
     if (ep->creator_pid != getpid()) return 0;
-    k_mutex_lock(ep->mutex);
+    pthread_mutex_lock(&ep->mutex);
     int count = (int)ep->count;
-    k_mutex_unlock(ep->mutex);
+    pthread_mutex_unlock(&ep->mutex);
     return count;
 }
 int __k_native_queue_is_closed(void* queue) {
     if (!queue) return 1;
     KEndpoint* ep = queue;
     if (ep->creator_pid != getpid()) return 1;
-    k_mutex_lock(ep->mutex);
+    pthread_mutex_lock(&ep->mutex);
     bool closed = ep->closed;
-    k_mutex_unlock(ep->mutex);
+    pthread_mutex_unlock(&ep->mutex);
     return closed;
 }
 void* __k_native_queue_get_lease(void* queue) {
@@ -342,9 +469,9 @@ int __k_event_loop_run_once(void* loop, int64_t timeout) {
     KEndpoint* ep = loop;
     if (ep->creator_pid != getpid()) return -ENOTSUP;
     __k_native_queue_retain(ep);
-    k_mutex_lock(ep->mutex);
+    pthread_mutex_lock(&ep->mutex);
     bool running = ep->running;
-    k_mutex_unlock(ep->mutex);
+    pthread_mutex_unlock(&ep->mutex);
     int rc = running ? -EBUSY : take_and_run(ep, timeout, true);
     __k_native_queue_release(ep);
     return rc;
@@ -354,20 +481,20 @@ void __k_event_loop_run(void* loop) {
     KEndpoint* ep = loop;
     if (ep->creator_pid != getpid()) return;
     __k_native_queue_retain(ep);
-    k_mutex_lock(ep->mutex);
+    pthread_mutex_lock(&ep->mutex);
     if (ep->running || ep->stepping || ep->closed) {
-        k_mutex_unlock(ep->mutex);
+        pthread_mutex_unlock(&ep->mutex);
         __k_native_queue_release(ep);
         return;
     }
     ep->running = true;
     ep->run_thread = k_sync_current_thread_id();
-    k_mutex_unlock(ep->mutex);
+    pthread_mutex_unlock(&ep->mutex);
     while (take_and_run(ep, -1, true) > 0) {}
-    k_mutex_lock(ep->mutex);
+    pthread_mutex_lock(&ep->mutex);
     ep->running = false;
-    k_condition_signal_all(ep->changed);
-    k_mutex_unlock(ep->mutex);
+    pthread_cond_broadcast(&ep->changed);
+    pthread_mutex_unlock(&ep->mutex);
     __k_native_queue_release(ep);
 }
 void __k_event_loop_stop(void* loop) {
@@ -378,9 +505,9 @@ int __k_event_loop_is_running(void* loop) {
     if (!loop) return 0;
     KEndpoint* ep = loop;
     if (ep->creator_pid != getpid()) return 0;
-    k_mutex_lock(ep->mutex);
+    pthread_mutex_lock(&ep->mutex);
     bool running = ep->running && !ep->closed;
-    k_mutex_unlock(ep->mutex);
+    pthread_mutex_unlock(&ep->mutex);
     return running;
 }
 int __k_event_loop_is_closed(void* loop) { return __k_native_queue_is_closed(loop); }

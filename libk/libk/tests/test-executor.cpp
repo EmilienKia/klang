@@ -829,3 +829,413 @@ TEST_CASE("SingleThreadExecutor: nested wait on same executor blocks its only wo
     REQUIRE(fn);
     REQUIRE(fn() == -2);
 }
+
+// =============================================================================
+// FiberPoolExecutor tests (managed pool: one fiber per task)
+// =============================================================================
+
+TEST_CASE("FiberPoolExecutor: executes tasks and terminates", "[libk][executor][fiber]") {
+    auto jit = jit_k(R"SRC(
+        module __test_fiber_exec_basic__;
+
+        g_latch : CountDownLatch(8L);
+        g_count : int = 0;
+        g_lock  : Mutex;
+
+        task() : void {
+            g_lock.lock();
+            g_count = g_count + 1;
+            try {
+                g_lock.unlock();
+            } catch (e: IllegalMonitorStateException&) {
+            }
+            g_latch.countDown();
+        }
+
+        test() : int throws(Throwable) {
+            exec : FiberPoolExecutor(2);
+            i : int = 0;
+            while (i < 8) {
+                exec.execute(task);
+                ++i;
+            }
+            g_latch.await();
+            exec.shutdown();
+            if (!exec.awaitTermination(Duration::ofSeconds(5L))) return -1;
+            return g_count;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 8);
+}
+
+TEST_CASE("FiberPoolExecutor: execute<R> publishes the task result", "[libk][executor][fiber][future]") {
+    auto jit = jit_k(R"SRC(
+        module __test_fiber_exec_future__;
+
+        test() : int throws(Throwable) {
+            exec : FiberPoolExecutor(1);
+            f : Future<int>! = exec.execute<int>([]() : int { return 42; });
+            res : int = f->get(Duration::ofSeconds(5L));
+            exec.shutdown();
+            exec.awaitTermination(Duration::ofSeconds(5L));
+            return res;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 42);
+}
+
+TEST_CASE("FiberPoolExecutor: Thread::yield interleaves tasks of one carrier", "[libk][executor][fiber][yield]") {
+    auto jit = jit_k(R"SRC(
+        module __test_fiber_exec_yield__;
+
+        g_log   : int[16];
+        g_size  : int = 0;
+        g_latch : CountDownLatch(2L);
+
+        record(id: int) : void {
+            g_log[g_size] = id;
+            g_size = g_size + 1;
+        }
+
+        taskA() : void {
+            i : int = 0;
+            while (i < 3) {
+                record(1);
+                Thread::yield();
+                ++i;
+            }
+            g_latch.countDown();
+        }
+
+        taskB() : void {
+            i : int = 0;
+            while (i < 3) {
+                record(2);
+                Thread::yield();
+                ++i;
+            }
+            g_latch.countDown();
+        }
+
+        test() : int throws(Throwable) {
+            exec : FiberPoolExecutor(1);
+            exec.execute(taskA);
+            exec.execute(taskB);
+            g_latch.await();
+            exec.shutdown();
+            exec.awaitTermination(Duration::ofSeconds(5L));
+            // Number of A records before the first B record: 3 means no interleaving.
+            before : int = 0;
+            while (before < g_size && g_log[before] == 1) {
+                ++before;
+            }
+            if (g_size != 6) return -1;
+            return before;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    auto before = fn();
+    REQUIRE(before >= 1);
+    REQUIRE(before < 3);
+}
+
+TEST_CASE("FiberPoolExecutor: a throwing task does not stop its carrier", "[libk][executor][fiber][exception]") {
+    auto jit = jit_k(R"SRC(
+        module __test_fiber_exec_throw__;
+
+        public class FiberErr : public Exception {
+        public:
+            FiberErr() : Exception(31) {}
+        }
+
+        g_latch : CountDownLatch(1L);
+        g_value : int = 0;
+
+        failing() : void {
+            Thread::yield();
+            throw FiberErr();
+        }
+
+        ok() : void {
+            try {
+                throw FiberErr();
+            } catch (e: FiberErr&) {
+                Thread::yield();
+                g_value = e.getCode();
+            }
+            g_latch.countDown();
+        }
+
+        test() : int throws(Throwable) {
+            exec : FiberPoolExecutor(1);
+            exec.execute(failing);
+            exec.execute(ok);
+            g_latch.await();
+            exec.shutdown();
+            exec.awaitTermination(Duration::ofSeconds(5L));
+            return g_value;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 31);
+}
+
+TEST_CASE("FiberPoolExecutor: shutdownNow finishes started tasks", "[libk][executor][fiber][shutdown]") {
+    auto jit = jit_k(R"SRC(
+        module __test_fiber_exec_shutdown_now__;
+
+        g_started : CountDownLatch(1L);
+        g_steps   : int = 0;
+
+        longTask() : void {
+            g_started.countDown();
+            i : int = 0;
+            while (i < 50) {
+                g_steps = g_steps + 1;
+                Thread::yield();
+                ++i;
+            }
+        }
+
+        test() : int throws(Throwable) {
+            exec : FiberPoolExecutor(1);
+            exec.execute(longTask);
+            g_started.await();
+            exec.shutdownNow();
+            if (!exec.awaitTermination(Duration::ofSeconds(5L))) return -1;
+            return g_steps;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 50);
+}
+
+// =============================================================================
+// FiberPoolExecutor: blocking waits suspend the task, not its carrier
+// =============================================================================
+
+TEST_CASE("FiberPoolExecutor: nested wait on same one-carrier executor completes", "[libk][executor][fiber][nested-wait]") {
+    auto jit = jit_k(R"SRC(
+        module __test_fiber_exec_nested_wait__;
+
+        g_exec : FiberPoolExecutor* = null;
+
+        inner() : int {
+            return 7;
+        }
+
+        outer() : int {
+            try {
+                f : Future<int>! = execute<int>(*g_exec, inner);
+                return f->get(Duration::ofSeconds(5L));
+            } catch (e: TimeoutException&) {
+                return -2;
+            } catch (e: Throwable&) {
+                return -3;
+            }
+            return -4;
+        }
+
+        test() : int throws(Throwable) {
+            exec : FiberPoolExecutor(1);
+            g_exec = &exec;
+            f : Future<int>! = execute<int>(exec, outer);
+            res : int = f->get(Duration::ofSeconds(10L));
+            exec.shutdown();
+            exec.awaitTermination(Duration::ofSeconds(5L));
+            g_exec = null;
+            return res;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 7);
+}
+
+TEST_CASE("FiberPoolExecutor: interrupting a parked task wakes only that task", "[libk][executor][fiber][interrupt]") {
+    auto jit = jit_k(R"SRC(
+        module __test_fiber_exec_interrupt__;
+
+        g_parked  : Thread! = null;
+        g_started : CountDownLatch(1L);
+        g_done    : CountDownLatch(2L);
+        g_result  : int = 0;
+        g_other   : int = 0;
+
+        parked() : void {
+            g_parked = Thread::current();
+            p : Promise<int>;
+            f : Future<int>! = p.future();
+            g_started.countDown();
+            try {
+                v : int = f->get();
+                g_result = 1;
+            } catch (e: ThreadInterruptionException&) {
+                g_result = 2;
+            } catch (e: Throwable&) {
+                g_result = 3;
+            }
+            g_done.countDown();
+        }
+
+        other() : void {
+            g_other = 5;
+            g_done.countDown();
+        }
+
+        test() : int throws(Throwable) {
+            exec : FiberPoolExecutor(1);
+            exec.execute(parked);
+            g_started.await();
+            exec.execute(other);
+            Thread::sleep(Duration::ofMillis(50L));
+            if (g_other != 5) return -1;
+            g_parked->interrupt();
+            g_done.await();
+            exec.shutdown();
+            exec.awaitTermination(Duration::ofSeconds(5L));
+            g_parked = null;
+            return g_result * 10 + (Thread::interrupted() ? 1 : 0);
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 20);
+}
+
+TEST_CASE("FiberPoolExecutor: timed wait in a task times out without blocking others", "[libk][executor][fiber][timeout]") {
+    auto jit = jit_k(R"SRC(
+        module __test_fiber_exec_timeout__;
+
+        g_done   : CountDownLatch(2L);
+        g_result : int = 0;
+        g_ticks  : int = 0;
+
+        waiter() : void {
+            p : Promise<int>;
+            f : Future<int>! = p.future();
+            try {
+                v : int = f->get(Duration::ofMillis(100L));
+                g_result = 1;
+            } catch (e: TimeoutException&) {
+                g_result = 2;
+            } catch (e: Throwable&) {
+                g_result = 3;
+            }
+            g_done.countDown();
+        }
+
+        ticker() : void {
+            i : int = 0;
+            while (i < 5) {
+                g_ticks = g_ticks + 1;
+                try {
+                    Thread::sleep(Duration::ofMillis(5L));
+                } catch (e: ThreadInterruptionException&) {
+                }
+                ++i;
+            }
+            g_done.countDown();
+        }
+
+        test() : int throws(Throwable) {
+            exec : FiberPoolExecutor(1);
+            exec.execute(waiter);
+            exec.execute(ticker);
+            g_done.await();
+            exec.shutdown();
+            exec.awaitTermination(Duration::ofSeconds(5L));
+            return g_result * 10 + g_ticks;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 25);
+}
+
+TEST_CASE("FiberPoolExecutor: tasks suspended inside catch keep their own exception", "[libk][executor][fiber][exception]") {
+    auto jit = jit_k(R"SRC(
+        module __test_fiber_exec_catch_suspend__;
+
+        public class ErrA : public Exception {
+        public:
+            ErrA() : Exception(11) {}
+        }
+        public class ErrB : public Exception {
+        public:
+            ErrB() : Exception(22) {}
+        }
+
+        g_done : CountDownLatch(2L);
+        g_a    : int = 0;
+        g_b    : int = 0;
+
+        nap(ms: long) : void {
+            try {
+                Thread::sleep(Duration::ofMillis(ms));
+            } catch (e: ThreadInterruptionException&) {
+            }
+        }
+
+        taskA() : void {
+            try {
+                try {
+                    throw ErrA();
+                } catch (e: ErrA&) {
+                    nap(40L);
+                    throw;
+                }
+            } catch (e: ErrA&) {
+                g_a = e.getCode();
+            } catch (e: Throwable&) {
+                g_a = -e.getCode();
+            }
+            g_done.countDown();
+        }
+
+        taskB() : void {
+            try {
+                try {
+                    throw ErrB();
+                } catch (e: ErrB&) {
+                    nap(10L);
+                    throw;
+                }
+            } catch (e: ErrB&) {
+                g_b = e.getCode();
+            } catch (e: Throwable&) {
+                g_b = -e.getCode();
+            }
+            g_done.countDown();
+        }
+
+        test() : int throws(Throwable) {
+            exec : FiberPoolExecutor(1);
+            exec.execute(taskA);
+            exec.execute(taskB);
+            g_done.await();
+            exec.shutdown();
+            exec.awaitTermination(Duration::ofSeconds(5L));
+            return g_a * 100 + g_b;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 1122);
+}

@@ -46,10 +46,18 @@ static _Atomic uint64_t       sp_next_thread_id = 1u;
 
 uint64_t k_sync_current_thread_id(void) {
     if (sp_tls_thread_id == 0u) {
-        sp_tls_thread_id = atomic_fetch_add_explicit(&sp_next_thread_id, 1u,
-                                                     memory_order_relaxed);
+        sp_tls_thread_id = k_sync_new_thread_id();
     }
     return sp_tls_thread_id;
+}
+
+uint64_t k_sync_new_thread_id(void) {
+    return atomic_fetch_add_explicit(&sp_next_thread_id, 1u,
+                                     memory_order_relaxed);
+}
+
+uint64_t* k_sync_thread_id_slot(void) {
+    return &sp_tls_thread_id;
 }
 
 /* ── Mutex ──────────────────────────────────────────────────────────────── */

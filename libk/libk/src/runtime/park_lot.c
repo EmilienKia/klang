@@ -23,6 +23,7 @@
 
 #define _GNU_SOURCE
 #include "park_lot.h"
+#include "fiber_runtime.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -34,12 +35,6 @@
 #include <unistd.h>
 
 /* ── Futex helpers ──────────────────────────────────────────────────────── */
-
-static int sp_futex_wait(uint32_t* addr, uint32_t val,
-                         const struct timespec* timeout) {
-    return (int)syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, val,
-                        timeout, NULL, 0);
-}
 
 int k_futex_wake_word(uint32_t* addr, int n) {
     return (int)syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n,
@@ -130,7 +125,8 @@ void k_park_lot_wake_all(KParkLot* lot) {
         KRuntimeThread* w = lot->waiters[i];
         atomic_fetch_add_explicit(&w->interrupt.futex_word, 1u,
                                   memory_order_release);
-        k_futex_wake_word((uint32_t*)&w->interrupt.futex_word, 1);
+        /* A fiber waiter is made ready on its carrier, a thread futex-woken. */
+        k_park_word_wake(w);
     }
 }
 
@@ -199,10 +195,18 @@ int k_park_until(KParkLot* lot,
             /* Out of memory while registering: degrade to polling rather than
              * blocking on a wake-up that would never be delivered. */
             pthread_mutex_unlock(&lot->lock);
-            struct timespec ts;
-            ts.tv_sec  = 0;
-            ts.tv_nsec = (long)K_PARK_REGISTRATION_RETRY_NANOS;
-            nanosleep(&ts, NULL);
+            if (k_fiber_is_record(self)) {
+                /* Never block a carrier: sleep the fiber on its own word. */
+                k_park_word_wait(self,
+                    atomic_load_explicit(&self->interrupt.futex_word,
+                                         memory_order_acquire),
+                    K_PARK_REGISTRATION_RETRY_NANOS);
+            } else {
+                struct timespec ts;
+                ts.tv_sec  = 0;
+                ts.tv_nsec = (long)K_PARK_REGISTRATION_RETRY_NANOS;
+                nanosleep(&ts, NULL);
+            }
             pthread_mutex_lock(&lot->lock);
             continue;
         }
@@ -213,14 +217,8 @@ int k_park_until(KParkLot* lot,
                                             memory_order_acquire);
         pthread_mutex_unlock(&lot->lock);
 
-        struct timespec ts;
-        struct timespec* to = NULL;
-        if (remaining >= 0) {
-            ts.tv_sec  = (time_t)(remaining / 1000000000LL);
-            ts.tv_nsec = (long)(remaining % 1000000000LL);
-            to = &ts;
-        }
-        sp_futex_wait((uint32_t*)&self->interrupt.futex_word, gen, to);
+        /* A managed task suspends its fiber, a thread waits on its futex. */
+        k_park_word_wait(self, gen, remaining);
 
         pthread_mutex_lock(&lot->lock);
         k_park_lot_remove(lot, self);

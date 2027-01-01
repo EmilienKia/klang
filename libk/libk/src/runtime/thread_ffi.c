@@ -34,6 +34,7 @@
 
 #define _GNU_SOURCE
 #include "runtime_thread.h"
+#include "fiber_runtime.h"
 
 #include <stdlib.h>
 #include <stdint.h>
@@ -153,6 +154,14 @@ int __k_thread_sleep_nanos(int64_t nanos) {
 /** Yield the CPU. */
 void __k_thread_yield(void) {
     k_thread_yield();
+}
+
+/**
+ * Return a retained handle on the current managed task's record, or NULL
+ * outside a managed task.  Released by __k_thread_destroy().
+ */
+NativeThread* __k_thread_current_retained(void) {
+    return (NativeThread*)k_fiber_record_retain_current();
 }
 
 /** Return the current thread's NativeThread handle. */

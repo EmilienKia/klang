@@ -19,6 +19,7 @@
 #define _GNU_SOURCE
 #include "runtime_thread.h"
 #include "runtime_tls.h"
+#include "fiber_runtime.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -34,19 +35,6 @@ _Thread_local KRuntimeThread* k_current_thread = NULL;
 
 /* ── K throw hook (installed by thread_ffi.c) ───────────────────────────── */
 void (*k_throw_thread_interruption)(void) = NULL;
-
-/* ── Futex helpers ───────────────────────────────────────────────────────── */
-
-static int futex_wait(uint32_t* addr, uint32_t val,
-                      const struct timespec* timeout) {
-    return (int)syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, val,
-                        timeout, NULL, 0);
-}
-
-static int futex_wake(uint32_t* addr, int n) {
-    return (int)syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n,
-                        NULL, NULL, 0);
-}
 
 /* ── Global thread registry ──────────────────────────────────────────────── */
 
@@ -169,6 +157,11 @@ void k_runtime_thread_exit(KRuntimeThread* t) {
 }
 
 void k_runtime_thread_destroy(KRuntimeThread* t) {
+    if (t->logical) {
+        /* A managed task's record is shared with its fiber. */
+        k_fiber_record_release(t);
+        return;
+    }
     /* An OS thread that is still running holds a pointer to this object (it is
      * its own trampoline argument) and will write its TERMINATED state into it.
      * Freeing now would corrupt memory, so wait for it to finish first.
@@ -199,7 +192,7 @@ void k_thread_interrupt(KRuntimeThread* t) {
     /* 2. Increment futex_word and wake the sleeping thread. */
     atomic_fetch_add_explicit(&t->interrupt.futex_word, 1u,
                                memory_order_release);
-    futex_wake((uint32_t*)&t->interrupt.futex_word, 1);
+    k_park_word_wake(t);
 
     /* 3. Also broadcast on join_cond in case the thread is joining. */
     pthread_mutex_lock(&t->join_mutex);
@@ -303,13 +296,9 @@ int k_thread_sleep_nanos(int64_t nanos) {
                 (deadline.tv_nsec - now.tv_nsec);
             if (remaining_ns <= 0) break;  /* timeout reached */
 
-            struct timespec rel = {
-                .tv_sec  = remaining_ns / 1000000000LL,
-                .tv_nsec = remaining_ns % 1000000000LL
-            };
-
-            /* Park on futex until woken or remaining time expires. */
-            futex_wait((uint32_t*)&t->interrupt.futex_word, snapshot, &rel);
+            /* Park until woken or remaining time expires: a managed task
+             * suspends its fiber instead of blocking its carrier. */
+            k_park_word_wait(t, snapshot, remaining_ns);
             /* Loop: check interrupt or recalculate remaining time. */
         }
         atomic_store_explicit(&t->state, K_THREAD_RUNNING,
@@ -402,5 +391,5 @@ KRuntimeThread* k_thread_current(void) {
 }
 
 void k_thread_yield(void) {
-    sched_yield();
+    if (!k_fiber_yield()) sched_yield();
 }

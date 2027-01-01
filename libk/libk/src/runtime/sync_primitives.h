@@ -79,7 +79,17 @@ typedef struct KRwLock    KRwLock;
  */
 uint64_t k_sync_current_thread_id(void);
 
-/* ── Mutex ──────────────────────────────────────────────────────────────── */
+/** Allocate a fresh ownership identifier (used for fiber identities). */
+uint64_t k_sync_new_thread_id(void);
+
+/**
+ * Address of the calling thread's ownership identifier slot (0 until first
+ * use).  The fiber scheduler saves and restores it on every switch so that
+ * each managed task owns locks under its own identity.
+ */
+uint64_t* k_sync_thread_id_slot(void);
+
+/* ── Mutex ────────────────────────────────────────────────────────────── */
 
 /**
  * Create a mutex.

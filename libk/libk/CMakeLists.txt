@@ -308,6 +308,7 @@ add_custom_command(
     DEPENDS ${RUNTIME_THREAD_C}
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/runtime_thread.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/runtime_tls.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/fiber_runtime.h
     COMMENT "Compiling K runtime thread substrate (runtime_thread.c)"
     VERBATIM
 )
@@ -322,6 +323,7 @@ add_custom_command(
             -o ${THREAD_FFI_OBJ} ${THREAD_FFI_C}
     DEPENDS ${THREAD_FFI_C}
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/runtime_thread.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/fiber_runtime.h
     COMMENT "Compiling K runtime thread FFI wrappers (thread_ffi.c)"
     VERBATIM
 )
@@ -414,8 +416,26 @@ add_custom_command(
             -o ${PARK_LOT_OBJ} ${PARK_LOT_C}
     DEPENDS ${PARK_LOT_C}
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/park_lot.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/fiber_runtime.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/runtime_thread.h
     COMMENT "Compiling K runtime park lot (park_lot.c)"
+    VERBATIM
+)
+
+set(FIBER_RUNTIME_C   ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/fiber_runtime.c)
+set(FIBER_RUNTIME_OBJ ${LIBK_OUTPUT_DIR}/fiber_runtime.o)
+
+add_custom_command(
+    OUTPUT  ${FIBER_RUNTIME_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${FATAL_C_FLAGS}
+            -I${CMAKE_CURRENT_SOURCE_DIR}/src/runtime
+            -o ${FIBER_RUNTIME_OBJ} ${FIBER_RUNTIME_C}
+    DEPENDS ${FIBER_RUNTIME_C}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/fiber_runtime.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/park_lot.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/sync_primitives.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/runtime_thread.h
+    COMMENT "Compiling K runtime fibers (fiber_runtime.c)"
     VERBATIM
 )
 
@@ -531,6 +551,7 @@ file(GLOB LIBK_PROACTOR_HEADERS CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/park_lot.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/sync_primitives.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/runtime_thread.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/fiber_runtime.h
 )
 add_custom_command(
     OUTPUT ${EXECUTOR_RUNTIME_OBJ}
@@ -782,7 +803,7 @@ set(C_RUNTIME_OBJS ${FATAL_OBJ} ${RTTI_OBJ} ${SYMBOL_MANGLING_OBJ} ${IO_HELPERS_
                    ${TIME_OBJ} ${RUNTIME_TLS_OBJ} ${RUNTIME_THREAD_OBJ} ${THREAD_FFI_OBJ}
                    ${FUTURE_STATE_OBJ} ${FUTURE_FFI_OBJ}
                    ${SYNC_PRIMITIVES_OBJ} ${SYNC_FFI_OBJ}
-                   ${PARK_LOT_OBJ}
+                   ${PARK_LOT_OBJ} ${FIBER_RUNTIME_OBJ}
                    ${IO_URING_BACKEND_OBJ} ${IO_OPERATION_OBJ} ${IO_RUNTIME_OBJ}
                    ${IO_RESOLVER_OBJ} ${IO_FFI_OBJ}
                    ${IO_BUFFER_OBJ}
@@ -1198,6 +1219,9 @@ libk_add_test_sharded(libk-thread-io-tests 120 3
 # ── libk executor and thread pool tests ─────────────────────────────────────
 libk_add_test(libk-tests-executor 120
     tests/test-executor.cpp
+)
+libk_add_test(libk-tests-fiber 120
+    tests/test-fiber-native.cpp
 )
 
 # ── libk UUID & Cryptographic hash tests ─────────────────────────────────────

@@ -101,6 +101,13 @@ struct KRuntimeThread {
     /* link in global thread registry */
     KRuntimeThread*     next;
     KRuntimeThread*     prev;
+
+    /* Logical record of a managed task (fiber_runtime.c): `fiber` is the
+     * running KFiber, guarded by join_mutex and cleared when the task ends;
+     * `refs` counts the task plus every owned Thread handle on it. */
+    void*               fiber;
+    bool                logical;
+    _Atomic uint32_t    refs;
 };
 
 /* ── ThreadRegistry ─────────────────────────────────────────────────────── */
@@ -201,7 +208,7 @@ int k_thread_join(KRuntimeThread* target, int64_t timeout_nanos);
 /** Return the RuntimeThread for the calling OS thread. */
 KRuntimeThread* k_thread_current(void);
 
-/** Yield the CPU (scheduler hint). */
+/** Yield the CPU (scheduler hint); a managed task yields its carrier. */
 void k_thread_yield(void);
 
 /* ── K-side throw hook ──────────────────────────────────────────────────── */

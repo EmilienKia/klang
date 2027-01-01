@@ -10,6 +10,10 @@
 /* Non-throwing stderr diagnostic. Numeric origins mirror executor.k. */
 void __k_executor_report_failure(int origin, int code);
 void* __k_native_queue_create(void);
+/* Managed endpoint: every task runs in a fiber pinned to its carrier. */
+void* __k_native_queue_create_managed(void);
+/* Finish the calling carrier's resident fibers without taking new tasks. */
+void __k_native_queue_drain_carrier(void* queue);
 void __k_native_queue_retain(void* queue);
 void __k_native_queue_release(void* queue);
 int __k_native_queue_enqueue(void* queue, KCallable run,

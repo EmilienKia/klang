@@ -113,6 +113,7 @@ private:
     @ffi::Extern("C") private static __k_thread_interrupted_and_clear() : bool;
     @ffi::Extern("C") private static __k_thread_sleep_nanos(nanos: long) : int;
     @ffi::Extern("C") private static __k_thread_current_native() : NativeThread*;
+    @ffi::Extern("C") private static __k_thread_current_retained() : NativeThread*;
 
     @ffi::Extern("C") private static __k_thread_destroy(native: NativeThread*) : void;
     @ffi::Extern("C") private static __k_thread_register_main() : NativeThread*;
@@ -219,10 +220,18 @@ public:
 
     /**
      * Return the Thread object for the calling thread.
-     * The returned Thread wraps the current thread's native handle.
-     * It does NOT own the handle (destructor is a no-op for this wrapper).
+     *
+     * Inside a managed task (FiberPoolExecutor, managed I/O dispatch) this is
+     * the task itself: interrupt(), join() and isInterrupted() act on the task,
+     * not on its carrier thread. The returned handle keeps the task record
+     * alive, so it stays valid after the task ends (join() returns, interrupt()
+     * has no effect). Otherwise the wrapper borrows the OS thread's handle.
      */
     static current() : Thread! {
+        retained : NativeThread* = __k_thread_current_retained();
+        if (retained != null) {
+            return new Thread(retained, true);
+        }
         return new Thread(__k_thread_current_native(), false);
     }
 
