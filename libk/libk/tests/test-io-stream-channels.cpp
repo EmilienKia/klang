@@ -292,6 +292,94 @@ TEST_CASE("Stream API: default callbacks and preparation failures use the canoni
     )SRC");
 }
 
+TEST_CASE("Stream API: interrupted or closed readFullySync in a managed task drains partial bytes",
+          "[libk][io][stream-channel][k-api][sync][fiber][interrupt]") {
+    bool useClose = false;
+    SECTION("Task interrupt") {}
+    SECTION("Channel close") { useClose = true; }
+    // One carrier: the driver can only run while the reader is suspended.
+    auto jit = gen_jit_with_stdlib(R"SRC(
+        module __stream_managed_interrupt__;
+        client : k::io::SocketChannel;
+        peer : k::io::SocketChannel;
+        buffer : k::io::ByteBuffer!;
+        reader : Thread! = null;
+        done : CountDownLatch(2L);
+        closing : bool = false;
+        result : int = 0;
+        driven : int = 0;
+        read() : int throws(Throwable) {
+            deadline : Duration = Duration::ofSeconds(10L);
+            transferred : long = -1L;
+            try { peer.readFullySync(buffer, deadline); return -1; }
+            catch (e: k::io::InterruptedIOException&) { transferred = e.getBytesTransferred(); }
+            if (transferred != 2L) return -2;
+            if (Thread::interrupted() == closing) return -3;
+            // Kernel quiescence: the buffer lease is gone when the call returns.
+            if (buffer->hasLease() || buffer->position() != 2u) return -4;
+            if (closing) return peer.isOpen() ? -5 : 1;
+            // The read direction is free again: a new read times out, not EBUSY.
+            buffer->clear();
+            poll : Duration = Duration::ofMillis(50L);
+            try { peer.readSync(buffer, poll); return -6; }
+            catch (e: TimeoutException&) {}
+            return 1;
+        }
+        readTask() : void {
+            reader = Thread::current();
+            try { result = read(); }
+            catch (e: Throwable&) { result = -100 - e.getCode(); }
+            done.countDown();
+        }
+        driveTask() : void {
+            try {
+                output : k::io::ByteBuffer! = k::io::ByteBuffer::allocate(2u);
+                output->put((byte) 1); output->put((byte) 2); output->flip();
+                deadline : Duration = Duration::ofSeconds(5L);
+                client.writeFullySync(output, deadline);
+                pause : Duration = Duration::ofMillis(1L);
+                tries : int = 0;
+                while (buffer->position() != 2u && tries < 5000) {
+                    Thread::sleep(pause);
+                    tries = tries + 1;
+                }
+                if (buffer->position() == 2u) driven = 1;
+                if (closing) peer.closeSync();
+                else reader->interrupt();
+            } catch (e: Throwable&) { driven = -1; }
+            done.countDown();
+        }
+        test(useClose: bool) : int throws(Throwable) {
+            closing = useClose;
+            deadline : Duration = Duration::ofSeconds(5L);
+            local : k::io::NetworkAddress("127.0.0.1", 0);
+            server : k::io::ServerSocket! = k::io::ServerSocket::bind(local);
+            address : k::io::NetworkAddress("127.0.0.1", server->localPort());
+            accepted : Future<k::io::SocketChannel>! = server->acceptAsync(deadline);
+            client = k::io::SocketChannel::connectSync(address, deadline);
+            peer = accepted->get(deadline);
+            buffer = k::io::ByteBuffer::allocateDirect(8u);
+            exec : FiberPoolExecutor(1);
+            exec.execute(readTask);
+            exec.execute(driveTask);
+            limit : Duration = Duration::ofSeconds(30L);
+            if (!done.await(limit)) return -10;
+            exec.shutdown();
+            exec.awaitTermination(deadline);
+            reader = null;
+            client.closeSync(); peer.closeSync(); server->closeSync();
+            delete accepted; delete server;
+            return driven == 1 ? result : -20;
+        }
+    )SRC", LIBK_KDI_DIR, LIBK_LIB_DIR);
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int (*)(bool)>("test");
+    REQUIRE(test);
+    int result = 0;
+    REQUIRE_NOTHROW(result = test(useClose));
+    REQUIRE(result == 1);
+}
+
 TEST_CASE("NetworkAddress: construction rejects out-of-range ports with canonical I/O exceptions",
           "[libk][io][stream-channel][k-api][address][prepare]") {
     run(R"SRC(

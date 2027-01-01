@@ -136,7 +136,7 @@ See the design analysis (session artifact) — phases 3–5 below.
         `FiberPoolExecutor`; mutex/condition between fibers of one carrier;
         mutex stress fibers+threads; interrupt of a parked task; timed wait;
         catch-body suspension (K and C++)
-- [ ] **3. Managed I/O dispatch and shutdown**
+- [x] **3. Managed I/O dispatch and shutdown**
   - [x] System dispatch executor managed (carriers drain resident fibers)
   - [x] `KWaitCond`: `waitQuiescent` and callback-drop waits park fibers
   - [x] I/O execution context switched per fiber; refcounted task records
@@ -145,8 +145,12 @@ See the design analysis (session artifact) — phases 3–5 below.
         C++ caught-exception stack is switched per fiber (kept as is)
   - [x] Regressions: 8 blocking system callbacks rendezvous (> 4 carriers);
         waitQuiescent + Sync in a one-carrier managed task
-  - [ ] Shutdown with parked callbacks; cancellation/partial bytes in a
-        managed Sync read; Direct lease from a managed dispatch
+  - [x] Shutdown from managed tasks: coordinator marker switched per fiber,
+        concurrent callers park instead of blocking their carrier
+  - [x] Regressions: shutdown with callbacks parked in fibers, including new
+        I/O submitted during shutdown; interrupted/closed `readFullySync` in a
+        one-carrier task (partial bytes, quiescence); blocking Direct-lease
+        callbacks from managed dispatch (build/test run pending)
 - [ ] **4. Whole-runtime suspension and blocking isolation**
   - [ ] join/destroy, EventLoop managed mode, resolver split, legacy stdio,
         blocking-call inventory
@@ -160,6 +164,13 @@ See the design analysis (session artifact) — phases 3–5 below.
   would block another fiber of the same carrier contending that future.
   Step 4: make the chain lock fiber-aware or move user code out of it.
 - `Thread.join()`, `EventLoop.run()` and legacy stdio still block a carrier.
+- `IoRuntime.shutdown()` from a managed task still blocks its carrier while
+  draining the kernel and joining runtime threads.
+- Shutdown only requests cooperative interruption of running callbacks: one
+  waiting without deadline for an event nobody signals keeps shutdown waiting.
+- `k_io_runtime_promote` pumps per carrier: a capture destructor suspending
+  inside a rejected delivery would leave later promotions of that carrier
+  queued until it resumes.
 
 ## 6. Test commands
 

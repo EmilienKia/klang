@@ -1054,6 +1054,63 @@ TEST_CASE("FileChannel primitives: blocking system callbacks suspend instead of 
     CHECK(elapsed < std::chrono::seconds(4));
 }
 
+TEST_CASE("FileChannel primitives: blocking Direct callbacks from managed dispatch suspend",
+          "[libk][io][file-channel][proactor][callback][fiber][direct]") {
+    // A Direct lease runs the callback inside the dispatcher's own fiber: eight
+    // callbacks rendezvous and issue a nested Sync call on four carriers.
+    FileFixture fixture;
+    auto jit = jit_k(fixture.source(R"SRC(
+        module __fc_direct_callbacks__;
+        g_rendezvous : CountDownLatch(8L);
+        g_done       : CountDownLatch(8L);
+        g_lock       : Mutex;
+        g_channel    : k::io::file::FileChannel;
+        g_ok         : int = 0;
+        onSize(r: k::io::IoResult<long>) : void {
+            g_rendezvous.countDown();
+            met : bool = false;
+            try {
+                deadline : Duration = Duration::ofSeconds(5L);
+                met = g_rendezvous.await(deadline) && g_channel.sizeSync(deadline) == 3L;
+            } catch (e: Throwable&) {
+            }
+            if (met && r.hasResult() && r.getResult() == 3L) {
+                g_lock.lock();
+                g_ok = g_ok + 1;
+                try { g_lock.unlock(); } catch (e: IllegalMonitorStateException&) {}
+            }
+            g_done.countDown();
+        }
+        test() : int throws(Throwable) {
+            deadline : Duration = Duration::ofSeconds(5L);
+            path : k::io::file::Path("@FILE@");
+            g_channel = k::io::file::FileChannel::openSync(
+                path.nativePath(), k::io::file::OPEN_READ, deadline);
+            executor : DirectExecutor;
+            lease : ExecutorLease! = executor.acquireLease();
+            i : int = 0;
+            while (i < 8) {
+                completion : k::io::IoCompletion<long> = onSize;
+                op : k::io::IoOperation! = g_channel.size(deadline, completion, *lease);
+                i = i + 1;
+            }
+            if (!g_done.await(Duration::ofSeconds(20L))) return -1;
+            g_channel.closeSync();
+            return g_ok;
+        }
+    )SRC"));
+    write_file(fixture.path(), "abc");
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int (*)()>("test");
+    REQUIRE(test);
+    auto start = std::chrono::steady_clock::now();
+    int result = 0;
+    REQUIRE_NOTHROW(result = test());
+    auto elapsed = std::chrono::steady_clock::now() - start;
+    CHECK(result == 8);
+    CHECK(elapsed < std::chrono::seconds(4));
+}
+
 TEST_CASE("FileChannel primitives: waitQuiescent and Sync in a managed task suspend the task",
           "[libk][io][file-channel][proactor][fiber]") {
     FileFixture fixture;

@@ -56,6 +56,8 @@ extern void** __k_thrown_typeinfo_addr(void);
 /* I/O execution context of the running callback (io_operation.c). */
 extern void** k_io_execution_context_slot(void);
 extern bool*  k_io_callback_cleanup_slot(void);
+/* Set while a task coordinates the I/O runtime shutdown (io_runtime.c). */
+extern bool*  k_io_shutdown_context_slot(void);
 
 typedef struct {
     KRuntimeThread* current_thread;
@@ -65,6 +67,7 @@ typedef struct {
     void*           typeinfo;
     void*           io_context;
     bool            io_cleanup;
+    bool            io_shutdown;
     int             err;
 } KSwitchState;
 
@@ -77,6 +80,7 @@ static void capture_state(KSwitchState* s) {
     s->typeinfo = *__k_thrown_typeinfo_addr();
     s->io_context = *k_io_execution_context_slot();
     s->io_cleanup = *k_io_callback_cleanup_slot();
+    s->io_shutdown = *k_io_shutdown_context_slot();
 }
 
 static void install_state(const KSwitchState* s) {
@@ -87,6 +91,7 @@ static void install_state(const KSwitchState* s) {
     *__k_thrown_typeinfo_addr() = s->typeinfo;
     *k_io_execution_context_slot() = s->io_context;
     *k_io_callback_cleanup_slot() = s->io_cleanup;
+    *k_io_shutdown_context_slot() = s->io_shutdown;
     errno = s->err;
 }
 

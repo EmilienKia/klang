@@ -118,6 +118,14 @@ struct Backend {
         REQUIRE(request(out));
         return out;
     }
+    /* Bounded wait until `count` submissions were observed. */
+    bool wait_requests(size_t count, std::vector<KIoBackendRequest>& out) {
+        std::unique_lock lock(mutex);
+        if (!changed.wait_for(lock, std::chrono::seconds(5),
+                              [&] { return requests.size() >= count; })) return false;
+        out = requests;
+        return true;
+    }
 };
 const KIoBackendOps backend_ops{
     Backend::destroy, Backend::probe, Backend::submit, Backend::cancel,
@@ -734,6 +742,157 @@ TEST_CASE("Lifecycle child: custom callback cooperation and completed drop",
     running_case(true);
 }
 
+namespace {
+std::mutex parked_mutex;
+std::vector<int> parked_outcomes;
+size_t parked_outcome_count() {
+    std::lock_guard lock(parked_mutex);
+    return parked_outcomes.size();
+}
+}
+extern "C" void lifecycle_parked_outcome(int outcome) noexcept {
+    std::lock_guard lock(parked_mutex);
+    parked_outcomes.push_back(outcome);
+}
+
+TEST_CASE("Lifecycle child: shutdown drains system callbacks parked in fibers",
+          "[.application-lifecycle-child]") {
+    alarm(60); // a shutdown hang must fail the child, not stall the suite
+    constexpr size_t callbacks = 6; // more than the four dispatch carriers
+    ApplicationFixture state;
+    MockHandle handle(state.runtime);
+    fixture = &state;
+    state.handle = handle.value;
+    auto jit = gen_jit_with_stdlib(R"K(
+        module __lifecycle_parked_callbacks__;
+        @ffi::Extern("C") lifecycle_handle() : k::io::NativeIoHandle*;
+        @ffi::Extern("C") lifecycle_parked_outcome(outcome: int);
+        decode(value: long) : int { return (int) value; }
+        mustNotRun(r: k::io::IoResult<int>) : void { lifecycle_parked_outcome(-1); }
+        syncRead() : int {
+            try {
+                lease : ExecutorLease! = ExecutorLease::system();
+                op : k::io::IoOperation! = k::io::prepareOperation<int>(
+                    1, lifecycle_handle(), null, 0, 0L, 0, null, *lease, decode);
+                future : Future<int>! = k::io::futureFor<int>(*op, decode);
+                k::io::submitOperation(*op, k::io::IO_NO_TIMEOUT);
+                k::io::getIoSync<int>(*future, *op);
+                return 1;
+            } catch (e: CancellationException&) {
+                return 2;
+            } catch (e: k::io::ClosedChannelException&) {
+                return 3;
+            } catch (e: Throwable&) {
+                return 4;
+            }
+        }
+        parked(r: k::io::IoResult<int>) : void {
+            first : int = syncRead();   // parked until shutdown cancels it
+            second : int = syncRead();  // submitted during shutdown
+            third : int = 0;
+            try {
+                lease : ExecutorLease! = ExecutorLease::system();
+                completion : k::io::IoCompletion<int> = mustNotRun;
+                op : k::io::IoOperation! = k::io::prepareOperation<int>(
+                    1, lifecycle_handle(), null, 0, 0L, 0, completion, *lease, decode);
+                k::io::submitOperation(*op, k::io::IO_NO_TIMEOUT);
+                if (op->waitQuiescent() == 0 && op->isDone()) third = 1;
+            } catch (e: Throwable&) {
+                third = 2;
+            }
+            lifecycle_parked_outcome(first * 100 + second * 10 + third);
+        }
+        arm() : int throws(Throwable) {
+            lease : ExecutorLease! = ExecutorLease::system();
+            i : int = 0;
+            while (i < 6) {
+                completion : k::io::IoCompletion<int> = parked;
+                op : k::io::IoOperation! = k::io::prepareOperation<int>(
+                    1, lifecycle_handle(), null, 0, 0L, 0, completion, *lease, decode);
+                k::io::submitOperation(*op, k::io::IO_NO_TIMEOUT);
+                i = i + 1;
+            }
+            return 1;
+        }
+    )K", LIBK_KDI_DIR, LIBK_LIB_DIR);
+    REQUIRE(jit);
+    auto arm = jit->lookup_symbol<int (*)()>("arm");
+    REQUIRE(arm);
+    REQUIRE(arm() == 1);
+    std::vector<KIoBackendRequest> requests;
+    REQUIRE(state.runtime.backend->wait_requests(callbacks, requests));
+    for (const auto& request : requests) state.runtime.backend->complete(request.tag, 0);
+    // Every callback reaches its inner read only if blocked ones free their carrier.
+    REQUIRE(state.runtime.backend->wait_requests(2 * callbacks, requests));
+    REQUIRE(parked_outcome_count() == 0);
+    REQUIRE(state.runtime.shutdown() == 0);
+    REQUIRE(parked_outcomes == std::vector<int>(callbacks, 231));
+    REQUIRE(state.runtime.drained());
+    fixture = nullptr;
+}
+
+TEST_CASE("Lifecycle child: shutdown from managed tasks parks them until callbacks finish",
+          "[.application-lifecycle-child]") {
+    alarm(60);
+    Runtime runtime;
+    auto jit = gen_jit_with_stdlib(R"K(
+        module __lifecycle_fiber_shutdown__;
+        decode(value: long) : int { return (int) value; }
+        g_entered  : CountDownLatch(1L);
+        g_release  : CountDownLatch(1L);
+        g_done     : CountDownLatch(3L);
+        g_first    : int = 0;
+        g_second   : int = 0;
+        g_released : int = 0;
+        blocked(r: k::io::IoResult<int>) : void {
+            g_entered.countDown();
+            try {
+                if (g_release.await(Duration::ofSeconds(10L))) g_released = 1;
+            } catch (e: ThreadInterruptionException&) {
+            }
+        }
+        stop() : int {
+            try {
+                k::io::IoRuntime::shutdown();
+                return 1;
+            } catch (e: Throwable&) {
+                return 2;
+            }
+        }
+        first() : void { g_first = stop(); g_done.countDown(); }
+        second() : void { g_second = stop(); g_done.countDown(); }
+        release() : void { g_release.countDown(); g_done.countDown(); }
+        arm() : int throws(Throwable) {
+            lease : ExecutorLease! = ExecutorLease::system();
+            completion : k::io::IoCompletion<int> = blocked;
+            op : k::io::IoOperation! = k::io::prepareOperation<int>(
+                7, null, null, 0, 0L, 0, completion, *lease, decode);   // CLOSE without handle
+            k::io::submitOperation(*op, k::io::IO_NO_TIMEOUT);
+            return g_entered.await(Duration::ofSeconds(5L)) ? 1 : 0;
+        }
+        run() : int throws(Throwable) {
+            exec : FiberPoolExecutor(1);
+            exec.execute(first);
+            exec.execute(second);
+            exec.execute(release);
+            if (!g_done.await(Duration::ofSeconds(20L))) return -1;
+            exec.shutdown();
+            exec.awaitTermination(Duration::ofSeconds(5L));
+            return g_first * 100 + g_second * 10 + g_released;
+        }
+    )K", LIBK_KDI_DIR, LIBK_LIB_DIR);
+    REQUIRE(jit);
+    auto arm = jit->lookup_symbol<int (*)()>("arm");
+    auto run = jit->lookup_symbol<int (*)()>("run");
+    REQUIRE(arm);
+    REQUIRE(run);
+    REQUIRE(arm() == 1);
+    // One carrier: the second caller and the releasing task need it while the
+    // first caller waits for the running callback.
+    REQUIRE(run() == 111);
+    REQUIRE(runtime.drained());
+}
+
 TEST_CASE("Lifecycle child: mapped leases and sparse registration drain before backend destruction",
           "[.application-lifecycle-child]") {
     Runtime runtime;
@@ -918,6 +1077,8 @@ TEST_CASE("Application lifecycle: isolated native and compiled K exit gates",
         "Lifecycle child: failed Application constructor only destroys completed members",
         "Lifecycle child: system callback cooperation and completed drop",
         "Lifecycle child: custom callback cooperation and completed drop",
+        "Lifecycle child: shutdown drains system callbacks parked in fibers",
+        "Lifecycle child: shutdown from managed tasks parks them until callbacks finish",
         "Lifecycle child: mapped leases and sparse registration drain before backend destruction",
         "Lifecycle child: executor-only failed I/O retains and drops queued delivery",
         "Lifecycle child: inherited runtime is rejected without locking or closing parent",

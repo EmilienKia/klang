@@ -13,6 +13,7 @@
 #include "executor_runtime.h"
 #include "runtime_thread.h"
 #include "park_lot.h"
+#include "fiber_runtime.h"
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -54,12 +55,16 @@ static pthread_mutex_t delivery_mutex = PTHREAD_MUTEX_INITIALIZER;
 static KNativeIoOperation* delivery_head;
 static unsigned delivery_count;
 static pthread_mutex_t init_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t shutdown_drained = PTHREAD_COND_INITIALIZER;
+/* Fiber-aware: a managed caller of shutdown parks instead of blocking the
+ * carrier that the coordinating task may need to finish. */
+static KWaitCond shutdown_drained = { .cond = PTHREAD_COND_INITIALIZER };
 static _Atomic(KIoRuntime*) runtime;
 static bool init_attempted;
 static _Atomic bool shutdown_requested;
 static bool shutdown_complete;
+/* Reentrancy marker of the coordinator, switched with every fiber. */
 static _Thread_local bool shutdown_context;
+bool* k_io_shutdown_context_slot(void) { return &shutdown_context; }
 static int init_error = ENOTSUP;
 static volatile sig_atomic_t fork_child;
 static _Thread_local bool reaper_context;
@@ -634,7 +639,7 @@ static int shutdown_runtime(bool only_if_started) {
     }
     pthread_mutex_unlock(&system_mutex);
     if (shutdown_requested) {
-        while (!shutdown_complete) pthread_cond_wait(&shutdown_drained, &init_mutex);
+        while (!shutdown_complete) k_wait_cond_wait(&shutdown_drained, &init_mutex, -1);
         pthread_mutex_unlock(&init_mutex);
         return 0;
     }
@@ -728,7 +733,7 @@ static int shutdown_runtime(bool only_if_started) {
     }
     pthread_mutex_lock(&init_mutex);
     shutdown_complete = true;
-    pthread_cond_broadcast(&shutdown_drained);
+    k_wait_cond_broadcast(&shutdown_drained);
     pthread_mutex_unlock(&init_mutex);
     shutdown_context = false;
     return 0;
