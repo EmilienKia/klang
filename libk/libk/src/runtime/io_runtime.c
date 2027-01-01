@@ -77,6 +77,7 @@ static pthread_mutex_t system_mutex = PTHREAD_MUTEX_INITIALIZER;
 static void system_worker(void* queue) {
     k_io_runtime_enter_worker();
     while (__k_native_queue_dequeue_and_run(queue)) {}
+    __k_native_queue_drain_carrier(queue);
 }
 static void atfork_child(void) { fork_child = 1; }
 static void register_lifecycle(void) {
@@ -94,7 +95,9 @@ KExecutorLease* k_executor_system_lease(void) {
     pthread_mutex_lock(&system_mutex);
     if (!system_executor && !shutdown_requested) {
         KSystemExecutor* ex = calloc(1, sizeof(*ex));
-        if (ex) ex->queue = __k_native_queue_create();
+        /* Managed: a delivery that blocks (Sync I/O, Future.get, locks) in a
+         * callback suspends its fiber instead of starving the dispatchers. */
+        if (ex) ex->queue = __k_native_queue_create_managed();
         if (!ex || !ex->queue) {
             free(ex);
             pthread_mutex_unlock(&system_mutex);

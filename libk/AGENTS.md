@@ -74,6 +74,14 @@ Unless fully qualified, paths below are relative to `libk/libk/src/`.
 - **Futures/promises**: `future.k` + `future_state.c` + `future_ffi.c`
 - **Sync primitives**: `sync/*.k` + `sync_primitives.c` + `sync_ffi.c`
 - **Shared park/wakeup substrate**: `park_lot.c` (used by sync and async paths)
+- **Fibers (managed tasks)**: `runtime/fiber_runtime.[ch]` + managed endpoints in
+  `executor_runtime.c` (`FiberPoolExecutor`, I/O system dispatch). Every wait
+  goes through `k_park_word_wait/wake`: a task's logical `KRuntimeThread`
+  record parks its fiber instead of blocking the carrier. Fibers are pinned to
+  their carrier; each switch saves `k_current_thread`, sync id, C++
+  `__cxa_eh_globals`, K thrown-typeinfo slots, I/O context and errno. Runtime
+  locks taken around a possible suspension must be park-lot/`KWaitCond`
+  based, never a raw pthread wait.
 - **Proactor file I/O**: `io_runtime.c`, `io_operation.c`, `io_buffer.c`, `io_uring_backend.c` + `io_ffi.c`
 - **Application exit barrier**: compiler `klang/src/gen/gen_unit.cpp` ->
   private `application.k` declaration / `runtime/application_ffi.c` ->
@@ -182,7 +190,10 @@ Unless fully qualified, paths below are relative to `libk/libk/src/`.
 - `libk-tests-io-proactor`: deterministic native/mock lifecycle cases, including `[file-fully]`; no kernel availability dependency.
 - `libk-tests-io-proactor-kernel`: real io_uring pipe/timeout integration.
 - `libk-tests-io-foundations-api`: K buffers, operation carriers and publication.
-- `libk-tests-executor`: leases, queues, task cleanup and executor contracts.
+- `libk-tests-executor`: leases, queues, task cleanup and executor contracts
+  (including `FiberPoolExecutor`).
+- `libk-tests-fiber`: native fiber runtime (switch state, park/wake, identity,
+  drain, guard page) through the libk C ABI.
 - `libk-tests-uuid`, `libk-tests-time`: UUID and temporal APIs.
 - `libk-tests-random`, `libk-tests-random-native`,
   `libk-tests-random-distributions`: sources, OS/UUID entropy failure paths,

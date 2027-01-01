@@ -76,7 +76,7 @@ static void drop_callback(KNativeIoOperation* op) {
         callback_cleanup_context = previous;
         pthread_mutex_lock(&op->lock);
         op->callback_drop_complete = true;
-        pthread_cond_broadcast(&op->cond);
+        k_wait_cond_broadcast(&op->cond);
         pthread_mutex_unlock(&op->lock);
         k_io_runtime_untrack_delivery(op);
     }
@@ -120,11 +120,7 @@ KNativeIoOperation* k_io_operation_create(KIoOpcode opcode, int fd, void* buf,
     atomic_init(&op->callback_dispatched, 0u);
     atomic_init(&op->interruption_requested, 0u);
     pthread_mutex_init(&op->lock, NULL);
-    pthread_condattr_t attr;
-    pthread_condattr_init(&attr);
-    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
-    pthread_cond_init(&op->cond, &attr);
-    pthread_condattr_destroy(&attr);
+    k_wait_cond_init(&op->cond);
     op->opcode = opcode;
     op->fd = fd;
     op->buf = buf;
@@ -178,7 +174,7 @@ void k_io_operation_release(KNativeIoOperation* op) {
     else free(op->msghdr);
     k_io_handle_release(op->handle);
     k_executor_lease_release(op->lease);
-    pthread_cond_destroy(&op->cond);
+    k_wait_cond_destroy(&op->cond);
     pthread_mutex_destroy(&op->lock);
     free(op);
 }
@@ -343,7 +339,7 @@ void k_io_operation_abandon_delivery(KNativeIoOperation* op) {
     pthread_mutex_unlock(&op->lock);
     if (cb == K_CB_PHASE_SUPPRESSED) drop_callback(op);
     pthread_mutex_lock(&op->lock);
-    while (!op->callback_drop_complete) pthread_cond_wait(&op->cond, &op->lock);
+    while (!op->callback_drop_complete) k_wait_cond_wait(&op->cond, &op->lock, -1);
     pthread_mutex_unlock(&op->lock);
     k_io_runtime_untrack_delivery(op);
 }
@@ -376,7 +372,7 @@ void k_io_operation_run_callback_trampoline(void* arg) {
     } else rollback(op);
     atomic_store(&op->cb_phase, atomic_load(&op->interruption_requested)
                  ? K_CB_PHASE_INTERRUPTED : K_CB_PHASE_COMPLETED);
-    pthread_cond_broadcast(&op->cond);
+    k_wait_cond_broadcast(&op->cond);
     pthread_mutex_unlock(&op->lock);
 }
 void k_io_operation_drop_callback_trampoline(void* arg) {
@@ -589,7 +585,7 @@ void k_io_operation_on_kernel_completion(KNativeIoOperation* op, int32_t res) {
         pthread_mutex_unlock(&op->handle->mutex);
     }
     atomic_store_explicit(&op->io_phase, K_IO_PHASE_QUIESCENT, memory_order_release);
-    pthread_cond_broadcast(&op->cond);
+    k_wait_cond_broadcast(&op->cond);
     KOwnedCallback continuation = op->continuation;
     op->continuation = (KOwnedCallback){0};
     op->publication_in_progress = continuation.invoke != NULL;
@@ -636,20 +632,15 @@ int k_io_operation_wait_quiescent(KNativeIoOperation* op, int64_t timeout) {
     if (op->creator_pid != getpid()) return ENOTSUP;
     if (k_io_runtime_is_reaper()) return EDEADLK;
     pthread_mutex_lock(&op->lock);
-    struct timespec deadline;
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    int64_t deadline = -1;
     if (timeout >= 0) {
-        deadline.tv_sec += timeout / 1000000000LL;
-        deadline.tv_nsec += timeout % 1000000000LL;
-        if (deadline.tv_nsec >= 1000000000L) {
-            ++deadline.tv_sec;
-            deadline.tv_nsec -= 1000000000L;
-        }
+        int64_t now = k_monotonic_nanos();
+        deadline = timeout > INT64_MAX - now ? INT64_MAX : now + timeout;
     }
+    /* A managed caller parks its fiber; a thread blocks on the condition. */
     int rc = 0;
     while (atomic_load(&op->io_phase) != K_IO_PHASE_QUIESCENT && !rc)
-        rc = timeout < 0 ? pthread_cond_wait(&op->cond, &op->lock)
-                         : pthread_cond_timedwait(&op->cond, &op->lock, &deadline);
+        rc = k_wait_cond_wait(&op->cond, &op->lock, deadline);
     pthread_mutex_unlock(&op->lock);
     return rc;
 }

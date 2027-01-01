@@ -41,6 +41,7 @@
 #include <filesystem>
 #include <fstream>
 #include <atomic>
+#include <chrono>
 #include <unistd.h>
 
 #ifndef LIBK_KDI_DIR
@@ -986,4 +987,123 @@ TEST_CASE("FileChannel: concurrent positional reads from several threads",
     REQUIRE(fn);
     REQUIRE(fn() == 12);
     std::filesystem::remove(path);
+}
+
+TEST_CASE("FileChannel primitives: blocking system callbacks suspend instead of starving dispatch",
+          "[libk][io][file-channel][proactor][callback][fiber]") {
+    // More callbacks than system dispatch carriers all block on one latch that
+    // only opens once every callback has started. Managed dispatch suspends
+    // the blocked callbacks, so all of them rendezvous well before the timeout.
+    FileFixture fixture;
+    auto jit = jit_k(fixture.source(R"SRC(
+        module __fc_blocking_callbacks__;
+        g_rendezvous : CountDownLatch(8L);
+        g_done       : CountDownLatch(8L);
+        g_lock       : Mutex;
+        g_ok         : int = 0;
+        onSize(r: k::io::IoResult<long>) : void {
+            g_rendezvous.countDown();
+            met : bool = false;
+            try {
+                met = g_rendezvous.await(Duration::ofSeconds(5L));
+            } catch (e: ThreadInterruptionException&) {
+            }
+            if (met && r.hasResult() && r.getResult() == 3L) {
+                g_lock.lock();
+                g_ok = g_ok + 1;
+                try { g_lock.unlock(); } catch (e: IllegalMonitorStateException&) {}
+            }
+            g_done.countDown();
+        }
+        test() : int throws(Throwable) {
+            deadline : Duration = Duration::ofSeconds(5L);
+            path : k::io::file::Path("@FILE@");
+            channel : k::io::file::FileChannel = k::io::file::FileChannel::openSync(
+                path.nativePath(), k::io::file::OPEN_READ, deadline);
+            lease : ExecutorLease! = ExecutorLease::system();
+            c0 : k::io::IoCompletion<long> = onSize;
+            c1 : k::io::IoCompletion<long> = onSize;
+            c2 : k::io::IoCompletion<long> = onSize;
+            c3 : k::io::IoCompletion<long> = onSize;
+            c4 : k::io::IoCompletion<long> = onSize;
+            c5 : k::io::IoCompletion<long> = onSize;
+            c6 : k::io::IoCompletion<long> = onSize;
+            c7 : k::io::IoCompletion<long> = onSize;
+            o0 : k::io::IoOperation! = channel.size(deadline, c0, *lease);
+            o1 : k::io::IoOperation! = channel.size(deadline, c1, *lease);
+            o2 : k::io::IoOperation! = channel.size(deadline, c2, *lease);
+            o3 : k::io::IoOperation! = channel.size(deadline, c3, *lease);
+            o4 : k::io::IoOperation! = channel.size(deadline, c4, *lease);
+            o5 : k::io::IoOperation! = channel.size(deadline, c5, *lease);
+            o6 : k::io::IoOperation! = channel.size(deadline, c6, *lease);
+            o7 : k::io::IoOperation! = channel.size(deadline, c7, *lease);
+            if (!g_done.await(Duration::ofSeconds(20L))) return -1;
+            channel.closeSync();
+            return g_ok;
+        }
+    )SRC"));
+    write_file(fixture.path(), "abc");
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int (*)()>("test");
+    REQUIRE(test);
+    auto start = std::chrono::steady_clock::now();
+    int result = 0;
+    REQUIRE_NOTHROW(result = test());
+    auto elapsed = std::chrono::steady_clock::now() - start;
+    CHECK(result == 8);
+    CHECK(elapsed < std::chrono::seconds(4));
+}
+
+TEST_CASE("FileChannel primitives: waitQuiescent and Sync in a managed task suspend the task",
+          "[libk][io][file-channel][proactor][fiber]") {
+    FileFixture fixture;
+    auto jit = jit_k(fixture.source(R"SRC(
+        module __fc_managed_quiescence__;
+        g_done    : CountDownLatch(2L);
+        g_result  : int = 0;
+        g_ticked  : bool = false;
+        ignore(r: k::io::IoResult<long>) : void {}
+        waiter() : void {
+            try {
+                deadline : Duration = Duration::ofSeconds(5L);
+                path : k::io::file::Path("@FILE@");
+                channel : k::io::file::FileChannel = k::io::file::FileChannel::openSync(
+                    path.nativePath(), k::io::file::OPEN_READ, deadline);
+                lease : ExecutorLease! = ExecutorLease::system();
+                completion : k::io::IoCompletion<long> = ignore;
+                op : k::io::IoOperation! = channel.size(deadline, completion, *lease);
+                if (op->waitQuiescent(deadline) != 0) {
+                    g_result = -1;
+                } else if (channel.sizeSync(deadline) != 3L) {
+                    g_result = -2;
+                } else {
+                    g_result = 1;
+                }
+                channel.closeSync();
+            } catch (e: Throwable&) {
+                g_result = -3;
+            }
+            g_done.countDown();
+        }
+        ticker() : void {
+            g_ticked = true;
+            g_done.countDown();
+        }
+        test() : int throws(Throwable) {
+            exec : FiberPoolExecutor(1);
+            exec.execute(waiter);
+            exec.execute(ticker);
+            if (!g_done.await(Duration::ofSeconds(10L))) return -10;
+            exec.shutdown();
+            exec.awaitTermination(Duration::ofSeconds(5L));
+            return g_ticked ? g_result : -20;
+        }
+    )SRC"));
+    write_file(fixture.path(), "abc");
+    REQUIRE(jit);
+    auto test = jit->lookup_symbol<int (*)()>("test");
+    REQUIRE(test);
+    int result = 0;
+    REQUIRE_NOTHROW(result = test());
+    CHECK(result == 1);
 }

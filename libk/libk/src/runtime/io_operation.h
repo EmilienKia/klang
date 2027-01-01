@@ -22,6 +22,7 @@
 #include "callable_abi.h"
 #include "io_backend.h"
 #include "future_state.h"
+#include "fiber_runtime.h"
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -192,7 +193,7 @@ struct KNativeIoOperation {
 
     /* Quiescence & Wait Synchronization */
     pthread_mutex_t         lock;
-    pthread_cond_t          cond;
+    KWaitCond               cond;   /* fiber-aware: managed waiters park */
 
     /* Intrusive Handle Linking */
     KNativeIoOperation*     prev;
