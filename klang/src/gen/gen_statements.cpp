@@ -116,7 +116,11 @@ llvm::Value* implementation_generator::create_constructor_call(
     const constructor& ctor, llvm::Function* callee,
     llvm::ArrayRef<llvm::Value*> arguments, const llvm::Twine& name) {
     std::vector<llvm::Value*> args(arguments.begin(), arguments.end());
-    if (args.size() == 2 && ctor.argument_parameter_offset(1)) {
+    // The caller supplies `this` and the explicit arguments, but not the
+    // synthetic __parent__ parameter. C2 additionally supplies its trailing
+    // context pointer, so compare against the callee arity rather than a
+    // hard-coded C1 argument count.
+    if (args.size() + 1 == callee->arg_size() && ctor.argument_parameter_offset(1)) {
         auto owner = ctor.get_owner();
         auto st = owner ? owner->get_struct_type() : nullptr;
         auto field = st ? st->get_member("__parent__") : std::nullopt;
@@ -5968,8 +5972,22 @@ void implementation_generator::visit_expression_statement(expression_statement& 
         emit_expression_temporaries_cleanup(get_statement_debug_lexeme(stmt));
     }
 
-    // Base constructors installed their own vptrs: take over before anything else runs.
-    if (&stmt == _vptr_reinstall_after && _current_function) {
+    // Base constructors installed their own vptrs: restore the current
+    // construction view after every base initializer, not only the last one.
+    bool base_initializer = false;
+    if (_current_function
+        && (current_variant() == ctor_variant_mode::base_object
+            || current_variant() == ctor_variant_mode::complete)) {
+        if (auto invocation = std::dynamic_pointer_cast<constructor_invocation_expression>(stmt.get_expression())) {
+            if (auto var = invocation->constructed_symbol();
+                var && var->get_variable_def()) {
+                const auto& name = var->get_variable_def()->get_short_name();
+                base_initializer = name.rfind("__base_", 0) == 0
+                                || name.rfind("__vbase_", 0) == 0;
+            }
+        }
+    }
+    if ((base_initializer || &stmt == _vptr_reinstall_after) && _current_function) {
         _vptr_reinstall_after = nullptr;
         emit_constructor_vptr_reinstall(*_current_function);
     }

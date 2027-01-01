@@ -457,7 +457,8 @@ void implementation_generator::emit_value_copy_or_move(llvm::Value* dest, llvm::
                                                        const std::shared_ptr<constructor>& selected_copy,
                                                        bool source_const,
                                                        bool source_prvalue,
-                                                       bool base_object_role) {
+                                                       bool base_object_role,
+                                                       const std::string& base_field_name) {
     auto nt = type::remove_const(type::canonical(t));
     llvm::Type* struct_llvm = _context->get_llvm_type(nt);
     if (!struct_llvm || struct_llvm->isPointerTy()) {
@@ -739,12 +740,16 @@ void implementation_generator::emit_value_copy_or_move(llvm::Value* dest, llvm::
                     is_c2_callee = true;
                 }
                 std::vector<llvm::Value*> ctor_args = {dest, src};
-                // C2 constructors carry a trailing construction-vtable pointer
-                // parameter. Pass null for now; Phase 3 will pass the actual
-                // construction vtable for the containing layout.
                 if (is_c2_callee) {
-                    ctor_args.push_back(llvm::ConstantPointerNull::get(
-                        llvm::PointerType::get(**_context, 0)));
+                    llvm::Value* c2_context = nullptr;
+                    if (auto* context = current_construction_context();
+                        context && _current_function && !base_field_name.empty()) {
+                        c2_context = construction_child_context_for_field(
+                            context, _current_function->get_owner(), base_field_name);
+                    }
+                    ctor_args.push_back(c2_context ? c2_context
+                        : llvm::ConstantPointerNull::get(
+                            llvm::PointerType::get(**_context, 0)));
                 }
                 create_constructor_call(*cc, callee, ctor_args);
                 return;

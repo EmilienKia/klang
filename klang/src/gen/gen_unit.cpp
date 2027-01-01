@@ -1065,6 +1065,10 @@ void declaration_generator::visit_unit(unit &unit) {
             unit_rtti_const, unit_rtti_name);
         }  // if (has_libk)
     }
+
+    // Construction contexts reference every class declaration and must be
+    // emitted only after the declaration pass has completed.
+    declare_construction_contexts();
 }
 
 void declaration_generator::emit_redirect_aliases(ns& nspc) {
@@ -1575,6 +1579,10 @@ void implementation_generator::visit_unit(unit &unit) {
             unit_rtti_gv->setConstant(true);
         }
     }
+
+    // All referenced function bodies now exist, so construction tables and
+    // their containing-layout thunks can be materialized.
+    fill_construction_contexts();
 }
 
 //

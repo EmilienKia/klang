@@ -187,6 +187,9 @@ public:
     void visit_variable_statement(variable_statement&) override;
 
     void generate();
+
+    /** Declare construction contexts after all class declarations are visible. */
+    void declare_construction_contexts();
 };
 
 /** True for an expression that yields a freshly produced owner (call, callable call, new, move). */
@@ -206,6 +209,16 @@ bool is_by_value_receiver_call(member_of_expression& member);
  * variant (C2/D2) holds the canonical body and treats them as already live.
  */
 enum class ctor_variant_mode { single, complete, base_object };
+
+/** Canonical live receiver order shared by context generation and C2 emission. */
+std::vector<construction_receiver_info> collect_construction_receivers(aggregate& agg);
+/** Resolve local or KDI synthetic base/collector field names for codegen walks. */
+std::optional<struct_type::field> find_construction_field_for_codegen(
+    const std::shared_ptr<aggregate>& containing,
+    const std::shared_ptr<aggregate>& target,
+    const std::string& prefix, const std::string& raw_name,
+    bool pointer_field);
+std::string construction_context_thunk_prefix(const construction_vtable_context& context);
 
 class implementation_generator : public default_model_visitor, protected k::log::logger_relay {
 protected:
@@ -682,10 +695,22 @@ public:
     /** Build secondary vtables for imported (external) base classes. */
     void fill_imported_base_vtables(klass& klass);
 
-    /** Fill construction vtables for this class B under construction inside
-     * each containing class D. For each (D, V) pair, fill the secondary CTV
-     * with V's slots, B's overrides, and D-layout this-adjustment thunks. */
-    void fill_construction_vtables(klass& klass);
+    /** Fill all declared construction contexts after function bodies exist. */
+    void fill_construction_contexts();
+
+    /** Current C1 self context or the trailing context argument of C2. */
+    llvm::Value* current_construction_context();
+    /** Select a direct-base or virtual-base child from a context record. */
+    llvm::Value* construction_child_context(llvm::Value* context,
+                                             bool virtual_base, size_t index);
+    /** Select a child context by the synthetic base field name. */
+    llvm::Value* construction_child_context_for_field(
+        llvm::Value* context, const std::shared_ptr<aggregate>& owner,
+        const std::string& field_name);
+    /** Install the current construction view on this class and its receivers. */
+    void emit_construction_vptr_store(klass& klass, llvm::Value* this_ptr,
+                                      llvm::Value* context);
+    bool has_inline_vptr_subobject(klass& owner, aggregate& target);
     void visit_global_variable_definition(global_variable_definition &) override;
 
     /** Map of generated thread-local initialization functions. */
@@ -1109,7 +1134,8 @@ public:
                                  const std::shared_ptr<constructor>& selected_copy = nullptr,
                                  bool source_const = false,
                                  bool source_prvalue = false,
-                                 bool base_object_role = false);
+                                 bool base_object_role = false,
+                                 const std::string& base_field_name = {});
 
     /**
      * Emit union scope-exit cleanup: switch on the discriminant and call the

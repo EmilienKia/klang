@@ -292,6 +292,52 @@ struct vtable_layout {
     size_t slot_count() const { return entries.size(); }
 };
 
+/**
+ * One edge in a live subobject path. Non-virtual edges use embedded base fields;
+ * virtual edges use the live vbptr field so a base-object constructor never
+ * accidentally follows a dead collector copy.
+ */
+struct construction_subobject_step {
+    std::shared_ptr<aggregate> containing;
+    std::shared_ptr<aggregate> target;
+    std::string field_name;
+    bool load_pointer = false;
+};
+
+/** A receiver subobject and the live path used to reach it from a C2 this pointer. */
+struct construction_receiver_info {
+    std::shared_ptr<aggregate> receiver;
+    std::vector<construction_subobject_step> live_path;
+};
+
+/**
+ * Construction-vtable context for one base-subobject instance in one containing
+ * layout. The LLVM representation is four pointers followed by three i64 counts:
+ * primary table, secondary-table array, direct-base child array, virtual-base
+ * child array, then the corresponding array element counts. Child contexts
+ * preserve the same containing layout through nested C2 calls. The counts let a
+ * provider validate a caller-supplied context before loading an array entry.
+ */
+struct construction_vtable_context {
+    std::shared_ptr<aggregate> containing;
+    std::shared_ptr<aggregate> base;
+    std::string path;
+    std::vector<construction_subobject_step> physical_path;
+    bool physical_path_valid = true;
+
+    std::shared_ptr<vtable_layout> primary;
+    std::vector<construction_receiver_info> receivers;
+    std::vector<std::shared_ptr<vtable_layout>> secondary_tables;
+
+    std::vector<std::shared_ptr<construction_vtable_context>> direct_children;
+    std::vector<std::shared_ptr<construction_vtable_context>> virtual_children;
+
+    llvm::GlobalVariable* llvm_global = nullptr;
+    llvm::GlobalVariable* llvm_primary = nullptr;
+    llvm::GlobalVariable* llvm_secondary_array = nullptr;
+    llvm::GlobalVariable* llvm_direct_children_array = nullptr;
+    llvm::GlobalVariable* llvm_virtual_children_array = nullptr;
+};
 
 
 class model_visitor;

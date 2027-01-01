@@ -948,28 +948,15 @@ void implementation_generator::visit_constructor_invocation_expression(construct
             }
             is_c2_call = true;
 
-            // Determine the containing (most-derived) class D from the current
-            // function's owner (the constructor being generated belongs to D),
-            // and look up the primary construction vtable for B-for-D.
-            // For local classes only; imported classes pass null (CTV generated
-            // locally by the importing module in a future phase).
-            if (auto base_klass = std::dynamic_pointer_cast<k::model::klass>(st)) {
-                auto containing_agg = function->get_owner();
-                if (containing_agg) {
-                    auto containing_klass = std::dynamic_pointer_cast<k::model::klass>(containing_agg);
-                    if (containing_klass && containing_klass.get() != base_klass.get()) {
-                        std::string containing_key =
-                            mangler::mangle_vtable(containing_klass->get_name());
-                        auto ctv_layout = base_klass->get_construction_vtable(containing_key);
-                        if (ctv_layout && ctv_layout->llvm_global) {
-                            ctv_ptr = ctv_layout->llvm_global;
-                        }
-                    }
-                }
+            auto containing_owner = _current_function ? _current_function->get_owner() : nullptr;
+            if (auto* context = current_construction_context(); context && containing_owner) {
+                ctv_ptr = construction_child_context_for_field(
+                    context, containing_owner, var_def->get_short_name());
             }
         }
-        // C2 constructors carry a trailing construction-vtable pointer parameter.
-        // Pass the primary CTV for B-for-D when available, or null otherwise.
+        // C2 constructors carry a trailing construction-context pointer. A null
+        // value is retained only for providers without context metadata; local
+        // constructor initializers select their child context above.
         if (is_c2_call) {
             if (ctv_ptr) {
                 args.push_back(ctv_ptr);

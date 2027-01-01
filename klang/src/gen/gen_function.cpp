@@ -195,7 +195,12 @@ void emit_vptr_store(llvm::IRBuilder<>& builder,
                 subobj_name = "__base_" + bs.sanitised_name() + "__";
             }
 
-            auto field_opt = base_st.get_struct_type()->get_member(subobj_name);
+            auto field_opt = bs.is_virtual
+                ? find_construction_field_for_codegen(base_st.shared_as<aggregate>(), bs.base,
+                                                      "__vbase_", "", false)
+                : find_construction_field_for_codegen(base_st.shared_as<aggregate>(), bs.base,
+                                                      "__base_", bs.raw_name, false);
+            if (!field_opt) field_opt = base_st.get_struct_type()->get_member(subobj_name);
             if (!field_opt) continue;
             llvm::Value* sub_ptr = builder.CreateStructGEP(base_llvm_type, base_ptr,
                 (unsigned)field_opt->index, subobj_name + "_ptr");
@@ -209,7 +214,9 @@ void emit_vptr_store(llvm::IRBuilder<>& builder,
         // Virtual bases are patched once, through the complete-object copy below.
         if (bs.is_virtual) continue;
         std::string subobj_name = "__base_" + bs.sanitised_name() + "__";
-        auto field_opt = st.get_struct_type()->get_member(subobj_name);
+        auto field_opt = find_construction_field_for_codegen(st.shared_as<aggregate>(), bs.base,
+                                                              "__base_", bs.raw_name, false);
+        if (!field_opt) field_opt = st.get_struct_type()->get_member(subobj_name);
         if (!field_opt) continue;
         llvm::Value* sub_ptr = builder.CreateStructGEP(struct_llvm_type, this_ptr,
             (unsigned)field_opt->index, subobj_name + "_ptr");
@@ -224,7 +231,9 @@ void emit_vptr_store(llvm::IRBuilder<>& builder,
             for (auto& vbase : vbases) {
                 if (!is_class_like(*vbase)) continue;
                 std::string vbase_field_name = "__vbase_" + vbase->get_short_name() + "__";
-                auto vbase_field = st.get_struct_type()->get_member(vbase_field_name);
+                auto vbase_field = find_construction_field_for_codegen(st.shared_as<aggregate>(),
+                    vbase, "__vbase_", "", false);
+                if (!vbase_field) vbase_field = st.get_struct_type()->get_member(vbase_field_name);
                 if (!vbase_field) continue;  // This class is not the collector
 
                 llvm::Value* vbase_ptr = builder.CreateStructGEP(
@@ -2312,6 +2321,9 @@ bool implementation_generator::emit_constructor_pre_block(function& function, ll
                             emit_vptr_store(*_builder, *kl, this_ptr, _context,
                                 variant == ctor_variant_mode::base_object
                                     ? vptr_store_scope::base_object : vptr_store_scope::complete_object);
+                            if (auto* context = current_construction_context()) {
+                                emit_construction_vptr_store(*kl, this_ptr, context);
+                            }
                         }
                     }
                 }
@@ -2332,6 +2344,9 @@ bool implementation_generator::emit_constructor_pre_block(function& function, ll
             emit_vptr_store(*_builder, *kl, this_ptr, _context,
                 variant == ctor_variant_mode::base_object
                     ? vptr_store_scope::base_object : vptr_store_scope::complete_object);
+            if (auto* context = current_construction_context()) {
+                emit_construction_vptr_store(*kl, this_ptr, context);
+            }
         }
     }
 
@@ -2357,6 +2372,7 @@ void implementation_generator::emit_memberwise_copy_fields(const std::shared_ptr
         std::shared_ptr<constructor> callee;
         bool base_object = false;
         std::shared_ptr<aggregate> virtual_base;
+        std::string field_name;
     };
     // The resolver chose each leaf copy constructor and its source constness once,
     // before any body was visited; emission and exception analysis both read that plan.
@@ -2372,6 +2388,7 @@ void implementation_generator::emit_memberwise_copy_fields(const std::shared_ptr
         copy_step step{static_cast<unsigned>(field->index), planned.value_type,
                        planned.construct && (source_const || planned.const_member), planned.construct, nullptr,
                        planned.field.rfind("__base_", 0) == 0 || is_virtual_base};
+        step.field_name = planned.field;
         if (is_virtual_base) {
             if (auto vbase_type = std::dynamic_pointer_cast<struct_type>(planned.value_type)) {
                 step.virtual_base = vbase_type->get_struct();
@@ -2428,7 +2445,7 @@ void implementation_generator::emit_memberwise_copy_fields(const std::shared_ptr
             }
             emit_value_copy_or_move(targets[i], sources[i], steps[i].value_type, false, {},
                                     "memberwise copy", false, false, steps[i].callee, steps[i].source_const,
-                                    false, steps[i].base_object);
+                                    false, steps[i].base_object, steps[i].field_name);
         }
         if (i < last_copy) {
             llvm::Function* base_destructor = nullptr;
@@ -2555,6 +2572,12 @@ void implementation_generator::emit_constructor_post_block(function& function) {
                 if (current_variant() == ctor_variant_mode::base_object) {
                     emit_vptr_store_to_matching_virtual_bases(*kl, this_ptr);
                 }
+                if (current_variant() == ctor_variant_mode::base_object
+                    || current_variant() == ctor_variant_mode::complete) {
+                    if (auto* context = current_construction_context()) {
+                        emit_construction_vptr_store(*kl, this_ptr, context);
+                    }
+                }
             }
         }
     }
@@ -2569,10 +2592,60 @@ void implementation_generator::emit_constructor_vptr_reinstall(function& functio
     auto ctor = function.shared_as<constructor>();
     if (!ctor) return;
     auto kl = std::dynamic_pointer_cast<klass>(ctor->get_owner());
-    if (!kl || !kl->has_vtable() || current_variant() != ctor_variant_mode::base_object) {
+    const bool construction_variant = current_variant() == ctor_variant_mode::base_object
+                                   || current_variant() == ctor_variant_mode::complete;
+    if (!kl || !kl->has_vtable() || !construction_variant) {
         emit_constructor_post_block(function);
         return;
     }
+    auto* context = current_construction_context();
+    auto* func = _builder->GetInsertBlock() ? _builder->GetInsertBlock()->getParent() : nullptr;
+    if (!func) return;
+
+    if (context && current_variant() != ctor_variant_mode::base_object) {
+        // A C1 root context is a global and is always present.
+        emit_constructor_post_block(function);
+        return;
+    }
+
+    if (context) {
+        // C2 receives the context as a trailing runtime argument. Do not even
+        // compute the legacy layout-match upcasts when that argument is valid.
+        auto* null_context_bb = llvm::BasicBlock::Create(**_context,
+            "vptr_reinstall_null_context", func);
+        auto* reinstall_bb = llvm::BasicBlock::Create(**_context, "vptr_reinstall", func);
+        auto* done_bb = llvm::BasicBlock::Create(**_context, "vptr_reinstall_done", func);
+        auto* ptr_ty = llvm::PointerType::get(**_context, 0);
+        auto* null_ptr = llvm::ConstantPointerNull::get(
+            llvm::cast<llvm::PointerType>(ptr_ty));
+        _builder->CreateCondBr(_builder->CreateICmpEQ(context, null_ptr,
+                                                       "vptr_reinstall_context_is_null"),
+                               null_context_bb, reinstall_bb);
+
+        _builder->SetInsertPoint(null_context_bb);
+        llvm::Value* matches = nullptr;
+        auto this_it = _context->_function_this_variables.find(function.shared_as<model::function>());
+        if (this_it != _context->_function_this_variables.end()) {
+            auto* this_ptr = _builder->CreateLoad(
+                kl->get_struct_type()->get_reference()->get_llvm_type(), this_it->second,
+                "this_for_reinstall");
+            matches = emit_virtual_base_layout_match(*kl, this_ptr);
+        }
+        if (!matches) {
+            _builder->CreateBr(done_bb);
+        } else {
+            _builder->CreateCondBr(matches, reinstall_bb, done_bb);
+        }
+
+        _builder->SetInsertPoint(reinstall_bb);
+        // emit_constructor_post_block emits regular fallback stores first, then
+        // conditionally overrides them with valid construction tables.
+        emit_constructor_post_block(function);
+        _builder->CreateBr(done_bb);
+        _builder->SetInsertPoint(done_bb);
+        return;
+    }
+
     auto this_it = _context->_function_this_variables.find(function.shared_as<model::function>());
     if (this_it == _context->_function_this_variables.end()) return;
     auto* this_ptr = _builder->CreateLoad(
@@ -2580,7 +2653,6 @@ void implementation_generator::emit_constructor_vptr_reinstall(function& functio
     auto* matches = emit_virtual_base_layout_match(*kl, this_ptr);
     if (!matches) return;
 
-    auto* func = _builder->GetInsertBlock()->getParent();
     auto* reinstall_bb = llvm::BasicBlock::Create(**_context, "vptr_reinstall", func);
     auto* done_bb = llvm::BasicBlock::Create(**_context, "vptr_reinstall_done", func);
     _builder->CreateCondBr(matches, reinstall_bb, done_bb);
@@ -2602,7 +2674,9 @@ llvm::Value* implementation_generator::emit_virtual_base_layout_match(klass& kl,
 
     std::vector<std::pair<std::shared_ptr<aggregate>, unsigned>> owned;
     for (const auto& vbase : vbases) {
-        auto field = st_type->get_member("__vbase_" + vbase->get_short_name() + "__");
+        auto field = find_construction_field_for_codegen(kl.shared_as<aggregate>(), vbase,
+                                                          "__vbase_", "", false);
+        if (!field) field = st_type->get_member("__vbase_" + vbase->get_short_name() + "__");
         if (!field) return nullptr;
         owned.emplace_back(vbase, static_cast<unsigned>(field->index));
     }
@@ -2671,7 +2745,10 @@ void implementation_generator::collect_live_vbptr_slots(aggregate& agg, llvm::Va
     }
     for (const auto& bs : agg.get_bases()) {
         if (!bs.base || bs.is_virtual) continue;
-        if (auto field = agg.get_struct_type()->get_member("__base_" + bs.sanitised_name() + "__")) {
+        auto field = find_construction_field_for_codegen(agg.shared_as<aggregate>(), bs.base,
+                                                          "__base_", bs.raw_name, false);
+        if (!field) field = agg.get_struct_type()->get_member("__base_" + bs.sanitised_name() + "__");
+        if (field) {
             collect_live_vbptr_slots(*bs.base, _builder->CreateStructGEP(
                 agg_llvm, ptr, (unsigned)field->index, "vbptr_base"), slots);
         }
@@ -2693,7 +2770,9 @@ void implementation_generator::emit_live_vbptr_wiring(aggregate& st_ref, llvm::V
 
     for (auto& vbase : vbases) {
         std::string vbase_field_name = "__vbase_" + vbase->get_short_name() + "__";
-        auto vbase_field = st->get_struct_type()->get_member(vbase_field_name);
+        auto vbase_field = find_construction_field_for_codegen(st_ref.shared_as<aggregate>(),
+            vbase, "__vbase_", "", false);
+        if (!vbase_field) vbase_field = st->get_struct_type()->get_member(vbase_field_name);
         if (!vbase_field) continue;
 
         // Get address of the virtual base sub-object
@@ -2711,7 +2790,9 @@ void implementation_generator::emit_live_vbptr_wiring(aggregate& st_ref, llvm::V
             if (!base_llvm_type) return;
 
             // Check if this base_st has a direct __vbptr_X__ field
-            auto vbptr_field = base_st.get_struct_type()->get_member(vbptr_field_name);
+            auto vbptr_field = find_construction_field_for_codegen(
+                base_st.shared_as<aggregate>(), vbase, "__vbptr_", "", true);
+            if (!vbptr_field) vbptr_field = base_st.get_struct_type()->get_member(vbptr_field_name);
             if (vbptr_field) {
                 // Store the vbase address into this vbptr field
                 llvm::Value* vbptr_addr = _builder->CreateStructGEP(
@@ -2727,7 +2808,9 @@ void implementation_generator::emit_live_vbptr_wiring(aggregate& st_ref, llvm::V
                 if (!bs.is_virtual) {
                     // Non-virtual base: embedded as __base_X__
                     std::string sub_name = "__base_" + bs.sanitised_name() + "__";
-                    auto sub_field = base_st.get_struct_type()->get_member(sub_name);
+                    auto sub_field = find_construction_field_for_codegen(
+                        base_st.shared_as<aggregate>(), bs.base, "__base_", bs.raw_name, false);
+                    if (!sub_field) sub_field = base_st.get_struct_type()->get_member(sub_name);
                     if (!sub_field) continue;
                     llvm::Value* sub_ptr = _builder->CreateStructGEP(
                         base_llvm_type, base_sub_ptr,
@@ -2744,7 +2827,9 @@ void implementation_generator::emit_live_vbptr_wiring(aggregate& st_ref, llvm::V
             if (!bs.is_virtual) {
                 // Non-virtual base: embedded as __base_X__
                 std::string sub_name = "__base_" + bs.sanitised_name() + "__";
-                auto sub_field = st->get_struct_type()->get_member(sub_name);
+                auto sub_field = find_construction_field_for_codegen(
+                    st_ref.shared_as<aggregate>(), bs.base, "__base_", bs.raw_name, false);
+                if (!sub_field) sub_field = st->get_struct_type()->get_member(sub_name);
                 if (!sub_field) continue;
                 llvm::Value* sub_ptr = _builder->CreateStructGEP(
                     st_llvm_type, this_ptr, (unsigned)sub_field->index,
@@ -2753,7 +2838,9 @@ void implementation_generator::emit_live_vbptr_wiring(aggregate& st_ref, llvm::V
             } else {
                 // Virtual base: stored as __vbase_X__ in st
                 std::string vbase_sub_name = "__vbase_" + bs.sanitised_name() + "__";
-                auto vbase_sub_field = st->get_struct_type()->get_member(vbase_sub_name);
+                auto vbase_sub_field = find_construction_field_for_codegen(
+                    st_ref.shared_as<aggregate>(), bs.base, "__vbase_", bs.raw_name, false);
+                if (!vbase_sub_field) vbase_sub_field = st->get_struct_type()->get_member(vbase_sub_name);
                 if (vbase_sub_field) {
                     llvm::Value* vbase_sub_ptr = _builder->CreateStructGEP(
                         st_llvm_type, this_ptr, (unsigned)vbase_sub_field->index,
@@ -2763,7 +2850,9 @@ void implementation_generator::emit_live_vbptr_wiring(aggregate& st_ref, llvm::V
             }
         }
         // Also check if 'st' itself directly holds vbptr (direct virtual base)
-        auto direct_vbptr = st->get_struct_type()->get_member(vbptr_field_name);
+        auto direct_vbptr = find_construction_field_for_codegen(
+            st_ref.shared_as<aggregate>(), vbase, "__vbptr_", "", true);
+        if (!direct_vbptr) direct_vbptr = st->get_struct_type()->get_member(vbptr_field_name);
         if (direct_vbptr) {
             llvm::Value* vbptr_addr = _builder->CreateStructGEP(
                 st_llvm_type, this_ptr, (unsigned)direct_vbptr->index,
@@ -2779,7 +2868,9 @@ void implementation_generator::emit_live_vbptr_wiring(aggregate& st_ref, llvm::V
         // embedded copies inside non-virtual intermediates, never these live ones.
         for (auto& other_vbase : vbases) {
             std::string ov_field_name = "__vbase_" + other_vbase->get_short_name() + "__";
-            auto ov_field = st->get_struct_type()->get_member(ov_field_name);
+            auto ov_field = find_construction_field_for_codegen(
+                st_ref.shared_as<aggregate>(), other_vbase, "__vbase_", "", false);
+            if (!ov_field) ov_field = st->get_struct_type()->get_member(ov_field_name);
             if (!ov_field) continue;
             llvm::Value* ov_ptr = _builder->CreateStructGEP(
                 st_llvm_type, this_ptr, (unsigned)ov_field->index,
@@ -2865,11 +2956,13 @@ void implementation_generator::emit_complete_object_constructor_body(function& f
     for (auto& [param, flag] : _struct_param_dtor_flags) {
         _builder->CreateStore(_builder->getFalse(), flag);
     }
-    // C2 constructors carry a trailing construction-vtable pointer parameter.
-    // Pass null for now; Phase 3 will pass the actual construction vtable
-    // for the containing layout.
-    arguments.push_back(llvm::ConstantPointerNull::get(
-        llvm::PointerType::get(**_context, 0)));
+    // C1 delegates to C2 with the root context for this complete-object layout.
+    if (auto* context = current_construction_context()) {
+        arguments.push_back(context);
+    } else {
+        arguments.push_back(llvm::ConstantPointerNull::get(
+            llvm::PointerType::get(**_context, 0)));
+    }
     auto* call = create_call_or_invoke(base_object_ctor->getFunctionType(), base_object_ctor, arguments);
     if (auto* call_base = llvm::dyn_cast<llvm::CallBase>(call)) {
         call_base->setCallingConv(base_object_ctor->getCallingConv());
@@ -3056,7 +3149,9 @@ void implementation_generator::emit_destructor_cleanup(function& function) {
 
             // GEP to base subobject field
             std::string subobj_name = "__base_" + bs.sanitised_name() + "__";
-            auto base_field = st->get_struct_type()->get_member(subobj_name);
+            auto base_field = find_construction_field_for_codegen(st, bs.base,
+                                                                  "__base_", bs.raw_name, false);
+            if (!base_field) base_field = st->get_struct_type()->get_member(subobj_name);
             if (!base_field) continue;
 
             auto base_ptr = _builder->CreateStructGEP(
@@ -3085,7 +3180,9 @@ void implementation_generator::emit_destructor_cleanup(function& function) {
         for (auto it = vbases.rbegin(); it != vbases.rend(); ++it) {
             auto& vbase = *it;
             std::string vbase_field_name = "__vbase_" + vbase->get_short_name() + "__";
-            auto vbase_field = st->get_struct_type()->get_member(vbase_field_name);
+            auto vbase_field = find_construction_field_for_codegen(st, vbase,
+                                                                   "__vbase_", "", false);
+            if (!vbase_field) vbase_field = st->get_struct_type()->get_member(vbase_field_name);
             if (!vbase_field) continue;
 
             auto* vbase_destructor = subobject_destructor(vbase);

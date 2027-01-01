@@ -25,6 +25,7 @@
 #include <string>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "../lex/lexer.hpp"
 #include "../parse/ast.hpp"
@@ -60,6 +61,7 @@ class function;
 class constructor;
 class global_variable_definition;
 class member_variable_definition;
+struct construction_vtable_context;
 
 /**
  * Identity of one sub-object visited by a generated memberwise copy constructor:
@@ -150,6 +152,10 @@ protected:
     // classes whose closure contains virtual bases. They share the prototype of the
     // complete-object entry in _functions and never construct or destroy virtual bases.
     std::map<std::shared_ptr<function>, llvm::Function*> _base_object_functions;
+
+    // Root construction contexts, one for each containing class layout that
+    // needs C2 constructor variants. Child contexts are owned by these roots.
+    std::vector<std::shared_ptr<construction_vtable_context>> _construction_context_roots;
 
     // LLVM module
     std::unique_ptr<llvm::Module> _module;
@@ -447,6 +453,13 @@ public:
      * registration is accepted.
      */
     llvm::Function* lookup_body_llvm_function(const std::shared_ptr<function>& func) const;
+
+    void add_construction_context_root(const std::shared_ptr<construction_vtable_context>& root) {
+        _construction_context_roots.push_back(root);
+    }
+
+    const std::vector<std::shared_ptr<construction_vtable_context>>&
+    construction_context_roots() const { return _construction_context_roots; }
 
 protected:
 

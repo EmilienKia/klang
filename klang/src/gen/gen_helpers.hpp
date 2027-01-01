@@ -1582,11 +1582,13 @@ inline bool needs_base_object_variants(const aggregate& agg) {
  * guessed name or a complete-object fallback.
  *
  * For constructors (C2), the function type carries one additional trailing `ptr`
- * parameter: the construction vtable for the containing (most-derived) class layout.
- * It is null when the caller does not provide one. The construction vtable carries
- * the class's own overrides with this-adjustment thunks computed for the containing
- * layout, used when shared virtual bases sit at different offsets than a complete
- * object of the class would have them (see emit_constructor_vptr_reinstall).
+ * parameter: a construction-context record for the containing (most-derived) class
+ * layout. It is null when the caller does not provide one. The record contains
+ * primary/secondary tables and child-context arrays with element counts; providers
+ * validate it before use. Its tables carry the class's own overrides with
+ * this-adjustment thunks computed for the containing layout, used when shared
+ * virtual bases sit at different offsets than a complete object of the class would
+ * have them (see emit_constructor_vptr_reinstall). D2 has no trailing parameter.
  */
 inline llvm::Function* ensure_base_object_function(context& ctx, const std::shared_ptr<function>& fn) {
     if (!fn) return nullptr;
@@ -1612,7 +1614,7 @@ inline llvm::Function* ensure_base_object_function(context& ctx, const std::shar
     if (symbol.empty()) return nullptr;
 
     // Build the C2 function type. For constructors, append the trailing
-    // construction-vtable pointer parameter.
+    // construction-context pointer parameter.
     llvm::FunctionType* c2_type = complete->getFunctionType();
     if (is_ctor) {
         std::vector<llvm::Type*> params;

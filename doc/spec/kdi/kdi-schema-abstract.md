@@ -894,6 +894,16 @@ KdiConstructor {
 }
 ```
 
+For a class with shared virtual bases, the C2 constructor prototype is the C1
+prototype plus a trailing `ptr` construction-context argument; D2 has no additional
+parameter. The argument addresses four pointers (primary table, secondary-table
+array, direct-base child array, virtual-base child array) followed by three `i64`
+array element counts. Null is the legacy fallback. Providers must validate the
+record before use, and artifacts exchanging non-null contexts must be rebuilt with
+a matching compiler ABI. See `kdi-cbor-schema.md`, "Constructor and destructor
+variants", for the complete variant and compatibility rules. The schema version
+remains `0.1`.
+
 `is_member_template_instance` preserves the origin of a concrete constructor
 specialization. Producers emit it as `true` for instances of a member-constructor
 template and may omit it when false. It is independent of copy-shaped parameter

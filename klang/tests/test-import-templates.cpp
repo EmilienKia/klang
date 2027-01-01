@@ -6838,6 +6838,99 @@ TEST_CASE("cross-module virtual lifecycle - consumer classes over imported virtu
     REQUIRE(result.exit_code == 42);
 }
 
+TEST_CASE("cross-module virtual lifecycle - imported constructor dispatch uses the consumer layout",
+          "[import][e2e][virtual-lifecycle][diamond][vptr][regression]") {
+    auto result = build_exec_with_lib(R"K(
+        module virtual_dispatch_provider_lib;
+        public class Root {
+        public:
+            Root() {}
+            value() : int { return 1; }
+        }
+        public read(root : Root&) : int { return root.value(); }
+        public class Leaf : public Root {
+        public:
+            seen : int;
+            Leaf() { seen = read(this); }
+            override value() : int { return 2; }
+        }
+        public class Right : public Root {
+        public:
+            Right() {}
+            override value() : int { return 3; }
+        }
+        public class ProviderDiamond : public Leaf, public Right {
+        public:
+            ProviderDiamond() {}
+            override value() : int { return 5; }
+        }
+    )K", R"K(
+        module virtual_dispatch_consumer_exe;
+        import virtual_dispatch_provider_lib;
+        class Joined : public Leaf, public Right {
+        public:
+            Joined() {}
+            override value() : int { return 4; }
+        }
+        main() : int {
+            value : Joined;
+            if (value.seen != 2) return 1;
+            if (read(value) != 4) return 2;
+            return 42;
+        }
+    )K");
+    if (!result.out.empty()) INFO("stdout: " << result.out);
+    if (!result.err.empty()) INFO("stderr: " << result.err);
+    REQUIRE(result.exit_code == 42);
+}
+
+TEST_CASE("cross-module virtual lifecycle - imported template diamond preserves constructor dispatch",
+          "[import][e2e][virtual-lifecycle][template][diamond][vptr][regression]") {
+    auto result = build_exec_with_lib(R"K(
+        module virtual_dispatch_template_lib;
+        template<typename T> public class Root {
+        public:
+            Root() {}
+            value() : int { return 1; }
+            readSelf() : int { return value(); }
+        }
+        template<typename T> public class Leaf : public Root<T> {
+        public:
+            seen : int;
+            Leaf() { seen = readSelf(); }
+            override value() : int { return 2; }
+        }
+        template<typename T> public class Right : public Root<T> {
+        public:
+            Right() {}
+            override value() : int { return 3; }
+        }
+        template<typename T> public class ProviderDiamond : public Leaf<T>, public Right<T> {
+        public:
+            ProviderDiamond() {}
+            override value() : int { return 5; }
+        }
+    )K", R"K(
+        module virtual_dispatch_template_consumer;
+        import virtual_dispatch_template_lib;
+        class Joined : public virtual_dispatch_template_lib::Leaf<int>,
+                       public virtual_dispatch_template_lib::Right<int> {
+        public:
+            Joined() {}
+            override value() : int { return 4; }
+        }
+        main() : int {
+            value : Joined;
+            if (value.seen != 2) return 1;
+            if (value.readSelf() != 4) return 2;
+            return 42;
+        }
+    )K");
+    if (!result.out.empty()) INFO("stdout: " << result.out);
+    if (!result.err.empty()) INFO("stderr: " << result.err);
+    REQUIRE(result.exit_code == 42);
+}
+
 TEST_CASE("cross-module virtual lifecycle - missing base-object entries are diagnosed only when required",
           "[import][virtual-lifecycle][legacy-descriptor][regression]") {
     auto lib = compile_model(virtual_lifecycle_provider);

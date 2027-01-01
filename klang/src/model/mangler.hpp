@@ -178,25 +178,9 @@ public:
     static std::string mangle_secondary_vtable(
         const name& class_name, const name& base_class_name);
 
-    /**
-     * Mangle a construction vtable name for a class under construction inside a
-     * containing (most-derived) class layout. The construction vtable carries
-     * the class's own overrides with this-adjustment thunks computed for the
-     * containing layout, used when shared virtual bases sit at different
-     * offsets than a complete object of the class would have them.
-     * Convention: _KTVN<class>E_ctorfor__KTVN<containing>E
-     */
+    /** Construction-vtable names retained for ABI compatibility with older artifacts. */
     static std::string mangle_construction_vtable(
         const name& class_name, const name& containing_class_name);
-
-    /**
-     * Mangle a secondary construction vtable name for a class B under construction
-     * inside a containing (most-derived) class D, for a specific virtual base V of B.
-     * The secondary construction vtable carries V's slots with B's own overrides
-     * and this-adjustment thunks computed for D's layout, used when B's C2
-     * constructor installs vptrs on the shared virtual base V inside D.
-     * Convention: _KTVN<B>E_ctorfor__KTVN<D>E_for__KTVN<V>E
-     */
     static std::string mangle_construction_secondary_vtable(
         const name& class_name, const name& containing_class_name,
         const name& virtual_base_name);

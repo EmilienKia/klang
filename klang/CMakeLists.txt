@@ -67,6 +67,7 @@ add_library(klang
         src/gen/gen_unit.cpp
         src/gen/gen_struct.cpp
         src/gen/gen_class.cpp
+        src/gen/gen_construction_vtables.cpp
         src/gen/gen_function.cpp
         src/gen/gen_constructor.cpp
         src/gen/gen_intrinsics.cpp

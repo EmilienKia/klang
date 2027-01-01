@@ -442,21 +442,32 @@ Destructor = {
 ### Constructor and destructor variants
 
 A class that owns shared virtual bases (a virtual base anywhere in its inheritance closure)
-exports two variants of each constructor and destructor with the same prototype:
+exports two variants of each constructor and destructor. C1/D1 and D2 have the same prototype;
+the C2 constructor has one additional trailing `ptr` parameter:
 
 - C1/D1 (`mangled_name`): the complete-object variant.
   It builds (C1) or releases (D1) the shared virtual bases the object owns and delegates the
   rest to the base-object variant.
 - C2/D2 (`mangled_name_c2`, `mangled_name_d2`): the base-object variant. It assumes the virtual
-  bases are already live and linked by the complete-object variant.
+  bases are already live and linked by the complete-object variant. C2 appends a construction-
+  context pointer to the C1 prototype; D2 does not gain a parameter.
 
 A consumer must call C2/D2 when it initializes or destroys such a class as a base subobject of
-another object, using the symbol exported by the provider and its `llvm_def`-derived prototype.
-When that entry is empty, the consumer must report a diagnostic asking for a rebuilt provider; it
-must not substitute the C1/D1 symbol. A consumer that only creates, copies or uses complete
-objects of an imported class does not need C2/D2. Classes without shared virtual bases export a
-single complete-object variant and an empty C2/D2 entry. Imported layouts remain authoritative:
-a consumer never recomputes the layout of an imported class. The schema version remains `0.1`.
+another object, using the symbol exported by the provider and its `llvm_def`-derived prototype
+(including the C2 trailing pointer). When that entry is empty, the consumer must report a
+diagnostic asking for a rebuilt provider; it must not substitute the C1/D1 symbol. A consumer
+that only creates, copies or uses complete objects of an imported class does not need C2/D2.
+Classes without shared virtual bases export a single complete-object variant and an empty C2/D2
+entry. Imported layouts remain authoritative: a consumer never recomputes the layout of an
+imported class.
+
+The trailing C2 pointer addresses a construction-context record with four pointer fields
+(primary table, secondary-table array, direct-base child array, virtual-base child array)
+followed by three `i64` element counts for those arrays. A null pointer is permitted for legacy
+callers and retains the previous fallback behavior; it does not provide containing-layout
+construction tables. Providers must validate the pointer, arrays and counts before dereferencing
+them. Producers and consumers that exchange non-null contexts must be rebuilt with a matching
+compiler ABI. The schema version remains `0.1`.
 Persistent inline virtual-base storage changes intermediate class sizes. Affected libraries,
 descriptors and consumers must be rebuilt together; schema version `0.1` alone does not establish
 binary layout compatibility with older artifacts.

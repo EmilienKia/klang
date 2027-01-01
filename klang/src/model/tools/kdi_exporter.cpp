@@ -2293,6 +2293,8 @@ void kdi_builder::visit_constructor(constructor& ctor) {
             _ctx.module(), mangler(ctx).mangle_constructor_c2(ctor));
     }
     {
+        // `llvm_def` describes C1. The C2 symbol additionally encodes the
+        // trailing construction-context pointer required by the C2 ABI.
         auto* llvm_fn = _ctx.module().getFunction(kc.mangled_name);
         kc.llvm_def = llvm_fn_prototype(llvm_fn);
     }

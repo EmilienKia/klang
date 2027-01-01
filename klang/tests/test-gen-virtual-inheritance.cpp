@@ -1788,9 +1788,10 @@ TEST_CASE("Virtual lifecycle: constructor dispatch in mismatched shared diamond 
     // Left()'s constructor body to dispatch to Root.value() (returns 1)
     // instead of Left.value() (returns 2).
     //
-    // Interim fix: C2 always re-installs vptrs, so read(this) dispatches to
-    // Left.value() (returns 2). The full fix (consuming the CTV parameter to
-    // install secondary CTVs with D-layout thunks) is tracked in TODO.md.
+    // C2 receives a construction-context record for Diamond. It installs
+    // primary and secondary tables with Diamond-layout thunks, so read(this)
+    // dispatches to Left.value() (returns 2) during construction and to
+    // Diamond.value() (returns 4) after construction.
     const auto* source = R"SRC(
         module virtual_ctor_mismatched_diamond;
         inLeft : int;
@@ -1824,4 +1825,197 @@ TEST_CASE("Virtual lifecycle: constructor dispatch in mismatched shared diamond 
     // inLeft should be 2 (Left's override during construction), and read(d)
     // should return 4 (Diamond's override after construction).
     CHECK(run_virtual_lifecycle(source, "test", optimize) == 4);
+}
+
+TEST_CASE("Virtual lifecycle: copy construction preserves the containing construction view",
+          "[gen][virtual][diamond][vptr][copy][regression]") {
+    const bool optimize = GENERATE(false, true);
+    INFO("optimize=" << optimize);
+    const auto* source = R"SRC(
+        module virtual_ctor_copy_context;
+        inLeft : int;
+        class Root {
+            Root() {}
+            Root(other : const Root&) {}
+            value() : int { return 1; }
+        }
+        read(root : Root&) : int { return root.value(); }
+        class Left : public Root {
+            Left() {}
+            Left(other : const Left&) : Root(other) { inLeft = read(this); }
+            override value() : int { return 2; }
+        }
+        class Right : public Root {
+            Right() {}
+            Right(other : const Right&) : Root(other) {}
+            override value() : int { return 3; }
+        }
+        class Diamond : public Left, public Right {
+            Diamond() {}
+            Diamond(other : const Diamond&) : Root(other), Left(other), Right(other) {}
+            override value() : int { return 4; }
+        }
+        test() : int {
+            inLeft = 0;
+            original : Diamond;
+            copy : Diamond(original);
+            if (inLeft != 2) return 0;
+            return read(copy);
+        }
+    )SRC";
+    CHECK(run_virtual_lifecycle(source, "test", optimize) == 4);
+}
+
+TEST_CASE("Virtual lifecycle: inner C2 copy binds the enclosing parent",
+          "[gen][virtual][diamond][vptr][copy][nested][regression]") {
+    const bool optimize = GENERATE(false, true);
+    INFO("optimize=" << optimize);
+    const auto* source = R"SRC(
+        module virtual_ctor_inner_copy_context;
+        class Root {
+        public:
+            Root() {}
+            Root(other : const Root&) {}
+            value() : int { return 1; }
+        }
+        read(root : Root&) : int { return root.value(); }
+        class Left : public Root {
+        public:
+            Left() : Root() {}
+            Left(other : const Left&) : Root(other) {}
+            override value() : int { return 2; }
+        }
+        class Right : public Root {
+        public:
+            Right() : Root() {}
+            Right(other : const Right&) : Root(other) {}
+            override value() : int { return 3; }
+        }
+        class Outer {
+        public:
+            outer_value : int = 55;
+            Outer() {}
+            class Inner : public Left, public Right {
+            public:
+                Inner() : Root(), Left(), Right() {}
+                Inner(other : const Inner&) : Root(other), Left(other), Right(other) {}
+                parentValue() : int { return outer_value; }
+            }
+            class Derived : public Inner {
+            public:
+                Derived() : Root(), Inner(__parent__) {}
+                Derived(other : const Derived&) : Root(other), Inner(__parent__, other) {}
+                override value() : int { return 4; }
+            }
+            run() : int {
+                original : Derived;
+                copy : Derived(original);
+                if (copy.parentValue() != 55) return 1;
+                return read(copy) == 4 ? 42 : 2;
+            }
+        }
+        test() : int {
+            outer : Outer;
+            return outer.run();
+        }
+    )SRC";
+    CHECK(run_virtual_lifecycle(source, "test", optimize) == 42);
+}
+
+TEST_CASE("Virtual lifecycle: nested construction contexts preserve the outer layout",
+          "[gen][virtual][diamond][vptr][regression]") {
+    const bool optimize = GENERATE(false, true);
+    INFO("optimize=" << optimize);
+    const auto* source = R"SRC(
+        module virtual_ctor_nested_context;
+        inLeft : int;
+        inMiddle : int;
+        inTop : int;
+        class Root {
+            Root() {}
+            value() : int { return 1; }
+        }
+        read(root : Root&) : int { return root.value(); }
+        class Left : public Root {
+            Left() { inLeft = read(this); }
+            override value() : int { return 2; }
+        }
+        class Right : public Root {
+            Right() {}
+            override value() : int { return 3; }
+        }
+        class Middle : public Left {
+            Middle() { inMiddle = read(this); }
+            override value() : int { return 5; }
+        }
+        class Top : public Middle, public Right {
+            Top() { inTop = read(this); }
+            override value() : int { return 6; }
+        }
+        middle() : int {
+            inLeft = 0;
+            inMiddle = 0;
+            m : Middle;
+            if (inLeft != 2 || inMiddle != 5) return 0;
+            return read(m);
+        }
+        top() : int {
+            inLeft = 0;
+            inMiddle = 0;
+            inTop = 0;
+            t : Top;
+            if (inLeft != 2 || inMiddle != 5 || inTop != 6) return 0;
+            return read(t);
+        }
+    )SRC";
+    CHECK(run_virtual_lifecycle(source, "middle", optimize) == 5);
+    CHECK(run_virtual_lifecycle(source, "top", optimize) == 6);
+}
+
+TEST_CASE("Virtual lifecycle: abstract shared and secondary bases use construction tables",
+          "[gen][virtual][diamond][vptr][regression]") {
+    const bool optimize = GENERATE(false, true);
+    INFO("optimize=" << optimize);
+    const auto* source = R"SRC(
+        module virtual_ctor_abstract_secondary;
+        inLeft : int;
+        inExtra : int;
+        inBody : int;
+        abstract class Root {
+            Root() {}
+            abstract value() : int;
+        }
+        abstract class Extra {
+            Extra() {}
+            abstract kind() : int;
+        }
+        read(root : Root&) : int { return root.value(); }
+        readExtra(extra : Extra&) : int { return extra.kind(); }
+        class Left : public Root, public Extra {
+            Left() {
+                inLeft = read(this);
+                inExtra = readExtra(this);
+            }
+            override value() : int { return 2; }
+            override kind() : int { return 6; }
+        }
+        class Right : public Root {
+            Right() {}
+            override value() : int { return 3; }
+        }
+        class Diamond : public Left, public Right {
+            Diamond() { inBody = read(this); }
+            override value() : int { return 4; }
+            override kind() : int { return 7; }
+        }
+        test() : int {
+            inLeft = 0;
+            inExtra = 0;
+            inBody = 0;
+            d : Diamond;
+            if (inLeft != 2 || inExtra != 6 || inBody != 4) return 0;
+            return read(d) * 10 + readExtra(d);
+        }
+    )SRC";
+    CHECK(run_virtual_lifecycle(source, "test", optimize) == 47);
 }
