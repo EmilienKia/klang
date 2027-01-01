@@ -37,11 +37,12 @@
 #include <stdint.h>
 #include <pthread.h>
 
-#include "runtime_thread.h"
-
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* runtime_thread.h embeds a KParkLot, so only forward-declare its record. */
+typedef struct KRuntimeThread KRuntimeThread;
 
 /** Outcome of a park operation; mirrors the K_SYNC_* result codes. */
 #define K_PARK_OK           0

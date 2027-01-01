@@ -101,6 +101,37 @@ static void* thread_trampoline(void* arg) {
 
 /* ── RuntimeThread lifecycle ─────────────────────────────────────────────── */
 
+static _Thread_local unsigned t_suspension_forbidden;
+
+void k_runtime_thread_forbid_suspension(void) { ++t_suspension_forbidden; }
+void k_runtime_thread_allow_suspension(void) { --t_suspension_forbidden; }
+
+int k_runtime_thread_sync_init(KRuntimeThread* t) {
+    int rc = k_park_lot_init(&t->joiners);
+    if (rc != 0) return rc;
+    rc = pthread_mutex_init(&t->fiber_mutex, NULL);
+    if (rc != 0) k_park_lot_destroy(&t->joiners);
+    return rc;
+}
+
+void k_runtime_thread_sync_destroy(KRuntimeThread* t) {
+    pthread_mutex_destroy(&t->fiber_mutex);
+    k_park_lot_destroy(&t->joiners);
+}
+
+void k_runtime_thread_publish_termination(KRuntimeThread* t) {
+    pthread_mutex_lock(&t->joiners.lock);
+    atomic_store_explicit(&t->state, K_THREAD_TERMINATED, memory_order_release);
+    k_park_lot_wake_all(&t->joiners);
+    pthread_mutex_unlock(&t->joiners.lock);
+}
+
+static bool thread_terminated(void* raw) {
+    KRuntimeThread* t = (KRuntimeThread*)raw;
+    return atomic_load_explicit(&t->state, memory_order_acquire)
+           == K_THREAD_TERMINATED;
+}
+
 /*
  * Reap the backing OS thread exactly once.
  * Several joiners (plus destroy()) may reach this point for the same thread;
@@ -126,8 +157,10 @@ KRuntimeThread* k_runtime_thread_create(void (*task_fn)(void* arg),
     atomic_init(&t->os_joined, 0u);
     atomic_store_explicit(&t->state, K_THREAD_NEW, memory_order_relaxed);
 
-    pthread_mutex_init(&t->join_mutex, NULL);
-    pthread_cond_init(&t->join_cond, NULL);
+    if (k_runtime_thread_sync_init(t) != 0) {
+        free(t);
+        return NULL;
+    }
 
     t->task_fn  = task_fn;
     t->task_arg = task_arg;
@@ -148,11 +181,7 @@ int k_runtime_thread_start(KRuntimeThread* t) {
 }
 
 void k_runtime_thread_exit(KRuntimeThread* t) {
-    pthread_mutex_lock(&t->join_mutex);
-    atomic_store_explicit(&t->state, K_THREAD_TERMINATED, memory_order_release);
-    pthread_cond_broadcast(&t->join_cond);
-    pthread_mutex_unlock(&t->join_mutex);
-
+    k_runtime_thread_publish_termination(t);
     k_thread_registry_unregister(k_thread_registry_global(), t);
 }
 
@@ -169,17 +198,15 @@ void k_runtime_thread_destroy(KRuntimeThread* t) {
      * This wait is deliberately NOT interruptible: it is a resource-reclamation
      * step, not a user-visible blocking point. */
     if (atomic_load_explicit(&t->started, memory_order_acquire)) {
-        pthread_mutex_lock(&t->join_mutex);
-        while (atomic_load_explicit(&t->state, memory_order_acquire)
-               != K_THREAD_TERMINATED) {
-            pthread_cond_wait(&t->join_cond, &t->join_mutex);
+        /* When suspension is forbidden, pthread_join() alone does the wait. */
+        if (t_suspension_forbidden == 0u) {
+            k_park_until(&t->joiners, NULL, thread_terminated, NULL, t,
+                         -1, false);
         }
-        pthread_mutex_unlock(&t->join_mutex);
         reap_os_thread(t);
     }
 
-    pthread_mutex_destroy(&t->join_mutex);
-    pthread_cond_destroy(&t->join_cond);
+    k_runtime_thread_sync_destroy(t);
     free(t);
 }
 
@@ -190,15 +217,11 @@ void k_thread_interrupt(KRuntimeThread* t) {
     atomic_store_explicit(&t->interrupt.interrupted, 1u,
                           memory_order_release);
 
-    /* 2. Increment futex_word and wake the sleeping thread. */
+    /* 2. Increment futex_word and wake the parked thread or fiber: every
+     *    blocking point (sleep, join, park lot) waits on this word. */
     atomic_fetch_add_explicit(&t->interrupt.futex_word, 1u,
                                memory_order_release);
     k_park_word_wake(t);
-
-    /* 3. Also broadcast on join_cond in case the thread is joining. */
-    pthread_mutex_lock(&t->join_mutex);
-    pthread_cond_broadcast(&t->join_cond);
-    pthread_mutex_unlock(&t->join_mutex);
 }
 
 bool k_thread_is_interrupted(const KRuntimeThread* t) {
@@ -332,48 +355,12 @@ int k_thread_join(KRuntimeThread* target, int64_t timeout_nanos) {
                               memory_order_release);
     }
 
-    int result = 0;
+    /* Interruption wakes the caller's own park word; a managed caller parks
+     * its fiber.  K_PARK_* values match this function's result codes. */
+    int result = k_park_until(&target->joiners, NULL, thread_terminated, NULL,
+                              target, timeout_nanos, true);
 
-    pthread_mutex_lock(&target->join_mutex);
-
-    for (;;) {
-        KThreadState st = atomic_load_explicit(&target->state,
-                                              memory_order_acquire);
-        if (st == K_THREAD_TERMINATED) {
-            break;
-        }
-
-        /* Check interrupt flag. */
-        if (self && atomic_load_explicit(&self->interrupt.interrupted,
-                                         memory_order_acquire)) {
-            result = 1;
-            break;
-        }
-
-        if (timeout_nanos > 0) {
-            struct timespec abs_ts;
-            clock_gettime(CLOCK_REALTIME, &abs_ts);
-            abs_ts.tv_sec  += timeout_nanos / 1000000000LL;
-            abs_ts.tv_nsec += timeout_nanos % 1000000000LL;
-            if (abs_ts.tv_nsec >= 1000000000L) {
-                abs_ts.tv_sec  += 1;
-                abs_ts.tv_nsec -= 1000000000L;
-            }
-            int rc = pthread_cond_timedwait(&target->join_cond,
-                                            &target->join_mutex,
-                                            &abs_ts);
-            if (rc == ETIMEDOUT) {
-                result = 2;
-                break;
-            }
-        } else {
-            pthread_cond_wait(&target->join_cond, &target->join_mutex);
-        }
-    }
-
-    pthread_mutex_unlock(&target->join_mutex);
-
-    if (result == 0) {
+    if (result == K_PARK_OK) {
         reap_os_thread(target);
     }
 

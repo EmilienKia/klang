@@ -51,8 +51,8 @@ typedef enum {
  * cause live in K memory (a FutureBox<T> owned by the K-side handle group).
  * This substrate only owns:
  *   - the atomic completion word, published exactly once,
- *   - the mutex / condition variable pair used by blocked waiters,
- *   - a mutex guarding the K-side handle chain.
+ *   - the park lot used by blocked waiters,
+ *   - a lock serialising the K-side payload publication.
  *
  * Publication protocol: the producer fills the K payload first, then calls
  * k_future_state_complete(), which performs a release store of the completion
@@ -85,13 +85,14 @@ void k_future_state_retain(KFutureState* st);
 /** Drop one reference. @return the new count; 0 means the caller must clean up. */
 unsigned k_future_state_release(KFutureState* st);
 
-/* ── Handle-chain mutex ─────────────────────────────────────────────────── */
+/* ── Publication lock ───────────────────────────────────────────────────── */
 /*
- * The K side keeps the Promise and its Futures in an intrusive doubly-linked
- * chain, so that the last handle standing can release the shared payload.
- * Chain surgery happens in K but must be serialised; these two entry points
- * provide the lock. The lock is NOT the same as the completion lock, so K may
- * hold it while calling any other function of this API.
+ * The K side fills the payload between these two calls so that competing
+ * producers never write it concurrently.  User code (the payload copy
+ * assignment) runs under this lock and may suspend: a contending managed task
+ * parks its fiber instead of blocking its carrier.  Not recursive.  The lock
+ * is NOT the same as the completion lock, so K may hold it while calling any
+ * other function of this API.
  */
 void k_future_state_lock(KFutureState* st);
 void k_future_state_unlock(KFutureState* st);

@@ -148,7 +148,8 @@ public:
     ~Thread() {
         // Only destroy the native RuntimeThread if this Thread owns it.
         // Threads returned by Thread::current() borrow the native handle
-        // and must not free it.
+        // and must not free it. Destroying a running thread waits for it to
+        // terminate, suspending (not blocking) a managed task.
         if (_owned && _native != null) {
             __k_thread_destroy(_native);
             _native = null;
@@ -168,6 +169,7 @@ public:
 
     /**
      * Wait for this thread to terminate.
+     * Inside a managed task only the task is suspended, not its carrier.
      *
      * @throws ThreadInterruptionException if the calling thread is interrupted
      *         while waiting.
@@ -181,8 +183,10 @@ public:
 
     /**
      * Wait for this thread to terminate, with a timeout.
+     * Inside a managed task only the task is suspended, not its carrier.
      *
-     * @param timeout Maximum time to wait.
+     * @param timeout Maximum time to wait, on the monotonic clock. A
+     *                non-positive duration polls once without blocking.
      * @throws ThreadInterruptionException if the calling thread is interrupted.
      * @throws TimeoutException if the timeout elapses before termination.
      */

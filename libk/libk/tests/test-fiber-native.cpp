@@ -65,6 +65,10 @@ struct Lib {
     int (*join)(void*);
     void (*destroy)(void*);
     bool (*is_interrupted)(const void*);
+    void* (*future_create)();
+    void (*future_destroy)(void*);
+    void (*future_lock)(void*);
+    void (*future_unlock)(void*);
     Lib() {
         handle = dlopen((std::string(LIBK_LIB_DIR) + "/libk.so").c_str(), RTLD_NOW | RTLD_GLOBAL);
         REQUIRE(handle);
@@ -95,6 +99,10 @@ struct Lib {
         join = symbol<decltype(join)>(handle, "__k_thread_join");
         destroy = symbol<decltype(destroy)>(handle, "__k_thread_destroy");
         is_interrupted = symbol<decltype(is_interrupted)>(handle, "__k_thread_is_interrupted");
+        future_create = symbol<decltype(future_create)>(handle, "__k_future_create");
+        future_destroy = symbol<decltype(future_destroy)>(handle, "__k_future_destroy");
+        future_lock = symbol<decltype(future_lock)>(handle, "__k_future_lock");
+        future_unlock = symbol<decltype(future_unlock)>(handle, "__k_future_unlock");
     }
 };
 
@@ -444,6 +452,43 @@ TEST_CASE("Fiber: interrupting a parked fiber wakes it", "[libk][fiber][park][in
     lib().release(q);
     CHECK(result == 1);
     CHECK(other_ran);
+}
+
+TEST_CASE("Fiber: future publication lock parks a contending fiber", "[libk][fiber][park][future]") {
+    void* future = lib().future_create();
+    REQUIRE(future);
+    void* q = lib().create_managed();
+    REQUIRE(q);
+    std::vector<int> order;
+    std::atomic<bool> done{false};
+    submit(q, [&] {
+        lib().future_lock(future);
+        order.push_back(1);
+        for (int i = 0; i < 5; ++i) lib().yield(); // the second task contends
+        order.push_back(2);
+        lib().future_unlock(future);
+    });
+    submit(q, [&] {
+        lib().future_lock(future);
+        order.push_back(3);
+        lib().future_unlock(future);
+    });
+    lib().close(q);
+    std::thread carrier([&] {
+        carry(q);
+        done.store(true);
+    });
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!done.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (!done.load()) {
+        carrier.detach(); // deadlocked for good: leak it with its queue
+        FAIL("carrier blocked on the publication lock");
+    }
+    carrier.join();
+    lib().release(q);
+    lib().future_destroy(future);
+    CHECK(order == std::vector<int>{1, 2, 3});
 }
 
 TEST_CASE("Fiber: I/O execution context follows its fiber", "[libk][fiber][io-context]") {

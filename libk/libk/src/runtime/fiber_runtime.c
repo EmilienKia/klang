@@ -197,11 +197,10 @@ static KRuntimeThread* record_create(KFiber* f) {
     atomic_init(&t->os_joined, 0u);
     atomic_init(&t->state, K_THREAD_RUNNING);
     atomic_init(&t->refs, 1u);
-    if (pthread_mutex_init(&t->join_mutex, NULL) != 0) {
+    if (k_runtime_thread_sync_init(t) != 0) {
         free(t);
         return NULL;
     }
-    pthread_cond_init(&t->join_cond, NULL);
     t->os_thread = pthread_self();
     t->logical = true;
     t->fiber = f;
@@ -211,8 +210,7 @@ static KRuntimeThread* record_create(KFiber* f) {
 void k_fiber_record_release(KRuntimeThread* t) {
     if (!t || !t->logical) return;
     if (atomic_fetch_sub_explicit(&t->refs, 1u, memory_order_acq_rel) != 1u) return;
-    pthread_mutex_destroy(&t->join_mutex);
-    pthread_cond_destroy(&t->join_cond);
+    k_runtime_thread_sync_destroy(t);
     free(t);
 }
 
@@ -225,11 +223,10 @@ KRuntimeThread* k_fiber_record_retain_current(void) {
 
 /* The task ended: joins return and late wakers no longer reach the fiber. */
 static void record_terminate(KRuntimeThread* t) {
-    pthread_mutex_lock(&t->join_mutex);
+    pthread_mutex_lock(&t->fiber_mutex);
     t->fiber = NULL;
-    atomic_store_explicit(&t->state, K_THREAD_TERMINATED, memory_order_release);
-    pthread_cond_broadcast(&t->join_cond);
-    pthread_mutex_unlock(&t->join_mutex);
+    pthread_mutex_unlock(&t->fiber_mutex);
+    k_runtime_thread_publish_termination(t);
     k_fiber_record_release(t);
 }
 
@@ -587,10 +584,10 @@ void k_park_word_wake(KRuntimeThread* t) {
         k_futex_wake_word((uint32_t*)&t->interrupt.futex_word, 1);
         return;
     }
-    /* join_mutex pins the task's fiber: it is cleared there when the task
+    /* fiber_mutex pins the task's fiber: it is cleared there when the task
      * ends, so a late waker (e.g. a stale interrupt) never reaches a recycled
-     * fiber.  Lock order: primitive lock -> join_mutex -> scheduler lock. */
-    pthread_mutex_lock(&t->join_mutex);
+     * fiber.  Lock order: primitive lock -> fiber_mutex -> scheduler lock. */
+    pthread_mutex_lock(&t->fiber_mutex);
     KFiber* f = (KFiber*)t->fiber;
     if (f) {
         KFiberScheduler* s = f->sched;
@@ -604,7 +601,7 @@ void k_park_word_wake(KRuntimeThread* t) {
         }
         pthread_mutex_unlock(s->lock);
     }
-    pthread_mutex_unlock(&t->join_mutex);
+    pthread_mutex_unlock(&t->fiber_mutex);
 }
 
 /* ── Fiber-aware condition ──────────────────────────────────────────────── */

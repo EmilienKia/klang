@@ -115,8 +115,11 @@ KExecutorLease* k_executor_system_lease(void) {
         }
         if (started != 4) {
             __k_native_queue_close(ex->queue);
+            /* system_mutex is held: a managed caller must not suspend here. */
+            k_runtime_thread_forbid_suspension();
             for (unsigned i = 0; i <= started; ++i)
                 k_runtime_thread_destroy(ex->workers[i]);
+            k_runtime_thread_allow_suspension();
             __k_native_queue_release(ex->queue);
             free(ex);
             pthread_mutex_unlock(&system_mutex);
@@ -237,15 +240,19 @@ static KIoRuntime* create_runtime(KIoBackend* backend) {
     rt->backend = backend;
     pthread_mutex_init(&rt->mutex, NULL);
     pthread_cond_init(&rt->drained, NULL);
+    /* init_mutex is held: setup-failure cleanup must not suspend the caller. */
+    k_runtime_thread_forbid_suspension();
     rt->resolver = k_io_resolver_create(2, 128);
     if (!rt->resolver) goto fail;
     atomic_init(&rt->state, K_RT_RUNNING);
     rt->reaper = k_runtime_thread_create(reaper_main, rt);
     if (!rt->reaper || k_runtime_thread_start(rt->reaper)) goto fail;
+    k_runtime_thread_allow_suspension();
     return rt;
 fail:
     k_runtime_thread_destroy(rt->reaper);
     k_io_resolver_destroy(rt->resolver);
+    k_runtime_thread_allow_suspension();
     pthread_cond_destroy(&rt->drained);
     pthread_mutex_destroy(&rt->mutex);
     free(rt);

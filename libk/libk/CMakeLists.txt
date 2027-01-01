@@ -307,6 +307,7 @@ add_custom_command(
             -o ${RUNTIME_THREAD_OBJ} ${RUNTIME_THREAD_C}
     DEPENDS ${RUNTIME_THREAD_C}
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/runtime_thread.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/park_lot.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/runtime_tls.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/fiber_runtime.h
     COMMENT "Compiling K runtime thread substrate (runtime_thread.c)"
@@ -323,6 +324,7 @@ add_custom_command(
             -o ${THREAD_FFI_OBJ} ${THREAD_FFI_C}
     DEPENDS ${THREAD_FFI_C}
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/runtime_thread.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/park_lot.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/fiber_runtime.h
     COMMENT "Compiling K runtime thread FFI wrappers (thread_ffi.c)"
     VERBATIM
@@ -576,9 +578,7 @@ add_custom_command(
     OUTPUT  ${APP_FFI_OBJ}
     COMMAND ${CMAKE_C_COMPILER} ${FATAL_C_FLAGS}
             -o ${APP_FFI_OBJ} ${APP_FFI_C}
-    DEPENDS ${APP_FFI_C}
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/io_runtime.h
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/io_operation.h
+    DEPENDS ${APP_FFI_C} ${LIBK_PROACTOR_HEADERS}
     COMMENT "Compiling K Application entry-point FFI helpers (application_ffi.c)"
     VERBATIM
 )

@@ -690,3 +690,185 @@ TEST_CASE("k::Thread: threadlocal variable destructor runs before join returns",
     REQUIRE(fn);
     REQUIRE(fn() == 1);
 }
+
+// =============================================================================
+// Thread.join() — interruption, deadlines and non-positive timeouts
+// =============================================================================
+
+TEST_CASE("Thread.interrupt() wakes a thread blocked in join", "[libk][thread][join][interrupt]") {
+    // The target gives up after 3s, so an unnoticed interrupt fails the test
+    // instead of hanging it.
+    auto jit = jit_k(R"SRC(
+        module __join_interrupted__;
+
+        g_release : CountDownLatch(1L);
+        g_joining : CountDownLatch(1L);
+        g_outcome : int = 0;
+
+        class Target : public Runnable {
+        public:
+            override run() : void throws(Throwable) {
+                released : bool = g_release.await(Duration::ofSeconds(3L));
+            }
+        }
+
+        class Joiner : public Runnable {
+        private:
+            _target : Thread*;
+        public:
+            Joiner(target: Thread*) { _target = target; }
+            override run() : void throws(Throwable) {
+                g_joining.countDown();
+                try {
+                    _target->join();
+                    g_outcome = 1;
+                } catch (e: ThreadInterruptionException&) {
+                    g_outcome = 2;
+                }
+            }
+        }
+
+        test() : int throws(Throwable) {
+            r : Target! = new Target();
+            t : Thread! = new Thread(r);
+            t.start();
+            j : Joiner! = new Joiner(t);
+            tj : Thread! = new Thread(j);
+            tj.start();
+            g_joining.await();
+            Thread::sleep(Duration::ofMillis(50L));
+            tj.interrupt();
+            tj.join();
+            outcome : int = g_outcome;
+            g_release.countDown();
+            delete tj;
+            delete j;
+            delete t;
+            delete r;
+            return outcome;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 2);
+}
+
+TEST_CASE("Thread.join(timeout) keeps its deadline when the target is interrupted", "[libk][thread][join][timeout]") {
+    // Interrupts of the target, repeated for 1.5s, must not postpone the
+    // joiner's 100ms deadline until they stop.
+    auto jit = jit_k(R"SRC(
+        module __join_deadline__;
+
+        g_stop   : CountDownLatch(1L);
+        g_rounds : int = 0;
+        g_joined : int = 0;
+
+        class Stubborn : public Runnable {
+        public:
+            override run() : void {
+                done : bool = false;
+                while (!done) {
+                    try {
+                        released : bool = g_stop.await(Duration::ofSeconds(5L));
+                        done = true;
+                    } catch (e: ThreadInterruptionException&) {
+                    }
+                }
+            }
+        }
+
+        class Interrupter : public Runnable {
+        private:
+            _target : Thread*;
+        public:
+            Interrupter(target: Thread*) { _target = target; }
+            override run() : void {
+                while (g_rounds < 150 && g_joined == 0) {
+                    _target->interrupt();
+                    g_rounds = g_rounds + 1;
+                    try {
+                        Thread::sleep(Duration::ofMillis(10L));
+                    } catch (e: ThreadInterruptionException&) {
+                    }
+                }
+            }
+        }
+
+        test() : int throws(Throwable) {
+            r : Stubborn! = new Stubborn();
+            t : Thread! = new Thread(r);
+            t.start();
+            interrupter : Interrupter! = new Interrupter(t);
+            tk : Thread! = new Thread(interrupter);
+            tk.start();
+            result : int = 0;
+            try {
+                t.join(Duration::ofMillis(100L));
+                result = 3;
+            } catch (e: TimeoutException&) {
+                result = 1;
+            }
+            rounds : int = g_rounds;
+            g_joined = 1;
+            g_stop.countDown();
+            tk.join();
+            t.join();
+            delete tk;
+            delete interrupter;
+            delete t;
+            delete r;
+            if (result == 1 && rounds >= 150) return 2;
+            return result;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 1);
+}
+
+TEST_CASE("Thread.join(timeout) polls when non-positive and accepts huge durations", "[libk][thread][join][timeout]") {
+    auto jit = jit_k(R"SRC(
+        module __join_bounds__;
+
+        g_release : CountDownLatch(1L);
+
+        class Target : public Runnable {
+        public:
+            override run() : void throws(Throwable) {
+                released : bool = g_release.await(Duration::ofSeconds(3L));
+                Thread::sleep(Duration::ofMillis(50L));
+            }
+        }
+
+        test() : int throws(Throwable) {
+            r : Target! = new Target();
+            t : Thread! = new Thread(r);
+            t.start();
+            result : int = 0;
+            try {
+                t.join(Duration::ofMillis(0L));
+                result = 10;
+            } catch (e: TimeoutException&) {
+                result = 1;
+            }
+            g_release.countDown();
+            try {
+                t.join(Duration::ofNanos(9223372036854775807L));
+                result = result + 1;
+            } catch (e: TimeoutException&) {
+                result = 20;
+            }
+            // A terminated thread is joined even without any waiting budget.
+            t.join(Duration::ofMillis(0L));
+            delete t;
+            delete r;
+            return result;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 2);
+}

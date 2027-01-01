@@ -50,7 +50,7 @@ timeouts, notify/switch race, unpinned migration, no parked-task shutdown).
   `Thread.current().interrupt()` all act on the *task*, like virtual threads.
   `Thread.current()` in a task returns an owned handle retaining the record;
   when the task ends the record becomes TERMINATED (join returns) and is
-  detached from the fiber under its `join_mutex`, so stale interrupts are
+  detached from the fiber under its `fiber_mutex`, so stale interrupts are
   harmless and never reach a recycled fiber.
 - **Per-switch state** saved/restored by the scheduler:
   - `k_current_thread` (logical record),
@@ -152,18 +152,29 @@ See the design analysis (session artifact) — phases 3–5 below.
         one-carrier task (partial bytes, quiescence); blocking Direct-lease
         callbacks from managed dispatch (build/test run pending)
 - [ ] **4. Whole-runtime suspension and blocking isolation**
-  - [ ] join/destroy, EventLoop managed mode, resolver split, legacy stdio,
-        blocking-call inventory
+  - [x] 4a. `Thread.join` (plain/timed) and thread destruction suspend managed
+        tasks (joiners wait on a per-record park lot); Future publication lock
+        parks instead of holding a pthread mutex across K payload assignment
+        (build/test run pending)
+  - [x] 4a. Fixes found on the way: interrupt did not wake `join`; timed join
+        deadline restarted on every wake-up (wall clock); non-positive join
+        timeout waited forever; park lot could lose an interrupt and overflowed
+        on huge timeouts; destroying a never-created runtime thread crashed
+  - [ ] EventLoop managed mode, resolver split, legacy stdio, blocking-call
+        inventory
 - [ ] **5. Compiler safe-point polls** (opt-in)
 - [ ] **6. Stabilization, performance, docs, default rollout**
 
 ## 5. Known limitations (to address)
 
-- `future_state.c` `chain_mutex` (pthread) is held while K code assigns the
-  Future payload (`Promise.trySuccess`); a payload assignment that suspends
-  would block another fiber of the same carrier contending that future.
-  Step 4: make the chain lock fiber-aware or move user code out of it.
-- `Thread.join()`, `EventLoop.run()` and legacy stdio still block a carrier.
+- Runtime locks still held across K code without being fiber-aware:
+  - the compiler's `__cxa_guard_acquire` around lazy enum object tables: a
+    backing-type constructor that suspends can deadlock a carrier when another
+    of its tasks reads the same table;
+  - the module registry pthread mutex (`application.k`), held across libk K
+    code only; that code never suspends today, but phase 5 polls must not be
+    emitted inside it.
+- `EventLoop.run()` and legacy stdio still block a carrier.
 - `IoRuntime.shutdown()` from a managed task still blocks its carrier while
   draining the kernel and joining runtime threads.
 - Shutdown only requests cooperative interruption of running callbacks: one
@@ -175,6 +186,6 @@ See the design analysis (session artifact) — phases 3–5 below.
 ## 6. Test commands
 
 ```bash
-ninja -C cmake-build-debug -j3 libk_stdlib libk-tests-executor libk-thread-io-tests
-/usr/bin/ctest --test-dir cmake-build-debug -j1 -R "^(libk-tests-executor|libk-thread-io-tests-shard-[0-9]+)$" --output-on-failure
+ninja -C cmake-build-debug -j3 libk_stdlib libk-tests-executor libk-tests-fiber libk-thread-io-tests
+/usr/bin/ctest --test-dir cmake-build-debug -j1 -R "^(libk-tests-executor|libk-tests-fiber|libk-thread-io-tests-shard-[0-9]+)$" --output-on-failure
 ```

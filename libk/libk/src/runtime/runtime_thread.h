@@ -25,7 +25,8 @@
  *    can wake a sleeping thread with no race window.
  *  - BlockingPoint for SLEEP uses clock_nanosleep(CLOCK_MONOTONIC, ...)
  *    and wakes early when interrupted.
- *  - Thread join uses a condition variable on a POSIX mutex.
+ *  - Thread join and destroy wait on a park lot: they are interruptible
+ *    (join only), use monotonic deadlines and suspend a managed task.
  */
 
 #ifndef KLANG_RUNTIME_THREAD_H
@@ -35,6 +36,8 @@
 #include <stdbool.h>
 #include <pthread.h>
 #include <stdatomic.h>
+
+#include "park_lot.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -87,9 +90,11 @@ struct KRuntimeThread {
      * is reaped exactly once even with several joiners plus destroy(). */
     _Atomic uint32_t    os_joined;
 
-    /* join support: target waits here, joiners hold join_mutex */
-    pthread_mutex_t     join_mutex;
-    pthread_cond_t      join_cond;
+    /* Joiners and destroy() wait here until state is TERMINATED. */
+    KParkLot            joiners;
+    /* Pins the fiber of a logical record while a waker reaches it.  Leaf
+     * lock: only the scheduler lock is taken under it. */
+    pthread_mutex_t     fiber_mutex;
 
     /* pointer to the K-side Thread object (opaque, managed by K GC) */
     void*               k_thread_obj;
@@ -103,7 +108,7 @@ struct KRuntimeThread {
     KRuntimeThread*     prev;
 
     /* Logical record of a managed task (fiber_runtime.c): `fiber` is the
-     * running KFiber, guarded by join_mutex and cleared when the task ends;
+     * running KFiber, guarded by fiber_mutex and cleared when the task ends;
      * `refs` counts the task plus every owned Thread handle on it. */
     void*               fiber;
     bool                logical;
@@ -142,18 +147,37 @@ KRuntimeThread* k_runtime_thread_create(void (*task_fn)(void* arg), void* task_a
 int k_runtime_thread_start(KRuntimeThread* t);
 
 /**
+ * Initialise / release the synchronisation objects of a record.
+ * init returns 0 on success, errno otherwise.
+ */
+int  k_runtime_thread_sync_init(KRuntimeThread* t);
+void k_runtime_thread_sync_destroy(KRuntimeThread* t);
+
+/** Transition state to TERMINATED and wake all joiners. */
+void k_runtime_thread_publish_termination(KRuntimeThread* t);
+
+/**
  * Called from the OS thread trampoline at thread exit.
  * Transitions state to TERMINATED and wakes all joiners.
  */
 void k_runtime_thread_exit(KRuntimeThread* t);
 
 /**
- * Free a RuntimeThread object.
- * If an OS thread was started and has not terminated yet, this blocks
+ * Free a RuntimeThread object (NULL is ignored).
+ * If an OS thread was started and has not terminated yet, this waits
  * (uninterruptibly) until it does, then reaps it.  Freeing a still-running
- * thread would leave it writing into released memory.
+ * thread would leave it writing into released memory.  A managed task is
+ * suspended while waiting, unless suspension is forbidden (see below).
  */
 void k_runtime_thread_destroy(KRuntimeThread* t);
+
+/**
+ * Between these calls, destroy() blocks the calling OS thread instead of
+ * suspending its managed task.  Required around runtime cleanup made while a
+ * raw pthread mutex is held.  Calls nest.
+ */
+void k_runtime_thread_forbid_suspension(void);
+void k_runtime_thread_allow_suspension(void);
 
 /* ── Interruption ───────────────────────────────────────────────────────── */
 
@@ -194,8 +218,9 @@ int k_thread_sleep_nanos(int64_t nanos);
 /* ── Join ───────────────────────────────────────────────────────────────── */
 
 /**
- * Wait for target thread to terminate.
- * timeout_nanos == 0 means wait indefinitely.
+ * Wait for target thread to terminate; a managed task is suspended.
+ * A negative timeout_nanos waits indefinitely, 0 polls once.  The deadline is
+ * monotonic and fixed on entry.
  * Returns:
  *   0  — target terminated.
  *   1  — interrupted.

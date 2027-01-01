@@ -16,7 +16,10 @@ struct KFutureState {
     _Atomic unsigned refs;
     _Atomic int completion;
     KParkLot waiters;
-    pthread_mutex_t chain_mutex;
+    /* Serialises payload publication.  K code runs while it is held and may
+     * suspend, so contenders park instead of blocking on a raw mutex. */
+    KParkLot chain;
+    bool chain_locked;
     pthread_mutex_t hooks_mutex;
     KFutureCancelHook cancel_hook;
     KFutureQuiescentHook quiescent_hook;
@@ -36,7 +39,11 @@ KFutureState* k_future_state_create(void) {
         free(st);
         return NULL;
     }
-    pthread_mutex_init(&st->chain_mutex, NULL);
+    if (k_park_lot_init(&st->chain)) {
+        k_park_lot_destroy(&st->waiters);
+        free(st);
+        return NULL;
+    }
     pthread_mutex_init(&st->hooks_mutex, NULL);
     return st;
 }
@@ -47,7 +54,7 @@ void k_future_state_destroy(KFutureState* st) {
     if (st->has_quiescent_hook && st->quiescent_hook.drop)
         st->quiescent_hook.drop(st->quiescent_hook.context);
     pthread_mutex_destroy(&st->hooks_mutex);
-    pthread_mutex_destroy(&st->chain_mutex);
+    k_park_lot_destroy(&st->chain);
     k_park_lot_destroy(&st->waiters);
     free(st);
 }
@@ -58,11 +65,22 @@ unsigned k_future_state_release(KFutureState* st) {
     if (st && st->creator_pid != getpid()) return 1u;
     return st ? atomic_fetch_sub_explicit(&st->refs, 1u, memory_order_acq_rel) - 1u : 0u;
 }
+static bool chain_acquire(void* raw) {
+    KFutureState* st = raw;
+    if (st->chain_locked) return false;
+    st->chain_locked = true;
+    return true;
+}
 void k_future_state_lock(KFutureState* st) {
-    if (st && st->creator_pid == getpid()) pthread_mutex_lock(&st->chain_mutex);
+    if (st && st->creator_pid == getpid())
+        k_park_until(&st->chain, NULL, chain_acquire, NULL, st, -1, false);
 }
 void k_future_state_unlock(KFutureState* st) {
-    if (st && st->creator_pid == getpid()) pthread_mutex_unlock(&st->chain_mutex);
+    if (!st || st->creator_pid != getpid()) return;
+    pthread_mutex_lock(&st->chain.lock);
+    st->chain_locked = false;
+    k_park_lot_wake_all(&st->chain);
+    pthread_mutex_unlock(&st->chain.lock);
 }
 int k_future_state_get(const KFutureState* st) {
     return st ? atomic_load_explicit(&st->completion, memory_order_acquire) : K_FUTURE_PENDING;

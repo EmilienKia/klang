@@ -178,7 +178,11 @@ and join explicitly when you need a bounded shutdown.
 | Signature | Description |
 |-----------|-------------|
 | `join() : void throws(ThreadInterruptionException)` | Block until the thread terminates. |
-| `join(timeout: const Duration&) : void throws(ThreadInterruptionException, TimeoutException)` | Block until the thread terminates or `timeout` elapses, in which case `TimeoutException` is thrown and the thread keeps running. |
+| `join(timeout: const Duration&) : void throws(ThreadInterruptionException, TimeoutException)` | Block until the thread terminates or `timeout` elapses, in which case `TimeoutException` is thrown and the thread keeps running. The deadline is measured on the monotonic clock; a non-positive `timeout` polls once. |
+
+Inside a managed task (`FiberPoolExecutor`, managed I/O dispatch), `join` and
+the destructor suspend only the task: its carrier thread keeps running other
+tasks.
 
 ### Interruption
 

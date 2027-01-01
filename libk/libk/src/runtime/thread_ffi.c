@@ -107,19 +107,21 @@ int __k_thread_start(NativeThread* native) {
 }
 
 /**
- * Block until the target thread terminates.
+ * Block until the target thread terminates; a managed task is suspended.
  * Returns: 0 = joined, 1 = interrupted.
  */
 int __k_thread_join(NativeThread* native) {
-    return k_thread_join((KRuntimeThread*)native, 0LL);
+    return k_thread_join((KRuntimeThread*)native, -1LL);
 }
 
 /**
  * Block until the target thread terminates or timeout_nanos elapses.
+ * A non-positive timeout polls once.
  * Returns: 0 = joined, 1 = interrupted, 2 = timeout.
  */
 int __k_thread_join_timed(NativeThread* native, int64_t timeout_nanos) {
-    return k_thread_join((KRuntimeThread*)native, timeout_nanos);
+    return k_thread_join((KRuntimeThread*)native,
+                         timeout_nanos > 0 ? timeout_nanos : 0);
 }
 
 /**
