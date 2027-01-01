@@ -24,6 +24,7 @@ Related documents: [Threading and Time](threading.md), [Synchronisation Primitiv
 | [`DirectExecutor`](#3-directexecutor) | `class` | Executes submitted tasks synchronously in the caller's thread. |
 | [`ThreadPoolExecutor`](#4-threadpoolexecutor) | `class` | Manages a fixed pool of worker threads executing priority-queued tasks. |
 | [`SingleThreadExecutor`](#5-singlethreadexecutor) | `class` | Manages a single worker thread executing tasks sequentially in priority/FIFO order. |
+| [`FiberPoolExecutor`](#10-fiberpoolexecutor) | `class` | Thread pool whose tasks run in fibers, so blocking waits suspend the task instead of its thread. |
 | [`RejectedExecutionException`](#6-rejectedexecutionexception) | `class` | Thrown when a task cannot be accepted for execution. |
 | [`ExecutorLease`](#8-executorlease) | `class` | Strong, shareable endpoint for task and I/O callback delivery. |
 | [`EventLoop`](#9-eventloop) | `class` | Serial FIFO executor with monotonic timers and blocking wakeup. |
@@ -113,7 +114,7 @@ public:
 | Method | Description |
 |--------|-------------|
 | `shutdown() : void` | Initiates an orderly shutdown: previously submitted tasks are executed, but new tasks are rejected. |
-| `shutdownNow() : void` | Halts processing, clears waiting tasks, and interrupts active workers. |
+| `shutdownNow() : void` | Closes the executor and drops waiting tasks. Running tasks are not interrupted. |
 | `isShutdown() : bool` | Returns `true` if the executor has been shut down. |
 | `isTerminated() : bool` | Returns `true` if all tasks have completed following shutdown. |
 | `awaitTermination(timeout: Duration&) : bool` | Blocks until all tasks complete or the timeout elapses. |
@@ -216,6 +217,48 @@ proactor does not need that loop to run a callback first. Such a wait still
 blocks other tasks on the loop. [Application exit](application.md#exit-lifecycle)
 suppresses queued I/O callbacks and awaits running callback cleanup; application
 code remains responsible for unrelated tasks and external workers.
+
+---
+
+## 10. `FiberPoolExecutor`
+
+A `ThreadPoolExecutor` whose worker threads are **carriers**: every task runs in
+its own cooperative fiber (a *managed task*).
+
+```k
+public class FiberPoolExecutor : public ThreadPoolExecutor {
+public:
+    FiberPoolExecutor(poolSize: unsigned int);
+}
+```
+
+- **Suspension instead of blocking:** in a managed task, `Future::get`, the
+  [synchronisation primitives](synchronization.md), `Thread::sleep`,
+  `Thread::join` and I/O waits suspend the task. Its carrier keeps running other
+  tasks, so a task may wait for work queued on the same pool without deadlock.
+- **Cooperative scheduling:** a task runs until it waits, calls
+  `Thread::yield()` or returns. A task is resumed only by the carrier that
+  started it.
+- **Task identity:** `Thread::current()` refers to the task, so interruption and
+  joining act on the task rather than on its carrier. Lock ownership is also per
+  task.
+- **Thread-local storage:** `threadlocal` variables belong to the carrier and are
+  shared by the tasks interleaved on it.
+- **Shutdown:** `shutdownNow()` drops queued tasks; tasks already started finish.
+- **Stacks:** each task has a guarded stack of 2 MiB by default; the
+  `K_FIBER_STACK_SIZE` environment variable overrides it.
+- **Limits:** code that blocks without going through the runtime (for example a
+  foreign function) blocks its carrier. Fibers do not break a genuine dependency
+  cycle between tasks.
+
+The system executor used for default I/O callback delivery runs callbacks as
+managed tasks too.
+
+```k
+exec : FiberPoolExecutor(1);
+result : Future<int>! = exec.execute<int>([]() : int { return 42; });
+value : int = result->get(Duration::ofSeconds(1L));
+```
 
 ---
 

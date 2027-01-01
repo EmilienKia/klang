@@ -194,13 +194,16 @@ tasks.
 | `static checkInterrupted() : void throws(ThreadInterruptionException)` | Throw (and clear the flag) if the calling thread has been interrupted. |
 
 A thread blocked in `Thread::sleep()` or `join()` when it is interrupted wakes
-up immediately, clears its flag, and throws `ThreadInterruptionException`.
+up immediately and throws `ThreadInterruptionException`. Its interrupted flag
+stays set until read with `interrupted()` or `checkInterrupted()`. Interruptible
+waits of the [synchronisation primitives](synchronization.md) clear the flag as
+they throw.
 
 ### Static utilities
 
 | Signature | Description |
 |-----------|-------------|
-| `static current() : Thread!` | A non-owning `Thread` wrapper on the calling thread. Its destructor does not join anything. |
+| `static current() : Thread!` | A `Thread` handle on the calling thread, or on the calling task inside a [managed task](executors.md#10-fiberpoolexecutor). Destroying it does not join anything; a task handle stays valid after the task ends. |
 | `static sleep(duration: const Duration&) : void throws(ThreadInterruptionException)` | Suspend the calling thread for at least `duration`. A non-positive duration returns immediately. |
 | `static yield() : void` | Hint to the scheduler that the calling thread is willing to give up the CPU. |
 
@@ -237,7 +240,7 @@ that lets them propagate.
 
 | Type | Default code | Thrown when |
 |------|--------------|-------------|
-| `ThreadInterruptionException` | 101 | A blocking operation was interrupted. The interrupted flag is cleared as the exception is thrown. |
+| `ThreadInterruptionException` | 101 | A blocking operation was interrupted. [Whether the interrupted flag is cleared](#interruption) depends on the operation. |
 | `TimeoutException` | 102 | A bounded blocking operation expired before completing. |
 | `CancellationException` | 103 | An operation was cancelled before it could complete. |
 | `ExecutionException` | 104 | A task failed; the original failure is available as the exception's cause. |
