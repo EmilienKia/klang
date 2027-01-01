@@ -106,6 +106,12 @@ semantics as `ETIMEDOUT` from the futex).
   active task; stacks are never abandoned).
 - Public surface: `FiberPoolExecutor(poolSize)` (opt-in). Defaults unchanged
   until phase 6.
+- `FiberEventLoop` (opt-in `EventLoop` subclass): the run()/runOnce() caller is
+  the only carrier. `runOnce` is one scheduling step. Suspended tasks pin the
+  loop to that thread and keep the endpoint referenced; pumping from a managed
+  task is rejected (no nested pumping). The first stop() drops queued work and
+  interrupts suspended tasks; run(), or the destructor, ends them. Leased I/O
+  callbacks are ordinary loop tasks.
 
 ### 3.4 I/O, lifecycle, time slicing
 
@@ -160,8 +166,10 @@ See the design analysis (session artifact) — phases 3–5 below.
         deadline restarted on every wake-up (wall clock); non-positive join
         timeout waited forever; park lot could lose an interrupt and overflowed
         on huge timeouts; destroying a never-created runtime thread crashed
-  - [ ] EventLoop managed mode, resolver split, legacy stdio, blocking-call
-        inventory
+  - [x] 4b. Opt-in `FiberEventLoop` (default `EventLoop` unchanged): suspension
+        of loop tasks, join/condition waits, stop/shutdown, leased callbacks
+        (build/test run pending)
+  - [ ] resolver split, legacy stdio, blocking-call inventory
 - [ ] **5. Compiler safe-point polls** (opt-in)
 - [ ] **6. Stabilization, performance, docs, default rollout**
 
@@ -174,9 +182,12 @@ See the design analysis (session artifact) — phases 3–5 below.
   - the module registry pthread mutex (`application.k`), held across libk K
     code only; that code never suspends today, but phase 5 polls must not be
     emitted inside it.
-- `EventLoop.run()` and legacy stdio still block a carrier.
+- The default `EventLoop.run()` (even inside a managed task) and legacy stdio
+  still block a carrier; `FiberEventLoop` cannot be pumped from a managed task.
+- A `FiberEventLoop` pumped with `runOnce()` whose owner stops pumping leaves
+  suspended tasks stranded; runtime shutdown waits for a stranded I/O callback.
 - `IoRuntime.shutdown()` from a managed task still blocks its carrier while
-  draining the kernel and joining runtime threads.
+  draining the kernel.
 - Shutdown only requests cooperative interruption of running callbacks: one
   waiting without deadline for an event nobody signals keeps shutdown waiting.
 - `k_io_runtime_promote` pumps per carrier: a capture destructor suspending

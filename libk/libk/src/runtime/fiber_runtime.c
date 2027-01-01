@@ -131,11 +131,14 @@ struct KFiber {
     int64_t          park_deadline;
     unsigned         heap_index;
     KFiber*          next;
+    KFiber*          resident_prev; /* scheduler list of unfinished tasks */
+    KFiber*          resident_next;
     KSwitchState     saved;
 };
 
 struct KFiberCarrier {
     KFiberScheduler* sched;
+    KFiberCarrier*   thread_next; /* carriers of the same OS thread */
     ucontext_t       ctx;
     KFiber*          ready_head;
     KFiber*          ready_tail;
@@ -151,10 +154,13 @@ struct KFiberScheduler {
     pthread_cond_t*  changed;
     KFiber*          pool;
     unsigned         pool_count;
+    KFiber*          residents;
+    bool             cancelled; /* tasks admitted from now on are interrupted */
 };
 
-static _Thread_local KFiberCarrier* t_carrier = NULL;
-static _Thread_local KFiber*        t_fiber   = NULL;
+/* At most one carrier per scheduler served by this thread. */
+static _Thread_local KFiberCarrier* t_carriers = NULL;
+static _Thread_local KFiber*        t_fiber    = NULL;
 
 /* ── Stack configuration ────────────────────────────────────────────────── */
 
@@ -387,32 +393,70 @@ bool k_fiber_carrier_can_admit_locked(const KFiberCarrier* c) {
 
 /* ── Carrier binding ────────────────────────────────────────────────────── */
 
+/* A carrier's resident count is only modified by its own thread, which may
+ * therefore read it without the scheduler lock. */
+static void carrier_unlink(KFiberCarrier** link) {
+    KFiberCarrier* c = *link;
+    *link = c->thread_next;
+    free(c->heap);
+    free(c);
+}
+
 KFiberCarrier* k_fiber_carrier_bind(KFiberScheduler* sched) {
     if (t_fiber || !sched) return NULL;
-    KFiberCarrier* c = t_carrier;
-    if (c) {
-        if (c->sched == sched) return c;
-        if (c->resident) return NULL;
-        free(c->heap);
-        free(c);
-        t_carrier = NULL;
+    KFiberCarrier** link = &t_carriers;
+    while (*link) {
+        if ((*link)->sched == sched) return *link;
+        /* Reap idle carriers, whose scheduler may be gone already. */
+        if (!(*link)->resident) carrier_unlink(link);
+        else link = &(*link)->thread_next;
     }
-    c = (KFiberCarrier*)calloc(1, sizeof(*c));
+    KFiberCarrier* c = (KFiberCarrier*)calloc(1, sizeof(*c));
     if (!c) return NULL;
     c->sched = sched;
-    t_carrier = c;
+    c->thread_next = t_carriers;
+    t_carriers = c;
     return c;
 }
 
-void k_fiber_carrier_unbind_if_idle(KFiberCarrier* c) {
-    if (!c || c != t_carrier) return;
-    pthread_mutex_lock(c->sched->lock);
-    bool idle = c->resident == 0u;
-    pthread_mutex_unlock(c->sched->lock);
-    if (!idle) return;
-    t_carrier = NULL;
-    free(c->heap);
-    free(c);
+unsigned k_fiber_carrier_leave(const KFiberScheduler* sched) {
+    for (KFiberCarrier** link = &t_carriers; *link; link = &(*link)->thread_next) {
+        if ((*link)->sched != sched) continue;
+        unsigned resident = (*link)->resident;
+        if (!resident) carrier_unlink(link);
+        return resident;
+    }
+    return 0;
+}
+
+/* ── Cancellation ───────────────────────────────────────────────────────── */
+
+/* Wake a committed waiter; scheduler lock held. */
+static void make_ready_locked(KFiber* f) {
+    if (atomic_load_explicit(&f->state, memory_order_acquire) != K_FIBER_PARKED)
+        return;
+    KFiberCarrier* c = f->carrier;
+    heap_remove(c, f);
+    atomic_store_explicit(&f->state, K_FIBER_READY, memory_order_relaxed);
+    ready_push(c, f);
+    pthread_cond_broadcast(f->sched->changed);
+}
+
+/* Same as k_thread_interrupt() for a resident task, whose record cannot end
+ * while the scheduler lock is held. */
+static void interrupt_resident_locked(KFiber* f) {
+    atomic_store_explicit(&f->logical->interrupt.interrupted, 1u,
+                          memory_order_release);
+    atomic_fetch_add_explicit(&f->logical->interrupt.futex_word, 1u,
+                              memory_order_release);
+    make_ready_locked(f);
+}
+
+void k_fiber_scheduler_cancel_locked(KFiberScheduler* s) {
+    s->cancelled = true;
+    for (KFiber* f = s->residents; f; f = f->resident_next) {
+        if (f != t_fiber) interrupt_resident_locked(f);
+    }
 }
 
 /* ── Fiber creation and switching ───────────────────────────────────────── */
@@ -469,6 +513,11 @@ KFiber* k_fiber_create(KFiberCarrier* c, void (*entry)(void*), void* arg) {
 
     pthread_mutex_lock(s->lock);
     c->resident++;
+    f->resident_prev = NULL;
+    f->resident_next = s->residents;
+    if (s->residents) s->residents->resident_prev = f;
+    s->residents = f;
+    if (s->cancelled) interrupt_resident_locked(f);
     pthread_mutex_unlock(s->lock);
     return f;
 }
@@ -512,6 +561,9 @@ void k_fiber_carrier_run(KFiberCarrier* c, KFiber* f) {
         ended = f->logical;
         f->logical = NULL;
         c->resident--;
+        if (f->resident_prev) f->resident_prev->resident_next = f->resident_next;
+        else s->residents = f->resident_next;
+        if (f->resident_next) f->resident_next->resident_prev = f->resident_prev;
         f->carrier = NULL;
         f->entry = NULL;
         f->arg = NULL;
@@ -592,13 +644,7 @@ void k_park_word_wake(KRuntimeThread* t) {
     if (f) {
         KFiberScheduler* s = f->sched;
         pthread_mutex_lock(s->lock);
-        if (atomic_load_explicit(&f->state, memory_order_acquire) == K_FIBER_PARKED) {
-            KFiberCarrier* c = f->carrier;
-            heap_remove(c, f);
-            atomic_store_explicit(&f->state, K_FIBER_READY, memory_order_relaxed);
-            ready_push(c, f);
-            pthread_cond_broadcast(s->changed);
-        }
+        make_ready_locked(f);
         pthread_mutex_unlock(s->lock);
     }
     pthread_mutex_unlock(&t->fiber_mutex);

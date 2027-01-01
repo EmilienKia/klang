@@ -60,17 +60,27 @@ KFiberScheduler* k_fiber_scheduler_create(pthread_mutex_t* lock,
 /** Destroy a scheduler; no fiber may still be resident. */
 void k_fiber_scheduler_destroy(KFiberScheduler* sched);
 
-/* ── Carrier (one per OS thread serving a scheduler) ────────────────────── */
+/* ── Carrier (one per scheduler and OS thread serving it) ───────────────── */
 
 /**
  * Return the calling thread's carrier for `sched`, creating it on first use.
- * Returns NULL when called from a fiber, when the thread already carries
- * resident fibers of another scheduler, or on allocation failure.
+ * A thread may keep resident fibers of several schedulers (caller-pumped
+ * loops); they only progress while it serves their scheduler.  Returns NULL
+ * when called from a fiber or on allocation failure.
  */
 KFiberCarrier* k_fiber_carrier_bind(KFiberScheduler* sched);
 
-/** Release the calling thread's carrier if it has no resident fiber. */
-void k_fiber_carrier_unbind_if_idle(KFiberCarrier* carrier);
+/**
+ * Release the calling thread's carrier for `sched` if it has no resident
+ * fiber.  Returns the number of fibers still resident on it.
+ */
+unsigned k_fiber_carrier_leave(const KFiberScheduler* sched);
+
+/**
+ * Interrupt every resident task except the calling one, and every task
+ * admitted from now on.  The scheduler lock must be held.
+ */
+void k_fiber_scheduler_cancel_locked(KFiberScheduler* sched);
 
 /** Number of fibers started by this carrier and not finished yet. */
 unsigned k_fiber_carrier_resident_locked(const KFiberCarrier* carrier);

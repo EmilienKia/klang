@@ -75,7 +75,8 @@ Unless fully qualified, paths below are relative to `libk/libk/src/`.
 - **Sync primitives**: `sync/*.k` + `sync_primitives.c` + `sync_ffi.c`
 - **Shared park/wakeup substrate**: `park_lot.c` (used by sync and async paths)
 - **Fibers (managed tasks)**: `runtime/fiber_runtime.[ch]` + managed endpoints in
-  `executor_runtime.c` (`FiberPoolExecutor`, I/O system dispatch). Every wait
+  `executor_runtime.c` (`FiberPoolExecutor`, `FiberEventLoop`, I/O system
+  dispatch). Every wait
   goes through `k_park_word_wait/wake`: a task's logical `KRuntimeThread`
   record parks its fiber instead of blocking the carrier. Fibers are pinned to
   their carrier; each switch saves `k_current_thread`, sync id, C++

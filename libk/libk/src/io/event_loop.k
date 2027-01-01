@@ -8,12 +8,13 @@ namespace io {
 
 struct NativeEventLoop {}
 @ffi::Extern("C") private __k_event_loop_create() : NativeEventLoop*;
+@ffi::Extern("C") private __k_event_loop_create_managed() : NativeEventLoop*;
 @ffi::Extern("C") private __k_event_loop_release(loop: NativeEventLoop*) : void;
 @ffi::Extern("C") private __k_event_loop_lease(loop: NativeEventLoop*) : NativeExecutorLease*;
 @ffi::Extern("C") private __k_event_loop_submit(loop: NativeEventLoop*, run: *(byte*),
     drop: *(byte*), arg: byte*, delay: long) : int;
 @ffi::Extern("C") private __k_event_loop_run_once(loop: NativeEventLoop*, timeout: long) : int;
-@ffi::Extern("C") private __k_event_loop_run(loop: NativeEventLoop*) : void;
+@ffi::Extern("C") private __k_event_loop_run(loop: NativeEventLoop*) : int;
 @ffi::Extern("C") private __k_event_loop_stop(loop: NativeEventLoop*) : void;
 @ffi::Extern("C") private __k_event_loop_is_running(loop: NativeEventLoop*) : int;
 @ffi::Extern("C") private __k_event_loop_is_closed(loop: NativeEventLoop*) : int;
@@ -90,6 +91,8 @@ public:
     }
     ~EventLoop() {
         shutdown();
+        // Finish the tasks a managed loop left suspended on this thread.
+        __k_event_loop_run(_native);
         __k_event_loop_release(_native);
         _native = null;
     }
@@ -151,10 +154,40 @@ public:
         if (rc < 0) throw IllegalStateException();
         return rc != 0;
     }
-    run() { __k_event_loop_run(_native); }
+    run() {
+        if (__k_event_loop_run(_native) < 0) throw IllegalStateException();
+    }
     stop() { __k_event_loop_stop(_native); }
     shutdown() { stop(); }
+
+protected:
+    /** Used by FiberEventLoop: tasks run as fibers when `managed` is true. */
+    EventLoop(managed: bool) {
+        if (managed) {
+            _native = __k_event_loop_create_managed();
+        } else {
+            _native = __k_event_loop_create();
+        }
+        if (_native == null) throw OutOfMemory();
+    }
+}
+
+/**
+ * EventLoop whose tasks are managed tasks: each runs in its own fiber on the
+ * thread calling run() or runOnce(), and a blocking wait suspends only that
+ * task, letting queued tasks, timers and callbacks progress.
+ *
+ * Nothing is atomic across a suspension. A loop task, or any other managed
+ * task, must not pump the loop (IllegalStateException). Suspended tasks are
+ * pinned to their thread: only it may pump the loop until they have ended.
+ * stop() drops queued work and interrupts suspended tasks; run() returns, and
+ * the destructor completes, once they have ended.
+ */
+public class FiberEventLoop : public EventLoop {
+public:
+    FiberEventLoop() : EventLoop(true) {}
 }
 }
 public alias EventLoop : io::EventLoop;
 public alias EventLoopLease : io::EventLoopLease;
+public alias FiberEventLoop : io::FiberEventLoop;

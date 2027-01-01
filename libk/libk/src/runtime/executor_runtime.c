@@ -53,6 +53,8 @@ typedef struct KEndpoint {
     bool running;
     bool stepping;
     uint64_t run_thread;
+    /* Managed EventLoop: the thread holding its suspended tasks, 0 if none. */
+    uint64_t owner;
     pid_t creator_pid;
 } KEndpoint;
 
@@ -310,11 +312,15 @@ static _Thread_local unsigned t_carrier_tick;
  * One scheduling step of the calling carrier: resume a ready fiber of this
  * carrier or start a dequeued task in a new fiber, alternating when both are
  * available so neither resumed nor fresh work starves.  With `accept_new`
- * false only resident fibers are served (drain after shutdownNow()).
- * Returns 1 after a step, 0 once nothing is left for this carrier, or -EAGAIN
- * when no carrier can be bound (caller then runs the task unmanaged).
+ * false only resident fibers are served (drain after shutdownNow()).  A
+ * `serial` EventLoop admits nothing once closed; a pool queue still runs what
+ * it accepted.  `deadline` (monotonic, INT64_MAX: none) bounds the idle wait.
+ * Returns 1 after a step, 0 once nothing is left for this carrier or the
+ * deadline passed, or -EAGAIN when no carrier can be bound (caller then runs
+ * the task unmanaged).
  */
-static int managed_step(KEndpoint* ep, bool accept_new) {
+static int managed_step(KEndpoint* ep, bool accept_new, bool serial,
+                        int64_t deadline) {
     if (ep->creator_pid != getpid()) return -ENOTSUP;
     KFiberCarrier* carrier = k_fiber_carrier_bind(ep->sched);
     if (!carrier) return accept_new ? -EAGAIN : 0;
@@ -325,7 +331,8 @@ static int managed_step(KEndpoint* ep, bool accept_new) {
         int64_t now = k_monotonic_nanos();
         int64_t wake = k_fiber_carrier_expire_locked(carrier, now);
         bool ready = k_fiber_carrier_has_ready_locked(carrier);
-        bool can_take = accept_new && k_fiber_carrier_can_admit_locked(carrier);
+        bool can_take = accept_new && !(serial && ep->closed) &&
+                        k_fiber_carrier_can_admit_locked(carrier);
         bool timer_due = can_take && ep->timer_count &&
                          ep->timers[0]->deadline <= now;
         bool fresh = can_take && (timer_due || ep->head);
@@ -345,8 +352,9 @@ static int managed_step(KEndpoint* ep, bool accept_new) {
         }
         if (k_fiber_carrier_resident_locked(carrier) == 0u &&
             (!accept_new || ep->closed)) break;
-        if (can_take && ep->timer_count &&
-            (wake < 0 || ep->timers[0]->deadline < wake))
+        if (now >= deadline) break;
+        if (wake < 0 || deadline < wake) wake = deadline;
+        if (can_take && ep->timer_count && ep->timers[0]->deadline < wake)
             wake = ep->timers[0]->deadline;
         endpoint_wait_until(ep, wake);
     }
@@ -369,7 +377,7 @@ static int managed_step(KEndpoint* ep, bool accept_new) {
         k_fiber_carrier_run(carrier, fiber);
         return 1;
     }
-    k_fiber_carrier_unbind_if_idle(carrier);
+    k_fiber_carrier_leave(ep->sched);
     return 0;
 }
 
@@ -377,7 +385,7 @@ int __k_native_queue_dequeue_and_run(void* queue) {
     if (!queue) return 0;
     KEndpoint* ep = queue;
     if (ep->sched) {
-        int rc = managed_step(ep, true);
+        int rc = managed_step(ep, true, false, INT64_MAX);
         if (rc != -EAGAIN) return rc;
     }
     return take_and_run(queue, -1, false);
@@ -387,7 +395,7 @@ void __k_native_queue_drain_carrier(void* queue) {
     if (!queue) return;
     KEndpoint* ep = queue;
     if (!ep->sched || ep->creator_pid != getpid()) return;
-    while (managed_step(ep, false) > 0) {}
+    while (managed_step(ep, false, false, INT64_MAX) > 0) {}
 }
 int __k_native_queue_size(void* queue) {
     if (!queue) return 0;
@@ -464,28 +472,113 @@ int __k_event_loop_submit(void* loop, KCallable run,
     return enqueue(loop, (void (*)(void*))run.fn, (void (*)(void*))drop.fn,
                    arg, 0, delay);
 }
+/* ── Managed EventLoop: tasks are fibers of the pumping thread ──────────── */
+
+/* Record whether the pumping thread still holds suspended tasks.  They keep
+ * the endpoint referenced: a fiber stack can never be abandoned. */
+static void loop_leave(KEndpoint* ep) {
+    unsigned resident = k_fiber_carrier_leave(ep->sched);
+    bool unpin = false;
+    pthread_mutex_lock(&ep->mutex);
+    if (resident && !ep->owner) {
+        ep->owner = k_sync_current_thread_id();
+        endpoint_retain(&ep->lease);
+    } else if (!resident && ep->owner) {
+        ep->owner = 0;
+        unpin = true;
+    }
+    pthread_mutex_unlock(&ep->mutex);
+    if (unpin) endpoint_release(&ep->lease);
+}
+
+/* Suspended tasks are pinned to their thread: nobody else may pump. */
+static bool loop_owned_elsewhere(const KEndpoint* ep) {
+    return ep->owner && ep->owner != k_sync_current_thread_id();
+}
+
+static int loop_run_once(KEndpoint* ep, int64_t timeout) {
+    if (k_fiber_current()) return -EDEADLK;
+    int64_t now = k_monotonic_nanos();
+    int64_t deadline = timeout < 0 || timeout > INT64_MAX - now
+                     ? INT64_MAX : now + timeout;
+    pthread_mutex_lock(&ep->mutex);
+    bool busy = ep->running || ep->stepping || loop_owned_elsewhere(ep);
+    if (!busy) ep->stepping = true;
+    pthread_mutex_unlock(&ep->mutex);
+    if (busy) return -EBUSY;
+    int rc = managed_step(ep, true, true, deadline);
+    loop_leave(ep);
+    pthread_mutex_lock(&ep->mutex);
+    ep->stepping = false;
+    pthread_cond_broadcast(&ep->changed);
+    pthread_mutex_unlock(&ep->mutex);
+    /* No carrier, hence nothing suspended: run the task unmanaged. */
+    return rc == -EAGAIN ? take_and_run(ep, timeout, true) : rc;
+}
+
+/* Serve the loop until it is closed and no task is suspended any more. */
+static int loop_run(KEndpoint* ep) {
+    if (k_fiber_current()) return -EDEADLK;
+    pthread_mutex_lock(&ep->mutex);
+    int rc = 0;
+    bool serve = !ep->running && !ep->stepping && (!ep->closed || ep->owner);
+    if (serve && loop_owned_elsewhere(ep)) {
+        rc = -EBUSY;
+        serve = false;
+    }
+    if (serve) {
+        ep->running = true;
+        ep->run_thread = k_sync_current_thread_id();
+    }
+    pthread_mutex_unlock(&ep->mutex);
+    if (!serve) return rc;
+    for (;;) {
+        int step = managed_step(ep, true, true, INT64_MAX);
+        if (step == -EAGAIN) step = take_and_run(ep, -1, true);
+        if (step <= 0) break;
+    }
+    loop_leave(ep);
+    pthread_mutex_lock(&ep->mutex);
+    ep->running = false;
+    pthread_cond_broadcast(&ep->changed);
+    pthread_mutex_unlock(&ep->mutex);
+    return 0;
+}
+
+void* __k_event_loop_create_managed(void) { return __k_native_queue_create_managed(); }
+
 int __k_event_loop_run_once(void* loop, int64_t timeout) {
     if (!loop) return 0;
     KEndpoint* ep = loop;
     if (ep->creator_pid != getpid()) return -ENOTSUP;
     __k_native_queue_retain(ep);
-    pthread_mutex_lock(&ep->mutex);
-    bool running = ep->running;
-    pthread_mutex_unlock(&ep->mutex);
-    int rc = running ? -EBUSY : take_and_run(ep, timeout, true);
+    int rc;
+    if (ep->sched) {
+        rc = loop_run_once(ep, timeout);
+    } else {
+        pthread_mutex_lock(&ep->mutex);
+        bool running = ep->running;
+        pthread_mutex_unlock(&ep->mutex);
+        rc = running ? -EBUSY : take_and_run(ep, timeout, true);
+    }
     __k_native_queue_release(ep);
     return rc;
 }
-void __k_event_loop_run(void* loop) {
-    if (!loop) return;
+int __k_event_loop_run(void* loop) {
+    if (!loop) return 0;
     KEndpoint* ep = loop;
-    if (ep->creator_pid != getpid()) return;
+    if (ep->creator_pid != getpid()) return 0;
     __k_native_queue_retain(ep);
+    if (ep->sched) {
+        int rc = loop_run(ep);
+        __k_native_queue_release(ep);
+        return rc;
+    }
     pthread_mutex_lock(&ep->mutex);
     if (ep->running || ep->stepping || ep->closed) {
         pthread_mutex_unlock(&ep->mutex);
         __k_native_queue_release(ep);
-        return;
+        return 0;
     }
     ep->running = true;
     ep->run_thread = k_sync_current_thread_id();
@@ -496,8 +589,21 @@ void __k_event_loop_run(void* loop) {
     pthread_cond_broadcast(&ep->changed);
     pthread_mutex_unlock(&ep->mutex);
     __k_native_queue_release(ep);
+    return 0;
 }
 void __k_event_loop_stop(void* loop) {
+    if (!loop) return;
+    KEndpoint* ep = loop;
+    if (ep->sched && ep->creator_pid == getpid()) {
+        /* Suspended tasks cannot be dropped: interrupt them so they end.  Only
+         * once, to leave their cleanup waits alone on a repeated stop. */
+        pthread_mutex_lock(&ep->mutex);
+        if (!ep->closed) {
+            ep->closed = true;
+            k_fiber_scheduler_cancel_locked(ep->sched);
+        }
+        pthread_mutex_unlock(&ep->mutex);
+    }
     __k_native_queue_close(loop);
     __k_native_queue_clear(loop);
 }

@@ -31,12 +31,17 @@ void __k_executor_lease_retain(void* lease);
 void __k_executor_lease_release(void* lease);
 
 void* __k_event_loop_create(void);
+/* Managed loop: tasks run as fibers of the thread calling run()/run_once(). */
+void* __k_event_loop_create_managed(void);
 void __k_event_loop_release(void* loop);
 void* __k_event_loop_lease(void* loop);
 int __k_event_loop_submit(void* loop, KCallable run,
                           KCallable drop, void* arg, int64_t delay);
+/* 1: a step ran, 0: none, -EBUSY: pumped or owned elsewhere, -EDEADLK:
+ * managed loop pumped from a managed task. */
 int __k_event_loop_run_once(void* loop, int64_t timeout);
-void __k_event_loop_run(void* loop);
+/* 0 once the loop stopped (or was already served), else -errno as above. */
+int __k_event_loop_run(void* loop);
 void __k_event_loop_stop(void* loop);
 int __k_event_loop_is_running(void* loop);
 int __k_event_loop_is_closed(void* loop);

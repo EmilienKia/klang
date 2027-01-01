@@ -28,6 +28,7 @@ Related documents: [Threading and Time](threading.md), [Synchronisation Primitiv
 | [`RejectedExecutionException`](#6-rejectedexecutionexception) | `class` | Thrown when a task cannot be accepted for execution. |
 | [`ExecutorLease`](#8-executorlease) | `class` | Strong, shareable endpoint for task and I/O callback delivery. |
 | [`EventLoop`](#9-eventloop) | `class` | Serial FIFO executor with monotonic timers and blocking wakeup. |
+| [`FiberEventLoop`](#fibereventloop) | `class` | `EventLoop` whose tasks run in fibers, so blocking waits suspend only the task. |
 
 ---
 
@@ -214,9 +215,57 @@ are contained and diagnosed like other native lease delivery.
 
 I/O Futures can publish while an EventLoop task waits for them, because the
 proactor does not need that loop to run a callback first. Such a wait still
-blocks other tasks on the loop. [Application exit](application.md#exit-lifecycle)
+blocks other tasks on the loop; use [`FiberEventLoop`](#fibereventloop) to avoid
+that. [Application exit](application.md#exit-lifecycle)
 suppresses queued I/O callbacks and awaits running callback cleanup; application
 code remains responsible for unrelated tasks and external workers.
+
+### `FiberEventLoop`
+
+```k
+public class FiberEventLoop : public EventLoop {
+public:
+    FiberEventLoop();
+}
+```
+
+`k::io::FiberEventLoop` (root alias `k::FiberEventLoop`) is an opt-in
+`EventLoop` whose tasks are [managed tasks](#10-fiberpoolexecutor): each task,
+timer task and leased I/O callback runs in its own fiber on the thread calling
+`run()` or `runOnce()`. It has the `EventLoop` methods, with these differences.
+
+- **Suspension:** a blocking wait (`Future::get`, synchronisation primitives,
+  `Thread::sleep`, `Thread::join`, I/O waits) suspends only the waiting task.
+  Queued tasks, timers, callbacks and other suspended tasks keep progressing.
+  Tasks start in FIFO order but may finish in another order.
+- **No atomicity across suspension:** other loop tasks may run whenever a task
+  waits or calls `Thread::yield()`. State shared across such a point must be
+  protected, for example by a `Mutex`.
+- **Task identity:** `Thread::current()`, interruption and lock ownership refer
+  to the task. `threadlocal` variables belong to the pumping thread.
+- **`runOnce`:** starts one queued task or resumes one suspended task, until it
+  ends or suspends again, and returns `true`. With nothing ready it waits like
+  `EventLoop`; a timeout returns `false` and keeps tasks suspended.
+- **No nested pumping:** `run()` and `runOnce()` called from a loop task, or
+  from any other managed task, throw `IllegalStateException`.
+- **Thread affinity:** while tasks are suspended, only the thread that started
+  them may pump the loop; `run()` and `runOnce()` on another thread throw
+  `IllegalStateException`. Suspended tasks progress only while it pumps.
+- **`stop` / `shutdown`:** queued tasks, timers and later submissions are dropped
+  or rejected as for `EventLoop`. Suspended tasks are never abandoned: the first
+  stop interrupts each of them, except the task calling it, so interruptible
+  waits throw `ThreadInterruptionException`. `run()` returns once all have ended.
+  If the loop was pumped with `runOnce()`, call `run()` or `runOnce()` again on
+  the same thread to end them.
+- **Destruction:** the destructor stops the loop and, on the owning thread,
+  waits for suspended tasks to end. A task waiting uninterruptibly for an event
+  that never happens keeps `run()` or the destructor waiting. Destroyed from
+  elsewhere, the loop's native resources are not reclaimed while tasks remain
+  suspended.
+- **Leased callbacks:** a callback delivered while a loop task waits runs during
+  that wait. After `stop()`, delivery is rejected as for `EventLoop`, and Future
+  publication is unaffected. Runtime shutdown waits for started callbacks, so
+  pump or destroy the loop before application exit.
 
 ---
 

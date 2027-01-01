@@ -416,3 +416,350 @@ TEST_CASE("EventLoop: rejection and task cleanup after stop", "[libk][io][event-
     REQUIRE(fn);
     REQUIRE(fn() == 1);
 }
+
+// =============================================================================
+// FiberEventLoop — blocking waits suspend the loop task, not the loop
+// =============================================================================
+
+// Every wait below is bounded: a blocked loop shows up as a wrong result.
+
+TEST_CASE("FiberEventLoop: a waiting task lets queued tasks and timers progress", "[libk][io][event-loop][fiber]") {
+    auto jit = jit_k(R"SRC(
+        module __fiberloop_progress__;
+
+        g_loop    : k::io::FiberEventLoop* = null;
+        g_promise : Promise<int>* = null;
+        g_log     : int = 0;
+
+        waiter() : void {
+            g_log = g_log * 10 + 1;
+            try {
+                f : Future<int>! = g_promise->future();
+                value : int = f->get(Duration::ofSeconds(3L));
+                g_log = g_log * 10 + value;
+            } catch (e: Throwable&) {
+                g_log = g_log * 10 + 9;
+            }
+            g_loop->stop();
+        }
+
+        other() : void {
+            g_log = g_log * 10 + 2;
+        }
+
+        publisher() : void {
+            g_promise->trySuccess(3);
+        }
+
+        test() : int throws(Throwable) {
+            p : Promise<int>;
+            g_promise = &p;
+            loop : k::io::FiberEventLoop;
+            g_loop = &loop;
+            loop.execute(waiter);
+            loop.execute(other);
+            loop.scheduleAfter(Duration::ofMillis(20L), publisher);
+            loop.run();
+            g_loop = null;
+            g_promise = null;
+            return g_log;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 123);
+}
+
+TEST_CASE("FiberEventLoop: runOnce starts and resumes tasks, nested pumping is rejected", "[libk][io][event-loop][fiber]") {
+    auto jit = jit_k(R"SRC(
+        module __fiberloop_run_once__;
+
+        g_loop   : k::io::FiberEventLoop* = null;
+        g_nested : int = 0;
+        g_done   : int = 0;
+
+        sleeper() : void {
+            try {
+                g_loop->runOnce(Duration::ofMillis(0L));
+            } catch (e: IllegalStateException&) {
+                g_nested = g_nested + 1;
+            }
+            try {
+                g_loop->run();
+            } catch (e: IllegalStateException&) {
+                g_nested = g_nested + 1;
+            }
+            try {
+                Thread::sleep(Duration::ofMillis(100L));
+            } catch (e: ThreadInterruptionException&) {
+            }
+            g_done = 1;
+        }
+
+        test() : int throws(Throwable) {
+            loop : k::io::FiberEventLoop;
+            g_loop = &loop;
+            loop.execute(sleeper);
+            if (!loop.runOnce()) return -1;
+            if (g_done != 0) return -2;
+            if (loop.runOnce(Duration::ofMillis(0L))) return -3;
+            if (!loop.runOnce(Duration::ofSeconds(3L))) return -4;
+            g_loop = null;
+            return g_nested * 10 + g_done;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 21);
+}
+
+TEST_CASE("FiberEventLoop: stop interrupts suspended tasks and run ends them", "[libk][io][event-loop][fiber][shutdown]") {
+    auto jit = jit_k(R"SRC(
+        module __fiberloop_stop__;
+
+        g_loop        : k::io::FiberEventLoop* = null;
+        g_promise     : Promise<int>* = null;
+        g_interrupted : int = 0;
+        g_slept       : int = 0;
+        g_dropped     : int = 0;
+
+        futureWaiter() : void {
+            try {
+                f : Future<int>! = g_promise->future();
+                value : int = f->get(Duration::ofSeconds(5L));
+            } catch (e: ThreadInterruptionException&) {
+                g_interrupted = g_interrupted + 1;
+            } catch (other: Throwable&) {
+            }
+        }
+
+        sleeper() : void {
+            try {
+                Thread::sleep(Duration::ofSeconds(5L));
+            } catch (e: ThreadInterruptionException&) {
+                g_interrupted = g_interrupted + 1;
+            }
+        }
+
+        stopper() : void {
+            g_loop->stop();
+            try {
+                // The stopping task itself is not interrupted.
+                Thread::sleep(Duration::ofMillis(10L));
+                g_slept = 1;
+            } catch (e: ThreadInterruptionException&) {
+            }
+        }
+
+        queued() : void {
+            g_dropped = 1;
+        }
+
+        test() : int throws(Throwable) {
+            p : Promise<int>;
+            g_promise = &p;
+            loop : k::io::FiberEventLoop;
+            g_loop = &loop;
+            loop.execute(futureWaiter);
+            loop.execute(sleeper);
+            loop.execute(stopper);
+            loop.execute(queued);
+            loop.run();
+            g_loop = null;
+            g_promise = null;
+            if (!loop.isShutdown()) return -1;
+            return g_interrupted * 100 + g_slept * 10 + g_dropped;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 210);
+}
+
+TEST_CASE("FiberEventLoop: suspended tasks stay on their thread until destruction ends them", "[libk][io][event-loop][fiber][shutdown]") {
+    auto jit = jit_k(R"SRC(
+        module __fiberloop_owner__;
+
+        g_loop    : k::io::FiberEventLoop* = null;
+        g_foreign : int = 0;
+        g_ended   : int = 0;
+
+        sleeper() : void {
+            try {
+                Thread::sleep(Duration::ofSeconds(5L));
+            } catch (e: ThreadInterruptionException&) {
+                g_ended = 1;
+            }
+        }
+
+        class Foreign : public Runnable {
+        public:
+            override run() : void {
+                try {
+                    g_loop->runOnce(Duration::ofMillis(0L));
+                } catch (e: IllegalStateException&) {
+                    g_foreign = 1;
+                }
+            }
+        }
+
+        test() : int throws(Throwable) {
+            loop : k::io::FiberEventLoop! = new k::io::FiberEventLoop();
+            g_loop = loop;
+            loop->execute(sleeper);
+            if (!loop->runOnce(Duration::ofSeconds(1L))) return -1;
+            r : Foreign! = new Foreign();
+            t : Thread! = new Thread(r);
+            t.start();
+            t.join();
+            delete t;
+            delete r;
+            g_loop = null;
+            delete loop;
+            return g_foreign * 10 + g_ended;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 11);
+}
+
+TEST_CASE("FiberEventLoop: Thread.join and Condition waits suspend the loop task", "[libk][io][event-loop][fiber]") {
+    auto jit = jit_k(R"SRC(
+        module __fiberloop_join_condition__;
+
+        g_loop      : k::io::FiberEventLoop* = null;
+        g_release   : CountDownLatch(1L);
+        g_lock      : Mutex;
+        g_cond      : Condition* = null;
+        g_ready     : int = 0;
+        g_seen      : int = 0;
+        g_result    : int = 0;
+        g_remaining : int = 2;
+
+        class LatchTask : public Runnable {
+        public:
+            override run() : void throws(Throwable) {
+                if (g_release.await(Duration::ofSeconds(3L))) {
+                    g_seen = 1;
+                }
+            }
+        }
+
+        finish() : void {
+            g_remaining = g_remaining - 1;
+            if (g_remaining == 0) {
+                g_loop->stop();
+            }
+        }
+
+        joiner() : void {
+            try {
+                r : LatchTask! = new LatchTask();
+                t : Thread! = new Thread(r);
+                t.start();
+                t.join(Duration::ofSeconds(5L));
+                g_result = g_result + 10 * g_seen;
+                delete t;
+                delete r;
+            } catch (e: Throwable&) {
+                g_result = -100;
+            }
+            finish();
+        }
+
+        waiter() : void {
+            try {
+                g_lock.lock();
+                signalled : bool = true;
+                while (g_ready == 0 && signalled) {
+                    signalled = g_cond->await(Duration::ofSeconds(3L));
+                }
+                g_result = g_result + g_ready;
+                g_lock.unlock();
+            } catch (e: Throwable&) {
+                g_result = -100;
+            }
+            finish();
+        }
+
+        signaller() : void {
+            try {
+                g_lock.lock();
+                g_ready = 1;
+                g_cond->signal();
+                g_lock.unlock();
+            } catch (e: Throwable&) {
+                g_result = -100;
+            }
+            g_release.countDown();
+        }
+
+        test() : int throws(Throwable) {
+            condition : Condition! = g_lock.newCondition();
+            g_cond = condition;
+            loop : k::io::FiberEventLoop;
+            g_loop = &loop;
+            loop.execute(joiner);
+            loop.execute(waiter);
+            loop.execute(signaller);
+            loop.run();
+            g_loop = null;
+            g_cond = null;
+            delete condition;
+            return g_result;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 11);
+}
+
+TEST_CASE("FiberEventLoop: an I/O callback reaches its lease while a loop task waits", "[libk][io][event-loop][fiber][callback]") {
+    auto jit = jit_k(R"SRC(
+        module __fiberloop_io_callback__;
+
+        g_loop      : k::io::FiberEventLoop* = null;
+        g_delivered : CountDownLatch(1L);
+        g_opened    : int = 0;
+        g_result    : int = 0;
+
+        opener() : void {
+            try {
+                lease : ExecutorLease! = g_loop->acquireLease();
+                path : k::io::file::Path("/dev/null");
+                completion : k::io::IoCompletion<k::io::file::FileChannel> =
+                    [](r: k::io::IoResult<k::io::file::FileChannel>) {
+                        if (r.hasResult()) g_opened = 1;
+                        g_delivered.countDown();
+                    };
+                operation : k::io::IoOperation! = k::io::file::FileChannel::open(
+                    path, k::io::file::OPEN_READ, completion, *lease);
+                if (g_delivered.await(Duration::ofSeconds(3L))) {
+                    g_result = 10 + g_opened;
+                }
+            } catch (e: Throwable&) {
+                g_result = -1;
+            }
+            g_loop->stop();
+        }
+
+        test() : int throws(Throwable) {
+            loop : k::io::FiberEventLoop;
+            g_loop = &loop;
+            loop.execute(opener);
+            loop.run();
+            g_loop = null;
+            return g_result;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 11);
+}
