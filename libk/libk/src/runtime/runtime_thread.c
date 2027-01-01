@@ -105,6 +105,7 @@ static _Thread_local unsigned t_suspension_forbidden;
 
 void k_runtime_thread_forbid_suspension(void) { ++t_suspension_forbidden; }
 void k_runtime_thread_allow_suspension(void) { --t_suspension_forbidden; }
+bool k_runtime_thread_suspension_forbidden(void) { return t_suspension_forbidden != 0u; }
 
 int k_runtime_thread_sync_init(KRuntimeThread* t) {
     int rc = k_park_lot_init(&t->joiners);

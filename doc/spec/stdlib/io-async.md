@@ -519,7 +519,12 @@ must nevertheless be suppressed or cooperatively interrupted like other user
 deliveries.
 
 Callbacks must cooperate with cancellation; shutdown may wait for one that
-does not return. Application code must arrange for its own external workers
+does not return. Callbacks suspended in a
+[`FiberEventLoop`](executors.md#fibereventloop) owned by the thread calling
+shutdown are resumed by shutdown itself, which therefore also runs that loop's
+queued tasks and due timers. From a task, which cannot pump, shutdown instead
+fails with `IllegalStateException` while another loop of its thread holds a
+suspended callback. Application code must arrange for its own external workers
 and non-I/O tasks to stop as appropriate. The runtime drains and joins its
 system workers, resolver/control workers, and completion thread.
 

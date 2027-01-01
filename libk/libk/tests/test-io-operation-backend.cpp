@@ -2432,6 +2432,42 @@ TEST_CASE("Stream native: bounded resolver rejects queue overflow and shutdown b
     rt.release(first); rt.release(queued); rt.release(rejected);
 }
 
+TEST_CASE("Stream native: blocked DNS lookups do not starve control operations",
+          "[libk][io][proactor][mock][stream-channel][dns][resolver]") {
+    auto& rt = runtime();
+    LookupBarrier barrier;
+    auto create = symbol<void* (*)(unsigned, unsigned)>(rt.library, "k_io_resolver_create");
+    auto lookup = symbol<void (*)(void*, decltype(&LookupBarrier::lookup))>(rt.library,
+        "k_io_resolver_set_test_lookup");
+    auto resolve = symbol<int (*)(void*, void*, const char*, const char*, const addrinfo*)>(rt.library,
+        "k_io_resolver_submit_resolve");
+    auto control = symbol<int (*)(void*, void*)>(rt.library, "k_io_resolver_submit_control");
+    auto destroy = symbol<void (*)(void*)>(rt.library, "k_io_resolver_destroy");
+    void* pool = create(2, 8);
+    REQUIRE(pool);
+    lookup(pool, LookupBarrier::lookup);
+    addrinfo hints{};
+    hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
+    void* first = rt.create(K_IO_OP_NONE, -1, nullptr, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
+    void* second = rt.create(K_IO_OP_NONE, -1, nullptr, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
+    static char device[] = "/dev/null";
+    void* opening = rt.create(K_IO_OP_OPENAT, AT_FDCWD, device, 0, 0, O_RDONLY,
+                              nullptr, nullptr, nullptr, nullptr);
+    REQUIRE(first); REQUIRE(second); REQUIRE(opening);
+    // Both DNS workers block in their lookup.
+    REQUIRE(resolve(pool, first, "localhost", "0", &hints) == 0);
+    REQUIRE(resolve(pool, second, "localhost", "0", &hints) == 0);
+    barrier.await();
+    REQUIRE(control(pool, opening) == 0);
+    CHECK(rt.wait(opening, 5'000'000'000LL) == 0);
+    CHECK(rt.wait(first, 0) == ETIMEDOUT);
+    barrier.unblock();
+    destroy(pool);
+    CHECK(rt.wait(first, 0) == 0);
+    CHECK(rt.wait(second, 0) == 0);
+    rt.release(first); rt.release(second); rt.release(opening);
+}
+
 TEST_CASE("Stream native: accept claims a pending handle before publication and never double-closes a reused fd",
           "[libk][io][proactor][mock][stream-channel][accept][claim]") {
     StreamNative stream;

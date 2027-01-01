@@ -82,6 +82,9 @@ unsigned k_fiber_carrier_leave(const KFiberScheduler* sched);
  */
 void k_fiber_scheduler_cancel_locked(KFiberScheduler* sched);
 
+/** Number of unfinished tasks, not counting the calling one.  Lock held. */
+unsigned k_fiber_scheduler_other_residents_locked(const KFiberScheduler* sched);
+
 /** Number of fibers started by this carrier and not finished yet. */
 unsigned k_fiber_carrier_resident_locked(const KFiberCarrier* carrier);
 
@@ -116,6 +119,9 @@ void k_fiber_carrier_run(KFiberCarrier* carrier, KFiber* fiber);
 
 /** The fiber running on the calling thread, or NULL. */
 KFiber* k_fiber_current(void);
+
+/** The scheduler of the running fiber, or NULL outside a fiber. */
+KFiberScheduler* k_fiber_current_scheduler(void);
 
 /** Whether `t` is the logical record of a managed task. */
 bool k_fiber_is_record(const KRuntimeThread* t);

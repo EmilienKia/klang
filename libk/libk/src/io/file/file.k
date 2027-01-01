@@ -188,11 +188,12 @@ public:
     }
 
     override close() {
-        if (_fp != null) {
-            if (_ownsFile) {
-                __k_io_file_fclose(_fp);
-            }
-            _fp = null;
+        // Detach before closing: fclose may suspend a managed task, and no one
+        // else may then reach the handle.
+        fp : CFile* = _fp;
+        _fp = null;
+        if (fp != null && _ownsFile) {
+            __k_io_file_fclose(fp);
         }
     }
 
@@ -317,13 +318,15 @@ public:
     }
 
     override close() : OutputStream<byte>& {
-        if (_fp != null) {
+        // Detach before closing or flushing, which may suspend a managed task.
+        fp : CFile* = _fp;
+        _fp = null;
+        if (fp != null) {
             if (_ownsFile) {
-                __k_io_file_fclose(_fp);
+                __k_io_file_fclose(fp);
             } else {
-                __k_io_file_fflush(_fp);
+                __k_io_file_fflush(fp);
             }
-            _fp = null;
         }
         return this;
     }

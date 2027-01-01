@@ -42,6 +42,16 @@ int __k_event_loop_submit(void* loop, KCallable run,
 int __k_event_loop_run_once(void* loop, int64_t timeout);
 /* 0 once the loop stopped (or was already served), else -errno as above. */
 int __k_event_loop_run(void* loop);
+/* Run one step of each managed loop whose suspended tasks are pinned to the
+ * calling thread, waiting at most `timeout` nanoseconds.  False when none can
+ * be pumped from here. */
+bool k_event_loop_pump_owned(int64_t timeout);
+/* Whether `sched` is a managed loop with suspended tasks of the calling thread
+ * which cannot progress while the current task waits. */
+bool k_event_loop_is_stranded(const KFiberScheduler* sched);
+/* Destructor step: end the suspended tasks of a stopped loop, aborting with a
+ * diagnostic when nothing can ever resume them. */
+void __k_event_loop_finalize(void* loop);
 void __k_event_loop_stop(void* loop);
 int __k_event_loop_is_running(void* loop);
 int __k_event_loop_is_closed(void* loop);

@@ -42,7 +42,8 @@ struct KIoRuntime {
     KRuntimeThread* reaper;
     KIoResolver* resolver;
     pthread_mutex_t mutex;
-    pthread_cond_t drained;
+    /* Fiber-aware: shutdown from a managed task parks it while draining. */
+    KWaitCond drained;
     KOpSlot slots[K_IO_REGISTRY_MAX_CAP];
     unsigned active;
     _Atomic unsigned state;
@@ -191,7 +192,7 @@ static void process_cqe(KIoRuntime* rt, const KIoBackendCqe* cqe) {
     k_io_operation_release(op);
     pthread_mutex_lock(&rt->mutex);
     --rt->active;
-    pthread_cond_broadcast(&rt->drained);
+    k_wait_cond_broadcast(&rt->drained);
     pthread_mutex_unlock(&rt->mutex);
 }
 
@@ -221,7 +222,7 @@ static void reaper_main(void* arg) {
                 k_io_operation_release(op);
                 pthread_mutex_lock(&rt->mutex);
                 --rt->active;
-                pthread_cond_broadcast(&rt->drained);
+                k_wait_cond_broadcast(&rt->drained);
                 pthread_mutex_unlock(&rt->mutex);
             }
             break;
@@ -239,7 +240,7 @@ static KIoRuntime* create_runtime(KIoBackend* backend) {
     if (!rt) return NULL;
     rt->backend = backend;
     pthread_mutex_init(&rt->mutex, NULL);
-    pthread_cond_init(&rt->drained, NULL);
+    k_wait_cond_init(&rt->drained);
     /* init_mutex is held: setup-failure cleanup must not suspend the caller. */
     k_runtime_thread_forbid_suspension();
     rt->resolver = k_io_resolver_create(2, 128);
@@ -253,7 +254,7 @@ fail:
     k_runtime_thread_destroy(rt->reaper);
     k_io_resolver_destroy(rt->resolver);
     k_runtime_thread_allow_suspension();
-    pthread_cond_destroy(&rt->drained);
+    k_wait_cond_destroy(&rt->drained);
     pthread_mutex_destroy(&rt->mutex);
     free(rt);
     return NULL;
@@ -562,7 +563,7 @@ static int submit_target(KIoRuntime* rt, KNativeIoOperation* op, int64_t timeout
     if (rc < 0) {
         rt->slots[tag >> 32].op = NULL;
         --rt->active;
-        pthread_cond_broadcast(&rt->drained);
+        k_wait_cond_broadcast(&rt->drained);
     }
 
     pthread_mutex_unlock(&rt->mutex);
@@ -630,11 +631,28 @@ int k_io_runtime_submit_resolve(KIoRuntime* rt, KNativeIoOperation* op,
     return rc;
 }
 
+/* A task cannot pump: a callback suspended in another managed loop of its
+ * thread would never resume while the task waits for it. */
+static bool has_stranded_delivery(void) {
+    if (!k_fiber_current()) return false;
+    bool stranded = false;
+    pthread_mutex_lock(&delivery_mutex);
+    for (KNativeIoOperation* op = delivery_head; op && !stranded; op = op->delivery_next) {
+        pthread_mutex_lock(&op->lock);
+        stranded = atomic_load(&op->cb_phase) == K_CB_PHASE_RUNNING &&
+                   k_event_loop_is_stranded(op->callback_sched);
+        pthread_mutex_unlock(&op->lock);
+    }
+    pthread_mutex_unlock(&delivery_mutex);
+    return stranded;
+}
+
 static int shutdown_runtime(bool only_if_started) {
     if (fork_child)
         return only_if_started && !runtime && !system_executor ? 0 : -ENOTSUP;
     if (runtime_worker_context || reaper_context || k_execution_context_current() ||
-        k_io_operation_is_callback_cleanup() || shutdown_context)
+        k_io_operation_is_callback_cleanup() || shutdown_context ||
+        has_stranded_delivery())
         return -EDEADLK;
     pthread_once(&lifecycle_once, register_lifecycle);
     pthread_mutex_lock(&system_mutex);
@@ -646,7 +664,14 @@ static int shutdown_runtime(bool only_if_started) {
     }
     pthread_mutex_unlock(&system_mutex);
     if (shutdown_requested) {
-        while (!shutdown_complete) k_wait_cond_wait(&shutdown_drained, &init_mutex, -1);
+        /* The coordinator may wait for callbacks of loops this thread owns. */
+        while (!shutdown_complete) {
+            pthread_mutex_unlock(&init_mutex);
+            bool pumped = k_event_loop_pump_owned(5000000LL);
+            pthread_mutex_lock(&init_mutex);
+            if (!pumped && !shutdown_complete)
+                k_wait_cond_wait(&shutdown_drained, &init_mutex, -1);
+        }
         pthread_mutex_unlock(&init_mutex);
         return 0;
     }
@@ -693,13 +718,13 @@ static int shutdown_runtime(bool only_if_started) {
             }
         }
         pthread_mutex_lock(&rt->mutex);
-        while (rt->active) pthread_cond_wait(&rt->drained, &rt->mutex);
+        while (rt->active) k_wait_cond_wait(&rt->drained, &rt->mutex, -1);
         pthread_mutex_unlock(&rt->mutex);
         /* DNS/control jobs already accepted still own request storage. */
         k_io_resolver_destroy(rt->resolver);
         rt->resolver = NULL;
         pthread_mutex_lock(&rt->mutex);
-        while (rt->active) pthread_cond_wait(&rt->drained, &rt->mutex);
+        while (rt->active) k_wait_cond_wait(&rt->drained, &rt->mutex, -1);
         atomic_store(&rt->state, K_RT_STOPPED);
         pthread_mutex_unlock(&rt->mutex);
         if (rt->backend) {

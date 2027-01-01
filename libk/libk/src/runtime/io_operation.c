@@ -9,9 +9,13 @@
 #include "io_runtime.h"
 #include "io_buffer.h"
 #include "park_lot.h"
+#include "executor_runtime.h"
 #include <stdlib.h>
 #include <errno.h>
 #include <unistd.h>
+
+/* Poll period of a shutdown that pumps the caller's managed loops. */
+#define K_SHUTDOWN_PUMP_NANOS (5000000LL)
 
 static _Thread_local KNativeIoOperation* current_context;
 static _Thread_local bool callback_cleanup_context;
@@ -339,7 +343,15 @@ void k_io_operation_abandon_delivery(KNativeIoOperation* op) {
     pthread_mutex_unlock(&op->lock);
     if (cb == K_CB_PHASE_SUPPRESSED) drop_callback(op);
     pthread_mutex_lock(&op->lock);
-    while (!op->callback_drop_complete) k_wait_cond_wait(&op->cond, &op->lock, -1);
+    while (!op->callback_drop_complete) {
+        /* A callback suspended in a managed EventLoop pinned to this thread
+         * only progresses if we pump that loop. */
+        pthread_mutex_unlock(&op->lock);
+        bool pumped = k_event_loop_pump_owned(K_SHUTDOWN_PUMP_NANOS);
+        pthread_mutex_lock(&op->lock);
+        if (!pumped && !op->callback_drop_complete)
+            k_wait_cond_wait(&op->cond, &op->lock, -1);
+    }
     pthread_mutex_unlock(&op->lock);
     k_io_runtime_untrack_delivery(op);
 }
@@ -352,6 +364,7 @@ void k_io_operation_run_callback_trampoline(void* arg) {
         return;
     }
     atomic_store(&op->cb_phase, K_CB_PHASE_RUNNING);
+    op->callback_sched = k_fiber_current_scheduler();
     KIoResult result = { op->result_kind,
                         op->err_no, op->bytes_transferred,
                         op->opcode == K_IO_OP_STATX && op->res >= 0

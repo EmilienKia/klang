@@ -83,6 +83,16 @@ Unless fully qualified, paths below are relative to `libk/libk/src/`.
   `__cxa_eh_globals`, K thrown-typeinfo slots, I/O context and errno. Runtime
   locks taken around a possible suspension must be park-lot/`KWaitCond`
   based, never a raw pthread wait.
+- **Blocking lane**: `runtime/blocking_lane.[ch]`. Any syscall or libc call that
+  may block (files, stdio, pipes, metadata) must go through `k_blocking_call`,
+  which runs it on an elastic helper thread while the task parks (direct outside
+  fibers or while suspension is forbidden). The function must be plain C: no K
+  code, no thread-local state. Calls sharing a stream use
+  `k_blocking_call_serial`: a per-key queue drained by the helper, never a lock
+  held by a fiber (a suspended loop task may never be resumed).
+- **Suspension forbidden**: wrap code holding a thread-owned lock (dynamic
+  loader) in `k_runtime_thread_forbid_suspension/allow_suspension`; waits then
+  block the carrier in place.
 - **Proactor file I/O**: `io_runtime.c`, `io_operation.c`, `io_buffer.c`, `io_uring_backend.c` + `io_ffi.c`
 - **Application exit barrier**: compiler `klang/src/gen/gen_unit.cpp` ->
   private `application.k` declaration / `runtime/application_ffi.c` ->

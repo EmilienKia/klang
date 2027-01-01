@@ -129,6 +129,7 @@ struct KFiber {
     void*            arg;
     uint32_t         park_expected;
     int64_t          park_deadline;
+    _Atomic bool     in_place;  /* futex wait on the carrier: may not switch */
     unsigned         heap_index;
     KFiber*          next;
     KFiber*          resident_prev; /* scheduler list of unfinished tasks */
@@ -450,6 +451,15 @@ static void interrupt_resident_locked(KFiber* f) {
     atomic_fetch_add_explicit(&f->logical->interrupt.futex_word, 1u,
                               memory_order_release);
     make_ready_locked(f);
+    if (atomic_load(&f->in_place))
+        k_futex_wake_word((uint32_t*)&f->logical->interrupt.futex_word, 1);
+}
+
+unsigned k_fiber_scheduler_other_residents_locked(const KFiberScheduler* s) {
+    unsigned count = 0;
+    for (const KFiber* f = s->residents; f; f = f->resident_next)
+        if (f != t_fiber) ++count;
+    return count;
 }
 
 void k_fiber_scheduler_cancel_locked(KFiberScheduler* s) {
@@ -590,13 +600,17 @@ KFiber* k_fiber_current(void) {
     return t_fiber;
 }
 
+KFiberScheduler* k_fiber_current_scheduler(void) {
+    return t_fiber ? t_fiber->sched : NULL;
+}
+
 bool k_fiber_is_record(const KRuntimeThread* t) {
     return t != NULL && t->logical;
 }
 
 bool k_fiber_yield(void) {
     KFiber* f = t_fiber;
-    if (!f) return false;
+    if (!f || k_runtime_thread_suspension_forbidden()) return false;
     atomic_store_explicit(&f->state, K_FIBER_YIELDING, memory_order_release);
     switch_to_carrier(f);
     return true;
@@ -606,7 +620,8 @@ void k_park_word_wait(KRuntimeThread* self, uint32_t expected,
                       int64_t timeout_nanos) {
     if (!self) return;
     KFiber* f = t_fiber;
-    if (f && self == f->logical) {
+    bool task = f && self == f->logical;
+    if (task && !k_runtime_thread_suspension_forbidden()) {
         int64_t deadline = -1;
         if (timeout_nanos >= 0) {
             int64_t now = k_monotonic_nanos();
@@ -626,8 +641,12 @@ void k_park_word_wait(KRuntimeThread* self, uint32_t expected,
         ts.tv_nsec = (long)(timeout_nanos % 1000000000LL);
         to = &ts;
     }
+    /* Wakers bump the word first: either they see the flag and wake the futex,
+     * or the futex sees the new word. */
+    if (task) atomic_store(&f->in_place, true);
     syscall(SYS_futex, (uint32_t*)&self->interrupt.futex_word,
             FUTEX_WAIT_PRIVATE, expected, to, NULL, 0);
+    if (task) atomic_store(&f->in_place, false);
 }
 
 void k_park_word_wake(KRuntimeThread* t) {
@@ -646,6 +665,8 @@ void k_park_word_wake(KRuntimeThread* t) {
         pthread_mutex_lock(s->lock);
         make_ready_locked(f);
         pthread_mutex_unlock(s->lock);
+        if (atomic_load(&f->in_place))
+            k_futex_wake_word((uint32_t*)&t->interrupt.futex_word, 1);
     }
     pthread_mutex_unlock(&t->fiber_mutex);
 }

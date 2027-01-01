@@ -169,12 +169,55 @@ See the design analysis (session artifact) — phases 3–5 below.
   - [x] 4b. Opt-in `FiberEventLoop` (default `EventLoop` unchanged): suspension
         of loop tasks, join/condition waits, stop/shutdown, leased callbacks
         (build/test run pending)
-  - [ ] resolver split, legacy stdio, blocking-call inventory
+  - [x] 4c. Blocking lane (`runtime/blocking_lane.[ch]`) for legacy
+        stdio/file streams, path/directory operations, mapped-buffer calls, time
+        zone data and crypto serialization files (build/test run pending)
+  - [x] 4c. Resolver: separate DNS and control lanes (build/test run pending)
+  - [x] 4c. Shutdown parks in managed tasks during the kernel drain and pumps
+        `FiberEventLoop`s owned by its thread (build/test run pending)
+  - [x] 4c. Blocking-call inventory (section 5)
+  - [x] Review fixes: close() detaches first; stream ordering no longer depends
+        on fiber resumption; non-blocking writes stay inline; buffered adapters
+        locked; no suspension around the loader; shutdown rejects stranded
+        callbacks from a task; destroying an uncompletable FiberEventLoop aborts
+        (build/test run pending)
 - [ ] **5. Compiler safe-point polls** (opt-in)
 - [ ] **6. Stabilization, performance, docs, default rollout**
 
-## 5. Known limitations (to address)
+## 5. Blocking-call inventory and known limitations
 
+Classification of the blocking waits and system calls made by libk from a managed
+task:
+
+| Calls | Class |
+|-------|-------|
+| Park lot, sync primitives, Future, sleep, join, `KWaitCond` (`waitQuiescent`, callback drop, shutdown, kernel drain) | managed-safe (parks) |
+| io_uring operations; resolver DNS and control jobs on their own workers | managed-safe |
+| Legacy file/stdio streams (direct when the buffer suffices or the descriptor cannot block) | offloaded |
+| Path, metadata and directory operations | offloaded |
+| Mapped-buffer open, `msync`, load | offloaded |
+| Leap-second, tzdb and system-zone file reads | offloaded |
+| Crypto serialization open/read/save | offloaded |
+| Runtime pthread mutexes around C-only sections | short internal lock |
+| `getcwd`, `socket`/`bind`/`listen`/`getsockname`/`fcntl`/`close`, unix-path `lstat`/`unlink`, uuid `socket`/`ioctl`, reaping a terminated thread, `dlopen(NULL)`/`dlsym` of the application anchor, ICU | short (local, non-waiting) |
+| `getrandom` | short (blocks only before the entropy pool is initialised) |
+| Module loading (`dlopen`/`dlclose`, suspension forbidden) | unsupported (blocks the carrier) |
+| `ffi` and other foreign calls | unsupported |
+| Runtime diagnostics written to `stderr` (may block on a full pipe) | unsupported |
+| Page faults on mapped memory | unsupported |
+| Default `EventLoop.run()` / `runOnce()` | unsupported (blocks the carrier) |
+
+Known limitations:
+
+- A task blocked in an offloaded call cannot be interrupted. Beyond 512
+  simultaneously blocked calls (or on thread creation failure) the call runs on
+  the carrier, which can deadlock if all those calls depend on a queued task.
+- A small write judged non-blocking can still block if another thread or
+  process fills the pipe between the `poll` and the `write`.
+- A module constructor or destructor waiting for a task of its own carrier
+  deadlocks (suspension is forbidden there).
+- On kernels without `IORING_OP_OPENAT`, opening FIFOs through the async API
+  occupies control workers until a peer opens them.
 - Runtime locks still held across K code without being fiber-aware:
   - the compiler's `__cxa_guard_acquire` around lazy enum object tables: a
     backing-type constructor that suspends can deadlock a carrier when another
@@ -182,12 +225,10 @@ See the design analysis (session artifact) — phases 3–5 below.
   - the module registry pthread mutex (`application.k`), held across libk K
     code only; that code never suspends today, but phase 5 polls must not be
     emitted inside it.
-- The default `EventLoop.run()` (even inside a managed task) and legacy stdio
-  still block a carrier; `FiberEventLoop` cannot be pumped from a managed task.
+- `FiberEventLoop` cannot be pumped from a managed task.
 - A `FiberEventLoop` pumped with `runOnce()` whose owner stops pumping leaves
-  suspended tasks stranded; runtime shutdown waits for a stranded I/O callback.
-- `IoRuntime.shutdown()` from a managed task still blocks its carrier while
-  draining the kernel.
+  suspended tasks stranded. Runtime shutdown resumes them only when called on the
+  owning thread: fibers are pinned, so no other thread can drive them.
 - Shutdown only requests cooperative interruption of running callbacks: one
   waiting without deadline for an event nobody signals keeps shutdown waiting.
 - `k_io_runtime_promote` pumps per carrier: a capture destructor suspending
@@ -200,3 +241,6 @@ See the design analysis (session artifact) — phases 3–5 below.
 ninja -C cmake-build-debug -j3 libk_stdlib libk-tests-executor libk-tests-fiber libk-thread-io-tests
 /usr/bin/ctest --test-dir cmake-build-debug -j1 -R "^(libk-tests-executor|libk-tests-fiber|libk-thread-io-tests-shard-[0-9]+)$" --output-on-failure
 ```
+
+Step 4c changes file, I/O, time and shutdown code: replay the whole libk set
+(`libk/AGENTS.md`) and the crypto serialization tests.

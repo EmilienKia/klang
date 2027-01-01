@@ -259,13 +259,21 @@ timer task and leased I/O callback runs in its own fiber on the thread calling
   the same thread to end them.
 - **Destruction:** the destructor stops the loop and, on the owning thread,
   waits for suspended tasks to end. A task waiting uninterruptibly for an event
-  that never happens keeps `run()` or the destructor waiting. Destroyed from
-  elsewhere, the loop's native resources are not reclaimed while tasks remain
-  suspended.
+  that never happens keeps `run()` or the destructor waiting. Destroy the loop
+  on the thread that pumps it: destroying it where suspended tasks can never end
+  (on another thread while no `run()` serves the loop, or from another task of
+  the owning thread) aborts the program with a diagnostic, as returning would
+  leave their locks held forever.
 - **Leased callbacks:** a callback delivered while a loop task waits runs during
   that wait. After `stop()`, delivery is rejected as for `EventLoop`, and Future
-  publication is unaffected. Runtime shutdown waits for started callbacks, so
-  pump or destroy the loop before application exit.
+  publication is unaffected.
+- **Runtime shutdown:** shutdown waits for started callbacks. When it is called
+  outside a task on the thread owning the loop (including at application exit),
+  it pumps the loop itself until they end. **This also runs the loop's queued
+  tasks and due timers.** Called from a task of the same thread, which cannot
+  pump, while another loop of that thread holds a suspended callback, it throws
+  `IllegalStateException` instead of hanging. A callback suspended in a loop
+  owned by another thread still needs that thread to keep pumping.
 
 ---
 
@@ -296,9 +304,12 @@ public:
 - **Shutdown:** `shutdownNow()` drops queued tasks; tasks already started finish.
 - **Stacks:** each task has a guarded stack of 2 MiB by default; the
   `K_FIBER_STACK_SIZE` environment variable overrides it.
+- **Blocking system calls:** legacy [file streams](io-file.md), standard
+  streams and path operations do not block the carrier; see
+  [below](#blocking-system-calls-in-managed-tasks).
 - **Limits:** code that blocks without going through the runtime (for example a
-  foreign function) blocks its carrier. Fibers do not break a genuine dependency
-  cycle between tasks.
+  foreign function, or loading a module) blocks its carrier. Fibers do not break
+  a genuine dependency cycle between tasks.
 
 The system executor used for default I/O callback delivery runs callbacks as
 managed tasks too.
@@ -308,6 +319,35 @@ exec : FiberPoolExecutor(1);
 result : Future<int>! = exec.execute<int>([]() : int { return 42; });
 value : int = result->get(Duration::ofSeconds(1L));
 ```
+
+### Blocking system calls in managed tasks
+
+Calls that may block in the operating system run on separate runtime threads
+while the task is suspended. This covers legacy file and standard stream reads,
+writes, flushes, opening and closing (including pipes and FIFOs), file system
+path and directory operations, mapped-buffer open, `force` and `load`, time zone
+data loading and cryptographic serialization files. Outside managed tasks these
+calls are made directly, as before.
+
+- **Results:** results, `errno`, exceptions and end-of-stream are unchanged.
+- **Without suspension:** calls served by the stream buffer, and small writes to
+  a descriptor that cannot block (a file, or a pipe, terminal or socket whose
+  reader keeps up), such as unbuffered standard error, run directly.
+- **Ordering:** calls on the same stream are executed in the order they were
+  made, even if the caller is not resumed (a `FiberEventLoop` nobody pumps).
+- **Sharing:** a stream call may suspend the task, so other tasks of the same
+  carrier can run between the calls of a sequence. As between threads, guard a
+  stream shared by several tasks with a `Mutex`. The buffered adapters
+  (`BufferedInputStream`, `BufferedOutputStream`, `BufferedReader`,
+  `BufferedWriter`) lock each call, so a suspension inside one loses or
+  duplicates no data. The application's standard output and error write each
+  string in one call.
+- **Interruption:** as on a thread, a task blocked in such a call is not woken
+  by interruption. A `FiberEventLoop` stop waits for the call to return.
+- **Module loading:** loading and unloading shared modules never suspends: waits
+  in their constructors and destructors block the carrier.
+- **Capacity:** at most 512 calls can be blocked this way at once; beyond that
+  (or if no thread can be created) a call blocks its carrier.
 
 ---
 

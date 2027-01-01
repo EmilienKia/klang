@@ -20,6 +20,7 @@
 #include "leap_second_data.h"
 #include "tzif_reader.h"
 #include "tzdb_system.h"
+#include "../blocking_lane.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -234,6 +235,7 @@ int64_t __k_tzdb_snapshot_res_trans_time(void) {
 }
 
 static char g_system_zone_override[128] = "";
+#define SYSTEM_ZONE_MAX 256
 
 void __k_tzdb_set_system_zone_override(const char* name) {
     if (name) {
@@ -241,6 +243,39 @@ void __k_tzdb_set_system_zone_override(const char* name) {
         g_system_zone_override[sizeof(g_system_zone_override) - 1] = '\0';
     } else {
         g_system_zone_override[0] = '\0';
+    }
+}
+
+/* Runs on the blocking lane: reads the system configuration files. */
+static void detect_system_zone_files(void* raw) {
+    char* name = raw; /* SYSTEM_ZONE_MAX bytes, empty when unknown */
+
+    /* 2. Check /etc/timezone */
+    FILE* fp = fopen("/etc/timezone", "r");
+    if (fp) {
+        char buf[128];
+        if (fgets(buf, sizeof(buf), fp)) {
+            char* p = buf;
+            while (*p && isspace((unsigned char)*p)) p++;
+            char* end = p + strlen(p) - 1;
+            while (end >= p && isspace((unsigned char)*end)) *end-- = '\0';
+            fclose(fp);
+            if (*p) {
+                snprintf(name, SYSTEM_ZONE_MAX, "%s", p);
+                return;
+            }
+        } else {
+            fclose(fp);
+        }
+    }
+
+    /* 3. Check /etc/localtime symlink */
+    char linkbuf[256];
+    ssize_t len = readlink("/etc/localtime", linkbuf, sizeof(linkbuf) - 1);
+    if (len > 0) {
+        linkbuf[len] = '\0';
+        const char* zi = strstr(linkbuf, "zoneinfo/");
+        if (zi) snprintf(name, SYSTEM_ZONE_MAX, "%s", zi + strlen("zoneinfo/"));
     }
 }
 
@@ -259,35 +294,9 @@ KByteArray* __k_tzdb_detect_system_zone(void) {
         if (*tz) return make_k_byte_array(tz);
     }
 
-    /* 2. Check /etc/timezone */
-    FILE* fp = fopen("/etc/timezone", "r");
-    if (fp) {
-        char buf[128];
-        if (fgets(buf, sizeof(buf), fp)) {
-            char* p = buf;
-            while (*p && isspace((unsigned char)*p)) p++;
-            char* end = p + strlen(p) - 1;
-            while (end >= p && isspace((unsigned char)*end)) *end-- = '\0';
-            fclose(fp);
-            if (*p) return make_k_byte_array(p);
-        } else {
-            fclose(fp);
-        }
-    }
-
-    /* 3. Check /etc/localtime symlink */
-    char linkbuf[256];
-    ssize_t len = readlink("/etc/localtime", linkbuf, sizeof(linkbuf) - 1);
-    if (len > 0) {
-        linkbuf[len] = '\0';
-        const char* zi = strstr(linkbuf, "zoneinfo/");
-        if (zi) {
-            zi += strlen("zoneinfo/");
-            if (*zi) return make_k_byte_array(zi);
-        }
-    }
-
-    return NULL;
+    char name[SYSTEM_ZONE_MAX] = "";
+    k_blocking_call(detect_system_zone_files, name);
+    return name[0] ? make_k_byte_array(name) : NULL;
 }
 
 

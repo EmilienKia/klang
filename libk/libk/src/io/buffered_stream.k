@@ -24,13 +24,15 @@ namespace io {
  * Buffer reads from an underlying input stream.
  *
  * `BufferedInputStream` reduces backend read calls by maintaining an internal
- * byte buffer.
+ * byte buffer. Each call is atomic with respect to the buffer, even when the
+ * underlying read suspends a managed task.
  */
 public class BufferedInputStream : public FilterInputStream<byte> {
     _bbuf   : byte[]!;
     _bpos   : int;
     _bcount : int;
     _bsize  : int;
+    _lock   : ReentrantLock!;
 
 public:
     /**
@@ -38,8 +40,9 @@ public:
      *
      * @param input Wrapped input stream.
      */
-    BufferedInputStream(input: InputStream<byte>*) : FilterInputStream(input), _bbuf(null), _bpos(0), _bcount(0), _bsize(8192) {
+    BufferedInputStream(input: InputStream<byte>*) : FilterInputStream(input), _bbuf(null), _bpos(0), _bcount(0), _bsize(8192), _lock(null) {
         _bbuf = new byte[8192];
+        _lock = new ReentrantLock();
     }
 
     /**
@@ -48,13 +51,15 @@ public:
      * @param input Wrapped input stream.
      * @param size Internal buffer size in bytes.
      */
-    BufferedInputStream(input: InputStream<byte>*, size: int) : FilterInputStream(input), _bbuf(null), _bpos(0), _bcount(0), _bsize(size) {
+    BufferedInputStream(input: InputStream<byte>*, size: int) : FilterInputStream(input), _bbuf(null), _bpos(0), _bcount(0), _bsize(size), _lock(null) {
         _bbuf = new byte[size];
+        _lock = new ReentrantLock();
     }
 
     // ── InputStream overrides ────────────────────────────────────────────
 
     override read() : ::k::Optional<byte> {
+        locker : MutexLocker(*_lock);
         if (_bpos >= _bcount) {
             _fill();
             if (_bpos >= _bcount) {
@@ -73,6 +78,7 @@ public:
             zero : unsigned int = 0;
             return Expected<unsigned int, ::k::io::StreamOutOfData>::expected(zero);
         }
+        locker : MutexLocker(*_lock);
         totalRead : unsigned int = 0;
         remaining : unsigned int = len;
         dstOff : unsigned int = off;
@@ -125,6 +131,7 @@ public:
     }
 
     override available() : Expected<unsigned int, ::k::io::StreamOutOfData> {
+        locker : MutexLocker(*_lock);
         buffered : unsigned int = (unsigned int) (_bcount - _bpos);
         underlying : Expected<unsigned int, ::k::io::StreamOutOfData> = _in->available();
         if (underlying.hasError()) {
@@ -135,6 +142,7 @@ public:
     }
 
     override skip(n: unsigned long) : unsigned long {
+        locker : MutexLocker(*_lock);
         buffered : unsigned long = (unsigned long)(_bcount - _bpos);
         if (buffered >= n) {
             _bpos += (int) n;
@@ -148,6 +156,7 @@ public:
     }
 
     override close() {
+        locker : MutexLocker(*_lock);
         _in->close();
     }
 
@@ -171,12 +180,14 @@ private:
  * Buffer writes to an underlying output stream.
  *
  * `BufferedOutputStream` accumulates bytes in memory and flushes them in
- * larger chunks to reduce backend write calls.
+ * larger chunks to reduce backend write calls. Each call is atomic with respect
+ * to the buffer, even when the underlying write suspends a managed task.
  */
 public class BufferedOutputStream : public FilterOutputStream<byte> {
     _bbuf   : byte[]!;
     _bcount : int;
     _bsize  : int;
+    _lock   : ReentrantLock!;
 
 public:
     /**
@@ -184,8 +195,9 @@ public:
      *
      * @param output Wrapped output stream.
      */
-    BufferedOutputStream(output: OutputStream<byte>*) : FilterOutputStream(output), _bbuf(null), _bcount(0), _bsize(8192) {
+    BufferedOutputStream(output: OutputStream<byte>*) : FilterOutputStream(output), _bbuf(null), _bcount(0), _bsize(8192), _lock(null) {
         _bbuf = new byte[8192];
+        _lock = new ReentrantLock();
     }
 
     /**
@@ -194,13 +206,15 @@ public:
      * @param output Wrapped output stream.
      * @param size Internal buffer size in bytes.
      */
-    BufferedOutputStream(output: OutputStream<byte>*, size: int) : FilterOutputStream(output), _bbuf(null), _bcount(0), _bsize(size) {
+    BufferedOutputStream(output: OutputStream<byte>*, size: int) : FilterOutputStream(output), _bbuf(null), _bcount(0), _bsize(size), _lock(null) {
         _bbuf = new byte[size];
+        _lock = new ReentrantLock();
     }
 
     // ── OutputStream overrides ───────────────────────────────────────────
 
     override write(b: byte) : OutputStream<byte>& {
+        locker : MutexLocker(*_lock);
         if (_bcount >= _bsize) {
             _flushBuffer();
         }
@@ -211,6 +225,7 @@ public:
 
     override write(buf: const byte[], off: unsigned int, len: unsigned int) : OutputStream<byte>& {
         if (len == 0) return this;
+        locker : MutexLocker(*_lock);
         // If data is larger than buffer, flush and write directly
         if (len >= (unsigned int) _bsize) {
             _flushBuffer();
@@ -236,12 +251,14 @@ public:
     }
 
     override flush() : OutputStream<byte>& {
+        locker : MutexLocker(*_lock);
         _flushBuffer();
         _out->flush();
         return this;
     }
 
     override close() : OutputStream<byte>& {
+        locker : MutexLocker(*_lock);
         flush();
         _out->close();
         return this;

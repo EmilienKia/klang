@@ -43,6 +43,22 @@
 #include <unistd.h>
 
 #include "rtti_manifest.h"
+#include "runtime_thread.h"
+
+/* The loader runs constructors and destructors under a lock it holds per
+ * thread: a managed task must not switch away inside it. */
+static void* k_loader_open(const char* name, int flags) {
+    k_runtime_thread_forbid_suspension();
+    void* handle = dlopen(name, flags);
+    k_runtime_thread_allow_suspension();
+    return handle;
+}
+
+static void k_loader_close(void* handle) {
+    k_runtime_thread_forbid_suspension();
+    dlclose(handle);
+    k_runtime_thread_allow_suspension();
+}
 
 typedef struct {
     uint32_t      size;
@@ -280,7 +296,7 @@ static int k_module_classify(const char* msg, const char* path) {
 void* __k_module_open(const KByteArray* path, int* err) {
     char* in = k_module_to_cstr(path);
     dlerror(); /* clear any stale state */
-    void* handle = dlopen(in, RTLD_NOW | RTLD_GLOBAL);
+    void* handle = k_loader_open(in, RTLD_NOW | RTLD_GLOBAL);
     if (!handle) {
         *err = k_module_classify(dlerror(), in);
     }
@@ -572,11 +588,11 @@ void* __k_module_snapshot_open(void) {
         KModuleImage* image = &snapshot->images[snapshot->count];
         const char* name = names.names[i];
         image->handle = name[0]
-            ? dlopen(name, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL)
-            : dlopen(NULL, RTLD_NOW);
+            ? k_loader_open(name, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL)
+            : k_loader_open(NULL, RTLD_NOW);
         if (!image->handle || dlinfo(image->handle, RTLD_DI_LINKMAP, &image->identity) != 0
             || !image->identity) {
-            if (image->handle) dlclose(image->handle);
+            if (image->handle) k_loader_close(image->handle);
             free(names.names[i]);
             continue;
         }
@@ -651,7 +667,7 @@ void __k_module_snapshot_close(void* opaque) {
     if (!snapshot) return;
     for (size_t i = 0; i < snapshot->count; ++i) {
         KModuleImage* image = &snapshot->images[i];
-        if (image->handle) dlclose(image->handle);
+        if (image->handle) k_loader_close(image->handle);
         free(image->path);
     }
     free(snapshot->images);
@@ -659,7 +675,7 @@ void __k_module_snapshot_close(void* opaque) {
 }
 
 void __k_module_close(void* handle) {
-    if (handle) dlclose(handle);
+    if (handle) k_loader_close(handle);
 }
 
 const void* __k_rtti_unit_ref(void* descriptor) {

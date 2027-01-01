@@ -185,27 +185,28 @@ public class Utf8Writer : public Writer {
     _outOwner : OutputStream<byte>!;
     _action   : CodingErrorAction;
     _offset   : unsigned long;
+    _batch    : bool;
 
 public:
     /**
      * Construct a Utf8Writer borrowing the given byte output stream.
      */
     Utf8Writer(output: OutputStream<byte>*, action: CodingErrorAction)
-        : _out(output), _outOwner(null), _action(action), _offset(0uL) {}
+        : _out(output), _outOwner(null), _action(action), _offset(0uL), _batch(false) {}
 
     Utf8Writer(output: OutputStream<byte>*)
-        : _out(output), _outOwner(null), _action(CodingErrorAction::Report), _offset(0uL) {}
+        : _out(output), _outOwner(null), _action(CodingErrorAction::Report), _offset(0uL), _batch(false) {}
 
     /**
      * Construct a Utf8Writer taking ownership of the given byte output stream.
      */
     Utf8Writer(output: OutputStream<byte>!, action: CodingErrorAction)
-        : _out(null), _outOwner(output), _action(action), _offset(0uL) {
+        : _out(null), _outOwner(output), _action(action), _offset(0uL), _batch(false) {
         _out = _outOwner;
     }
 
     Utf8Writer(output: OutputStream<byte>!)
-        : _out(null), _outOwner(output), _action(CodingErrorAction::Report), _offset(0uL) {
+        : _out(null), _outOwner(output), _action(CodingErrorAction::Report), _offset(0uL), _batch(false) {
         _out = _outOwner;
     }
 
@@ -213,10 +214,27 @@ public:
         close();
     }
 
+    /**
+     * Internal: encode each write() call into a single underlying write. Used
+     * for the Application's own standard streams only, as a decorator may
+     * override just write(byte).
+     */
+    public final __k_enableBatching() {
+        _batch = true;
+    }
+
     override write(c: char) : OutputStream<char>& {
         if (_out == null) return this;
 
-        if (c < 0x80u) {
+        if (_batch) {
+            if (_isUnmappable(c) && _action == CodingErrorAction::Report) {
+                throw UnmappableCharacterException(c, _offset);
+            }
+            encoded : byte[4];
+            n : unsigned int = _encode(c, encoded, 0u);
+            if (n > 0u) _out->write(encoded, 0u, n);
+            _offset += (unsigned long) n;
+        } else if (c < 0x80u) {
             _out->write((byte) c);
             ++_offset;
         } else if (c < 0x800u) {
@@ -254,6 +272,10 @@ public:
     }
 
     override write(buf: const char[], off: unsigned int, len: unsigned int) : OutputStream<char>& {
+        if (_batch) {
+            _writeBatch(buf, off, len);
+            return this;
+        }
         i : unsigned int = 0u;
         while (i < len) {
             write(buf[off + i]);
@@ -269,7 +291,7 @@ public:
     override write(str: const String&) : Writer& {
         if (_out == null) return this;
         // Fast path: if String is UTF-8 encoded
-        if (str.rawEncoding() == Encoding::UTF8) {
+        if (!_batch && str.rawEncoding() == Encoding::UTF8) {
             u8 : unsigned byte[]! = str.toUtf8();
             n : unsigned int = u8.size;
             if (n > 0u && u8[n - 1u] == (unsigned byte) 0) {
@@ -339,6 +361,61 @@ public:
     }
 
 private:
+    const _isUnmappable(c: char) : bool {
+        return (c >= 0xD800u && c <= 0xDFFFu) || c > 0x10FFFFu;
+    }
+
+    /** Encode `c` into `dst` at `at` (U+FFFD or nothing if unmappable). */
+    const _encode(c: char, dst: byte[], at: unsigned int) : unsigned int {
+        cp : char = c;
+        if (_isUnmappable(cp)) {
+            if (_action != CodingErrorAction::Replace) return 0u;
+            cp = (char) 0xFFFDu;
+        }
+        if (cp < 0x80u) {
+            dst[at] = (byte) cp;
+            return 1u;
+        }
+        if (cp < 0x800u) {
+            dst[at] = (byte) (0xC0u | (cp >> 6));
+            dst[at + 1u] = (byte) (0x80u | (cp & 0x3Fu));
+            return 2u;
+        }
+        if (cp < 0x10000u) {
+            dst[at] = (byte) (0xE0u | (cp >> 12));
+            dst[at + 1u] = (byte) (0x80u | ((cp >> 6) & 0x3Fu));
+            dst[at + 2u] = (byte) (0x80u | (cp & 0x3Fu));
+            return 3u;
+        }
+        dst[at] = (byte) (0xF0u | (cp >> 18));
+        dst[at + 1u] = (byte) (0x80u | ((cp >> 12) & 0x3Fu));
+        dst[at + 2u] = (byte) (0x80u | ((cp >> 6) & 0x3Fu));
+        dst[at + 3u] = (byte) (0x80u | (cp & 0x3Fu));
+        return 4u;
+    }
+
+    _writeBatch(buf: const char[], off: unsigned int, len: unsigned int) {
+        if (_out == null || len == 0u) return;
+        encoded : byte[]! = new byte[(int) (len * 4u)];
+        n : unsigned int = 0u;
+        i : unsigned int = 0u;
+        while (i < len) {
+            c : char = buf[off + i];
+            if (_isUnmappable(c) && _action == CodingErrorAction::Report) {
+                // Write what precedes the error, as character by character would.
+                if (n > 0u) _out->write(encoded, 0u, n);
+                _offset += (unsigned long) n;
+                delete encoded;
+                throw UnmappableCharacterException(c, _offset);
+            }
+            n += _encode(c, encoded, n);
+            ++i;
+        }
+        if (n > 0u) _out->write(encoded, 0u, n);
+        _offset += (unsigned long) n;
+        delete encoded;
+    }
+
     _handleUnmappable(c: char) {
         if (_action == CodingErrorAction::Report) {
             throw UnmappableCharacterException(c, _offset);

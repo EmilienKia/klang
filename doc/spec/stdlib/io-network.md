@@ -13,6 +13,8 @@ contracts do not apply to datagrams.
 `ServerSocket::localPort()`. Numeric IPv4 addresses are prepared immediately.
 Hostname connects, including `"localhost"`, use a bounded native resolver pool
 independent of callback executors. There is no caller-thread DNS resolution.
+Lookups have their own workers and queue, so a stalled name server does not delay
+other runtime control operations.
 Immediate binds accept numeric IPv4 or `"*"`, not hostnames.
 
 Address construction validates the supplied endpoint immediately. An out-of-range

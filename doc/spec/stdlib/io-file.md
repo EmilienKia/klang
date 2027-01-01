@@ -20,6 +20,10 @@ structured into three cohesive tiers:
 3. **Specialized filesystem entries and I/O**: `FileSystemEntry`, `File`,
    `Directory`, `Symlink`, and the polymorphic union `AnyFileSystemEntry`.
 
+Synchronous stream and file system operations block the calling thread, but only
+suspend the task inside a
+[managed task](executors.md#blocking-system-calls-in-managed-tasks).
+
 ---
 
 ## 2. Location Representation: `Path`

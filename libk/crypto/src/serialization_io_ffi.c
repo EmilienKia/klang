@@ -42,6 +42,28 @@ static int fail_errno(int e, int *err) {
     return SIO_IO;
 }
 
+/* libk's blocking lane keeps a managed caller's carrier free.  Weak: native
+ * tests link this bridge without libk and then run the calls directly. */
+extern void k_blocking_call(void (*fn)(void *), void *arg) __attribute__((weak));
+
+typedef struct {
+    const char *path;
+    unsigned long max_bytes;
+    unsigned long *size;
+    int fd;
+    unsigned char *out;
+    const unsigned char *data;
+    unsigned long length;
+    int *err;
+    int *cleanup_err;
+    int result;
+} SioCall;
+
+static void run_blocking(void (*fn)(void *), SioCall *call) {
+    if (k_blocking_call) k_blocking_call(fn, call);
+    else fn(call);
+}
+
 void __k_serialization_io_wipe(unsigned char *data, unsigned long length) {
     if (data && length) OPENSSL_cleanse(data, (size_t)length);
 }
@@ -51,8 +73,8 @@ void __k_serialization_io_wipe_unsigned(unsigned char *data, unsigned long lengt
 }
 
 /* Returns a read-only descriptor for a regular file of at most max_bytes, or a negative status. */
-int __k_serialization_io_open(const char *path, unsigned long max_bytes,
-                              unsigned long *size, int *err) {
+static int open_file(const char *path, unsigned long max_bytes,
+                     unsigned long *size, int *err) {
     if (err) *err = 0;
     if (size) *size = 0;
     if (!path || !size || !path[0] || strlen(path) >= SIO_PATH_MAX) return SIO_INVALID;
@@ -76,8 +98,20 @@ int __k_serialization_io_open(const char *path, unsigned long max_bytes,
     return fd;
 }
 
+static void do_open(void *raw) {
+    SioCall *call = raw;
+    call->result = open_file(call->path, call->max_bytes, call->size, call->err);
+}
+
+int __k_serialization_io_open(const char *path, unsigned long max_bytes,
+                              unsigned long *size, int *err) {
+    SioCall call = { .path = path, .max_bytes = max_bytes, .size = size, .err = err };
+    run_blocking(do_open, &call);
+    return call.result;
+}
+
 /* Reads exactly size bytes and verifies that the file ends there. Does not close fd. */
-int __k_serialization_io_read(int fd, unsigned char *out, unsigned long size, int *err) {
+static int read_file(int fd, unsigned char *out, unsigned long size, int *err) {
     if (err) *err = 0;
     if (fd < 0 || (size && !out)) return SIO_INVALID;
     unsigned long done = 0;
@@ -99,6 +133,17 @@ int __k_serialization_io_read(int fd, unsigned char *out, unsigned long size, in
         OPENSSL_cleanse(&probe, sizeof probe);
         return n == 0 ? SIO_OK : SIO_LIMIT; /* grew while reading */
     }
+}
+
+static void do_read(void *raw) {
+    SioCall *call = raw;
+    call->result = read_file(call->fd, call->out, call->length, call->err);
+}
+
+int __k_serialization_io_read(int fd, unsigned char *out, unsigned long size, int *err) {
+    SioCall call = { .fd = fd, .out = out, .length = size, .err = err };
+    run_blocking(do_read, &call);
+    return call.result;
 }
 
 int __k_serialization_io_close(int fd) {
@@ -150,8 +195,8 @@ static int make_temp_name(const char *base, char *out, size_t cap, int *err) {
  * (O_EXCL, 0600), full write, fsync, rename, directory fsync. The temporary file
  * is removed on every failure before the rename.
  */
-int __k_serialization_io_save(const char *path, const unsigned char *data,
-                              unsigned long length, int *err, int *cleanup_err) {
+static int save_file(const char *path, const unsigned char *data,
+                     unsigned long length, int *err, int *cleanup_err) {
     if (err) *err = 0;
     if (cleanup_err) *cleanup_err = 0;
     if (!path || (length && !data)) return SIO_INVALID;
@@ -225,6 +270,20 @@ int __k_serialization_io_save(const char *path, const unsigned char *data,
         return SIO_NOT_DURABLE;
     }
     return SIO_OK;
+}
+
+static void do_save(void *raw) {
+    SioCall *call = raw;
+    call->result = save_file(call->path, call->data, call->length, call->err,
+                             call->cleanup_err);
+}
+
+int __k_serialization_io_save(const char *path, const unsigned char *data,
+                              unsigned long length, int *err, int *cleanup_err) {
+    SioCall call = { .path = path, .data = data, .length = length, .err = err,
+                     .cleanup_err = cleanup_err };
+    run_blocking(do_save, &call);
+    return call.result;
 }
 
 int __k_serialization_io_save_unsigned(const char *path, const unsigned char *data,

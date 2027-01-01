@@ -53,8 +53,10 @@ typedef struct KEndpoint {
     bool running;
     bool stepping;
     uint64_t run_thread;
-    /* Managed EventLoop: the thread holding its suspended tasks, 0 if none. */
+    /* Managed EventLoop: the thread holding its suspended tasks, 0 if none,
+     * and the link in that thread's list of such loops. */
     uint64_t owner;
+    struct KEndpoint* owned_next;
     pid_t creator_pid;
 } KEndpoint;
 
@@ -474,6 +476,9 @@ int __k_event_loop_submit(void* loop, KCallable run,
 }
 /* ── Managed EventLoop: tasks are fibers of the pumping thread ──────────── */
 
+/* Managed loops whose suspended tasks are pinned to the calling thread. */
+static _Thread_local KEndpoint* t_owned_loops;
+
 /* Record whether the pumping thread still holds suspended tasks.  They keep
  * the endpoint referenced: a fiber stack can never be abandoned. */
 static void loop_leave(KEndpoint* ep) {
@@ -483,9 +488,14 @@ static void loop_leave(KEndpoint* ep) {
     if (resident && !ep->owner) {
         ep->owner = k_sync_current_thread_id();
         endpoint_retain(&ep->lease);
+        ep->owned_next = t_owned_loops;
+        t_owned_loops = ep;
     } else if (!resident && ep->owner) {
         ep->owner = 0;
         unpin = true;
+        KEndpoint** link = &t_owned_loops;
+        while (*link && *link != ep) link = &(*link)->owned_next;
+        if (*link) *link = ep->owned_next;
     }
     pthread_mutex_unlock(&ep->mutex);
     if (unpin) endpoint_release(&ep->lease);
@@ -546,6 +556,44 @@ static int loop_run(KEndpoint* ep) {
 }
 
 void* __k_event_loop_create_managed(void) { return __k_native_queue_create_managed(); }
+
+bool k_event_loop_pump_owned(int64_t timeout) {
+    if (k_fiber_current()) return false;
+    bool served = false;
+    for (KEndpoint* ep = t_owned_loops; ep;) {
+        KEndpoint* next = ep->owned_next; /* pumping may only unlink `ep` */
+        __k_native_queue_retain(ep);
+        served |= loop_run_once(ep, timeout) != -EBUSY;
+        __k_native_queue_release(ep);
+        ep = next;
+    }
+    return served;
+}
+
+bool k_event_loop_is_stranded(const KFiberScheduler* sched) {
+    if (!sched || sched == k_fiber_current_scheduler()) return false;
+    for (const KEndpoint* ep = t_owned_loops; ep; ep = ep->owned_next)
+        if (ep->sched == sched) return true;
+    return false;
+}
+
+void __k_event_loop_finalize(void* loop) {
+    if (!loop) return;
+    KEndpoint* ep = loop;
+    if (ep->creator_pid != getpid()) return;
+    __k_event_loop_run(loop);
+    if (!ep->sched) return;
+    pthread_mutex_lock(&ep->mutex);
+    /* A run() in progress still serves the tasks it could not end here. */
+    bool abandoned = !ep->running &&
+                     k_fiber_scheduler_other_residents_locked(ep->sched) != 0u;
+    pthread_mutex_unlock(&ep->mutex);
+    if (abandoned) {
+        fputs("K runtime: FiberEventLoop destroyed with suspended tasks it cannot end; "
+              "destroy it outside its tasks on the thread that pumps it\n", stderr);
+        abort();
+    }
+}
 
 int __k_event_loop_run_once(void* loop, int64_t timeout) {
     if (!loop) return 0;

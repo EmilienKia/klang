@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <chrono>
 #include <algorithm>
@@ -21,6 +22,8 @@
 #include <thread>
 #include <vector>
 #include <signal.h>
+#include <poll.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -541,4 +544,346 @@ TEST_CASE("Fiber: a retained task handle outlives its task", "[libk][fiber][iden
     CHECK(lib().join(handle) == 0); // the ended task is terminated
     lib().destroy(handle);
     CHECK(lib().current_retained() == nullptr); // not in a managed task
+}
+
+// ─── Blocking lane: legacy streams and path operations ────────────────────
+
+namespace {
+struct Streams {
+    int (*read_byte)(void*) = symbol<int (*)(void*)>(lib().handle, "__k_io_file_fread_byte");
+    int32_t (*write_bytes)(void*, const uint8_t*, int32_t) =
+        symbol<int32_t (*)(void*, const uint8_t*, int32_t)>(lib().handle, "__k_io_file_fwrite");
+    int (*flush)(void*) = symbol<int (*)(void*)>(lib().handle, "__k_io_file_fflush");
+    int (*write_byte)(void*, int32_t) =
+        symbol<int (*)(void*, int32_t)>(lib().handle, "__k_io_file_fwrite_byte");
+    int (*last_errno)() = symbol<int (*)()>(lib().handle, "__k_io_file_errno");
+    void* (*standard_input)() = symbol<void* (*)()>(lib().handle, "__k_io_file_get_stdin");
+};
+
+bool wait_for(const std::atomic<bool>& flag) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!flag.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    return flag.load();
+}
+
+std::vector<uint32_t> utf32(const std::string& text) {
+    std::vector<uint32_t> out(text.begin(), text.end());
+    out.push_back(0);
+    return out;
+}
+} // namespace
+
+TEST_CASE("Fiber: a read on an empty pipe parks its task and reports EOF", "[libk][fiber][blocking]") {
+    Streams io;
+    int fds[2];
+    REQUIRE(pipe(fds) == 0);
+    FILE* input = fdopen(fds[0], "rb");
+    REQUIRE(input);
+    void* q = lib().create_managed();
+    REQUIRE(q);
+    int first = -2, last = -2;
+    std::atomic<bool> done{false};
+    submit(q, [&] {
+        first = io.read_byte(input);
+        last = io.read_byte(input);
+        done.store(true);
+    });
+    submit(q, [&] {
+        (void)!write(fds[1], "a", 1);
+        close(fds[1]);
+    });
+    lib().close(q);
+    std::thread carrier([q] { carry(q); });
+    const bool completed = wait_for(done);
+    if (!completed) close(fds[1]); // unblock a stuck carrier
+    carrier.join();
+    lib().release(q);
+    fclose(input);
+    REQUIRE(completed);
+    CHECK(first == 'a');
+    CHECK(last == -1);
+}
+
+TEST_CASE("Fiber: reading standard input does not block the carrier", "[libk][fiber][blocking]") {
+    Streams io;
+    int fds[2];
+    REQUIRE(pipe(fds) == 0);
+    const int saved = dup(STDIN_FILENO);
+    REQUIRE(saved >= 0);
+    REQUIRE(dup2(fds[0], STDIN_FILENO) == STDIN_FILENO);
+    close(fds[0]);
+    void* q = lib().create_managed();
+    REQUIRE(q);
+    int value = -2;
+    std::atomic<bool> done{false};
+    submit(q, [&] {
+        value = io.read_byte(io.standard_input());
+        done.store(true);
+    });
+    submit(q, [&] { (void)!write(fds[1], "q", 1); });
+    lib().close(q);
+    std::thread carrier([q] { carry(q); });
+    const bool completed = wait_for(done);
+    close(fds[1]); // also unblocks a stuck carrier
+    carrier.join();
+    lib().release(q);
+    REQUIRE(dup2(saved, STDIN_FILENO) == STDIN_FILENO);
+    close(saved);
+    clearerr(stdin);
+    REQUIRE(completed);
+    CHECK(value == 'q');
+}
+
+TEST_CASE("Fiber: writes behind a blocked write keep their order", "[libk][fiber][blocking]") {
+    Streams io;
+    auto previous = signal(SIGPIPE, SIG_IGN);
+    int fds[2];
+    REQUIRE(pipe(fds) == 0);
+    FILE* output = fdopen(fds[1], "wb");
+    REQUIRE(output);
+    const std::vector<uint8_t> bulk(1 << 20, 'x'); // far beyond the pipe capacity
+    void* q = lib().create_managed();
+    REQUIRE(q);
+    int32_t written = 0;
+    int flushed = -2;
+    std::atomic<bool> second_started{false};
+    submit(q, [&] {
+        written = io.write_bytes(output, bulk.data(), static_cast<int32_t>(bulk.size()));
+    });
+    submit(q, [&] {
+        second_started.store(true);
+        const uint8_t marker = 'Z';
+        io.write_bytes(output, &marker, 1);
+        flushed = io.flush(output);
+    });
+    lib().close(q);
+    std::thread carrier([q] { carry(q); });
+    const bool overlapped = wait_for(second_started); // nothing drains the pipe yet
+    std::string received;
+    std::vector<char> chunk(65536);
+    while (received.size() < bulk.size() + 1) {
+        pollfd ready{fds[0], POLLIN, 0};
+        if (poll(&ready, 1, 5000) <= 0) break;
+        const ssize_t n = read(fds[0], chunk.data(), chunk.size());
+        if (n <= 0) break;
+        received.append(chunk.data(), static_cast<size_t>(n));
+    }
+    close(fds[0]); // a writer left behind fails instead of blocking
+    carrier.join();
+    lib().release(q);
+    fclose(output);
+    signal(SIGPIPE, previous);
+    REQUIRE(overlapped);
+    CHECK(written == static_cast<int32_t>(bulk.size()));
+    CHECK(flushed == 0);
+    REQUIRE(received.size() == bulk.size() + 1);
+    CHECK(received.back() == 'Z');
+}
+
+TEST_CASE("Fiber: a stream call on the lane keeps its errno", "[libk][fiber][blocking]") {
+    Streams io;
+    auto previous = signal(SIGPIPE, SIG_IGN);
+    int fds[2];
+    REQUIRE(pipe(fds) == 0);
+    close(fds[0]);
+    FILE* output = fdopen(fds[1], "wb");
+    REQUIRE(output);
+    void* q = lib().create_managed();
+    REQUIRE(q);
+    int result = 0, error = 0;
+    submit(q, [&] {
+        const uint8_t byte = 'x';
+        io.write_bytes(output, &byte, 1);
+        result = io.flush(output);
+        lib().yield();
+        error = io.last_errno();
+    });
+    run_one_carrier(q);
+    fclose(output);
+    signal(SIGPIPE, previous);
+    CHECK(result == EOF);
+    CHECK(error == EPIPE);
+}
+
+TEST_CASE("Fiber: path operations run on the blocking lane", "[libk][fiber][blocking]") {
+    Streams io;
+    void* h = lib().handle;
+    auto make_dir = symbol<int (*)(const uint32_t*, int)>(h, "__k_io_fs_mkdir");
+    auto create_new = symbol<int (*)(const uint32_t*)>(h, "__k_io_file_create_new");
+    auto length = symbol<int64_t (*)(const uint32_t*)>(h, "__k_io_file_length");
+    auto rename_path = symbol<int (*)(const uint32_t*, const uint32_t*)>(h, "__k_io_fs_rename");
+    auto open_dir = symbol<void* (*)(const uint32_t*)>(h, "__k_io_fs_opendir");
+    auto read_dir = symbol<int (*)(void*, uint32_t*, int, int*)>(h, "__k_io_fs_readdir");
+    auto close_dir = symbol<int (*)(void*)>(h, "__k_io_fs_closedir");
+    auto unlink_path = symbol<int (*)(const uint32_t*)>(h, "__k_io_fs_unlink");
+    auto remove_dir = symbol<int (*)(const uint32_t*)>(h, "__k_io_fs_rmdir");
+    const std::string root = "klang_lane_paths_" + std::to_string(getpid());
+    const auto dir = utf32(root), first = utf32(root + "/a"), second = utf32(root + "/b");
+    void* q = lib().create_managed();
+    REQUIRE(q);
+    int made = -2, again = -2, error = 0, created = -2, renamed = -2, entries = 0,
+        removed = -2, gone = -2;
+    int64_t size = -2;
+    uint32_t name[64] = {};
+    submit(q, [&] {
+        made = make_dir(dir.data(), 0700);
+        again = make_dir(dir.data(), 0700);
+        error = io.last_errno();
+        created = create_new(first.data());
+        size = length(first.data());
+        renamed = rename_path(first.data(), second.data());
+        if (void* handle = open_dir(dir.data())) {
+            int type = 0;
+            while (read_dir(handle, name, 64, &type) == 1) ++entries;
+            close_dir(handle);
+        }
+        removed = unlink_path(second.data());
+        gone = remove_dir(dir.data());
+    });
+    run_one_carrier(q);
+    CHECK(made == 0);
+    CHECK(again == -1);
+    CHECK(error == EEXIST);
+    CHECK(created == 0);
+    CHECK(size == 0);
+    CHECK(renamed == 0);
+    CHECK(entries == 1);
+    CHECK(removed == 0);
+    CHECK(gone == 0);
+}
+
+TEST_CASE("Fiber: unbuffered writes that cannot block do not suspend", "[libk][fiber][blocking]") {
+    Streams io;
+    int fds[2];
+    REQUIRE(pipe(fds) == 0);
+    FILE* output = fdopen(fds[1], "wb");
+    REQUIRE(output);
+    REQUIRE(setvbuf(output, nullptr, _IONBF, 0) == 0);
+    void* q = lib().create_managed();
+    REQUIRE(q);
+    for (const uint8_t c : {uint8_t{'a'}, uint8_t{'b'}})
+        submit(q, [&io, output, c] {
+            for (int i = 0; i < 8; ++i) io.write_byte(output, c);
+        });
+    run_one_carrier(q);
+    fclose(output);
+    char text[32]{};
+    const ssize_t n = read(fds[0], text, sizeof(text));
+    close(fds[0]);
+    REQUIRE(n == 16);
+    CHECK(std::string(text, 16) == "aaaaaaaabbbbbbbb");
+}
+
+TEST_CASE("Fiber: a task nobody resumes does not hold its stream", "[libk][fiber][blocking]") {
+    Streams io;
+    int fds[2];
+    REQUIRE(pipe(fds) == 0);
+    FILE* output = fdopen(fds[1], "wb");
+    REQUIRE(output);
+    const std::vector<uint8_t> bulk(1 << 20, 'x');
+    void* stalled = lib().create_managed();
+    void* other = lib().create_managed();
+    REQUIRE(stalled);
+    REQUIRE(other);
+    submit(stalled, [&] {
+        io.write_bytes(output, bulk.data(), static_cast<int32_t>(bulk.size()));
+    });
+    lib().close(stalled);
+    std::atomic<bool> parked{false}, resume{false}, done{false};
+    std::thread owner([&] {
+        lib().dequeue_and_run(stalled); // starts the task, which parks
+        parked.store(true);
+        while (!resume.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        carry(stalled);
+    });
+    const bool started = wait_for(parked);
+    std::string received;
+    std::thread reader([&] {
+        char chunk[65536];
+        ssize_t n;
+        while ((n = read(fds[0], chunk, sizeof(chunk))) > 0)
+            received.append(chunk, static_cast<size_t>(n));
+    });
+    submit(other, [&] {
+        const uint8_t marker = 'Z';
+        io.write_bytes(output, &marker, 1);
+        io.flush(output);
+        done.store(true);
+    });
+    lib().close(other);
+    std::thread second([&] { carry(other); });
+    const bool completed = wait_for(done); // the first task is still suspended
+    resume.store(true);
+    owner.join();
+    second.join();
+    lib().release(stalled);
+    lib().release(other);
+    fclose(output);
+    reader.join();
+    close(fds[0]);
+    REQUIRE(started);
+    CHECK(completed);
+    REQUIRE(received.size() == bulk.size() + 1);
+    CHECK(received.back() == 'Z');
+}
+
+TEST_CASE("Fiber: a task forbidden to suspend waits in place", "[libk][fiber][park]") {
+    auto forbid = symbol<void (*)()>(lib().handle, "k_runtime_thread_forbid_suspension");
+    auto allow = symbol<void (*)()>(lib().handle, "k_runtime_thread_allow_suspension");
+    void* q = lib().create_managed();
+    REQUIRE(q);
+    void* m = lib().mutex_create(false);
+    REQUIRE(m);
+    lib().mutex_lock(m);
+    std::atomic<bool> waiting{false};
+    bool other_ran = false, ran_meanwhile = true;
+    submit(q, [&] {
+        forbid();
+        waiting.store(true);
+        lib().mutex_lock(m); // released by the main thread: must be woken in place
+        lib().yield();
+        ran_meanwhile = other_ran;
+        lib().mutex_unlock(m);
+        allow();
+    });
+    submit(q, [&] { other_ran = true; });
+    lib().close(q);
+    std::thread carrier([q] { carry(q); });
+    const bool started = wait_for(waiting);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    lib().mutex_unlock(m);
+    carrier.join();
+    lib().release(q);
+    lib().mutex_destroy(m);
+    REQUIRE(started);
+    CHECK_FALSE(ran_meanwhile);
+    CHECK(other_ran);
+}
+
+TEST_CASE("Fiber: destroying an EventLoop whose tasks cannot end aborts", "[libk][fiber][shutdown]") {
+    void* h = lib().handle;
+    auto submit_loop = symbol<int (*)(void*, KCallable, KCallable, void*, int64_t)>(h, "__k_event_loop_submit");
+    auto run_once = symbol<int (*)(void*, int64_t)>(h, "__k_event_loop_run_once");
+    auto stop = symbol<void (*)(void*)>(h, "__k_event_loop_stop");
+    auto finalize = symbol<void (*)(void*)>(h, "__k_event_loop_finalize");
+    pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        signal(SIGABRT, SIG_DFL);
+        alarm(30);
+        void* loop = lib().create_managed();
+        if (!loop) _exit(2);
+        auto* task = new Task{[] { lib().sleep_nanos(10'000'000'000LL); }};
+        KCallable run{reinterpret_cast<void*>(&Task::run), nullptr};
+        KCallable drop{reinterpret_cast<void*>(&Task::drop), nullptr};
+        if (submit_loop(loop, run, drop, task, 0) != 0) _exit(3);
+        if (run_once(loop, 1'000'000'000LL) != 1) _exit(4);
+        std::thread([&] { stop(loop); finalize(loop); }).join();
+        _exit(0);
+    }
+    int status = 0;
+    REQUIRE(waitpid(child, &status, 0) == child);
+    REQUIRE(WIFSIGNALED(status));
+    CHECK(WTERMSIG(status) == SIGABRT);
 }

@@ -723,6 +723,10 @@ calling one when no application is active throws
 | `k::io::stdoutPrint()` | `PrintStream&` | Legacy byte-oriented standard output printer. |
 | `k::io::stderrPrint()` | `PrintStream&` | Legacy byte-oriented standard error printer. |
 
+Inside a [managed task](executors.md#blocking-system-calls-in-managed-tasks),
+a read or write that blocks (for example on a terminal or pipe) suspends only the
+task.
+
 These are functions, not global stream objects. The returned references are
 borrowed and remain valid only for the active application's lifetime. Use the
 parentheses at call sites (`io::stdout().println(...)`). The byte and text

@@ -17,6 +17,8 @@
  */
 
 #include "leap_second_data.h"
+#include "../blocking_lane.h"
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,19 +96,20 @@ static void civil_from_posix_seconds(int64_t s, int32_t* out_year, int32_t* out_
     *out_day = (int32_t)d;
 }
 
-int k_leap_second_load(const char* file_path) {
-    if (!file_path || !*file_path) {
-        k_leap_second_reset_pinned();
-        return 0;
-    }
-
-    FILE* fp = fopen(file_path, "r");
-    if (!fp) {
-        k_leap_second_reset_pinned();
-        return -1;
-    }
-
+typedef struct {
+    const char*       path;
     KLeapSecondRecord parsed[MAX_LEAP_RECORDS];
+    int               count;
+    bool              opened;
+} KLeapFile;
+
+/* Runs on the blocking lane: only fills `load`, never the active table. */
+static void parse_leap_file(void* raw) {
+    KLeapFile* load = raw;
+    FILE* fp = fopen(load->path, "r");
+    load->opened = fp != NULL;
+    if (!fp) return;
+
     int count = 0;
     char line[512];
     int64_t prev_tai = 10;
@@ -130,23 +133,36 @@ int k_leap_second_load(const char* file_path) {
                 int64_t posix_sec = ntp_sec - NTP_OFFSET;
                 int32_t y = 0, m = 0, d = 0;
                 civil_from_posix_seconds(posix_sec - 1LL, &y, &m, &d);
-                parsed[count].ntp_seconds = ntp_sec;
-                parsed[count].posix_seconds = posix_sec;
-                parsed[count].tai_offset = tai_off;
-                parsed[count].correction = (int32_t)(tai_off - prev_tai);
-                parsed[count].year = y;
-                parsed[count].month = m;
-                parsed[count].day = d;
+                load->parsed[count].ntp_seconds = ntp_sec;
+                load->parsed[count].posix_seconds = posix_sec;
+                load->parsed[count].tai_offset = tai_off;
+                load->parsed[count].correction = (int32_t)(tai_off - prev_tai);
+                load->parsed[count].year = y;
+                load->parsed[count].month = m;
+                load->parsed[count].day = d;
                 prev_tai = tai_off;
                 count++;
             }
         }
     }
     fclose(fp);
+    load->count = count;
+}
 
-    if (count > 0) {
-        memcpy(g_active_records, parsed, sizeof(KLeapSecondRecord) * (size_t)count);
-        g_active_count = count;
+int k_leap_second_load(const char* file_path) {
+    if (!file_path || !*file_path) {
+        k_leap_second_reset_pinned();
+        return 0;
+    }
+
+    KLeapFile load = { .path = file_path };
+    k_blocking_call(parse_leap_file, &load);
+
+    /* Commit on the caller: no other task runs during the table update. */
+    if (load.opened && load.count > 0) {
+        memcpy(g_active_records, load.parsed,
+               sizeof(KLeapSecondRecord) * (size_t)load.count);
+        g_active_count = load.count;
         return 0;
     }
 

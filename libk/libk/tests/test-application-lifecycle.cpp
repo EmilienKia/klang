@@ -831,6 +831,83 @@ TEST_CASE("Lifecycle child: shutdown drains system callbacks parked in fibers",
     fixture = nullptr;
 }
 
+TEST_CASE("Lifecycle child: shutdown pumps a callback suspended in the caller's FiberEventLoop",
+          "[.application-lifecycle-child]") {
+    alarm(60); // a shutdown hang must fail the child, not stall the suite
+    ApplicationFixture state;
+    MockHandle handle(state.runtime);
+    fixture = &state;
+    state.handle = handle.value;
+    auto jit = gen_jit_with_stdlib(R"K(
+        module __lifecycle_loop_shutdown__;
+        @ffi::Extern("C") lifecycle_handle() : k::io::NativeIoHandle*;
+        g_loop     : k::io::FiberEventLoop! = null;
+        g_released : CountDownLatch(1L);
+        g_outcome  : int = 0;
+        decode(value: long) : int { return (int) value; }
+        release() : void { g_released.countDown(); }
+        suspended(r: k::io::IoResult<int>) : void {
+            try {
+                // Only the loop itself can complete this wait.
+                g_loop->scheduleAfter(Duration::ofMillis(100L), release);
+                if (g_released.await(Duration::ofSeconds(10L))) g_outcome = 1;
+            } catch (e: Throwable&) {
+                g_outcome = 2;
+            }
+        }
+        arm() : int throws(Throwable) {
+            g_loop = new k::io::FiberEventLoop();
+            lease : ExecutorLease! = g_loop->acquireLease();
+            completion : k::io::IoCompletion<int> = suspended;
+            op : k::io::IoOperation! = k::io::prepareOperation<int>(
+                1, lifecycle_handle(), null, 0, 0L, 0, completion, *lease, decode);
+            k::io::submitOperation(*op, k::io::IO_NO_TIMEOUT);
+            return 1;
+        }
+        start() : int { return g_loop->runOnce(Duration::ofSeconds(5L)) ? 1 : 0; }
+        g_rejected : int = 0;
+        shutdownFromTask() : void {
+            try {
+                k::io::IoRuntime::shutdown(); // g_loop cannot progress meanwhile
+                g_rejected = -1;
+            } catch (e: IllegalStateException&) {
+                g_rejected = 1;
+            } catch (e: Throwable&) {
+                g_rejected = -2;
+            }
+        }
+        fromTask() : int throws(Throwable) {
+            other : k::io::FiberEventLoop! = new k::io::FiberEventLoop();
+            other->execute(shutdownFromTask);
+            other->runOnce(Duration::ofSeconds(5L));
+            return g_rejected;
+        }
+        outcome() : int {
+            delete g_loop;
+            return g_outcome;
+        }
+    )K", LIBK_KDI_DIR, LIBK_LIB_DIR);
+    REQUIRE(jit);
+    auto arm = jit->lookup_symbol<int (*)()>("arm");
+    auto start = jit->lookup_symbol<int (*)()>("start");
+    auto from_task = jit->lookup_symbol<int (*)()>("fromTask");
+    auto outcome = jit->lookup_symbol<int (*)()>("outcome");
+    REQUIRE(arm);
+    REQUIRE(start);
+    REQUIRE(from_task);
+    REQUIRE(outcome);
+    REQUIRE(arm() == 1);
+    std::vector<KIoBackendRequest> requests;
+    REQUIRE(state.runtime.backend->wait_requests(1, requests));
+    state.runtime.backend->complete(requests.front().tag, 0);
+    REQUIRE(start() == 1); // the callback is now suspended on this thread
+    REQUIRE(from_task() == 1);
+    state.runtime.application_exit();
+    REQUIRE(state.runtime.drained());
+    REQUIRE(outcome() == 1);
+    fixture = nullptr;
+}
+
 TEST_CASE("Lifecycle child: shutdown from managed tasks parks them until callbacks finish",
           "[.application-lifecycle-child]") {
     alarm(60);
@@ -1078,6 +1155,7 @@ TEST_CASE("Application lifecycle: isolated native and compiled K exit gates",
         "Lifecycle child: system callback cooperation and completed drop",
         "Lifecycle child: custom callback cooperation and completed drop",
         "Lifecycle child: shutdown drains system callbacks parked in fibers",
+        "Lifecycle child: shutdown pumps a callback suspended in the caller's FiberEventLoop",
         "Lifecycle child: shutdown from managed tasks parks them until callbacks finish",
         "Lifecycle child: mapped leases and sparse registration drain before backend destruction",
         "Lifecycle child: executor-only failed I/O retains and drops queued delivery",

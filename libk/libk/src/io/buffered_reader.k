@@ -22,30 +22,36 @@ namespace io {
 
 /**
  * Buffer character reads from an underlying Reader for efficiency and lookahead.
+ * Each call, including readLine(), is atomic with respect to the buffer, even
+ * when the underlying read suspends a managed task.
  */
 public class BufferedReader : public FilterReader {
     _cbuf   : char[]!;
     _cpos   : int;
     _ccount : int;
     _csize  : int;
+    _lock   : ReentrantLock!;
 
 public:
     /**
      * Construct a BufferedReader borrowing the given reader with default buffer size (4096 chars).
      */
     BufferedReader(input: Reader*, size: int)
-        : FilterReader(input), _cbuf(null), _cpos(0), _ccount(0), _csize(size) {
+        : FilterReader(input), _cbuf(null), _cpos(0), _ccount(0), _csize(size), _lock(null) {
         if (_csize <= 0) _csize = 4096;
         _cbuf = new char[_csize];
+        _lock = new ReentrantLock();
     }
 
     BufferedReader(input: Reader*)
-        : FilterReader(input), _cbuf(null), _cpos(0), _ccount(0), _csize(4096) {
+        : FilterReader(input), _cbuf(null), _cpos(0), _ccount(0), _csize(4096), _lock(null) {
         _cbuf = new char[4096];
+        _lock = new ReentrantLock();
     }
 
-    BufferedReader() : FilterReader(), _cbuf(null), _cpos(0), _ccount(0), _csize(4096) {
+    BufferedReader() : FilterReader(), _cbuf(null), _cpos(0), _ccount(0), _csize(4096), _lock(null) {
         _cbuf = new char[4096];
+        _lock = new ReentrantLock();
     }
 
     ~BufferedReader() {
@@ -59,6 +65,7 @@ public:
      * Look at the next character without consuming it.
      */
     peek() : ::k::Optional<char> {
+        locker : MutexLocker(*_lock);
         if (_cpos >= _ccount) {
             _fill();
             if (_cpos >= _ccount) {
@@ -77,6 +84,7 @@ public:
      * @return A String containing the line contents without termination, or empty Optional at EOF.
      */
     readLine() : ::k::Optional<String> {
+        locker : MutexLocker(*_lock);
         firstChar : ::k::Optional<char> = read();
         if (!firstChar.hasValue()) {
             return ::k::Optional<String>();
@@ -108,6 +116,7 @@ public:
     }
 
     override read() : ::k::Optional<char> {
+        locker : MutexLocker(*_lock);
         if (_cpos >= _ccount) {
             _fill();
             if (_cpos >= _ccount) {
@@ -124,6 +133,7 @@ public:
             zero : unsigned int = 0u;
             return Expected<unsigned int, ::k::io::StreamOutOfData>::expected(zero);
         }
+        locker : MutexLocker(*_lock);
         totalRead : unsigned int = 0u;
         remaining : unsigned int = len;
         dstOff : unsigned int = off;
@@ -175,6 +185,7 @@ public:
     }
 
     override available() : Expected<unsigned int, ::k::io::StreamOutOfData> {
+        locker : MutexLocker(*_lock);
         buffered : unsigned int = (unsigned int) (_ccount - _cpos);
         if (_in == null) {
             return Expected<unsigned int, ::k::io::StreamOutOfData>::expected(buffered);
@@ -189,6 +200,7 @@ public:
     }
 
     override skip(n: unsigned long) : unsigned long {
+        locker : MutexLocker(*_lock);
         buffered : unsigned long = (unsigned long) (_ccount - _cpos);
         if (buffered >= n) {
             _cpos += (int) n;
@@ -202,6 +214,7 @@ public:
     }
 
     override close() {
+        locker : MutexLocker(*_lock);
         if (_cbuf != null) {
             delete _cbuf;
             _cbuf = null;
@@ -225,27 +238,32 @@ private:
 }
 
 /**
- * Buffer character writes to an underlying Writer.
+ * Buffer character writes to an underlying Writer. Each call is atomic with
+ * respect to the buffer, even when the underlying write suspends a managed task.
  */
 public class BufferedWriter : public FilterWriter {
     _cbuf   : char[]!;
     _ccount : int;
     _csize  : int;
+    _lock   : ReentrantLock!;
 
 public:
     BufferedWriter(output: Writer*, size: int)
-        : FilterWriter(output), _cbuf(null), _ccount(0), _csize(size) {
+        : FilterWriter(output), _cbuf(null), _ccount(0), _csize(size), _lock(null) {
         if (_csize <= 0) _csize = 4096;
         _cbuf = new char[_csize];
+        _lock = new ReentrantLock();
     }
 
     BufferedWriter(output: Writer*)
-        : FilterWriter(output), _cbuf(null), _ccount(0), _csize(4096) {
+        : FilterWriter(output), _cbuf(null), _ccount(0), _csize(4096), _lock(null) {
         _cbuf = new char[4096];
+        _lock = new ReentrantLock();
     }
 
-    BufferedWriter() : FilterWriter(), _cbuf(null), _ccount(0), _csize(4096) {
+    BufferedWriter() : FilterWriter(), _cbuf(null), _ccount(0), _csize(4096), _lock(null) {
         _cbuf = new char[4096];
+        _lock = new ReentrantLock();
     }
 
     ~BufferedWriter() {
@@ -258,6 +276,7 @@ public:
     }
 
     override write(c: char) : OutputStream<char>& {
+        locker : MutexLocker(*_lock);
         if (_ccount >= _csize) {
             _flushBuffer();
         }
@@ -270,6 +289,7 @@ public:
 
     override write(buf: const char[], off: unsigned int, len: unsigned int) : OutputStream<char>& {
         if (len == 0u) return this;
+        locker : MutexLocker(*_lock);
         if (len >= (unsigned int) _csize) {
             _flushBuffer();
             if (_out != null) {
@@ -313,6 +333,7 @@ public:
     }
 
     override flush() : OutputStream<char>& {
+        locker : MutexLocker(*_lock);
         _flushBuffer();
         if (_out != null) {
             _out->flush();
@@ -321,6 +342,7 @@ public:
     }
 
     override close() : OutputStream<char>& {
+        locker : MutexLocker(*_lock);
         flush();
         if (_cbuf != null) {
             delete _cbuf;

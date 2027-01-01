@@ -36,7 +36,13 @@
 
 #include "../../klang/tests/helpers.hpp"
 
+#include <atomic>
 #include <chrono>
+#include <fcntl.h>
+#include <string>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
 
 #ifndef LIBK_KDI_DIR
 #error "LIBK_KDI_DIR not defined — set via CMake target_compile_definitions"
@@ -1518,4 +1524,235 @@ TEST_CASE("FiberPoolExecutor: a suspending payload assignment does not block con
     auto fn = jit->lookup_symbol<int(*)()>("test");
     REQUIRE(fn);
     REQUIRE(fn() == 111);
+}
+
+TEST_CASE("FiberPoolExecutor: opening and reading a FIFO suspends only the task", "[libk][executor][fiber][blocking]") {
+    const std::string path = "klang_executor_fifo_" + std::to_string(getpid());
+    unlink(path.c_str());
+    REQUIRE(mkfifo(path.c_str(), 0600) == 0);
+    std::string source = R"SRC(
+        module __test_fiber_exec_fifo__;
+
+        g_value : int = 0;
+        g_done  : CountDownLatch(2L);
+
+        reader() : void {
+            try {
+                path : k::io::file::Path("@FIFO@");
+                input : k::io::file::FileInputStream(path);
+                byte_read : Optional<byte> = input.read();
+                if (byte_read.hasValue()) {
+                    g_value = (int) byte_read.get();
+                }
+            } catch (e: Throwable&) {
+                g_value = -1;
+            }
+            g_done.countDown();
+        }
+
+        writer() : void {
+            try {
+                path : k::io::file::Path("@FIFO@");
+                output : k::io::file::FileOutputStream(path);
+                output.write((byte) 97);
+                output.close();
+            } catch (e: Throwable&) {
+                g_value = -2;
+            }
+            g_done.countDown();
+        }
+
+        test() : int throws(Throwable) {
+            exec : FiberPoolExecutor(1);
+            exec.execute(reader);
+            exec.execute(writer);
+            g_done.await();
+            exec.shutdown();
+            exec.awaitTermination(Duration::ofSeconds(5L));
+            return g_value;
+        }
+    )SRC";
+    for (size_t at; (at = source.find("@FIFO@")) != std::string::npos;)
+        source.replace(at, 6, path);
+    auto jit = jit_k(source);
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    std::atomic<bool> done{false}, rescued{false};
+    // A blocked carrier would never let the writer open: open both ends for it.
+    std::thread rescue([&] {
+        for (int i = 0; i < 1000 && !done.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (done.load()) return;
+        rescued = true;
+        int fd = open(path.c_str(), O_RDWR | O_NONBLOCK);
+        if (fd >= 0) {
+            (void)!write(fd, "R", 1);
+            while (!done.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            close(fd);
+        }
+    });
+    const int value = fn();
+    done = true;
+    rescue.join();
+    unlink(path.c_str());
+    CHECK_FALSE(rescued.load());
+    CHECK(value == 97);
+}
+
+TEST_CASE("FiberPoolExecutor: tasks closing one file stream close it once", "[libk][executor][fiber][blocking]") {
+    const std::string path = "klang_executor_close_" + std::to_string(getpid());
+    std::string source = R"SRC(
+        module __test_fiber_exec_close__;
+
+        g_out  : k::io::file::FileOutputStream! = null;
+        g_done : CountDownLatch(2L);
+
+        closer() : void {
+            try {
+                g_out->close(); // suspends while the file is closed
+            } catch (e: Throwable&) {
+            }
+            g_done.countDown();
+        }
+
+        test() : int throws(Throwable) {
+            path : k::io::file::Path("@PATH@");
+            g_out = new k::io::file::FileOutputStream(path);
+            g_out->write((byte) 97);
+            exec : FiberPoolExecutor(1);
+            exec.execute(closer);
+            exec.execute(closer);
+            g_done.await();
+            exec.shutdown();
+            exec.awaitTermination(Duration::ofSeconds(5L));
+            result : int = 1;
+            if (g_out->isOpen()) result = 0;
+            delete g_out;
+            return result;
+        }
+    )SRC";
+    source.replace(source.find("@PATH@"), 6, path);
+    auto jit = jit_k(source);
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    CHECK(fn() == 1); // a second fclose of the same FILE would abort
+    unlink(path.c_str());
+}
+
+TEST_CASE("FiberPoolExecutor: buffered streams keep their data when an underlying call suspends", "[libk][executor][fiber]") {
+    auto jit = jit_k(R"SRC(
+        module __test_fiber_exec_buffered__;
+
+        g_a      : int = 0;
+        g_b      : int = 0;
+        g_count  : int = 0;
+        g_sum    : int = 0;
+        g_next   : int = 0;
+        g_writes : CountDownLatch(2L);
+        g_reads  : CountDownLatch(2L);
+
+        class SlowSink : public k::io::FilterOutputStream<byte> {
+            public SlowSink() : FilterOutputStream() {}
+
+            public override write(buf: const byte[], off: unsigned int, len: unsigned int) : k::io::OutputStream<byte>& {
+                try { Thread::sleep(Duration::ofMillis(10L)); }
+                catch (e: ThreadInterruptionException&) {}
+                i : unsigned int = 0u;
+                while (i < len) {
+                    if (buf[off + i] == (byte) 97) { ++g_a; } else { ++g_b; }
+                    ++i;
+                }
+                return this;
+            }
+
+            public override flush() : k::io::OutputStream<byte>& { return this; }
+        }
+
+        class SlowSource : public k::io::FilterInputStream<byte> {
+            public SlowSource() : FilterInputStream() {}
+
+            public override read(buf: byte[], off: unsigned int, len: unsigned int)
+                    : Expected<unsigned int, k::io::StreamOutOfData> {
+                try { Thread::sleep(Duration::ofMillis(10L)); }
+                catch (e: ThreadInterruptionException&) {}
+                count : unsigned int = 0u;
+                while (count < len && g_next < 20) {
+                    buf[off + count] = (byte) g_next;
+                    ++g_next;
+                    ++count;
+                }
+                return Expected<unsigned int, k::io::StreamOutOfData>::expected(count);
+            }
+        }
+
+        g_sink   : SlowSink! = null;
+        g_source : SlowSource! = null;
+        g_out    : k::io::BufferedOutputStream! = null;
+        g_in     : k::io::BufferedInputStream! = null;
+
+        writeA() : void {
+            try {
+                i : int = 0;
+                while (i < 12) { g_out->write((byte) 97); ++i; }
+            } catch (e: Throwable&) {
+            }
+            g_writes.countDown();
+        }
+
+        writeB() : void {
+            try {
+                Thread::sleep(Duration::ofMillis(2L)); // A is flushing by now
+                i : int = 0;
+                while (i < 12) { g_out->write((byte) 98); ++i; }
+            } catch (e: Throwable&) {
+            }
+            g_writes.countDown();
+        }
+
+        readTen() : void {
+            try {
+                i : int = 0;
+                while (i < 10) {
+                    value : Optional<byte> = g_in->read();
+                    if (value.hasValue()) {
+                        g_sum = g_sum + (int) value.get();
+                        ++g_count;
+                    }
+                    ++i;
+                }
+            } catch (e: Throwable&) {
+            }
+            g_reads.countDown();
+        }
+
+        test() : int throws(Throwable) {
+            g_sink = new SlowSink();
+            g_source = new SlowSource();
+            g_out = new k::io::BufferedOutputStream((k::io::OutputStream<byte>*) &*g_sink, 4);
+            g_in = new k::io::BufferedInputStream((k::io::InputStream<byte>*) &*g_source, 4);
+            exec : FiberPoolExecutor(1);
+            exec.execute(writeA);
+            exec.execute(writeB);
+            g_writes.await();
+            exec.execute(readTen);
+            exec.execute(readTen);
+            g_reads.await();
+            exec.shutdown();
+            exec.awaitTermination(Duration::ofSeconds(5L));
+            g_out->flush();
+            delete g_out;
+            delete g_in;
+            delete g_sink;
+            delete g_source;
+            if (g_a != 12 || g_b != 12) return 1;
+            if (g_count != 20 || g_sum != 190) return 2;
+            return 0;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    CHECK(fn() == 0);
 }

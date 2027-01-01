@@ -25,15 +25,22 @@ typedef struct KResolverJob {
     KIoResolverLookup lookup;
     struct KResolverJob* next;
 } KResolverJob;
+/* DNS lookups and fallback control operations have their own queue and
+ * workers, so lookups that block never starve control operations. */
+typedef struct KResolverLane {
+    struct KIoResolver* resolver;
+    KResolverJob* queue;
+    unsigned head;
+    unsigned count;
+    pthread_cond_t changed;
+} KResolverLane;
+enum { K_LANE_DNS = 0, K_LANE_CONTROL = 1, K_LANE_COUNT = 2 };
 struct KIoResolver {
     KRuntimeThread** workers;
     unsigned worker_count;
-    KResolverJob* queue;
-    unsigned capacity;
-    unsigned head;
-    unsigned count;
+    KResolverLane lanes[K_LANE_COUNT];
+    unsigned capacity; /* per lane */
     pthread_mutex_t mutex;
-    pthread_cond_t changed;
     bool accepting;
     bool stopping;
     KIoResolverLookup lookup;
@@ -113,17 +120,18 @@ static int process_job(KResolverJob* job) {
 }
 static void resolver_worker(void* arg) {
     k_io_runtime_enter_worker();
-    KIoResolver* r = arg;
+    KResolverLane* lane = arg;
+    KIoResolver* r = lane->resolver;
     for (;;) {
         pthread_mutex_lock(&r->mutex);
-        while (!r->count && !r->stopping) pthread_cond_wait(&r->changed, &r->mutex);
-        if (!r->count && r->stopping) {
+        while (!lane->count && !r->stopping) pthread_cond_wait(&lane->changed, &r->mutex);
+        if (!lane->count && r->stopping) {
             pthread_mutex_unlock(&r->mutex);
             return;
         }
-        KResolverJob job = r->queue[r->head];
-        r->head = (r->head + 1) % r->capacity;
-        --r->count;
+        KResolverJob job = lane->queue[lane->head];
+        lane->head = (lane->head + 1) % r->capacity;
+        --lane->count;
         job.next = r->running;
         r->running = &job;
         pthread_mutex_unlock(&r->mutex);
@@ -143,26 +151,32 @@ static void resolver_worker(void* arg) {
         k_io_operation_release(job.op);
     }
 }
+static void resolver_free(KIoResolver* r) {
+    for (unsigned i = 0; i < K_LANE_COUNT; ++i) free(r->lanes[i].queue);
+    free(r->workers);
+    free(r);
+}
 KIoResolver* k_io_resolver_create(uint32_t workers, uint32_t capacity) {
     if (!workers) workers = 2;
     if (!capacity) capacity = 128;
     KIoResolver* r = calloc(1, sizeof(*r));
     if (!r) return NULL;
-    r->workers = calloc(workers, sizeof(*r->workers));
-    r->queue = calloc(capacity, sizeof(*r->queue));
-    if (!r->workers || !r->queue) {
-        free(r->workers);
-        free(r->queue);
-        free(r);
+    r->workers = calloc((size_t)workers * K_LANE_COUNT, sizeof(*r->workers));
+    for (unsigned i = 0; i < K_LANE_COUNT; ++i) {
+        r->lanes[i].resolver = r;
+        r->lanes[i].queue = calloc(capacity, sizeof(*r->lanes[i].queue));
+    }
+    if (!r->workers || !r->lanes[K_LANE_DNS].queue || !r->lanes[K_LANE_CONTROL].queue) {
+        resolver_free(r);
         return NULL;
     }
     r->capacity = capacity;
     r->accepting = true;
     r->lookup = getaddrinfo;
     pthread_mutex_init(&r->mutex, NULL);
-    pthread_cond_init(&r->changed, NULL);
-    for (unsigned i = 0; i < workers; ++i) {
-        r->workers[i] = k_runtime_thread_create(resolver_worker, r);
+    for (unsigned i = 0; i < K_LANE_COUNT; ++i) pthread_cond_init(&r->lanes[i].changed, NULL);
+    for (unsigned i = 0; i < workers * K_LANE_COUNT; ++i) {
+        r->workers[i] = k_runtime_thread_create(resolver_worker, &r->lanes[i % K_LANE_COUNT]);
         if (!r->workers[i] || k_runtime_thread_start(r->workers[i])) {
             k_runtime_thread_destroy(r->workers[i]);
             k_io_resolver_destroy(r);
@@ -174,17 +188,18 @@ KIoResolver* k_io_resolver_create(uint32_t workers, uint32_t capacity) {
 }
 static int submit_job(KIoResolver* r, KResolverJob* job) {
     if (!r) return -ESHUTDOWN;
+    KResolverLane* lane = &r->lanes[job->control ? K_LANE_CONTROL : K_LANE_DNS];
     pthread_mutex_lock(&r->mutex);
-    if (!r->accepting || r->count == r->capacity) {
+    if (!r->accepting || lane->count == r->capacity) {
         int rc = r->accepting ? -EBUSY : -ESHUTDOWN;
         pthread_mutex_unlock(&r->mutex);
         return rc;
     }
     k_io_operation_retain(job->op);
     job->lookup = r->lookup;
-    r->queue[(r->head + r->count) % r->capacity] = *job;
-    ++r->count;
-    pthread_cond_signal(&r->changed);
+    lane->queue[(lane->head + lane->count) % r->capacity] = *job;
+    ++lane->count;
+    pthread_cond_signal(&lane->changed);
     pthread_mutex_unlock(&r->mutex);
     return 0;
 }
@@ -228,8 +243,11 @@ void k_io_resolver_stop_accepting(KIoResolver* r) {
     if (!r) return;
     pthread_mutex_lock(&r->mutex);
     r->accepting = false;
-    for (unsigned i = 0; i < r->count; ++i)
-        k_io_operation_cancel(r->queue[(r->head + i) % r->capacity].op);
+    for (unsigned l = 0; l < K_LANE_COUNT; ++l) {
+        const KResolverLane* lane = &r->lanes[l];
+        for (unsigned i = 0; i < lane->count; ++i)
+            k_io_operation_cancel(lane->queue[(lane->head + i) % r->capacity].op);
+    }
     for (KResolverJob* job = r->running; job; job = job->next)
         k_io_operation_cancel(job->op);
     pthread_mutex_unlock(&r->mutex);
@@ -246,7 +264,7 @@ void k_io_resolver_shutdown(KIoResolver* r) {
     r->accepting = false;
     r->stopping = true;
     /* Accepted jobs are drained on registered workers, not on the caller. */
-    pthread_cond_broadcast(&r->changed);
+    for (unsigned i = 0; i < K_LANE_COUNT; ++i) pthread_cond_broadcast(&r->lanes[i].changed);
     pthread_mutex_unlock(&r->mutex);
     for (unsigned i = 0; i < r->worker_count; ++i) {
         k_runtime_thread_destroy(r->workers[i]);
@@ -257,9 +275,7 @@ void k_io_resolver_shutdown(KIoResolver* r) {
 void k_io_resolver_destroy(KIoResolver* r) {
     if (!r) return;
     k_io_resolver_shutdown(r);
-    pthread_cond_destroy(&r->changed);
+    for (unsigned i = 0; i < K_LANE_COUNT; ++i) pthread_cond_destroy(&r->lanes[i].changed);
     pthread_mutex_destroy(&r->mutex);
-    free(r->workers);
-    free(r->queue);
-    free(r);
+    resolver_free(r);
 }

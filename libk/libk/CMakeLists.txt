@@ -252,7 +252,27 @@ add_custom_command(
     COMMAND ${CMAKE_C_COMPILER} ${FATAL_C_FLAGS}
             -o ${FILE_IO_OBJ} ${FILE_IO_C}
     DEPENDS ${FILE_IO_C}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/blocking_lane.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/fiber_runtime.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/runtime_thread.h
     COMMENT "Compiling K runtime file I/O helpers (file.c)"
+    VERBATIM
+)
+
+# ── Compile the blocking lane of managed tasks ────────────────────────────
+set(BLOCKING_LANE_C   ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/blocking_lane.c)
+set(BLOCKING_LANE_OBJ ${LIBK_OUTPUT_DIR}/blocking_lane.o)
+
+add_custom_command(
+    OUTPUT  ${BLOCKING_LANE_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${FATAL_C_FLAGS}
+            -o ${BLOCKING_LANE_OBJ} ${BLOCKING_LANE_C}
+    DEPENDS ${BLOCKING_LANE_C}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/blocking_lane.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/fiber_runtime.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/park_lot.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/runtime_thread.h
+    COMMENT "Compiling K runtime blocking lane (blocking_lane.c)"
     VERBATIM
 )
 
@@ -539,6 +559,7 @@ add_custom_command(
     DEPENDS ${IO_BUFFER_C}
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/io_buffer.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/io_runtime.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/blocking_lane.h
     COMMENT "Compiling K runtime native I/O buffer (io_buffer.c)"
     VERBATIM
 )
@@ -593,6 +614,7 @@ add_custom_command(
             -o ${MODULE_FFI_OBJ} ${MODULE_FFI_C}
     DEPENDS ${MODULE_FFI_C}
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/rtti_manifest.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/runtime_thread.h
     COMMENT "Compiling K dynamic module loading FFI helpers (module_ffi.c)"
     VERBATIM
 )
@@ -693,6 +715,7 @@ add_custom_command(
             -I${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/time
             -o ${LEAP_SECOND_DATA_OBJ} ${LEAP_SECOND_DATA_C}
     DEPENDS ${LEAP_SECOND_DATA_C}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/blocking_lane.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/time/leap_second_data.h
     COMMENT "Compiling K runtime leap second data (leap_second_data.c)"
     VERBATIM
@@ -723,6 +746,7 @@ add_custom_command(
             -I${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/time
             -o ${TZDB_SYSTEM_OBJ} ${TZDB_SYSTEM_C}
     DEPENDS ${TZDB_SYSTEM_C}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/blocking_lane.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/time/tzdb_system.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/time/tzif_reader.h
     COMMENT "Compiling K runtime system TZDB provider (tzdb_system.c)"
@@ -738,6 +762,7 @@ add_custom_command(
             -I${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/time
             -o ${TIME_FFI_OBJ} ${TIME_FFI_C}
     DEPENDS ${TIME_FFI_C}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/blocking_lane.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/time/platform_clock.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/time/leap_second_data.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/time/tzif_reader.h
@@ -804,7 +829,7 @@ set(C_RUNTIME_OBJS ${FATAL_OBJ} ${RTTI_OBJ} ${SYMBOL_MANGLING_OBJ} ${IO_HELPERS_
                    ${TIME_OBJ} ${RUNTIME_TLS_OBJ} ${RUNTIME_THREAD_OBJ} ${THREAD_FFI_OBJ}
                    ${FUTURE_STATE_OBJ} ${FUTURE_FFI_OBJ}
                    ${SYNC_PRIMITIVES_OBJ} ${SYNC_FFI_OBJ}
-                   ${PARK_LOT_OBJ} ${FIBER_RUNTIME_OBJ}
+                   ${PARK_LOT_OBJ} ${FIBER_RUNTIME_OBJ} ${BLOCKING_LANE_OBJ}
                    ${IO_URING_BACKEND_OBJ} ${IO_OPERATION_OBJ} ${IO_RUNTIME_OBJ}
                    ${IO_RESOLVER_OBJ} ${IO_FFI_OBJ}
                    ${IO_BUFFER_OBJ}

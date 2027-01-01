@@ -157,6 +157,8 @@ struct KNativeIoOperation {
     KOwnedCallback          callback;
     _Atomic uint32_t        callback_dropped;       /* 1 if drop called */
     bool                    callback_drop_complete; /* guarded by lock */
+    /* Fiber scheduler running the callback, if managed; guarded by lock. */
+    KFiberScheduler*        callback_sched;
     _Atomic uint32_t        callback_dispatched;
     bool                    callback_counted;
     KOwnedCallback          continuation;           /* Internal payload publisher */

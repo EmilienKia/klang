@@ -172,12 +172,15 @@ void k_runtime_thread_exit(KRuntimeThread* t);
 void k_runtime_thread_destroy(KRuntimeThread* t);
 
 /**
- * Between these calls, destroy() blocks the calling OS thread instead of
- * suspending its managed task.  Required around runtime cleanup made while a
- * raw pthread mutex is held.  Calls nest.
+ * Between these calls the calling OS thread never suspends its managed task:
+ * every wait (park, sleep, join, destroy) blocks the thread in place, yield
+ * does nothing and blocking-lane calls run inline.  Required around code that
+ * holds a thread-owned lock, such as runtime cleanup under a raw pthread mutex
+ * or the dynamic loader.  Calls nest.
  */
 void k_runtime_thread_forbid_suspension(void);
 void k_runtime_thread_allow_suspension(void);
+bool k_runtime_thread_suspension_forbidden(void);
 
 /* ── Interruption ───────────────────────────────────────────────────────── */
 

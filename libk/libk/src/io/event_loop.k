@@ -15,6 +15,7 @@ struct NativeEventLoop {}
     drop: *(byte*), arg: byte*, delay: long) : int;
 @ffi::Extern("C") private __k_event_loop_run_once(loop: NativeEventLoop*, timeout: long) : int;
 @ffi::Extern("C") private __k_event_loop_run(loop: NativeEventLoop*) : int;
+@ffi::Extern("C") private __k_event_loop_finalize(loop: NativeEventLoop*) : void;
 @ffi::Extern("C") private __k_event_loop_stop(loop: NativeEventLoop*) : void;
 @ffi::Extern("C") private __k_event_loop_is_running(loop: NativeEventLoop*) : int;
 @ffi::Extern("C") private __k_event_loop_is_closed(loop: NativeEventLoop*) : int;
@@ -92,7 +93,7 @@ public:
     ~EventLoop() {
         shutdown();
         // Finish the tasks a managed loop left suspended on this thread.
-        __k_event_loop_run(_native);
+        __k_event_loop_finalize(_native);
         __k_event_loop_release(_native);
         _native = null;
     }
@@ -181,7 +182,9 @@ protected:
  * task, must not pump the loop (IllegalStateException). Suspended tasks are
  * pinned to their thread: only it may pump the loop until they have ended.
  * stop() drops queued work and interrupts suspended tasks; run() returns, and
- * the destructor completes, once they have ended.
+ * the destructor completes, once they have ended. Destroying the loop where
+ * suspended tasks can never end (another thread, or a task of the same thread
+ * while nothing runs the loop) aborts the program with a diagnostic.
  */
 public class FiberEventLoop : public EventLoop {
 public:

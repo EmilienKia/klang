@@ -273,10 +273,12 @@ public abstract class Application : public Object {
         _stdinBufferedReader = new io::BufferedReader(&*_stdinUtf8Reader);
         _stdout = new io::file::FileOutputStream(io::file::__k_io_file_get_stdout());
         _stdoutUtf8Writer = new io::Utf8Writer(&*_stdout);
+        _stdoutUtf8Writer->__k_enableBatching();
         _stdoutTextPrinter = new io::TextPrinter(&*_stdoutUtf8Writer);
         _stdoutPrint = new io::PrintStream(&*_stdout);
         _stderr = new io::file::FileOutputStream(io::file::__k_io_file_get_stderr());
         _stderrUtf8Writer = new io::Utf8Writer(&*_stderr);
+        _stderrUtf8Writer->__k_enableBatching();
         _stderrTextPrinter = new io::TextPrinter(&*_stderrUtf8Writer);
         _stderrPrint = new io::PrintStream(&*_stderr);
 

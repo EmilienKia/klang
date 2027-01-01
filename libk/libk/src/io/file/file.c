@@ -20,9 +20,17 @@
  *
  * All functions are prefixed __k_io_file_ and use void* for the opaque
  * FILE* handle (mapped to CFile* on the K side).
+ *
+ * A managed task must not block its carrier here.  Stream calls served by the
+ * stdio buffer, or writing to a descriptor that cannot block, stay inline;
+ * calls that may block run on the blocking lane, one at a time and in call order
+ * per FILE*.  Path operations always use the lane.  Other callers run every call
+ * directly.
  */
 
+#define _GNU_SOURCE
 #include <stdio.h>
+#include <stdio_ext.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -30,6 +38,11 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
+#include <poll.h>
+
+#include "../../runtime/blocking_lane.h"
+#include "../../runtime/fiber_runtime.h"
 
 /* ── UTF-32 (K char) → UTF-8 path transcoding ───────────────────────────────
  * K `char` is a 32-bit Unicode scalar value (UTF-32). Filesystem paths passed
@@ -92,59 +105,207 @@ static int k_utf8_to_utf32(const char* src, uint32_t* dst, size_t dst_cap) {
     return (int)out;
 }
 
+/* ── Lane dispatch ──────────────────────────────────────────────────────── */
+
+typedef struct {
+    FILE*       fp;
+    void*       buf;
+    const void* data;
+    int32_t     len;
+    int         byte;
+    int         result;
+} KStreamOp;
+
+/* Run a stream call, inline when `inline_call` can serve it without blocking. */
+static void stream_call(FILE* fp, bool (*inline_call)(KStreamOp*),
+                        void (*call)(void*), KStreamOp* op) {
+    if (!k_fiber_current()) {
+        call(op);
+        return;
+    }
+    if (inline_call && !k_blocking_serial_busy(fp) && ftrylockfile(fp) == 0) {
+        bool served = inline_call(op); /* the FILE lock is recursive */
+        funlockfile(fp);
+        if (served) return;
+    }
+    k_blocking_call_serial(fp, call, op);
+}
+
+/* Whether `len` bytes are absorbed by the write buffer without a flush. */
+static bool fits_write_buffer(FILE* fp, const void* data, size_t len) {
+    size_t size = __fbufsize(fp), pending = __fpending(fp);
+    return size > 1 && pending < size && len < size - pending &&
+           (!__flbf(fp) || !memchr(data, '\n', len));
+}
+
+/* Whether pushing the pending bytes plus `len` cannot block: a writable pipe or
+ * socket takes PIPE_BUF bytes at once and a regular file is always writable.
+ * This keeps unbuffered (stderr) and line-buffered output free of suspensions
+ * as long as its reader keeps up. */
+static bool fd_accepts(FILE* fp, size_t len) {
+    size_t pending = __fpending(fp);
+    if (pending > PIPE_BUF || len > PIPE_BUF - pending) return false;
+    struct pollfd ready = { .fd = fileno_unlocked(fp), .events = POLLOUT };
+    int err = errno;
+    bool accepts = ready.fd >= 0 && poll(&ready, 1, 0) == 1 && ready.revents == POLLOUT;
+    errno = err;
+    return accepts;
+}
+
+typedef struct {
+    const char* path;
+    const char* other;
+    int         flags;
+    ssize_t     result;
+    void*       ptr;
+    struct stat st;
+} KPathOp;
+
+static void do_stat(void* raw) {
+    KPathOp* op = raw;
+    op->result = stat(op->path, &op->st);
+}
+
+static void do_lstat(void* raw) {
+    KPathOp* op = raw;
+    op->result = lstat(op->path, &op->st);
+}
+
 /* ── FILE* open / close ─────────────────────────────────────────────────── */
+
+static void do_fopen(void* raw) {
+    KPathOp* op = raw;
+    op->ptr = fopen(op->path, op->other); /* a FIFO blocks until its peer */
+}
 
 void* __k_io_file_fopen(const uint32_t* path, const uint32_t* mode) {
     char pbuf[K_PATH_BUF];
     char mbuf[16];
     k_utf32_to_utf8(path, pbuf, sizeof(pbuf));
     k_utf32_to_utf8(mode, mbuf, sizeof(mbuf));
-    return (void*)fopen(pbuf, mbuf);
+    KPathOp op = { .path = pbuf, .other = mbuf };
+    k_blocking_call(do_fopen, &op);
+    return op.ptr;
+}
+
+static void do_fclose(void* raw) {
+    KStreamOp* op = raw;
+    op->result = fclose(op->fp);
 }
 
 int __k_io_file_fclose(void* fp) {
     if (!fp) return -1;
-    return fclose((FILE*)fp);
+    KStreamOp op = { .fp = fp };
+    stream_call(op.fp, NULL, do_fclose, &op);
+    return op.result;
 }
 
 /* ── Single-byte read / write ───────────────────────────────────────────── */
 
+static void do_getc(void* raw) {
+    KStreamOp* op = raw;
+    int c = fgetc(op->fp);
+    op->result = (c == EOF) ? -1 : c;
+}
+
+static bool buffered_getc(KStreamOp* op) {
+    if (op->fp->_IO_read_ptr >= op->fp->_IO_read_end) return false;
+    do_getc(op);
+    return true;
+}
+
 int __k_io_file_fread_byte(void* fp) {
     if (!fp) return -1;
-    int c = fgetc((FILE*)fp);
-    return (c == EOF) ? -1 : c;
+    KStreamOp op = { .fp = fp };
+    stream_call(op.fp, buffered_getc, do_getc, &op);
+    return op.result;
+}
+
+static void do_putc(void* raw) {
+    KStreamOp* op = raw;
+    op->result = (fputc(op->byte, op->fp) == EOF) ? -1 : 0;
+}
+
+static bool buffered_putc(KStreamOp* op) {
+    char byte = (char)op->byte;
+    if (!fits_write_buffer(op->fp, &byte, 1) && !fd_accepts(op->fp, 1)) return false;
+    do_putc(op);
+    return true;
 }
 
 int __k_io_file_fwrite_byte(void* fp, int32_t b) {
     if (!fp) return -1;
-    int c = fputc(b & 0xFF, (FILE*)fp);
-    return (c == EOF) ? -1 : 0;
+    KStreamOp op = { .fp = fp, .byte = b & 0xFF };
+    stream_call(op.fp, buffered_putc, do_putc, &op);
+    return op.result;
 }
 
 /* ── Bulk read / write ──────────────────────────────────────────────────── */
 
+static void do_fread(void* raw) {
+    KStreamOp* op = raw;
+    size_t n = fread(op->buf, 1, (size_t)op->len, op->fp);
+    if (n == 0) op->result = !feof(op->fp) && ferror(op->fp) ? -1 : 0;
+    else op->result = (int)n;
+}
+
+static bool buffered_fread(KStreamOp* op) {
+    if (op->fp->_IO_read_end - op->fp->_IO_read_ptr < op->len) return false;
+    do_fread(op);
+    return true;
+}
+
 int32_t __k_io_file_fread(void* fp, uint8_t* buf, int32_t len) {
     if (!fp || !buf || len <= 0) return -1;
-    size_t n = fread(buf, 1, (size_t)len, (FILE*)fp);
-    if (n == 0) {
-        if (feof((FILE*)fp)) return 0;
-        return ferror((FILE*)fp) ? -1 : 0;
-    }
-    return (int32_t)n;
+    KStreamOp op = { .fp = fp, .buf = buf, .len = len };
+    stream_call(op.fp, buffered_fread, do_fread, &op);
+    return op.result;
+}
+
+static void do_fwrite(void* raw) {
+    KStreamOp* op = raw;
+    op->result = (int)fwrite(op->data, 1, (size_t)op->len, op->fp);
+}
+
+static bool buffered_fwrite(KStreamOp* op) {
+    if (!fits_write_buffer(op->fp, op->data, (size_t)op->len) &&
+        !fd_accepts(op->fp, (size_t)op->len)) return false;
+    do_fwrite(op);
+    return true;
 }
 
 int32_t __k_io_file_fwrite(void* fp, const uint8_t* buf, int32_t len) {
     if (!fp || !buf || len <= 0) return 0;
-    size_t n = fwrite(buf, 1, (size_t)len, (FILE*)fp);
-    return (int32_t)n;
+    KStreamOp op = { .fp = fp, .data = buf, .len = len };
+    stream_call(op.fp, buffered_fwrite, do_fwrite, &op);
+    return op.result;
 }
 
 /* ── Flush ──────────────────────────────────────────────────────────────── */
 
+static void do_fflush(void* raw) {
+    KStreamOp* op = raw;
+    errno = 0;
+    op->result = fflush(op->fp);
+}
+
+static bool buffered_fflush(KStreamOp* op) {
+    if (!__fwriting(op->fp)) return false;
+    if (__fpending(op->fp) != 0) {
+        if (!fd_accepts(op->fp, 0)) return false;
+        do_fflush(op);
+        return true;
+    }
+    errno = 0;
+    op->result = 0;
+    return true;
+}
+
 int __k_io_file_fflush(void* fp) {
     if (!fp) return -1;
-    errno = 0;
-    return fflush((FILE*)fp);
+    KStreamOp op = { .fp = fp };
+    stream_call(op.fp, buffered_fflush, do_fflush, &op);
+    return op.result;
 }
 
 int __k_io_file_errno(void) {
@@ -172,52 +333,66 @@ void* __k_io_file_get_stderr(void) {
 
 /* ── File metadata (stat-based) ─────────────────────────────────────────── */
 
-int __k_io_file_exists(const uint32_t* path) {
+static int stat_path(const uint32_t* path, struct stat* st) {
     char pbuf[K_PATH_BUF];
     k_utf32_to_utf8(path, pbuf, sizeof(pbuf));
+    KPathOp op = { .path = pbuf };
+    k_blocking_call(do_stat, &op);
+    *st = op.st;
+    return (int)op.result;
+}
+
+int __k_io_file_exists(const uint32_t* path) {
     struct stat st;
-    return (stat(pbuf, &st) == 0) ? 1 : 0;
+    return (stat_path(path, &st) == 0) ? 1 : 0;
 }
 
 int __k_io_file_is_file(const uint32_t* path) {
-    char pbuf[K_PATH_BUF];
-    k_utf32_to_utf8(path, pbuf, sizeof(pbuf));
     struct stat st;
-    if (stat(pbuf, &st) != 0) return 0;
+    if (stat_path(path, &st) != 0) return 0;
     return S_ISREG(st.st_mode) ? 1 : 0;
 }
 
 int __k_io_file_is_directory(const uint32_t* path) {
-    char pbuf[K_PATH_BUF];
-    k_utf32_to_utf8(path, pbuf, sizeof(pbuf));
     struct stat st;
-    if (stat(pbuf, &st) != 0) return 0;
+    if (stat_path(path, &st) != 0) return 0;
     return S_ISDIR(st.st_mode) ? 1 : 0;
 }
 
 int64_t __k_io_file_length(const uint32_t* path) {
-    char pbuf[K_PATH_BUF];
-    k_utf32_to_utf8(path, pbuf, sizeof(pbuf));
     struct stat st;
-    if (stat(pbuf, &st) != 0) return -1;
+    if (stat_path(path, &st) != 0) return -1;
     return (int64_t)st.st_size;
 }
 
 /* ── File management ────────────────────────────────────────────────────── */
 
+static void do_remove(void* raw) {
+    KPathOp* op = raw;
+    op->result = remove(op->path);
+}
+
 int __k_io_file_delete(const uint32_t* path) {
     char pbuf[K_PATH_BUF];
     k_utf32_to_utf8(path, pbuf, sizeof(pbuf));
-    return (remove(pbuf) == 0) ? 0 : -1;
+    KPathOp op = { .path = pbuf };
+    k_blocking_call(do_remove, &op);
+    return (op.result == 0) ? 0 : -1;
+}
+
+static void do_create_new(void* raw) {
+    KPathOp* op = raw;
+    int fd = open(op->path, O_CREAT | O_EXCL | O_WRONLY, 0644);
+    op->result = fd < 0 ? -1 : 0;
+    if (fd >= 0) close(fd);
 }
 
 int __k_io_file_create_new(const uint32_t* path) {
     char pbuf[K_PATH_BUF];
     k_utf32_to_utf8(path, pbuf, sizeof(pbuf));
-    int fd = open(pbuf, O_CREAT | O_EXCL | O_WRONLY, 0644);
-    if (fd < 0) return -1;
-    close(fd);
-    return 0;
+    KPathOp op = { .path = pbuf };
+    k_blocking_call(do_create_new, &op);
+    return (int)op.result;
 }
 
 /* ── Path utilities ─────────────────────────────────────────────────────── */
@@ -239,38 +414,63 @@ int __k_io_file_last_separator(const uint32_t* path) {
 int __k_io_fs_lstat_type(const uint32_t* path) {
     char pbuf[K_PATH_BUF];
     k_utf32_to_utf8(path, pbuf, sizeof(pbuf));
-    struct stat st;
-    if (lstat(pbuf, &st) != 0) return -1;
-    if (S_ISREG(st.st_mode)) return 0;
-    if (S_ISDIR(st.st_mode)) return 1;
-    if (S_ISLNK(st.st_mode)) return 2;
+    KPathOp op = { .path = pbuf };
+    k_blocking_call(do_lstat, &op);
+    if (op.result != 0) return -1;
+    if (S_ISREG(op.st.st_mode)) return 0;
+    if (S_ISDIR(op.st.st_mode)) return 1;
+    if (S_ISLNK(op.st.st_mode)) return 2;
     return 3;
 }
 
 int64_t __k_io_fs_stat_size(const uint32_t* path) {
-    char pbuf[K_PATH_BUF];
-    k_utf32_to_utf8(path, pbuf, sizeof(pbuf));
     struct stat st;
-    if (stat(pbuf, &st) != 0) return -1;
+    if (stat_path(path, &st) != 0) return -1;
     return (int64_t)st.st_size;
+}
+
+static void do_mkdir(void* raw) {
+    KPathOp* op = raw;
+    op->result = mkdir(op->path, (mode_t)op->flags);
 }
 
 int __k_io_fs_mkdir(const uint32_t* path, int mode) {
     char pbuf[K_PATH_BUF];
     k_utf32_to_utf8(path, pbuf, sizeof(pbuf));
-    return (mkdir(pbuf, (mode_t)mode) == 0) ? 0 : -1;
+    KPathOp op = { .path = pbuf, .flags = mode };
+    k_blocking_call(do_mkdir, &op);
+    return (op.result == 0) ? 0 : -1;
+}
+
+static void do_rmdir(void* raw) {
+    KPathOp* op = raw;
+    op->result = rmdir(op->path);
 }
 
 int __k_io_fs_rmdir(const uint32_t* path) {
     char pbuf[K_PATH_BUF];
     k_utf32_to_utf8(path, pbuf, sizeof(pbuf));
-    return (rmdir(pbuf) == 0) ? 0 : -1;
+    KPathOp op = { .path = pbuf };
+    k_blocking_call(do_rmdir, &op);
+    return (op.result == 0) ? 0 : -1;
+}
+
+static void do_unlink(void* raw) {
+    KPathOp* op = raw;
+    op->result = unlink(op->path);
 }
 
 int __k_io_fs_unlink(const uint32_t* path) {
     char pbuf[K_PATH_BUF];
     k_utf32_to_utf8(path, pbuf, sizeof(pbuf));
-    return (unlink(pbuf) == 0) ? 0 : -1;
+    KPathOp op = { .path = pbuf };
+    k_blocking_call(do_unlink, &op);
+    return (op.result == 0) ? 0 : -1;
+}
+
+static void do_rename(void* raw) {
+    KPathOp* op = raw;
+    op->result = rename(op->path, op->other);
 }
 
 int __k_io_fs_rename(const uint32_t* src, const uint32_t* dst) {
@@ -278,31 +478,31 @@ int __k_io_fs_rename(const uint32_t* src, const uint32_t* dst) {
     char dbuf[K_PATH_BUF];
     k_utf32_to_utf8(src, sbuf, sizeof(sbuf));
     k_utf32_to_utf8(dst, dbuf, sizeof(dbuf));
-    return (rename(sbuf, dbuf) == 0) ? 0 : -1;
+    KPathOp op = { .path = sbuf, .other = dbuf };
+    k_blocking_call(do_rename, &op);
+    return (op.result == 0) ? 0 : -1;
 }
 
-int __k_io_fs_copyfile(const uint32_t* src, const uint32_t* dst, int overwrite) {
-    char sbuf[K_PATH_BUF];
-    char dbuf[K_PATH_BUF];
-    k_utf32_to_utf8(src, sbuf, sizeof(sbuf));
-    k_utf32_to_utf8(dst, dbuf, sizeof(dbuf));
-    int sfd = open(sbuf, O_RDONLY);
-    if (sfd < 0) return -1;
+static void do_copyfile(void* raw) {
+    KPathOp* op = raw;
+    op->result = -1;
+    int sfd = open(op->path, O_RDONLY);
+    if (sfd < 0) return;
     struct stat st;
     if (fstat(sfd, &st) != 0) {
         close(sfd);
-        return -1;
+        return;
     }
     int flags = O_WRONLY | O_CREAT;
-    if (overwrite) {
+    if (op->flags) {
         flags |= O_TRUNC;
     } else {
         flags |= O_EXCL;
     }
-    int dfd = open(dbuf, flags, st.st_mode & 0777);
+    int dfd = open(op->other, flags, st.st_mode & 0777);
     if (dfd < 0) {
         close(sfd);
-        return -1;
+        return;
     }
     char buf[65536];
     ssize_t n;
@@ -324,17 +524,38 @@ int __k_io_fs_copyfile(const uint32_t* src, const uint32_t* dst, int overwrite) 
     if (n < 0) err = -1;
     close(sfd);
     close(dfd);
-    return err;
+    op->result = err;
+}
+
+int __k_io_fs_copyfile(const uint32_t* src, const uint32_t* dst, int overwrite) {
+    char sbuf[K_PATH_BUF];
+    char dbuf[K_PATH_BUF];
+    k_utf32_to_utf8(src, sbuf, sizeof(sbuf));
+    k_utf32_to_utf8(dst, dbuf, sizeof(dbuf));
+    KPathOp op = { .path = sbuf, .other = dbuf, .flags = overwrite };
+    k_blocking_call(do_copyfile, &op);
+    return (int)op.result;
+}
+
+static void do_readlink(void* raw) {
+    KPathOp* op = raw;
+    op->result = readlink(op->path, op->ptr, K_PATH_BUF - 1);
 }
 
 int __k_io_fs_readlink(const uint32_t* path, uint32_t* target_buf, int max_chars) {
     char pbuf[K_PATH_BUF];
     char tbuf[K_PATH_BUF];
     k_utf32_to_utf8(path, pbuf, sizeof(pbuf));
-    ssize_t len = readlink(pbuf, tbuf, sizeof(tbuf) - 1);
-    if (len < 0) return -1;
-    tbuf[len] = '\0';
+    KPathOp op = { .path = pbuf, .ptr = tbuf };
+    k_blocking_call(do_readlink, &op);
+    if (op.result < 0) return -1;
+    tbuf[op.result] = '\0';
     return k_utf8_to_utf32(tbuf, target_buf, (size_t)max_chars);
+}
+
+static void do_symlink(void* raw) {
+    KPathOp* op = raw;
+    op->result = symlink(op->path, op->other);
 }
 
 int __k_io_fs_symlink(const uint32_t* target, const uint32_t* link) {
@@ -342,50 +563,83 @@ int __k_io_fs_symlink(const uint32_t* target, const uint32_t* link) {
     char lbuf[K_PATH_BUF];
     k_utf32_to_utf8(target, tbuf, sizeof(tbuf));
     k_utf32_to_utf8(link, lbuf, sizeof(lbuf));
-    return (symlink(tbuf, lbuf) == 0) ? 0 : -1;
+    KPathOp op = { .path = tbuf, .other = lbuf };
+    k_blocking_call(do_symlink, &op);
+    return (op.result == 0) ? 0 : -1;
 }
 
+/* Resolves the in-memory working directory: no I/O, no lane. */
 int __k_io_fs_getcwd(uint32_t* buf, int max_chars) {
     char cwd[K_PATH_BUF];
     if (!getcwd(cwd, sizeof(cwd))) return -1;
     return k_utf8_to_utf32(cwd, buf, (size_t)max_chars);
 }
 
+static void do_opendir(void* raw) {
+    KPathOp* op = raw;
+    op->ptr = opendir(op->path);
+}
+
 void* __k_io_fs_opendir(const uint32_t* path) {
     char pbuf[K_PATH_BUF];
     k_utf32_to_utf8(path, pbuf, sizeof(pbuf));
-    return (void*)opendir(pbuf);
+    KPathOp op = { .path = pbuf };
+    k_blocking_call(do_opendir, &op);
+    return op.ptr;
+}
+
+typedef struct {
+    DIR*      dir;
+    uint32_t* name;
+    int       max_chars;
+    int*      type;
+    int       result;
+} KDirOp;
+
+static void do_readdir(void* raw) {
+    KDirOp* op = raw;
+    struct dirent* entry;
+    while ((entry = readdir(op->dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        if (op->type) {
+#ifdef DT_DIR
+            if (entry->d_type == DT_DIR) {
+                *op->type = 1;
+            } else if (entry->d_type == DT_REG) {
+                *op->type = 0;
+            } else if (entry->d_type == DT_LNK) {
+                *op->type = 2;
+            } else {
+                *op->type = 3;
+            }
+#else
+            *op->type = 3;
+#endif
+        }
+        k_utf8_to_utf32(entry->d_name, op->name, (size_t)op->max_chars);
+        op->result = 1;
+        return;
+    }
+    op->result = 0; // EOF
 }
 
 int __k_io_fs_readdir(void* dir, uint32_t* name_buf, int max_chars, int* out_type) {
     if (!dir) return -1;
-    struct dirent* entry;
-    while ((entry = readdir((DIR*)dir)) != NULL) {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
-            continue;
-        }
-        if (out_type) {
-#ifdef DT_DIR
-            if (entry->d_type == DT_DIR) {
-                *out_type = 1;
-            } else if (entry->d_type == DT_REG) {
-                *out_type = 0;
-            } else if (entry->d_type == DT_LNK) {
-                *out_type = 2;
-            } else {
-                *out_type = 3;
-            }
-#else
-            *out_type = 3;
-#endif
-        }
-        k_utf8_to_utf32(entry->d_name, name_buf, (size_t)max_chars);
-        return 1;
-    }
-    return 0; // EOF
+    KDirOp op = { .dir = dir, .name = name_buf, .max_chars = max_chars, .type = out_type };
+    k_blocking_call(do_readdir, &op);
+    return op.result;
+}
+
+static void do_closedir(void* raw) {
+    KDirOp* op = raw;
+    op->result = closedir(op->dir);
 }
 
 int __k_io_fs_closedir(void* dir) {
     if (!dir) return -1;
-    return closedir((DIR*)dir);
+    KDirOp op = { .dir = dir };
+    k_blocking_call(do_closedir, &op);
+    return op.result;
 }

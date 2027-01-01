@@ -19,6 +19,7 @@
 #define _GNU_SOURCE
 #include "io_buffer.h"
 #include "io_runtime.h"
+#include "blocking_lane.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -322,13 +323,26 @@ KNativeByteBuffer* k_io_buffer_map(int fd, int64_t offset, size_t length, KMapMo
     return buf;
 }
 
+typedef struct {
+    const char* path;
+    int         flags;
+    int         fd;
+} KMapOpen;
+
+static void map_open(void* raw) {
+    KMapOpen* request = raw;
+    request->fd = open(request->path, request->flags); /* may block (FIFO) */
+}
+
 KNativeByteBuffer* k_io_buffer_map_path(const char* path, int64_t offset, size_t length, KMapMode mode) {
     if (path == NULL || length == 0 || offset < 0) {
         return NULL;
     }
 
     int oflags = (mode == K_MAP_READ_WRITE) ? O_RDWR : O_RDONLY;
-    int fd = open(path, oflags | O_CLOEXEC);
+    KMapOpen request = { path, oflags | O_CLOEXEC, -1 };
+    k_blocking_call(map_open, &request);
+    int fd = request.fd;
     if (fd < 0) {
         return NULL;
     }
@@ -805,6 +819,33 @@ bool k_io_buffer_unregister(KNativeByteBuffer* buf) {
 
 /* ── Mapped Operations ──────────────────────────────────────────────────── */
 
+typedef struct {
+    void*  base;
+    size_t len;
+    int    result;
+} KMapRange;
+
+/* Both reach the disk: run them on the lane. */
+static void map_sync(void* raw) {
+    KMapRange* range = raw;
+    range->result = msync(range->base, range->len, MS_SYNC) == 0 ? 0 : -errno;
+}
+
+static void map_touch(void* raw) {
+    KMapRange* range = raw;
+    madvise(range->base, range->len, MADV_WILLNEED);
+
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t page_size = (ps > 0) ? (size_t)ps : 4096;
+
+    volatile uint8_t dummy = 0;
+    for (size_t i = 0; i < range->len; i += page_size) {
+        dummy += ((const volatile uint8_t*)range->base)[i];
+    }
+    (void)dummy;
+    range->result = 0;
+}
+
 int k_io_buffer_force(KNativeByteBuffer* buf) {
     if (buf == NULL || buf->creator_pid != getpid()) {
         return -EINVAL;
@@ -815,12 +856,13 @@ int k_io_buffer_force(KNativeByteBuffer* buf) {
         pthread_mutex_unlock(&buf->lock);
         return -EINVAL;
     }
-    void*  base = buf->map_base;
-    size_t len  = buf->map_len;
+    KMapRange range = { buf->map_base, buf->map_len, 0 };
     pthread_mutex_unlock(&buf->lock);
 
-    int rc = msync(base, len, MS_SYNC);
-    return (rc == 0) ? 0 : -errno;
+    k_io_buffer_retain(buf); /* another task may release its wrapper meanwhile */
+    k_blocking_call(map_sync, &range);
+    k_io_buffer_release(buf);
+    return range.result;
 }
 
 int k_io_buffer_load(KNativeByteBuffer* buf) {
@@ -833,21 +875,13 @@ int k_io_buffer_load(KNativeByteBuffer* buf) {
         pthread_mutex_unlock(&buf->lock);
         return -EINVAL;
     }
-    void*  base = buf->map_base;
-    size_t len  = buf->map_len;
+    KMapRange range = { buf->map_base, buf->map_len, 0 };
     pthread_mutex_unlock(&buf->lock);
 
-    madvise(base, len, MADV_WILLNEED);
-
-    long ps = sysconf(_SC_PAGESIZE);
-    size_t page_size = (ps > 0) ? (size_t)ps : 4096;
-
-    volatile uint8_t dummy = 0;
-    for (size_t i = 0; i < len; i += page_size) {
-        dummy += ((const volatile uint8_t*)base)[i];
-    }
-    (void)dummy;
-    return 0;
+    k_io_buffer_retain(buf);
+    k_blocking_call(map_touch, &range);
+    k_io_buffer_release(buf);
+    return range.result;
 }
 
 bool k_io_buffer_is_loaded(const KNativeByteBuffer* buf) {

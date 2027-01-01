@@ -36,9 +36,10 @@ typedef int (*KIoResolverLookup)(const char*, const char*, const struct addrinfo
 void k_io_resolver_set_test_lookup(KIoResolver* resolver, KIoResolverLookup lookup);
 
 /**
- * Create a bounded resolver worker pool.
- * @param num_workers Number of worker threads (e.g. 2 to 4).
- * @param queue_capacity Maximum backlog of resolution requests (e.g. 128).
+ * Create a bounded resolver worker pool.  DNS lookups and fallback control
+ * operations have separate queues and workers, so neither starves the other.
+ * @param num_workers Number of worker threads per kind (e.g. 2 to 4).
+ * @param queue_capacity Maximum backlog per kind (e.g. 128).
  */
 KIoResolver* k_io_resolver_create(uint32_t num_workers, uint32_t queue_capacity);
 
