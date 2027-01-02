@@ -323,6 +323,52 @@ TEST_CASE("dynamic class and sibling-interface cross-casts adjust secondary view
     REQUIRE(fn() == 0);
 }
 
+TEST_CASE("Complete construction restores canonical RTTI cast views",
+          "[gen][dyncast][crosscast][interface][regression]") {
+    auto jit = gen_jit(R"SRC(
+        module gen_complete_construction_cast_views;
+
+        interface FirstView {
+            first() : int;
+        }
+        interface SecondView {
+            second() : int;
+        }
+        class BothViews : public FirstView, public SecondView {
+            public BothViews() {}
+            public BothViews(other : const BothViews&) -> default;
+            public override first() : int { return 11; }
+            public override second() : int { return 22; }
+        }
+
+        test() : int {
+            original : BothViews;
+            first : FirstView* = &original;
+            second : SecondView* = (SecondView*) first;
+            if (second == null) return 1;
+            recovered : BothViews* = (BothViews*) second;
+            if (recovered == null || recovered->first() != 11 || recovered->second() != 22) {
+                return 2;
+            }
+
+            copy : BothViews(original);
+            copy_first : FirstView* = &copy;
+            copy_second : SecondView* = (SecondView*) copy_first;
+            if (copy_second == null) return 3;
+            copy_recovered : BothViews* = (BothViews*) copy_second;
+            if (copy_recovered == null || copy_recovered->first() != 11 ||
+                copy_recovered->second() != 22) {
+                return 4;
+            }
+            return 0;
+        }
+    )SRC", false, false);
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn != nullptr);
+    CHECK(fn() == 0);
+}
+
 TEST_CASE("inheritance spec interface cross-cast example compiles and runs",
           "[gen][dyncast][crosscast][interface][doc]") {
     auto jit = gen_jit(R"SRC(

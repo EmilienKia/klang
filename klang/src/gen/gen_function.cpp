@@ -2323,6 +2323,14 @@ bool implementation_generator::emit_constructor_pre_block(function& function, ll
                                     ? vptr_store_scope::base_object : vptr_store_scope::complete_object);
                             if (auto* context = current_construction_context()) {
                                 emit_construction_vptr_store(*kl, this_ptr, context);
+                                if (variant == ctor_variant_mode::complete) {
+                                    // A generated C1 copy returns directly from this
+                                    // pre-block. Do not leave its temporary construction
+                                    // tables in the completed object: RTTI cast maps and
+                                    // owner-root recovery use the canonical vtable identities.
+                                    emit_vptr_store(*_builder, *kl, this_ptr, _context,
+                                        vptr_store_scope::complete_object);
+                                }
                             }
                         }
                     }
@@ -2970,7 +2978,13 @@ void implementation_generator::emit_complete_object_constructor_body(function& f
     }
 
     if (auto kl = std::dynamic_pointer_cast<klass>(owner); kl && kl->has_vtable()) {
-        emit_vptr_store(*_builder, *kl, this_ptr, _context, vptr_store_scope::virtual_bases);
+        // C2 used containing-layout construction tables while the object was
+        // being built. The complete-object boundary is where those temporary
+        // tables must give way to the canonical regular vtables used by RTTI
+        // cast maps and owner-root recovery. Nested base subobjects are built
+        // through C2 and are finalized by their enclosing C1, so this does not
+        // reinstall a base's complete-layout tables inside a mismatched parent.
+        emit_vptr_store(*_builder, *kl, this_ptr, _context, vptr_store_scope::complete_object);
     }
 }
 
