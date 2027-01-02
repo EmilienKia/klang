@@ -1930,3 +1930,62 @@ order. Preserve the shared source API and distinguish simulation from crypto use
     rejected rather than discarded.
   - [ ] PKCS#7/CMS signed and encrypted message support, including provider-aware
     capability discovery.
+
+### Managed tasks (fiber runtime)
+
+Design and usage: `doc/howtos/fiber-runtime.md`. Blocking waits of managed tasks
+suspend the task, and blocking system calls made by libk are offloaded. The
+following limitations remain, then the follow-ups.
+
+#### Known limitations
+
+- [ ] **A blocking foreign call blocks its carrier** (`ffi`, `@ffi::Extern`),
+  as do page faults on mapped memory and runtime diagnostics written to a full
+  `stderr` pipe. Every task pinned to that carrier waits meanwhile.
+- [ ] **Module loading blocks its carrier**: suspension is forbidden around
+  `dlopen`/`dlclose`, so a module constructor or destructor that waits for a
+  task of its own carrier deadlocks.
+- [ ] **Offloaded system calls cannot be interrupted**, and beyond 512
+  simultaneously blocked calls (or if no helper thread can be created) a call
+  runs on its carrier, which can deadlock if those calls depend on a queued task.
+- [ ] A small stream write judged non-blocking can still block if another thread
+  or process fills the pipe between the `poll` and the `write`.
+- [ ] On kernels without `IORING_OP_OPENAT`, asynchronous FIFO opens occupy the
+  control workers until a peer opens them.
+- [ ] A `threadlocal` initializer running outside a task that drives its own
+  `FiberEventLoop` and waits for a loop task reading the same variable hangs
+  (`runtime/fiber_runtime.c`, `once_begin`).
+- [ ] Code compiled before the fiber runtime keeps the plain C++ guards for typed
+  enum tables: a suspending initializer there can still block a carrier.
+- [ ] Scheduling is cooperative: a task that never waits or yields keeps its
+  carrier (see time slicing below). I/O callbacks have reserved carriers and are
+  not affected.
+- [ ] `threadlocal` variables belong to the carrier thread and are shared by the
+  tasks interleaved on it.
+- [ ] The default `EventLoop` runs its tasks on the calling thread, which a
+  blocking task blocks (`k::lowlevel::FiberEventLoop` does not).
+- [ ] `FiberEventLoop`: it cannot be pumped from a managed task; tasks left
+  suspended after `runOnce()` progress only while their thread pumps it, and
+  runtime shutdown can only resume them from that thread.
+- [ ] Shutdown and application exit only request cooperative interruption: a
+  task or callback waiting uninterruptibly for an event that never happens keeps
+  the process waiting (with warnings for leftover tasks).
+- [ ] Runtime shutdown promotes queued I/O operations per carrier: a capture
+  destructor that suspends inside a rejected delivery delays later promotions of
+  that carrier until it resumes (`k_io_runtime_promote`).
+
+#### Follow-ups
+
+- [ ] Build and test the aarch64 context switch (`runtime/fiber_context.S`) on
+  hardware or in CI: it has never been assembled or run.
+- [ ] Compile the libk C runtime with optimization in non-debug builds: the
+  `FATAL_C_FLAGS` of `libk/libk/CMakeLists.txt` set no `-O` level.
+- [ ] Add application-level benchmarks (executor throughput, I/O callback
+  latency); only context-switch micro-benchmarks exist
+  (`libk-tests-fiber "[.bench]"`).
+- [ ] Decide whether the default `EventLoop` should also run managed tasks, with
+  an opt-out as for `SingleThreadExecutor`.
+- [ ] Time slicing: compiler safe-point polls are parked on branch
+  `feature/safepoint-polls` (`PLAN-SAFEPOINT-POLLS.md` there) because of their
+  overhead (up to x8.5 on tight loops). The branch predates the default
+  application executor and needs a rebase before use.

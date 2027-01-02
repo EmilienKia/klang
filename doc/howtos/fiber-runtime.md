@@ -142,3 +142,18 @@ It has the `EventLoop` methods, with these differences.
   a suspended callback, it throws `IllegalStateException` instead of hanging. A
   callback suspended in a loop owned by another thread still needs that thread to
   keep pumping.
+
+## 4. Blocking calls in libk
+
+How libk's blocking waits and system calls behave when made from a managed task.
+A library that adds a blocking call must fit one of the first two rows.
+
+| Calls | Behaviour |
+|-------|-----------|
+| Synchronisation primitives, `Future`, sleep, `join`, I/O operations, resolver, runtime shutdown | the task is suspended |
+| Legacy file and standard streams, path and directory operations, mapped-buffer open/`force`/`load`, time zone data, cryptographic serialization files | run on a runtime helper thread while the task is suspended |
+| Short local calls (`socket`, `bind`, `fcntl`, `close`, `getcwd`, `getrandom` once seeded, …) and C-only runtime locks | made directly |
+| `ffi` and other foreign calls, module loading, page faults on mapped memory, runtime diagnostics on `stderr`, the default `EventLoop` | block the carrier |
+
+The limitations of the runtime and the planned follow-ups are tracked in
+`TODO.md`, section *Managed tasks (fiber runtime)*.
