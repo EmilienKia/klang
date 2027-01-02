@@ -27,6 +27,8 @@
  * act on the task, not on its carrier.  The scheduler also saves and restores
  * the per-thread exception state (Itanium __cxa_eh_globals and the K thrown
  * typeinfo slots), the sync ownership identity and errno on every switch.
+ * The machine context is switched in assembly (fiber_context.S) or with
+ * ucontext; only the latter gives each fiber its own signal mask.
  *
  * Locking: the scheduler shares the lock and condition variable of the
  * endpoint that owns it.  Functions suffixed _locked require that lock.
@@ -206,6 +208,13 @@ void k_wait_cond_broadcast(KWaitCond* c);
 
 /** Usable stack size of a fiber, in bytes. */
 size_t k_fiber_stack_size(void);
+
+/**
+ * Context switch backend of the process: "asm" (x86_64 and aarch64 Linux) or
+ * "ucontext" (other architectures, active shadow stack, or environment
+ * variable K_FIBER_CONTEXT=ucontext).
+ */
+const char* k_fiber_context_backend(void);
 
 #ifdef __cplusplus
 }

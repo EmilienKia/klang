@@ -18,6 +18,7 @@
 
 #define _GNU_SOURCE
 #include "fiber_runtime.h"
+#include "fiber_context.h"
 #include "park_lot.h"
 #include "sync_primitives.h"
 
@@ -31,6 +32,7 @@
 #include <unistd.h>
 #include <linux/futex.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 
@@ -98,6 +100,12 @@ static void install_state(const KSwitchState* s) {
 
 /* ── Data structures ────────────────────────────────────────────────────── */
 
+/* Suspended execution context; one backend is used by the whole process. */
+typedef union {
+    void*      sp;  /* assembly backend (fiber_context.h) */
+    ucontext_t uc;  /* fallback: also switches the signal mask */
+} KContext;
+
 typedef enum {
     K_FIBER_IDLE = 0,   /* pooled, no task                          */
     K_FIBER_READY,      /* runnable, queued on its carrier          */
@@ -122,7 +130,7 @@ struct KFiber {
     KRuntimeThread*  logical;   /* record of the current task */
     KFiberScheduler* sched;
     KFiberCarrier*   carrier;
-    ucontext_t       ctx;
+    KContext         ctx;
     void*            mapping;
     size_t           mapping_size;
     void*            stack;
@@ -143,7 +151,7 @@ struct KFiber {
 struct KFiberCarrier {
     KFiberScheduler* sched;
     KFiberCarrier*   thread_next; /* carriers of the same OS thread */
-    ucontext_t       ctx;
+    KContext         ctx;
     KFiber*          ready_head;
     KFiber*          ready_tail;
     KFiber**         heap;
@@ -166,12 +174,13 @@ struct KFiberScheduler {
 static _Thread_local KFiberCarrier* t_carriers = NULL;
 static _Thread_local KFiber*        t_fiber    = NULL;
 
-/* ── Stack configuration ────────────────────────────────────────────────── */
+/* ── Stack and context configuration ────────────────────────────────────── */
 
 static size_t         g_stack_size;
 static size_t         g_page_size;
 static size_t         g_guard_size;
-static pthread_once_t g_stack_once = PTHREAD_ONCE_INIT;
+static bool           g_asm_context;
+static pthread_once_t g_config_once = PTHREAD_ONCE_INIT;
 
 static size_t default_stack_size(void) {
     struct rlimit limit;
@@ -184,7 +193,31 @@ static size_t default_stack_size(void) {
                                               : (size_t)limit.rlim_cur;
 }
 
-static void stack_config_init(void) {
+#if K_FIBER_HAVE_ASM_CONTEXT
+static bool shadow_stack_active(void) {
+#if defined(__x86_64__)
+    uint64_t ssp = 0;
+    /* A no-op, leaving 0, unless CET shadow stacks are enabled. */
+    __asm__ volatile("rdsspq %0" : "+r"(ssp));
+    return ssp != 0;
+#else
+    unsigned long status = 0;
+    /* 74: PR_GET_SHADOW_STACK_STATUS (Guarded Control Stack, Linux 6.13). */
+    return prctl(74, &status, 0, 0, 0) == 0 && (status & 1ul) != 0;
+#endif
+}
+#endif
+
+static void context_config_init(void) {
+#if K_FIBER_HAVE_ASM_CONTEXT
+    const char* env = getenv("K_FIBER_CONTEXT");
+    g_asm_context = !(env && strcmp(env, "ucontext") == 0) &&
+                    !shadow_stack_active();
+#endif
+}
+
+static void fiber_config_init(void) {
+    context_config_init();
     long page = sysconf(_SC_PAGESIZE);
     g_page_size = page > 0 ? (size_t)page : 4096u;
     size_t size = default_stack_size();
@@ -200,8 +233,13 @@ static void stack_config_init(void) {
 }
 
 size_t k_fiber_stack_size(void) {
-    pthread_once(&g_stack_once, stack_config_init);
+    pthread_once(&g_config_once, fiber_config_init);
     return g_stack_size;
+}
+
+const char* k_fiber_context_backend(void) {
+    pthread_once(&g_config_once, fiber_config_init);
+    return g_asm_context ? "asm" : "ucontext";
 }
 
 /* ── Fiber allocation ───────────────────────────────────────────────────── */
@@ -508,8 +546,18 @@ void k_fiber_scheduler_cancel_locked(KFiberScheduler* s) {
 
 /* ── Fiber creation and switching ───────────────────────────────────────── */
 
+static void context_switch(KContext* from, KContext* to) {
+#if K_FIBER_HAVE_ASM_CONTEXT
+    if (g_asm_context) {
+        k_context_switch(&from->sp, to->sp);
+        return;
+    }
+#endif
+    swapcontext(&from->uc, &to->uc);
+}
+
 static void switch_to_carrier(KFiber* f) {
-    swapcontext(&f->ctx, &f->carrier->ctx);
+    context_switch(&f->ctx, &f->carrier->ctx);
 }
 
 static void fiber_trampoline(void) {
@@ -520,7 +568,51 @@ static void fiber_trampoline(void) {
     abort(); /* a finished fiber is never resumed */
 }
 
+#if K_FIBER_HAVE_ASM_CONTEXT
+/* Build the frame k_context_switch() pops to start fiber_trampoline().  As
+ * with getcontext(), the floating-point control modes are the creator's. */
+static void context_prepare_asm(KContext* ctx, void* stack, size_t size) {
+    uintptr_t top = ((uintptr_t)stack + size) & ~(uintptr_t)15;
+#if defined(__x86_64__)
+    uint64_t* frame = (uint64_t*)(top - 64u);
+    memset(frame, 0, 64u); /* rbp = 0 ends frame-pointer chains */
+    uint32_t mxcsr;
+    uint16_t control;
+    __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
+    __asm__ volatile("fnstcw %0" : "=m"(control));
+    frame[0] = (uint64_t)mxcsr | ((uint64_t)control << 32);
+    frame[4] = (uint64_t)(uintptr_t)fiber_trampoline;  /* r12 */
+    frame[7] = (uint64_t)(uintptr_t)k_context_entry;
+#else
+    uint64_t* frame = (uint64_t*)(top - 176u);
+    memset(frame, 0, 176u);
+    uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    frame[1] = (uint64_t)(uintptr_t)k_context_entry;   /* x30 */
+    frame[2] = (uint64_t)(uintptr_t)fiber_trampoline;  /* x19 */
+    frame[20] = fpcr;
+#endif
+    ctx->sp = frame;
+}
+#endif
+
+static bool context_prepare(KContext* ctx, void* stack, size_t size) {
+#if K_FIBER_HAVE_ASM_CONTEXT
+    if (g_asm_context) {
+        context_prepare_asm(ctx, stack, size);
+        return true;
+    }
+#endif
+    if (getcontext(&ctx->uc) != 0) return false;
+    ctx->uc.uc_stack.ss_sp = stack;
+    ctx->uc.uc_stack.ss_size = size;
+    ctx->uc.uc_link = NULL;
+    makecontext(&ctx->uc, fiber_trampoline, 0);
+    return true;
+}
+
 KFiber* k_fiber_create(KFiberCarrier* c, void (*entry)(void*), void* arg) {
+    pthread_once(&g_config_once, fiber_config_init);
     KFiberScheduler* s = c->sched;
     pthread_mutex_lock(s->lock);
     KFiber* f = s->pool;
@@ -533,7 +625,7 @@ KFiber* k_fiber_create(KFiberCarrier* c, void (*entry)(void*), void* arg) {
     if (!f) return NULL;
 
     KRuntimeThread* record = record_create(f);
-    if (!record || getcontext(&f->ctx) != 0) {
+    if (!record || !context_prepare(&f->ctx, f->stack, f->stack_size)) {
         if (record) k_fiber_record_release(record);
         pthread_mutex_lock(s->lock);
         f->next = s->pool;
@@ -542,11 +634,6 @@ KFiber* k_fiber_create(KFiberCarrier* c, void (*entry)(void*), void* arg) {
         pthread_mutex_unlock(s->lock);
         return NULL;
     }
-    f->ctx.uc_stack.ss_sp = f->stack;
-    f->ctx.uc_stack.ss_size = f->stack_size;
-    f->ctx.uc_link = NULL;
-    makecontext(&f->ctx, fiber_trampoline, 0);
-
     f->carrier = c;
     f->entry = entry;
     f->arg = arg;
@@ -574,7 +661,7 @@ void k_fiber_carrier_run(KFiberCarrier* c, KFiber* f) {
     install_state(&f->saved);
     t_fiber = f;
     atomic_store_explicit(&f->state, K_FIBER_RUNNING, memory_order_relaxed);
-    swapcontext(&c->ctx, &f->ctx);
+    context_switch(&c->ctx, &f->ctx);
     t_fiber = NULL;
     capture_state(&f->saved);
     install_state(&c->saved);

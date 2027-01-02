@@ -35,8 +35,13 @@ timeouts, notify/switch race, unpinned migration, no parked-task shutdown).
 
 ### 3.1 Fiber core (`runtime/fiber_runtime.[ch]`)
 
-- Context backend: `ucontext` (`makecontext`/`swapcontext`) behind a private
-  interface, replaceable by an audited asm backend later.
+- Context backend, chosen once per process behind a private interface:
+  - assembly (`fiber_context.[hS]`, x86_64 and aarch64 Linux): callee-saved
+    registers, stack pointer and FP control words, no system call;
+  - `ucontext` fallback: other architectures, active shadow stack (x86 CET,
+    aarch64 GCS), or `K_FIBER_CONTEXT=ucontext`.
+  With the assembly backend the signal mask is the carrier's (not per fiber) and
+  the x87 status word is not switched.
 - Stacks: `mmap` reservation (default `ulimit -s` as for threads, 8 MiB if
   unlimited, at most 64 MiB; `K_FIBER_STACK_SIZE` override,
   `MAP_NORESERVE`, demand-paged) with a 64 KiB `PROT_NONE` guard region at the
@@ -209,8 +214,11 @@ See the design analysis (session artifact) — phases 3–5 below.
         one-task-at-a-time guarantee
   - Decided (user): `EventLoop` is unchanged, and a `ThreadPoolExecutor(1)` does
         not serialise its tasks
-- [ ] **6. Stabilization, performance (assembly context switch instead of
-      `swapcontext`), stress tests, docs**
+- [ ] **6. Stabilization, performance, stress tests, docs**
+  - [x] 6a. Assembly context switch instead of `swapcontext` (x86_64, aarch64),
+        `ucontext` fallback, both backends tested (`libk-tests-fiber[-ucontext]`),
+        hidden benchmark `[.bench]`. The aarch64 path is not built or run here.
+  - [ ] Stabilization, stress tests, docs
 
 ## 5. Blocking-call inventory and known limitations
 
@@ -267,7 +275,10 @@ Known limitations:
 
 ```bash
 ninja -C cmake-build-debug -j3 libk_stdlib libk-tests-executor libk-tests-fiber libk-thread-io-tests
-/usr/bin/ctest --test-dir cmake-build-debug -j1 -R "^(libk-tests-executor|libk-tests-fiber|libk-thread-io-tests-shard-[0-9]+)$" --output-on-failure
+/usr/bin/ctest --test-dir cmake-build-debug -j1 -R "^(libk-tests-executor|libk-tests-fiber(-ucontext)?|libk-thread-io-tests-shard-[0-9]+)$" --output-on-failure
+# Context switch benchmark, once per backend
+./cmake-build-debug/libk/libk/libk-tests-fiber "[.bench]"
+K_FIBER_CONTEXT=ucontext ./cmake-build-debug/libk/libk/libk-tests-fiber "[.bench]"
 ```
 
 Step 4c changes file, I/O, time and shutdown code: replay the whole libk set

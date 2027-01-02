@@ -8,10 +8,13 @@
 
 #include <dlfcn.h>
 #include <cerrno>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <chrono>
 #include <algorithm>
 #include <atomic>
@@ -26,6 +29,10 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <unwind.h>
+#if defined(__aarch64__)
+#include <sys/prctl.h>
+#endif
 
 #ifndef LIBK_LIB_DIR
 #error "LIBK_LIB_DIR not defined — set via CMake target_compile_definitions"
@@ -53,6 +60,7 @@ struct Lib {
     bool (*interrupted_and_clear)();
     uint64_t (*sync_id)();
     size_t (*stack_size)();
+    const char* (*context_backend)();
     int (*sleep_nanos)(int64_t);
     void* (*mutex_create)(bool);
     void (*mutex_destroy)(void*);
@@ -87,6 +95,7 @@ struct Lib {
         interrupted_and_clear = symbol<decltype(interrupted_and_clear)>(handle, "__k_thread_interrupted_and_clear");
         sync_id = symbol<decltype(sync_id)>(handle, "k_sync_current_thread_id");
         stack_size = symbol<decltype(stack_size)>(handle, "k_fiber_stack_size");
+        context_backend = symbol<decltype(context_backend)>(handle, "k_fiber_context_backend");
         sleep_nanos = symbol<decltype(sleep_nanos)>(handle, "__k_thread_sleep_nanos");
         mutex_create = symbol<decltype(mutex_create)>(handle, "k_mutex_create");
         mutex_destroy = symbol<decltype(mutex_destroy)>(handle, "k_mutex_destroy");
@@ -195,6 +204,203 @@ TEST_CASE("Fiber: registers, stack and errno survive switches", "[libk][fiber]")
     }
     run_one_carrier(q);
     CHECK(ok.load() == 3);
+}
+
+// ─── Context switch backends (asm and ucontext) ───────────────────────────
+
+namespace {
+bool shadow_stack_active() {
+#if defined(__x86_64__)
+    std::ifstream status("/proc/self/status");
+    for (std::string line; std::getline(status, line);)
+        if (line.rfind("x86_Thread_features:", 0) == 0)
+            return line.find("shstk") != std::string::npos;
+    return false;
+#elif defined(__aarch64__)
+    unsigned long state = 0;
+    return prctl(74 /* PR_GET_SHADOW_STACK_STATUS */, &state, 0, 0, 0) == 0 && (state & 1ul);
+#else
+    return false;
+#endif
+}
+
+/* Optimised so that live values sit in callee-saved registers across the
+ * calls, whatever the build type. */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline, optimize("O2")))
+#else
+__attribute__((noinline))
+#endif
+double mix_across_calls(uint64_t seed, void (*suspend)()) {
+    uint64_t a = seed, b = seed * 3, c = seed * 5, d = seed * 7,
+             e = seed * 11, f = seed * 13, g = seed * 17, h = seed * 19;
+    double s = seed * 0.5, t = seed * 0.25, u = seed * 2.0, v = seed * 4.0,
+           w = seed * 8.0, x = seed * 16.0, y = seed * 32.0, z = seed * 64.0;
+    for (int i = 0; i < 8; ++i) {
+        suspend();
+        a += b; b ^= c; c += d; d ^= e; e += f; f ^= g; g += h; h ^= a;
+        s += t; t += u; u += v; v += w; w += x; x += y; y += z; z += s;
+    }
+    return static_cast<double>(a ^ b ^ c ^ d ^ e ^ f ^ g ^ h) + s + t + u + v + w + x + y + z;
+}
+
+void no_suspension() {}
+
+__attribute__((noinline)) bool frame_is_aligned() {
+    return reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) % 16 == 0;
+}
+
+_Unwind_Reason_Code count_frame(_Unwind_Context*, void* frames) {
+    return ++*static_cast<int*>(frames) < 64 ? _URC_NO_REASON : _URC_NORMAL_STOP;
+}
+} // namespace
+
+TEST_CASE("Fiber: context backend follows the platform and K_FIBER_CONTEXT", "[libk][fiber][context]") {
+    const char* env = std::getenv("K_FIBER_CONTEXT");
+    bool fallback = (env && std::strcmp(env, "ucontext") == 0) || shadow_stack_active();
+#if !defined(__x86_64__) && !defined(__aarch64__)
+    fallback = true;
+#endif
+    CHECK(std::string(lib().context_backend()) == (fallback ? "ucontext" : "asm"));
+}
+
+TEST_CASE("Fiber: callee-saved registers survive switches", "[libk][fiber][context]") {
+    void* q = lib().create_managed();
+    REQUIRE(q);
+    double results[3] = {};
+    for (int i = 0; i < 3; ++i)
+        submit(q, [&results, i] { results[i] = mix_across_calls(1001 + i, lib().yield); });
+    run_one_carrier(q);
+    for (int i = 0; i < 3; ++i)
+        CHECK(results[i] == mix_across_calls(1001 + i, no_suspension));
+}
+
+TEST_CASE("Fiber: floating-point control modes follow their fiber", "[libk][fiber][context]") {
+    void* q = lib().create_managed();
+    REQUIRE(q);
+    int initial[2] = {-1, -1}, resumed[2] = {-1, -1};
+    double quotient[2] = {};
+    const int modes[2] = {FE_UPWARD, FE_DOWNWARD};
+    for (int i = 0; i < 2; ++i)
+        submit(q, [&, i] {
+            initial[i] = std::fegetround();
+            std::fesetround(modes[i]);
+            lib().yield();
+            resumed[i] = std::fegetround();
+            volatile double one = 1.0, three = 3.0;
+            quotient[i] = one / three;
+        });
+    lib().close(q);
+    int carrier_mode = -1;
+    std::thread carrier([&] {
+        std::fesetround(FE_TOWARDZERO);
+        carry(q);
+        carrier_mode = std::fegetround();
+    });
+    carrier.join();
+    lib().release(q);
+    // New fibers start with the carrier's modes, not another fiber's.
+    CHECK(initial[0] == FE_TOWARDZERO);
+    CHECK(initial[1] == FE_TOWARDZERO);
+    CHECK(resumed[0] == FE_UPWARD);
+    CHECK(resumed[1] == FE_DOWNWARD);
+    CHECK(quotient[0] > quotient[1]);
+    CHECK(carrier_mode == FE_TOWARDZERO);
+}
+
+TEST_CASE("Fiber: fiber stacks are aligned and unwinding ends at their entry", "[libk][fiber][context]") {
+    void* q = lib().create_managed();
+    REQUIRE(q);
+    bool aligned = false;
+    int frames = 0;
+    _Unwind_Reason_Code end = _URC_NO_REASON;
+    submit(q, [&] {
+        lib().yield();
+        aligned = frame_is_aligned();
+        end = _Unwind_Backtrace(count_frame, &frames);
+    });
+    run_one_carrier(q);
+    CHECK(aligned);
+    CHECK(end == _URC_END_OF_STACK);
+    CHECK(frames > 2);
+    CHECK(frames < 64);
+}
+
+// Hidden: run explicitly with "[.bench]", once per backend.
+TEST_CASE("Fiber: switch and task throughput", "[.bench]") {
+    const std::string backend = std::string(" [") + lib().context_backend() + "]";
+    void* q = lib().create_managed();
+    void* m = lib().mutex_create(false);
+    void* c = lib().condition_create(m);
+    REQUIRE(q);
+    REQUIRE(c);
+    // Carried by this thread and kept open, so fiber stacks stay pooled.
+    int done = 0;
+    auto run_until = [&](int expected) {
+        while (done < expected) lib().dequeue_and_run(q);
+    };
+
+    BENCHMARK("10000 yields between 2 tasks" + backend) {
+        done = 0;
+        for (int t = 0; t < 2; ++t)
+            submit(q, [&done] {
+                for (int i = 0; i < 5000; ++i) lib().yield();
+                ++done;
+            });
+        run_until(2);
+        return done;
+    };
+
+    BENCHMARK("1000 park/unpark handovers between 2 tasks" + backend) {
+        done = 0;
+        int turn = 0;
+        for (int me = 0; me < 2; ++me)
+            submit(q, [&, me] {
+                lib().mutex_lock(m);
+                for (int i = 0; i < 500; ++i) {
+                    while (turn != me) lib().condition_await(c, -1, false);
+                    turn = 1 - me;
+                    lib().condition_signal_all(c);
+                }
+                ++done;
+                lib().mutex_unlock(m);
+            });
+        run_until(2);
+        return done;
+    };
+
+    BENCHMARK("spawn and complete 500 tasks" + backend) {
+        done = 0;
+        for (int t = 0; t < 500; ++t) submit(q, [&done] { ++done; });
+        run_until(500);
+        return done;
+    };
+
+    BENCHMARK("spawn, park and wake 500 tasks" + backend) {
+        done = 0;
+        bool go = false;
+        for (int t = 0; t < 500; ++t)
+            submit(q, [&] {
+                lib().mutex_lock(m);
+                while (!go) lib().condition_await(c, -1, false);
+                ++done;
+                lib().mutex_unlock(m);
+            });
+        submit(q, [&] {
+            lib().mutex_lock(m);
+            go = true;
+            lib().condition_signal_all(c);
+            lib().mutex_unlock(m);
+        });
+        run_until(500);
+        return done;
+    };
+
+    lib().close(q);
+    carry(q);
+    lib().release(q);
+    lib().condition_destroy(c);
+    lib().mutex_destroy(m);
 }
 
 TEST_CASE("Fiber: suspending inside catch keeps each fiber's caught exception", "[libk][fiber][exceptions]") {

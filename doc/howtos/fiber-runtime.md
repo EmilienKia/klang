@@ -34,6 +34,14 @@ A managed task runs in its own cooperative fiber. The threads running fibers are
   8 MiB if unlimited, at most 64 MiB); the `K_FIBER_STACK_SIZE` environment
   variable, in bytes, overrides it.
 
+On x86_64 and aarch64 Linux, fibers are switched without any system call. The
+runtime uses `ucontext` instead on other architectures, when a hardware shadow
+stack is active, or when the `K_FIBER_CONTEXT` environment variable is set to
+`ucontext`. Foreign code must not rely on a per-task signal mask: by default the
+mask belongs to the carrier, so a change made by a task stays in effect for the
+other tasks of that carrier (with `ucontext`, each task has its own mask).
+Floating-point control modes (rounding, exception masks) belong to the task.
+
 Code that blocks without going through the runtime (a foreign function, loading a
 module) blocks the carrier and every task pinned to it. Fibers do not break a
 genuine dependency cycle between tasks. See

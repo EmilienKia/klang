@@ -87,7 +87,9 @@ Unless fully qualified, paths below are relative to `libk/libk/src/`.
   their carrier; each switch saves `k_current_thread`, sync id, C++
   `__cxa_eh_globals`, K thrown-typeinfo slots, I/O context and errno. Runtime
   locks taken around a possible suspension must be park-lot/`KWaitCond`
-  based, never a raw pthread wait.
+  based, never a raw pthread wait. The machine context is switched by
+  `runtime/fiber_context.S` (x86_64/aarch64, signal mask stays per carrier) or
+  by `ucontext` (fallback, forced with `K_FIBER_CONTEXT=ucontext`).
 - **Application executor**: the system pool of `io_runtime.c` is a *tracking*
   endpoint: K-side submissions (`Application::executor()`,
   `ExecutorLease::system()`) are user tasks (`cancelAll`/`awaitIdle`/pending
@@ -221,7 +223,8 @@ Unless fully qualified, paths below are relative to `libk/libk/src/`.
 - `libk-tests-executor`: leases, queues, task cleanup and executor contracts
   (including `k::lowlevel::FiberPoolExecutor`).
 - `libk-tests-fiber`: native fiber runtime (switch state, park/wake, identity,
-  drain, guard page) through the libk C ABI.
+  drain, guard page) through the libk C ABI. CTest also runs it as
+  `libk-tests-fiber-ucontext`; its hidden `[.bench]` case measures switch cost.
 - `libk-tests-uuid`, `libk-tests-time`: UUID and temporal APIs.
 - `libk-tests-random`, `libk-tests-random-native`,
   `libk-tests-random-distributions`: sources, OS/UUID entropy failure paths,

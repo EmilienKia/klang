@@ -454,10 +454,25 @@ add_custom_command(
             -o ${FIBER_RUNTIME_OBJ} ${FIBER_RUNTIME_C}
     DEPENDS ${FIBER_RUNTIME_C}
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/fiber_runtime.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/fiber_context.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/park_lot.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/sync_primitives.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/runtime_thread.h
     COMMENT "Compiling K runtime fibers (fiber_runtime.c)"
+    VERBATIM
+)
+
+# Empty on architectures without an assembly backend (ucontext is then used).
+set(FIBER_CONTEXT_S   ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/fiber_context.S)
+set(FIBER_CONTEXT_OBJ ${LIBK_OUTPUT_DIR}/fiber_context.o)
+
+add_custom_command(
+    OUTPUT  ${FIBER_CONTEXT_OBJ}
+    COMMAND ${CMAKE_C_COMPILER} ${FATAL_C_FLAGS}
+            -o ${FIBER_CONTEXT_OBJ} ${FIBER_CONTEXT_S}
+    DEPENDS ${FIBER_CONTEXT_S}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/fiber_context.h
+    COMMENT "Assembling K runtime fiber context switch (fiber_context.S)"
     VERBATIM
 )
 
@@ -829,7 +844,8 @@ set(C_RUNTIME_OBJS ${FATAL_OBJ} ${RTTI_OBJ} ${SYMBOL_MANGLING_OBJ} ${IO_HELPERS_
                    ${TIME_OBJ} ${RUNTIME_TLS_OBJ} ${RUNTIME_THREAD_OBJ} ${THREAD_FFI_OBJ}
                    ${FUTURE_STATE_OBJ} ${FUTURE_FFI_OBJ}
                    ${SYNC_PRIMITIVES_OBJ} ${SYNC_FFI_OBJ}
-                   ${PARK_LOT_OBJ} ${FIBER_RUNTIME_OBJ} ${BLOCKING_LANE_OBJ}
+                   ${PARK_LOT_OBJ} ${FIBER_RUNTIME_OBJ} ${FIBER_CONTEXT_OBJ}
+                   ${BLOCKING_LANE_OBJ}
                    ${IO_URING_BACKEND_OBJ} ${IO_OPERATION_OBJ} ${IO_RUNTIME_OBJ}
                    ${IO_RESOLVER_OBJ} ${IO_FFI_OBJ}
                    ${IO_BUFFER_OBJ}
@@ -1250,6 +1266,11 @@ target_link_options(libk-tests-executor PRIVATE -Wl,--export-dynamic)
 libk_add_test(libk-tests-fiber 120
     tests/test-fiber-native.cpp
 )
+# Same cases over the fallback context switch backend.
+add_test(NAME libk-tests-fiber-ucontext COMMAND libk-tests-fiber)
+klang_scale_ctest_timeout(_libk_test_timeout 120)
+set_tests_properties(libk-tests-fiber-ucontext PROPERTIES
+    ENVIRONMENT K_FIBER_CONTEXT=ucontext TIMEOUT "${_libk_test_timeout}")
 
 # ── libk UUID & Cryptographic hash tests ─────────────────────────────────────
 libk_add_test(libk-tests-uuid 120
