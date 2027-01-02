@@ -23,7 +23,7 @@ Related documents: [Threading and Time](threading.md), [Synchronisation Primitiv
 | [`Executor`](#2-executor) | `interface` | Common contract for submitting callable tasks. |
 | [`DirectExecutor`](#3-directexecutor) | `class` | Executes submitted tasks synchronously in the caller's thread. |
 | [`ThreadPoolExecutor`](#4-threadpoolexecutor) | `class` | Manages a fixed pool of worker threads executing priority-queued tasks. |
-| [`SingleThreadExecutor`](#5-singlethreadexecutor) | `class` | Manages a single worker thread executing tasks sequentially in priority/FIFO order. |
+| [`SingleThreadExecutor`](#5-singlethreadexecutor) | `class` | Manages a single worker thread starting tasks in priority/FIFO order, optionally one at a time. |
 | [`ApplicationExecutor`](#11-application-executor) | `class` | The process-wide default executor, returned by `Application::executor()`. |
 | [`RejectedExecutionException`](#6-rejectedexecutionexception) | `class` | Thrown when a task cannot be accepted for execution. |
 | [`ExecutorLease`](#8-executorlease) | `class` | Strong, shareable endpoint for task and I/O callback delivery. |
@@ -98,8 +98,9 @@ Manages a pool of $N$ worker threads that process tasks from an internal thread-
 > **A `ThreadPoolExecutor(1)` does not serialise its tasks.** While a task waits
 > (a lock, a Future, `Thread::sleep`, I/O, `Thread::yield()`), the single worker
 > runs other tasks, which can observe and modify the state the waiting task was
-> working on. Use [`SingleThreadExecutor`](#5-singlethreadexecutor) when at most
-> one task must be in progress at a time, or protect the state with a `Mutex`.
+> working on. Use [`SingleThreadExecutor(false)`](#5-singlethreadexecutor) when
+> at most one task must be in progress at a time, or protect the state with a
+> `Mutex`.
 
 ```k
 public class ThreadPoolExecutor : public Executor {
@@ -136,20 +137,26 @@ public:
 
 ## 5. `SingleThreadExecutor`
 
-A `ThreadPoolExecutor` with a single worker, whose tasks are not managed tasks:
-a blocking wait blocks the worker thread.
+A `ThreadPoolExecutor` with a single worker. Tasks are started one by one, by
+priority and then in submission order.
 
 ```k
 public class SingleThreadExecutor : public ThreadPoolExecutor {
 public:
     SingleThreadExecutor();
+    SingleThreadExecutor(managed: bool);
 }
 ```
 
-Guarantees sequential execution of tasks with at most one active task at any
-time: a task runs to completion, waits included, before the next one starts. A
-`ThreadPoolExecutor(1)` does not give this guarantee. A task must therefore not
-wait for work queued on the same executor.
+| Constructor | Tasks | While a task waits |
+|-------------|-------|--------------------|
+| `SingleThreadExecutor()`, `SingleThreadExecutor(true)` | [Managed tasks](#10-managed-tasks), the default. | The worker starts or resumes other tasks, so tasks may finish in another order and several may be unfinished at once. A task may wait for work queued on the same executor. |
+| `SingleThreadExecutor(false)` | Plain calls on the worker thread. | The worker is blocked: the next task starts only once the current one has returned. A task must not wait for work queued on the same executor. |
+
+Only `SingleThreadExecutor(false)` guarantees that at most one task is in
+progress at any time. The default mode, like a `ThreadPoolExecutor(1)`, never
+runs two tasks in parallel but interleaves them at their waits: protect state
+shared across a wait with a `Mutex`.
 
 ---
 
@@ -241,9 +248,10 @@ code remains responsible for unrelated tasks and external workers.
 ## 10. Managed tasks
 
 A **managed task** is a task whose blocking operations suspend the task instead
-of blocking the thread running it. The tasks of a `ThreadPoolExecutor` and of the
+of blocking the thread running it. The tasks of a `ThreadPoolExecutor`, of a
+`SingleThreadExecutor` unless created with `false`, and of the
 [application executor](#11-application-executor), including the I/O callbacks it
-delivers, are managed tasks. The tasks of a `SingleThreadExecutor` or an
+delivers, are managed tasks. The tasks of a `SingleThreadExecutor(false)` or an
 `EventLoop` are not.
 
 - **Suspension:** in a managed task, `Future::get`, the

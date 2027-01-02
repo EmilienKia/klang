@@ -124,7 +124,8 @@ See the design analysis (session artifact) — phases 3–5 below.
   - [x] Feature branch, transient plan
   - [x] Baseline build + executor/thread-io tests
   - [x] Characterization test: nested same-executor Future wait times out on
-        `SingleThreadExecutor` (blocking semantics preserved for unmanaged)
+        `SingleThreadExecutor` (blocking semantics preserved for unmanaged,
+        since 5e `SingleThreadExecutor(false)`)
 - [x] **1. Fiber core and pinned scheduler**
   - [x] `fiber_runtime.[ch]`: context backend, guarded stacks, fiber records,
         per-switch state save/restore, scheduler-side lock/cond
@@ -203,8 +204,11 @@ See the design analysis (session artifact) — phases 3–5 below.
         started, cancelling in-flight I/O without stopping the runtime) and wait
         with periodic warnings, rejecting new tasks, before
         I/O shutdown, stream flush and `Application` destruction
-  - Open decision (user): `SingleThreadExecutor` and `EventLoop` keep platform
-        threads and their one-task-at-a-time guarantee until it is taken
+  - [x] 5e. `SingleThreadExecutor` runs managed tasks by default;
+        `SingleThreadExecutor(false)` keeps the platform worker thread and its
+        one-task-at-a-time guarantee
+  - Decided (user): `EventLoop` is unchanged, and a `ThreadPoolExecutor(1)` does
+        not serialise its tasks
 - [ ] **6. Stabilization, performance (assembly context switch instead of
       `swapcontext`), stress tests, docs**
 

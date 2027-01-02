@@ -245,23 +245,16 @@ TEST_CASE("SingleThreadExecutor: executes tasks in FIFO order for equal priority
 }
 
 TEST_CASE("SingleThreadExecutor: priority-based task scheduling", "[libk][executor][single][priority]") {
-    auto jit = jit_k(R"SRC(
+    const std::string declaration = GENERATE("exec : SingleThreadExecutor;",
+                                             "exec : SingleThreadExecutor(false);");
+    INFO(declaration);
+    std::string source = R"SRC(
         module __test_single_exec_prio__;
 
-        g_blocker : CountDownLatch(1L);
+        g_exec    : SingleThreadExecutor* = null;
         g_done    : CountDownLatch(4L);
         g_lock    : Mutex;
         g_history : int = 0;
-
-        blockingTask() : void {
-            // Block the single worker until all queued tasks are submitted
-            try {
-                g_blocker.await();
-            } catch (e: ThreadInterruptionException&) {
-                g_history = -1000;
-            }
-            g_done.countDown();
-        }
 
         lowPrioTask() : void {
             g_lock.lock();
@@ -296,23 +289,29 @@ TEST_CASE("SingleThreadExecutor: priority-based task scheduling", "[libk][execut
             g_done.countDown();
         }
 
+        // Submits from the single worker, without waiting: the queue is built
+        // before any of these tasks can start, whatever the mode.
+        submittingTask() : void {
+            try {
+                g_exec->execute(lowPrioTask, 1);
+                g_exec->execute(highPrioTask, 10);
+                g_exec->execute(mediumPrioTask, 5);
+            } catch (e: RejectedExecutionException&) {
+                g_history = -1000;
+            }
+            g_done.countDown();
+        }
+
         test() : int throws(RejectedExecutionException, ThreadInterruptionException, IllegalMonitorStateException) {
-            exec : SingleThreadExecutor;
+            @EXEC@
+            g_exec = &exec;
 
-            // First task blocks the worker thread
-            exec.execute(blockingTask);
-
-            // Queue up tasks with varying priorities while the worker is blocked
-            exec.execute(lowPrioTask, 1);
-            exec.execute(highPrioTask, 10);
-            exec.execute(mediumPrioTask, 5);
-
-            // Unblock the worker thread: high (3) then medium (2) then low (1) should execute
-            g_blocker.countDown();
+            exec.execute(submittingTask);
             g_done.await();
 
             exec.shutdown();
             exec.awaitTermination(Duration::ofSeconds(2L));
+            g_exec = null;
 
             g_lock.lock();
             res : int = g_history;
@@ -321,7 +320,9 @@ TEST_CASE("SingleThreadExecutor: priority-based task scheduling", "[libk][execut
             // Expected order: 3 (high), then 2 (medium), then 1 (low) => history = 321
             return res;
         }
-    )SRC");
+    )SRC";
+    source.replace(source.find("@EXEC@"), 6, declaration);
+    auto jit = jit_k(source);
     REQUIRE(jit);
     auto fn = jit->lookup_symbol<int(*)()>("test");
     REQUIRE(fn);
@@ -564,7 +565,8 @@ TEST_CASE("ThreadPoolExecutor: shutdownNow clears pending tasks", "[libk][execut
         }
 
         test() : int throws(RejectedExecutionException, ThreadInterruptionException, IllegalMonitorStateException) {
-            exec : SingleThreadExecutor;
+            // Unmanaged: the waiting task keeps the following ones queued.
+            exec : SingleThreadExecutor(false);
 
             // Worker blocked
             exec.execute(blockingTask);
@@ -670,7 +672,7 @@ TEST_CASE("Executor: template execute<R> with priority on SingleThreadExecutor",
         }
 
         test() : int throws(Throwable) {
-            exec : SingleThreadExecutor;
+            exec : SingleThreadExecutor(false);
 
             // Block worker
             exec.execute(blockingTask);
@@ -796,15 +798,72 @@ TEST_CASE("Executor: template execute<R> on ThreadPoolExecutor concurrent future
 }
 
 // =============================================================================
-// Nested same-executor waits (fiber runtime baseline)
+// SingleThreadExecutor modes: managed tasks (default) or one at a time
 // =============================================================================
 
-TEST_CASE("SingleThreadExecutor: nested wait on same executor blocks its only worker", "[libk][executor][single][nested-wait]") {
-    // Characterization of the unmanaged (platform thread) executor: a task
-    // waiting for a task queued behind it on the same single worker cannot
-    // make progress, so the inner wait times out. Managed executors must not
-    // exhibit this starvation.
-    auto jit = jit_k(R"SRC(
+TEST_CASE("SingleThreadExecutor: only the unmanaged mode runs one task at a time",
+          "[libk][executor][single][mode]") {
+    struct Mode { const char* declaration; const char* timeout; int log; };
+    // The first task waits for the second one: an unmanaged worker cannot start
+    // it, so the wait times out before the second task runs.
+    const Mode mode = GENERATE(
+        Mode{"exec : SingleThreadExecutor;", "10000L", 132},
+        Mode{"exec : SingleThreadExecutor(true);", "10000L", 132},
+        Mode{"exec : SingleThreadExecutor(false);", "200L", 123});
+    INFO(mode.declaration);
+    std::string source = R"SRC(
+        module __test_single_exec_modes__;
+
+        g_second : CountDownLatch(1L);
+        g_done   : CountDownLatch(2L);
+        g_log    : int = 0;
+
+        first() : void {
+            g_log = g_log * 10 + 1;
+            try {
+                released : bool = g_second.await(Duration::ofMillis(@TIMEOUT@));
+            } catch (e: ThreadInterruptionException&) {
+                g_log = -1000;
+            }
+            g_log = g_log * 10 + 2;
+            g_done.countDown();
+        }
+
+        second() : void {
+            g_log = g_log * 10 + 3;
+            g_second.countDown();
+            g_done.countDown();
+        }
+
+        test() : int throws(Throwable) {
+            @EXEC@
+            exec.execute(first);
+            exec.execute(second);
+            if (!g_done.await(Duration::ofSeconds(20L))) return -1;
+            exec.shutdown();
+            exec.awaitTermination(Duration::ofSeconds(5L));
+            return g_log;
+        }
+    )SRC";
+    source.replace(source.find("@TIMEOUT@"), 9, mode.timeout);
+    source.replace(source.find("@EXEC@"), 6, mode.declaration);
+    auto jit = jit_k(source);
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == mode.log);
+}
+
+TEST_CASE("SingleThreadExecutor: nested wait on same executor depends on the mode", "[libk][executor][single][nested-wait]") {
+    // A task waiting for a task queued behind it on the same single worker:
+    // a managed task is suspended and the inner one runs, whereas an unmanaged
+    // task blocks the only worker, so that the inner wait times out.
+    struct Mode { const char* declaration; const char* timeout; int result; };
+    const Mode mode = GENERATE(
+        Mode{"exec : SingleThreadExecutor;", "5000L", 7},
+        Mode{"exec : SingleThreadExecutor(false);", "200L", -2});
+    INFO(mode.declaration);
+    std::string source = R"SRC(
         module __test_single_exec_nested_wait__;
 
         g_exec : SingleThreadExecutor* = null;
@@ -816,7 +875,7 @@ TEST_CASE("SingleThreadExecutor: nested wait on same executor blocks its only wo
         outer() : int {
             try {
                 f : Future<int>! = execute<int>(*g_exec, inner);
-                return f->get(Duration::ofMillis(200L));
+                return f->get(Duration::ofMillis(@TIMEOUT@));
             } catch (e: TimeoutException&) {
                 return -2;
             } catch (e: Throwable&) {
@@ -826,20 +885,23 @@ TEST_CASE("SingleThreadExecutor: nested wait on same executor blocks its only wo
         }
 
         test() : int throws(Throwable) {
-            exec : SingleThreadExecutor;
+            @EXEC@
             g_exec = &exec;
             f : Future<int>! = execute<int>(exec, outer);
-            res : int = f->get(Duration::ofSeconds(5L));
+            res : int = f->get(Duration::ofSeconds(10L));
             exec.shutdown();
             exec.awaitTermination(Duration::ofSeconds(5L));
             g_exec = null;
             return res;
         }
-    )SRC");
+    )SRC";
+    source.replace(source.find("@TIMEOUT@"), 9, mode.timeout);
+    source.replace(source.find("@EXEC@"), 6, mode.declaration);
+    auto jit = jit_k(source);
     REQUIRE(jit);
     auto fn = jit->lookup_symbol<int(*)()>("test");
     REQUIRE(fn);
-    REQUIRE(fn() == -2);
+    REQUIRE(fn() == mode.result);
 }
 
 // =============================================================================

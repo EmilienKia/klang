@@ -538,7 +538,7 @@ struct WorkerNode {
  * worker that started it.
  *
  * Hence a pool of one worker does not serialise its tasks across waits: use
- * SingleThreadExecutor for that.
+ * SingleThreadExecutor(false) for that.
  */
 public class ThreadPoolExecutor : public Executor {
 protected:
@@ -751,18 +751,27 @@ public:
 
 /**
  * SingleThreadExecutor — an executor that uses a single worker thread operating
- * off an internal priority queue.
+ * off an internal priority queue. Tasks are started one by one, by priority and
+ * then in submission order.
  *
- * Tasks are guaranteed to execute sequentially, and no more than one task
- * will be active at any given time: unlike other pools, a blocking task blocks
- * the worker thread.
+ * By default each task is a managed task, as in any ThreadPoolExecutor: while it
+ * waits, the worker thread runs the next ones. Created with `managed` false, a
+ * task blocks the worker thread until it returns, so that no more than one task
+ * is in progress at any time.
  */
 public class SingleThreadExecutor : public ThreadPoolExecutor {
 public:
     /**
-     * Create an executor that uses a single worker thread.
+     * Create a single-worker executor running managed tasks.
      */
-    SingleThreadExecutor() : ThreadPoolExecutor(1, false) {}
+    SingleThreadExecutor() : ThreadPoolExecutor(1, true) {}
+
+    /**
+     * Create a single-worker executor.
+     *
+     * @param managed false to run one task at a time, waits included.
+     */
+    SingleThreadExecutor(managed: bool) : ThreadPoolExecutor(1, managed) {}
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

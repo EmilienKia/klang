@@ -75,7 +75,8 @@ Unless fully qualified, paths below are relative to `libk/libk/src/`.
 - **Sync primitives**: `sync/*.k` + `sync_primitives.c` + `sync_ffi.c`
 - **Shared park/wakeup substrate**: `park_lot.c` (used by sync and async paths)
 - **Fibers (managed tasks)**: `runtime/fiber_runtime.[ch]` + managed endpoints in
-  `executor_runtime.c` (`ThreadPoolExecutor`, the application executor,
+  `executor_runtime.c` (`ThreadPoolExecutor`, `SingleThreadExecutor` unless
+  created with `false`, the application executor,
   `k::lowlevel::FiberPoolExecutor`,
   `k::lowlevel::FiberEventLoop`). The engine is hidden from application code:
   fiber types live in `k::lowlevel` without root aliases, `doc/spec/stdlib/`
