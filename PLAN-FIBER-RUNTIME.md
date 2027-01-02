@@ -218,7 +218,11 @@ See the design analysis (session artifact) — phases 3–5 below.
   - [x] 6a. Assembly context switch instead of `swapcontext` (x86_64, aarch64),
         `ucontext` fallback, both backends tested (`libk-tests-fiber[-ucontext]`),
         hidden benchmark `[.bench]`. The aarch64 path is not built or run here.
-  - [ ] Stabilization, stress tests, docs
+  - [x] 6b. Lazy initialization: enum tables and `threadlocal` initializers
+        that suspend make contenders wait without blocking their carrier (weak
+        `__k_guard_*` / `__k_tls_once_*` hooks, C++ guards without libk)
+  - [x] 6b. Seeded stress tests (`libk-tests-fiber-stress`)
+  - [ ] 6c. Final documentation, remove this file
 
 ## 5. Blocking-call inventory and known limitations
 
@@ -254,13 +258,11 @@ Known limitations:
   deadlocks (suspension is forbidden there).
 - On kernels without `IORING_OP_OPENAT`, opening FIFOs through the async API
   occupies control workers until a peer opens them.
-- Runtime locks still held across K code without being fiber-aware:
-  - the compiler's `__cxa_guard_acquire` around lazy enum object tables: a
-    backing-type constructor that suspends can deadlock a carrier when another
-    of its tasks reads the same table;
-  - the module registry pthread mutex (`application.k`), held across libk K
-    code only; that code never suspends today, but phase 5 polls must not be
-    emitted inside it.
+- The module registry pthread mutex (`application.k`) is held across libk K
+  code only; that code never suspends today, but safe-point polls must not be
+  emitted inside it.
+- Code built by an older compiler keeps the plain C++ guards for enum tables,
+  whose suspending initializers can then still block a carrier.
 - `FiberEventLoop` cannot be pumped from a managed task.
 - A `FiberEventLoop` pumped with `runOnce()` whose owner stops pumping leaves
   suspended tasks stranded. Runtime shutdown resumes them only when called on the

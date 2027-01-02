@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -878,4 +879,137 @@ void k_wait_cond_broadcast(KWaitCond* c) {
                                   memory_order_release);
         k_park_word_wake(w);
     }
+}
+
+/* ── Initialization guards of compiled code ─────────────────────────────── */
+
+/*
+ * An initializer is user code and may suspend its task: contenders must then
+ * wait without blocking their carrier, which may be the one that has to resume
+ * the initializer.  The running initializations are recorded here, so that no
+ * lock is held while user code runs.
+ */
+typedef struct KOnce {
+    const void*   key;     /* guard object, or thread-local initialized flag */
+    uint64_t      owner;   /* sync id of the initializing task or thread     */
+    pthread_t     thread;  /* its thread: a fiber never leaves it            */
+    unsigned      depth;   /* recursive initializations by the owner         */
+    struct KOnce* next;
+} KOnce;
+
+extern int  __cxa_guard_acquire(uint64_t* guard);
+extern void __cxa_guard_release(uint64_t* guard);
+extern void __cxa_guard_abort(uint64_t* guard);
+extern bool k_event_loop_pump_owned(int64_t timeout_nanos);
+
+static pthread_mutex_t g_once_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t  g_once_init = PTHREAD_ONCE_INIT;
+static KWaitCond       g_once_changed;
+static KOnce*          g_once_running;
+
+static void once_init(void) {
+    if (k_wait_cond_init(&g_once_changed) != 0) abort();
+}
+
+/* g_once_mutex held. */
+static KOnce** once_find_locked(const void* key) {
+    KOnce** link = &g_once_running;
+    while (*link && (*link)->key != key) link = &(*link)->next;
+    return link;
+}
+
+static bool once_done(const void* key) {
+    return __atomic_load_n((const unsigned char*)key, __ATOMIC_ACQUIRE) != 0u;
+}
+
+/*
+ * 1: the caller now owns the initialization; 0: it is complete; 2: the caller
+ * already owns it (recursion).
+ */
+static int once_begin(const void* key) {
+    pthread_once(&g_once_init, once_init);
+    const uint64_t self = k_sync_current_thread_id();
+    pthread_mutex_lock(&g_once_mutex);
+    for (;;) {
+        KOnce* running = *once_find_locked(key);
+        if (running && running->owner == self) {
+            pthread_mutex_unlock(&g_once_mutex);
+            return 2;
+        }
+        if (!running) break;
+        if (!t_fiber && pthread_equal(running->thread, pthread_self())) {
+            /* A suspended task of a loop of this thread: drive it. */
+            pthread_mutex_unlock(&g_once_mutex);
+            if (!k_event_loop_pump_owned(1000000)) {
+                fputs("K runtime: deadlock on an initialization started by a task "
+                      "this thread cannot resume\n", stderr);
+                abort();
+            }
+            pthread_mutex_lock(&g_once_mutex);
+            continue;
+        }
+        k_wait_cond_wait(&g_once_changed, &g_once_mutex, -1);
+    }
+    int result = 0;
+    if (!once_done(key)) {
+        KOnce* running = (KOnce*)calloc(1, sizeof(*running));
+        if (!running) abort();
+        running->key = key;
+        running->owner = self;
+        running->thread = pthread_self();
+        running->depth = 1u;
+        running->next = g_once_running;
+        g_once_running = running;
+        result = 1;
+    }
+    pthread_mutex_unlock(&g_once_mutex);
+    return result;
+}
+
+static void once_end(const void* key) {
+    pthread_mutex_lock(&g_once_mutex);
+    KOnce** link = once_find_locked(key);
+    KOnce* running = *link;
+    if (running && --running->depth == 0u) {
+        *link = running->next;
+        free(running);
+        k_wait_cond_broadcast(&g_once_changed);
+    }
+    pthread_mutex_unlock(&g_once_mutex);
+}
+
+int __k_guard_acquire(uint64_t* guard) {
+    if (once_done(guard)) return 0;
+    const int state = once_begin(guard);
+    if (state == 0) return 0;
+    /* Uncontended among K code: recursion behaves as with the C++ guard. */
+    const int acquired = __cxa_guard_acquire(guard);
+    if (state == 1 && !acquired) once_end(guard);
+    return acquired;
+}
+
+void __k_guard_release(uint64_t* guard) {
+    __cxa_guard_release(guard);
+    once_end(guard);
+}
+
+void __k_guard_abort(uint64_t* guard) {
+    __cxa_guard_abort(guard);
+    once_end(guard);
+}
+
+int __k_tls_once_enter(const void* initialized) {
+    const int state = once_begin(initialized);
+    if (state == 2) {
+        /* Recursion initializes again, as without tasks. */
+        pthread_mutex_lock(&g_once_mutex);
+        KOnce* running = *once_find_locked(initialized);
+        if (running) ++running->depth;
+        pthread_mutex_unlock(&g_once_mutex);
+    }
+    return state != 0;
+}
+
+void __k_tls_once_leave(const void* initialized) {
+    once_end(initialized);
 }

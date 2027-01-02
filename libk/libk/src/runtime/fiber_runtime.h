@@ -204,6 +204,28 @@ int  k_wait_cond_wait(KWaitCond* c, pthread_mutex_t* mutex, int64_t deadline);
 /** Wake every waiter; `mutex` must be held. */
 void k_wait_cond_broadcast(KWaitCond* c);
 
+/* ── Initialization guards of compiled code ─────────────────────────────── */
+
+/*
+ * Generated code refers to these weakly and falls back to the C++ guards when
+ * libk is not linked.  A task waiting for an initialization run by another one
+ * is suspended; no lock is held while the initializer runs.
+ */
+
+/** As __cxa_guard_acquire/release/abort, on the same guard object. */
+int  __k_guard_acquire(uint64_t* guard);
+void __k_guard_release(uint64_t* guard);
+void __k_guard_abort(uint64_t* guard);
+
+/**
+ * Enter the lazy initialization of a thread-local variable, whose `initialized`
+ * flag is still clear.  Returns 1 if the caller must initialize it (also on
+ * recursion) then call __k_tls_once_leave(), or 0 once another task of the
+ * thread initialized it.
+ */
+int  __k_tls_once_enter(const void* initialized);
+void __k_tls_once_leave(const void* initialized);
+
 /* ── Diagnostics (tests) ─────────────────────────────────────────────────── */
 
 /** Usable stack size of a fiber, in bytes. */

@@ -1376,6 +1376,14 @@ void implementation_generator::visit_enumeration(enumeration& en) {
         llvm::FunctionType::get(i32_ty, {ptr_ty}, false));
     auto release = mod.getOrInsertFunction("__cxa_guard_release", guard_fn_ty);
     auto abort = mod.getOrInsertFunction("__cxa_guard_abort", guard_fn_ty);
+    // An initializer may suspend a managed task: prefer libk's guards, which
+    // suspend contending tasks instead of blocking their thread.
+    auto call_guard = [&](const char* hook, llvm::FunctionCallee fallback) {
+        auto* callee = weak_runtime_function(hook, fallback.getFunctionType());
+        auto* selected = _builder->CreateSelect(_builder->CreateIsNotNull(callee),
+                                                callee, fallback.getCallee());
+        return _builder->CreateCall(fallback.getFunctionType(), selected, {guard});
+    };
     auto personality = mod.getOrInsertFunction("__gxx_personality_v0",
         llvm::FunctionType::get(i32_ty, true));
     accessor->setPersonalityFn(llvm::cast<llvm::Constant>(personality.getCallee()));
@@ -1431,7 +1439,7 @@ void implementation_generator::visit_enumeration(enumeration& en) {
     auto* done_bb = llvm::BasicBlock::Create(ctx, "ready", accessor);
     auto* unwind_bb = llvm::BasicBlock::Create(ctx, "init_unwind", accessor);
     _builder->SetInsertPoint(entry_bb);
-    auto* acquired = _builder->CreateCall(acquire, {guard});
+    auto* acquired = call_guard("__k_guard_acquire", acquire);
     _builder->CreateCondBr(_builder->CreateICmpNE(acquired, _builder->getInt32(0)),
                            init_bb, done_bb);
     _builder->SetInsertPoint(init_bb);
@@ -1548,7 +1556,7 @@ void implementation_generator::visit_enumeration(enumeration& en) {
         _builder->CreateStore(_builder->getInt64(entry.value + 1), count);
     }
     _cleanup_lpad_stack.pop();
-    _builder->CreateCall(release, {guard});
+    call_guard("__k_guard_release", release);
     _builder->CreateBr(done_bb);
     _builder->SetInsertPoint(done_bb);
     _builder->CreateRet(table);
@@ -1607,7 +1615,7 @@ void implementation_generator::visit_enumeration(enumeration& en) {
                 _builder->CreateStore(saved_chain, chain_slot);
                 _builder->CreateStore(saved_type, type_slot);
             }
-            _builder->CreateCall(abort, {guard});
+            call_guard("__k_guard_abort", abort);
             _builder->CreateResume(exception);
         } else {
             _builder->CreateRetVoid();

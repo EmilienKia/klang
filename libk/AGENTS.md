@@ -225,6 +225,9 @@ Unless fully qualified, paths below are relative to `libk/libk/src/`.
 - `libk-tests-fiber`: native fiber runtime (switch state, park/wake, identity,
   drain, guard page) through the libk C ABI. CTest also runs it as
   `libk-tests-fiber-ucontext`; its hidden `[.bench]` case measures switch cost.
+- `libk-tests-fiber-stress`: seeded, bounded stress runs of managed tasks
+  (nesting, synchronisation, timed Futures, cancellation, executor shutdown,
+  socket I/O cancel). `K_STRESS_SEED=<n>` reproduces one seed.
 - `libk-tests-uuid`, `libk-tests-time`: UUID and temporal APIs.
 - `libk-tests-random`, `libk-tests-random-native`,
   `libk-tests-random-distributions`: sources, OS/UUID entropy failure paths,

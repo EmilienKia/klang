@@ -28,6 +28,10 @@ A managed task runs in its own cooperative fiber. The threads running fibers are
 - `Thread::current()`, interruption and lock ownership refer to the task.
 - `threadlocal` variables belong to the carrier and are shared by the tasks
   interleaved on it.
+- Initializers of `threadlocal` variables and typed enum tables may suspend.
+  Compiled code calls the weak `__k_tls_once_*` and `__k_guard_*` hooks, which
+  make other tasks wait without holding a lock across the initializer; without
+  libk it falls back to the C++ guards.
 - Nothing is atomic across a suspension: protect state shared between tasks, even
   on a single carrier.
 - Each task has a guarded stack as large as a thread's by default (`ulimit -s`,

@@ -591,6 +591,12 @@ protected:
     llvm::Value* get_thrown_state_slot(const char* accessor_name);
 
     /**
+     * Declare a libk hook weakly: its address is null when libk is not linked,
+     * and generated code must test it before calling.
+     */
+    llvm::Function* weak_runtime_function(const char* name, llvm::FunctionType* type);
+
+    /**
      * Build the call emitter to hand to emit_virtual_dispatch_call so that the
      * indirect vtable call is emitted as an `invoke` whenever an exception
      * context is active. Without it the virtual call gets no unwind edge and

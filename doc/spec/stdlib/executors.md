@@ -266,6 +266,10 @@ delivers, are managed tasks. The tasks of a `SingleThreadExecutor(false)` or an
   joining act on the task. Lock ownership is also per task.
 - **Thread-local storage:** `threadlocal` variables belong to the thread and are
   shared by the tasks running on it.
+- **Lazy initialization:** while one task runs the initializer of a
+  `threadlocal` variable or of a typed enum table, other tasks using it wait,
+  suspended if the initializer is. A failed initialization is retried by the
+  next user.
 - **Stack:** each task has a stack as large as a thread's by default
   (`ulimit -s`, 8 MiB if unlimited, at most 64 MiB).
 - **Blocking system calls:** legacy [file streams](io-file.md), standard

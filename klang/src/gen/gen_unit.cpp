@@ -2680,15 +2680,56 @@ llvm::Function* implementation_generator::get_or_create_tls_init_function(global
     // Create entry, do_init, and done basic blocks
     auto* entry_bb = llvm::BasicBlock::Create(**_context, "entry", init_fn);
     auto* do_init_bb = llvm::BasicBlock::Create(**_context, "do_init", init_fn);
+    auto* enter_bb = llvm::BasicBlock::Create(**_context, "enter_once", init_fn);
+    auto* construct_bb = llvm::BasicBlock::Create(**_context, "construct", init_fn);
+    auto* unwind_bb = llvm::BasicBlock::Create(**_context, "init_unwind", init_fn);
     auto* done_bb = llvm::BasicBlock::Create(**_context, "done", init_fn);
+
+    // The initializer may suspend a managed task while other tasks of the
+    // thread access the variable: libk makes them wait for its completion.
+    auto* i32_ty = llvm::Type::getInt32Ty(**_context);
+    auto* void_ty = llvm::Type::getVoidTy(**_context);
+    auto* enter_fn = weak_runtime_function("__k_tls_once_enter",
+        llvm::FunctionType::get(i32_ty, {ptr_ty}, false));
+    auto* leave_fn = weak_runtime_function("__k_tls_once_leave",
+        llvm::FunctionType::get(void_ty, {ptr_ty}, false));
+    auto emit_leave = [&]() {
+        auto* leave_bb = llvm::BasicBlock::Create(**_context, "leave_once", init_fn);
+        auto* left_bb = llvm::BasicBlock::Create(**_context, "left_once", init_fn);
+        _builder->CreateCondBr(_builder->CreateIsNotNull(leave_fn), leave_bb, left_bb);
+        _builder->SetInsertPoint(leave_bb);
+        _builder->CreateCall(leave_fn->getFunctionType(), leave_fn, {guard_var});
+        _builder->CreateBr(left_bb);
+        _builder->SetInsertPoint(left_bb);
+    };
 
     // entry block: check guard
     _builder->SetInsertPoint(entry_bb);
+    _exc_ptr_slot = _builder->CreateAlloca(ptr_ty, nullptr, "exc_ptr_cleanup_slot");
+    _exc_sel_slot = _builder->CreateAlloca(i32_ty, nullptr, "exc_sel_cleanup_slot");
     auto* is_init = _builder->CreateLoad(i1_ty, guard_var, "is_init");
     _builder->CreateCondBr(is_init, done_bb, do_init_bb);
 
-    // do_init block: initialize variable
     _builder->SetInsertPoint(do_init_bb);
+    _builder->CreateCondBr(_builder->CreateIsNotNull(enter_fn), enter_bb, construct_bb);
+    _builder->SetInsertPoint(enter_bb);
+    auto* entered = _builder->CreateCall(enter_fn->getFunctionType(), enter_fn, {guard_var});
+    _builder->CreateCondBr(_builder->CreateICmpNE(entered, _builder->getInt32(0)),
+                           construct_bb, done_bb);
+
+    // A throwing initializer releases the waiters, which then retry.
+    auto personality = get_module().getOrInsertFunction("__gxx_personality_v0",
+        llvm::FunctionType::get(i32_ty, true));
+    init_fn->setPersonalityFn(llvm::cast<llvm::Constant>(personality.getCallee()));
+
+    // construct block: initialize variable
+    _builder->SetInsertPoint(construct_bb);
+    cleanup_lpad_context cleanup{};
+    cleanup.lpad_bb = unwind_bb;
+    cleanup.cleanup_code_bb = llvm::BasicBlock::Create(**_context, "init_cleanup", init_fn);
+    cleanup.continuation = cleanup_lpad_context::RESUME;
+    cleanup.depth = ++_lpad_depth_counter;
+    _cleanup_lpad_stack.push(cleanup);
     _tls_constructing_vars.insert(&var);
     auto constructing_guard = k::make_scope_exit([&]() {
         _tls_constructing_vars.erase(&var);
@@ -2792,8 +2833,25 @@ llvm::Function* implementation_generator::get_or_create_tls_init_function(global
     }
 
     // Mark initialized
+    _cleanup_lpad_stack.pop();
     _builder->CreateStore(llvm::ConstantInt::getTrue(**_context), guard_var);
+    emit_leave();
     _builder->CreateBr(done_bb);
+
+    // unwind: nested cleanups chain into init_cleanup with the exception slots set
+    auto* lpad_type = llvm::StructType::get(**_context, {ptr_ty, i32_ty});
+    _builder->SetInsertPoint(unwind_bb);
+    auto* lpad = _builder->CreateLandingPad(lpad_type, 0, "init_exception");
+    lpad->setCleanup(true);
+    _builder->CreateStore(_builder->CreateExtractValue(lpad, 0), _exc_ptr_slot);
+    _builder->CreateStore(_builder->CreateExtractValue(lpad, 1), _exc_sel_slot);
+    _builder->CreateBr(cleanup.cleanup_code_bb);
+    _builder->SetInsertPoint(cleanup.cleanup_code_bb);
+    emit_leave();
+    llvm::Value* resume = llvm::UndefValue::get(lpad_type);
+    resume = _builder->CreateInsertValue(resume, _builder->CreateLoad(ptr_ty, _exc_ptr_slot), 0);
+    resume = _builder->CreateInsertValue(resume, _builder->CreateLoad(i32_ty, _exc_sel_slot), 1);
+    _builder->CreateResume(resume);
 
     // done block: return storage
     _builder->SetInsertPoint(done_bb);

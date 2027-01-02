@@ -1263,6 +1263,10 @@ libk_add_test(libk-tests-executor 120
     tests/test-executor.cpp
 )
 target_link_options(libk-tests-executor PRIVATE -Wl,--export-dynamic)
+libk_add_test(libk-tests-fiber-stress 120
+    tests/test-fiber-stress.cpp
+)
+target_link_options(libk-tests-fiber-stress PRIVATE -Wl,--export-dynamic)
 libk_add_test(libk-tests-fiber 120
     tests/test-fiber-native.cpp
 )

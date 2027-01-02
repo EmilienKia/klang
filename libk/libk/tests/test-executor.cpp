@@ -1971,6 +1971,200 @@ TEST_CASE("FiberPoolExecutor: a suspending payload assignment does not block con
     REQUIRE(fn() == 111);
 }
 
+// =============================================================================
+// Lazy initialization whose initializer suspends its task
+// =============================================================================
+
+TEST_CASE("FiberPoolExecutor: a suspending enum table initializer does not block contenders, who retry its failure",
+          "[libk][executor][fiber][once]") {
+    auto jit = jit_k(R"SRC(
+        module __test_fiber_exec_enum_init__;
+
+        g_gate     : CountDownLatch(1L);
+        g_done     : CountDownLatch(3L);
+        g_attempts : int = 0;
+        g_first    : int = 0;
+        g_second   : int = 0;
+
+        struct Value {
+            id : int;
+            Value(v: int) : id(v) {
+                g_attempts = g_attempts + 1;
+                if (v == 2) {
+                    try {
+                        g_gate.await(Duration::ofSeconds(5L));
+                    } catch (e: ThreadInterruptionException&) {
+                    }
+                    if (g_attempts == 2) throw Exception(924);
+                }
+            }
+        }
+
+        enum E : Value { FIRST(1); SECOND(2); }
+
+        read() : int {
+            try {
+                value : const Value& = E::SECOND;
+                return value.id;
+            } catch (e: Throwable&) {
+                return e.getCode();
+            }
+            return -1;
+        }
+
+        first() : void {
+            g_first = read();
+            g_done.countDown();
+        }
+
+        second() : void {
+            g_second = read();
+            g_done.countDown();
+        }
+
+        release() : void {
+            g_gate.countDown();
+            g_done.countDown();
+        }
+
+        test() : int throws(Throwable) {
+            exec : k::lowlevel::FiberPoolExecutor(1);
+            exec.execute(first);
+            exec.execute(second);
+            exec.execute(release);
+            if (!g_done.await(Duration::ofSeconds(10L))) return -1;
+            exec.shutdown();
+            exec.awaitTermination(Duration::ofSeconds(5L));
+            if (g_first != 924) return -2;
+            if (g_second != 2) return -3;
+            if (read() != 2) return -4;
+            return g_attempts;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 4);
+}
+
+TEST_CASE("FiberPoolExecutor: a suspending threadlocal initializer runs once for the tasks of a carrier",
+          "[libk][executor][fiber][once]") {
+    auto jit = jit_k(R"SRC(
+        module __test_fiber_exec_tls_init__;
+
+        g_gate   : CountDownLatch(1L);
+        g_done   : CountDownLatch(3L);
+        g_inits  : int = 0;
+        g_first  : int = 0;
+        g_second : int = 0;
+
+        struct Slot {
+            value : int = 0;
+            Slot() {
+                g_inits = g_inits + 1;
+                try {
+                    g_gate.await(Duration::ofSeconds(5L));
+                } catch (e: ThreadInterruptionException&) {
+                }
+                if (g_inits == 1) throw Exception(728);
+                value = 5;
+            }
+            ~Slot() {}
+        }
+
+        touch() : int {
+            threadlocal slot : Slot;
+            return slot.value;
+        }
+
+        read() : int {
+            try {
+                return touch();
+            } catch (e: Throwable&) {
+                return e.getCode();
+            }
+            return -1;
+        }
+
+        first() : void {
+            g_first = read();
+            g_done.countDown();
+        }
+
+        second() : void {
+            g_second = read();
+            g_done.countDown();
+        }
+
+        release() : void {
+            g_gate.countDown();
+            g_done.countDown();
+        }
+
+        test() : int throws(Throwable) {
+            exec : k::lowlevel::FiberPoolExecutor(1);
+            exec.execute(first);
+            exec.execute(second);
+            exec.execute(release);
+            if (!g_done.await(Duration::ofSeconds(10L))) return -1;
+            exec.shutdown();
+            exec.awaitTermination(Duration::ofSeconds(5L));
+            if (g_first != 728) return -2;
+            if (g_second != 5) return -3;
+            return g_inits;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 2);
+}
+
+TEST_CASE("FiberEventLoop: its thread drives a task suspended in an initializer it needs",
+          "[libk][executor][fiber][once]") {
+    auto jit = jit_k(R"SRC(
+        module __test_fiber_loop_enum_init__;
+
+        g_gate  : CountDownLatch(1L);
+        g_value : int = 0;
+
+        struct Value {
+            id : int;
+            Value(v: int) : id(v) {
+                try {
+                    g_gate.await(Duration::ofSeconds(5L));
+                } catch (e: ThreadInterruptionException&) {
+                }
+            }
+        }
+
+        enum E : Value { FIRST(1); SECOND(3); }
+
+        read() : int {
+            value : const Value& = E::SECOND;
+            return value.id;
+        }
+
+        task() : void {
+            g_value = read();
+        }
+
+        test() : int throws(Throwable) {
+            loop : k::lowlevel::FiberEventLoop;
+            loop.execute(task);
+            if (!loop.runOnce()) return -1;
+            g_gate.countDown();
+            seen : int = read();
+            loop.shutdown();
+            return seen * 10 + g_value;
+        }
+    )SRC");
+    REQUIRE(jit);
+    auto fn = jit->lookup_symbol<int(*)()>("test");
+    REQUIRE(fn);
+    REQUIRE(fn() == 33);
+}
+
 TEST_CASE("FiberPoolExecutor: opening and reading a FIFO suspends only the task", "[libk][executor][fiber][blocking]") {
     const std::string path = "klang_executor_fifo_" + std::to_string(getpid());
     unlink(path.c_str());

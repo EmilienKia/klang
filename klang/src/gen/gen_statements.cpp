@@ -63,6 +63,13 @@ llvm::Value* implementation_generator::get_thrown_state_slot(const char* accesso
     return _builder->CreateCall(fn_ty, accessor, {}, "thrown_state_slot");
 }
 
+llvm::Function* implementation_generator::weak_runtime_function(const char* name,
+                                                                llvm::FunctionType* type) {
+    llvm::Module& mod = get_module();
+    if (auto* function = mod.getFunction(name)) return function;
+    return llvm::Function::Create(type, llvm::Function::ExternalWeakLinkage, name, mod);
+}
+
 implementation_generator::pending_exception_metadata
 implementation_generator::save_pending_exception_metadata() {
     auto* func = _builder->GetInsertBlock()->getParent();
